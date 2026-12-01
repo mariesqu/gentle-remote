@@ -1,9 +1,9 @@
 # Gentle Remote
 
-Native Rust remote access and mobile companion for Gentle Desktop, powered by Orca Relay. Secure, end-to-end encrypted agent orchestration and shared session management without VPNs, tunnels, or sidecars.
+Native Rust remote access and mobile companion for Gentle Shell (CLI/TUI sessions), powered by Orca Relay. Secure, end-to-end encrypted agent orchestration and shared session management without VPNs, tunnels, or sidecars.
 
 ## North star
-Continue the exact same desktop agent session from a trusted phone over cellular. Reuse upstream infrastructure and domain logic; implement permanent native Rust host components from day one. No shortcuts requiring later replacement.
+Continue the exact same Gentle Shell terminal session from a trusted phone over cellular. Reuse upstream infrastructure and domain logic; implement permanent native Rust host components from day one. No shortcuts requiring later replacement.
 
 ## Documentation
 - [AGENTS.md](AGENTS.md)

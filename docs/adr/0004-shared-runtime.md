@@ -1,5 +1,5 @@
 # ADR-0004: Shared runtime
-Status: Proposed; to be validated by EPIC-0B spike 4.
+Status: Superseded by [ADR-0015](0015-attach-to-gentle-shell-cli.md) (2026-12-01).
 
 ## Context
 In Gentle Desktop, session event handling is coupled to GPUI `Window`/`Context` (`crates/app/src/features/session/events.rs`), and `state.rs` mixes the desktop state machine with backend models. `core` alone is insufficient for a second client.
