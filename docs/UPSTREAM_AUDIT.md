@@ -1,7 +1,7 @@
 # Phase 0: upstream audit
 Status: incomplete; prior inspection identified candidate modules, not compiled interoperability. Pin exact commit SHAs and record file/line evidence, license, dependencies and reuse/port decision for each.
 - https://github.com/Gentleman-Programming/gentle-shell : Tower, RPC, interactive host environment, permissions and extensions.
-- https://github.com/Gentleman-Programming/gentle-shell-gpui (Gentle Desktop; no longer a dependency after ADR-0015, pass 1 evidence kept as history): Cargo workspace core/pi-rpc/app; core transcript, hydration, gentle_state, activity, sessions, tools, tower, profiles, engram, GenUI, Git; pi-rpc PiProcess spawn/request/respond_ui/shutdown and Incoming event handling. Trace actual GPUI ownership and serialization.
+- https://github.com/Gentleman-Programming/gentle-shell-gpui (Gentle Desktop; no longer a dependency after ADR-0015, pass 1 evidence kept as history): Cargo workspace core/pi-rpc/app; core transcript, hydration, gentle_state, activity, sessions, tools, tower, profiles, engram, GenUI, Git; pi-rpc PiProcess spawn/request/respond_ui/shutdown and Incoming event handling.
 - https://github.com/stablyai/orca : cloud/packages/relay-contract, cloud/apps/relay, src/main/runtime/rpc/relay-transport.ts, mobile-socket-wiring.ts, mobile/src/transport and mobile/app (candidate paths; verify at pinned commit).
 Audit registration/admission, director/cell routing, framing, limits, heartbeats, handshake, key derivation, nonce/counter rules, QR format, trust persistence, revocation, mobile coupling, hosted-service dependencies and self-host deployment. Extract golden fixtures and verify licensing/attribution. Record unknowns and blockers. Do not invent missing wire formats or assume all mobile code is portable.
 
@@ -44,7 +44,7 @@ Open gates split on 2026-12-01: tracing gates belong to EPIC-0A (paper audit); g
 - [ ] (0A) Trace E2EE v2 primitives, key schedule, transcript, counters, device registry and revocation.
 - [ ] (0B) Generate cross-language golden vectors.
 - [x] ~~(0A) Trace session owner, commands, permissions and all GPUI-bound reducers~~ Not needed after ADR-0015.
-- [x] ~~(0B, spike 4) Classify the GPUI extraction inventory, prove executor bridging~~ Not needed after ADR-0015; the DTO allowlist moves to EPIC-5.
+- [x] ~~(0B, spike 4) Classify the GPUI extraction inventory, prove executor bridging~~ Not needed after ADR-0015; the DTO allowlist is defined in EPIC-5, not in a spike.
 - [ ] (0A) Map mobile dependency graph; verify licenses and attribution (Orca, Gentle Shell; Gentle Desktop no longer needed).
 - [ ] (0B) Validate standalone build of reused modules.
 - [ ] (0A) Confirm from source whether Orca pairing already includes host-side confirmation.
