@@ -34,12 +34,15 @@ Pinned complete recursive trees:
 Gentle Shell root LICENSE MIT (Mario Zechner); Orca root LICENSE MIT (Lovecast Inc.); Gentle Desktop Cargo metadata MIT, no root LICENSE located in recursive tree. Verify notices and transitive dependencies before copying or distributing; no upstream code copied in this pass.
 
 ### Remaining exit gates
+Open gates split on 2026-12-01: tracing gates belong to EPIC-0A (paper audit); gates that need running code belong to EPIC-0B (spikes). See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 - [x] Pin source revisions and inspect trees.
 - [x] Identify core/GPUI integration and current Orca host boundaries.
 - [x] Identify relay configuration and identity dependency.
-- [ ] Trace director/control/attach/resume state machines and all credentials to exact handlers.
-- [ ] Identify independent issuer and deployment topology; execute unmodified combined relay integration test.
-- [ ] Trace E2EE v2 primitives, key schedule, transcript, counters, device registry and revocation; generate cross-language golden vectors.
-- [ ] Trace session owner, commands, permissions and all GPUI-bound reducers; define extraction inventory and DTO allowlist.
-- [ ] Map mobile dependency graph and validate reuse; verify licenses and attribution.
+- [ ] (0A) Trace director/control/attach/resume state machines and all credentials to exact handlers.
+- [ ] (0B) Identify independent issuer and deployment topology; execute unmodified combined relay integration test.
+- [ ] (0A) Trace E2EE v2 primitives, key schedule, transcript, counters, device registry and revocation. (0B) Generate cross-language golden vectors.
+- [ ] (0A) Trace session owner, commands, permissions and all GPUI-bound reducers. (0B, spike 4) Classify the extraction inventory, prove executor bridging, define DTO allowlist.
+- [ ] (0A) Map mobile dependency graph; verify licenses and attribution (Gentle Desktop root LICENSE missing). (0B) Validate standalone build of reused modules.
+- [ ] (0A) Confirm from source whether Orca pairing already includes host-side confirmation. (0B, spike 5) Prove whether adding one changes the wire.
+- [ ] (0B) Confirm the 1 MiB payload limit against realistic snapshot and history sizes.
 Phase 0 remains open. No production implementation, crypto selection or successful self-hosting claimed.

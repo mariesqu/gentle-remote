@@ -1,5 +1,5 @@
 # Architecture decision records
-Target decisions; implementation details subject to Phase 0. Native Rust and no temporary architecture are explicit owner requirements; other decisions are proposed baseline for review.
+Target decisions; implementation details subject to Phase 0 (EPIC-0A/0B). Native Rust and no temporary architecture are explicit owner requirements; other decisions are proposed baseline for review.
 - [Native Rust host](0001-native-rust-host.md)
 - [Reuse Orca relay](0002-reuse-orca-relay.md)
 - [Wire compatibility](0003-wire-compatibility.md)
