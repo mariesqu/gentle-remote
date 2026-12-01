@@ -12,10 +12,10 @@ In v1:
 - Self-hosted relay with our own token issuer.
 - Pairing with local host confirmation, device revocation.
 - Session list, subscribe (live transcript), prompt, steer, abort.
-- Answering permission requests, gated by device unlock and bound to the exact request.
+- Answering permission requests, gated by user authentication on the device key (not merely the phone's screen lock) and bound to the exact request; prompt, steer and abort are signed with the same key.
 - Reconnect, resync and a clear host-offline state.
 - One capability: a paired device may operate sessions in its allowlisted workspaces.
 
 Gentle Desktop is not planned (ADR-0015).
 
-Deferred to post-v1: iOS, push notifications, multiple hosts, session create/restore, Git review, subagent monitoring, model and profile selection, Engram, GenUI, finer-grained roles, headless host, hosted relay.
+Deferred to post-v1: see the authoritative [post-v1 backlog](IMPLEMENTATION_PLAN.md#post-v1-backlog-not-estimated-in-v1).

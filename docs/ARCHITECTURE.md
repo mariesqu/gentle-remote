@@ -10,23 +10,25 @@ flowchart TD
  X --- S[Gentle Shell TUI session]
  F --- S
 ```
-Everything right of the relay runs on one machine under one OS user. `gentle-remote-bridge` is our own Gentle Shell/Pi extension package, loaded inside each running Gentle Shell TUI session: it streams ordered session events with revisions and carries remote approvals. The existing gentle-desktop-feed extension (a Gentle Shell component, despite its name) provides the snapshot and the action inbox (prompt, steer, abort, questions). The local channel type (unix socket in agentDir, mode 0600, vs files) is decided in EPIC-0B.
+The host daemon, the `gentle-remote-bridge` extension, `gentle-desktop-feed` and the Gentle Shell TUI session all run on one machine under one OS user. `gentle-remote-bridge` is our own Gentle Shell/Pi extension package, loaded inside each running Gentle Shell TUI session: it streams ordered session events with revisions and carries remote approvals. The existing gentle-desktop-feed extension (a Gentle Shell component, despite its name) provides the snapshot and the action inbox (prompt, steer, abort, questions). The local channel type (unix socket in agentDir, mode 0600, vs files) is decided in EPIC-0B.
+
+Glossary: `gentle-remote` is the Rust host daemon and CLI; `shell-client` is the Rust crate that talks to the feed and the extension; `gentle-remote-bridge` is our Gentle Shell extension; "bridge" alone means the extension.
 
 ## Crates
 - protocol: versioned DTOs, snapshots, events and generated TS/JSON Schema.
 - relay: director, cell, framing, secure channel, pairing, reconnect and shutdown.
 - remote: device registry, authorization, dispatch and subscription lifecycle.
-- shell-bridge: feed client (snapshot, inbox, outbox) and client of the bridge extension channel.
+- shell-client: feed client (snapshot, inbox, outbox) and client of the bridge extension channel.
 - host binary: `gentle-remote` daemon and CLI.
 
 No GPUI. No session ownership in Rust: each Gentle Shell process owns its session; the host only observes and commands it through the feed and the extension. Bounded queues and resync for slow clients. Proposed dependencies: tokio, tokio-tungstenite, rustls, reqwest, serde, tokio-util, keyring, secrecy, zeroize, tracing, thiserror, schemars, ts-rs, proptest. Select crypto libraries only after audit.
 ```mermaid
 flowchart LR
  host_bin[host binary] --> remote
- host_bin --> shell_bridge[shell-bridge]
+ host_bin --> shell_client[shell-client]
  remote --> relay
  remote --> protocol
- shell_bridge --> protocol
+ shell_client --> protocol
 ```
 ## Host lifecycle (v1)
 The host is a user-level daemon on the same machine and OS user as the Gentle Shell sessions. This is the v1 deployment, not a temporary design.
