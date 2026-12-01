@@ -1,0 +1,2 @@
+# Contributing
+Read AGENTS.md and ADRs. Work on focused branches linked to an epic. Include evidence from pinned upstream, tests, security implications and migration impact. No implementation before Phase 0 exit. Do not add temporary production components. Changes to architecture require an ADR. Keep docs and diagrams current.
