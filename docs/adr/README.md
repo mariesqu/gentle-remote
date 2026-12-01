@@ -1,0 +1,16 @@
+# Architecture decision records
+Target decisions; implementation details subject to Phase 0. Native Rust and no temporary architecture are explicit owner requirements; other decisions are proposed baseline for review.
+- [Native Rust host](0001-native-rust-host.md)
+- [Reuse Orca relay](0002-reuse-orca-relay.md)
+- [Wire compatibility](0003-wire-compatibility.md)
+- [Shared runtime](0004-shared-runtime.md)
+- [Session actors](0005-session-actors.md)
+- [Reuse Gentle Core](0006-reuse-core.md)
+- [Generated contracts](0007-generated-contracts.md)
+- [Adapt Orca Mobile](0008-orca-mobile.md)
+- [Mandatory E2EE](0009-e2ee.md)
+- [Capability authorization](0010-authorization.md)
+- [Revision synchronization](0011-state-sync.md)
+- [Outbound only](0012-outbound-only.md)
+- [Interoperability CI](0013-interop-ci.md)
+- [Minimize upstream divergence](0014-upstream-divergence.md)

@@ -1,0 +1,6 @@
+# Phase 0: upstream audit
+Status: incomplete; prior inspection identified candidate modules, not compiled interoperability. Pin exact commit SHAs and record file/line evidence, license, dependencies and reuse/port decision for each.
+- https://github.com/Gentleman-Programming/gentle-shell : Tower, RPC, interactive host environment, permissions and extensions.
+- https://github.com/Gentleman-Programming/gentle-shell-gpui : Cargo workspace core/pi-rpc/app; core transcript, hydration, gentle_state, activity, sessions, tools, tower, profiles, engram, GenUI, Git; pi-rpc PiProcess spawn/request/respond_ui/shutdown and Incoming event handling. Trace actual GPUI ownership and serialization.
+- https://github.com/stablyai/orca : cloud/packages/relay-contract, cloud/apps/relay, src/main/runtime/rpc/relay-transport.ts, mobile-socket-wiring.ts, mobile/src/transport and mobile/app (candidate paths; verify at pinned commit).
+Audit registration/admission, director/cell routing, framing, limits, heartbeats, handshake, key derivation, nonce/counter rules, QR format, trust persistence, revocation, mobile coupling, hosted-service dependencies and self-host deployment. Extract golden fixtures and verify licensing/attribution. Record unknowns and blockers. Do not invent missing wire formats or assume all mobile code is portable.
