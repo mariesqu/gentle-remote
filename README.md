@@ -23,4 +23,4 @@ Continue the exact same desktop agent session from a trusted phone over cellular
 - [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 - [docs/adr/README.md](docs/adr/README.md)
 
-Status: planning only. Upstream compatibility and security remain unverified. Phase 0 gates implementation.
+Status: planning only. Upstream compatibility and security remain unverified. Phase 0 (EPIC-0A paper audit, EPIC-0B spikes and go/no-go) gates implementation. v1 scope: lean core, Android first.
