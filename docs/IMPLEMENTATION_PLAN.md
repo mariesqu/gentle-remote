@@ -7,20 +7,20 @@ Revised 2026-12-01 after an independent plan review. Scope is the lean v1 define
 ```mermaid
 flowchart LR
  E0A[0A Paper audit] --> E0B[0B Feasibility spikes]
- E0B --> E1[1 Runtime extraction]
+ E0B --> E1[1 Gentle Shell bridge]
  E0B --> E2[2 Relay transport]
  E2 --> E3[3 E2EE v2 and pairing]
- E1 -->|M1 owner + subscribe| E4[4 Walking skeleton]
+ E1 -->|M1 read-only event stream| E4[4 Walking skeleton]
  E3 --> E4
  E4 --> E5[5 Protocol v1]
- E1 --> E5
+ E1 -->|M2 prompt, steer, abort, approvals| E5
  E5 --> E6[6 Android app v1]
- E5 --> E7[7 Desktop remote settings and lifecycle]
+ E5 --> E7[7 Host CLI and lifecycle]
  E6 --> E8[8 Hardening and release]
  E7 --> E8
 ```
 
-EPIC-1 runs in parallel with EPIC-2 and EPIC-3. With two engineers, the first real end-to-end slice (EPIC-4) lands around week 6.
+EPIC-1 runs in parallel with EPIC-2 and EPIC-3. With two engineers, the first real end-to-end slice (EPIC-4) lands around week 7.
 
 ## Common definition of done
 Applies to every implementation epic (1–8). EPIC-0A and 0B have their own exit criteria.
@@ -33,8 +33,9 @@ Applies to every implementation epic (1–8). EPIC-0A and 0B have their own exit
 Depends on: none.
 
 Deliverables:
-- Complete the source traces still open in [UPSTREAM_AUDIT.md](UPSTREAM_AUDIT.md): director/control/attach/resume state machines, credential flows, E2EE v2 primitives and key schedule, GPUI state writers, mobile dependency graph.
-- License and attribution decision for each upstream (Gentle Desktop has no root LICENSE; resolve before any vendoring).
+- Complete the source traces still open in [UPSTREAM_AUDIT.md](UPSTREAM_AUDIT.md): director/control/attach/resume state machines, credential flows, E2EE v2 primitives and key schedule, mobile dependency graph.
+- Verify the Gentle Shell attach point ([audit pass 2](UPSTREAM_AUDIT.md#audit-pass-2--2026-12-01-gentle-shell-cli-attach-point)): the installed Gentle Shell version ships the gentle-desktop-feed snapshot and the send_prompt/abort inbox, exact inbox filenames, agentDir resolution, and whether a permission-policy hook exists.
+- License and attribution decision for each upstream (Orca and Gentle Shell; resolve before any vendoring).
 
 Exit criteria: every integration point has pinned `file:line` evidence and a reuse, port or replace decision; unknowns are listed as 0B spike questions.
 
@@ -47,25 +48,29 @@ Spikes and their go/no-go questions:
 1. **Self-hosted relay identity.** Minimal ES256 issuer (keypair, static JWKS, token-minting CLI) plus the Orca relay in combined mode via docker-compose. Can a host register against an *unmodified* relay with our own issuer? If not, ADR-0002 falls back to a minimal patched relay fork.
 2. **Rust registration.** A Rust client registers, receives a frame and heartbeats against the spike relay.
 3. **E2EE v2 vectors.** Golden vectors for handshake, key schedule, counters and framing generated from the pinned TypeScript; a Rust prototype reproduces them byte for byte. Confirms v2-only is viable with the current mobile transport.
-4. **GPUI extraction inventory.** Every state writer and event reducer in `crates/app/src/features/session` classified as move, adapt or stay; tokio vs GPUI executor bridging proven in a prototype.
+4. **Bridge spike.** The `gentle-remote-bridge` extension streams events from a live TUI session to a Rust client over the chosen local channel (unix socket in agentDir, mode 0600, vs files), and proves whether a remote approval can resolve a permission prompt. Go/no-go with fallback: v1 approvals stay terminal-only and the phone shows "approve in terminal"; this is degraded scope and requires owner sign-off.
 5. **Mobile dependency map.** Which Orca mobile modules (transport, pairing journal, connection supervisor) build standalone in a fresh Expo app; whether host-side pairing confirmation needs any wire change; whether Expo can create and use an Android Keystore key that requires user authentication (needed for host-verifiable approvals).
 6. **Payload limits.** Confirm the 1 MiB relay payload limit and size realistic snapshots and history.
 
-Exit criteria: written go/no-go per spike, ADR-0002/0004/0008/0009 moved to Accepted or superseded, re-baselined estimate for epics 1–8.
+Exit criteria: written go/no-go per spike, ADR-0002/0008/0009/0010/0015 moved to Accepted or superseded, re-baselined estimate for epics 1–8.
 
-## EPIC-1 — Shared Gentle runtime (15–20d)
+## EPIC-1 — Gentle Shell bridge (8–10d)
 Depends on: 0B. Runs in parallel with EPIC-2 and EPIC-3.
 
-Work happens as behavior-preserving, upstream-PR-shaped commits on a local branch of `gentle-shell-gpui` (never pushed until the owner approves).
+Deliverables:
+- Rust feed client (`shell-bridge` crate) for snapshot, inbox and outbox.
+- `gentle-remote-bridge` extension package streaming ordered session events with revisions and an epoch.
+- Remote approval path: the extension verifies each approval's device signature and request digest itself (the host check is only a pre-filter; no local peer is trusted) before resolving the prompt. Needs a Gentle Shell permission hook; if missing, a minimal change on a local gentle-shell branch as upstream-PR-shaped commits, never pushed without owner approval.
+- Compatibility tests against the pinned Gentle Shell version with a real TUI session.
 
 Milestones:
-- **M1:** single session owner outside GPUI with snapshot + ordered-delta subscription; desktop consumes it. Required for EPIC-4.
-- **M2:** command dispatcher (prompt, steer, abort), permission request/resolve with atomic one-time resolution, bounded subscriber queues with resync.
+- **M1:** read-only event stream with snapshot and revisions. Required for EPIC-4.
+- **M2:** prompt, steer, abort and approvals, with atomic one-time resolution (terminal and phone resolve a request exactly once).
 
 Exit criteria:
-- The existing desktop regression suite passes unchanged.
-- A headless test client and the desktop observe the same session revisions and both can steer it; concurrent permission resolution resolves exactly once.
-- No GPUI dependency in the runtime crate (enforced by `cargo tree` check in CI).
+- Compatibility tests pass against the pinned Gentle Shell version and a real TUI session.
+- A headless Rust client and the terminal observe the same session revisions; the client can prompt, steer and abort; concurrent permission resolution resolves exactly once.
+- Epoch changes when the Gentle Shell process restarts.
 
 ## EPIC-2 — Native Rust relay transport and token issuer (10–13d)
 Depends on: 0B.
@@ -94,10 +99,10 @@ Depends on: EPIC-1 M1, EPIC-3.
 
 Deliverables:
 - A minimal Android Expo build using the reused Orca transport.
-- Pairing through the EPIC-3 flow, started by a supported host CLI command (`pair`) that prints the QR and requires local confirmation. The command is a permanent, documented feature alongside the GPUI pairing UI from EPIC-7, not a debug bypass.
-- Read-only `session.list` and `session.subscribe` streaming a live desktop session over cellular, with deny-by-default workspace allowlist checks already enforced.
+- Pairing through the EPIC-3 flow, started by `gentle-remote pair` (host CLI) that prints the QR in the terminal and requires local confirmation; `gentle-remote allow <workspace>` manages the deny-by-default allowlist. The command is a permanent, documented feature alongside `gentle-remote allow <workspace>` (EPIC-7), not a debug bypass. Pairing and allowlist editing are owned here and in EPIC-7.
+- Read-only `session.list` and `session.subscribe` streaming a live Gentle Shell terminal session over cellular, with deny-by-default workspace allowlist checks already enforced.
 
-Exit criteria: on a physical Android device on cellular, a session started on the desktop streams to the phone, survives a network switch and resyncs after reconnect; pairing without local confirmation and subscribing to a non-allowlisted workspace are both rejected. Everything here is permanent code; there is no debug-only pairing path.
+Exit criteria: on a physical Android device on cellular, a session started in a terminal streams to the phone, survives a network switch and resyncs after reconnect; pairing without local confirmation and subscribing to a non-allowlisted workspace are both rejected. Everything here is permanent code; there is no debug-only pairing path.
 
 ## EPIC-5 — Remote protocol v1 (8d)
 Depends on: EPIC-1, EPIC-4.
@@ -113,22 +118,26 @@ Deliverables: host and session list, live transcript, prompt, steer, abort, perm
 
 Exit criteria: scripted end-to-end run on a physical Android device over cellular covering every v1 workflow; approvals display the exact request and are signed over its digest with the user-authentication-bound key; the host rejects unsigned, mis-signed, expired and mismatched approvals.
 
-## EPIC-7 — Desktop remote settings and lifecycle (6d)
+## EPIC-7 — Host CLI and lifecycle (4–5d)
 Depends on: EPIC-5.
 
-Deliverables (native GPUI): enable/disable remote, relay configuration, pairing with QR and local confirmation, device list and revocation, a persistent remote-control indicator, remote-action audit log, power assertion while remote is active, defined behavior for quit, sleep, lid close and auto-update.
+Deliverables: `gentle-remote enable|disable|status|relay|pair|devices|revoke|allow|deny|audit`, opt-in launchd autostart, power assertion while a phone is connected, remote-connected indicator in the Gentle Shell status line via the extension, audit log of remote actions. Workspace allowlist editing is owned by EPIC-4 and this epic.
 
-Exit criteria: all remote setup is possible without config files; remote is disabled by default; closing or sleeping the desktop moves mobile to a host-offline state without data loss.
+Exit criteria: all remote setup is possible from the CLI without editing config files; remote is disabled by default; closing a terminal shows the session as ended on mobile, and sleeping the Mac or stopping the daemon moves mobile to a host-offline state without data loss.
 
 ## EPIC-8 — Hardening and release (12–15d)
 Depends on: EPIC-6, EPIC-7.
 
 Deliverables: threat-model review against the implementation, fuzzing of frame and DTO decoders, slow-client and resource tests, external crypto review findings addressed, interop CI matrix (pinned relay × pinned mobile transport × host), release automation, Android release build.
 
-Exit criteria: every test in [TESTING_STRATEGY.md](TESTING_STRATEGY.md) passes in CI; no open critical or high findings; signed Android release candidate.
+Exit criteria: the [TESTING_STRATEGY.md](TESTING_STRATEGY.md) tests that can run in CI pass, and the physical-device end-to-end runs are recorded and reproducible; no open critical or high findings; signed Android release candidate.
 
-## Totals
-v1: 96–115 developer-days (about 12–15 calendar weeks with two engineers). Previous estimate of 60 days excluded the issuer, spikes, external review, distribution and upstream PR latency.
+## Totals and critical path
+Sum of the epic ranges: low 3+10+8+10+12+5+8+15+4+12 = 87; high 3+10+10+13+15+5+8+20+5+15 = 104. v1: **87–104 developer-days**.
+
+Serial critical path: 0A → 0B → EPIC-2 → EPIC-3 → EPIC-4 → EPIC-5 → EPIC-6 → EPIC-8 = 3+10+10+12+5+8+15+12 = 75 low, 3+10+13+15+5+8+20+15 = 89 high: **75–89 days**. EPIC-1 (8–10d) fits inside EPIC-2+3 (22–28d); EPIC-7 (4–5d) fits inside EPIC-6.
+
+Calendar: about **15–18 weeks** (75–89 days at 5 working days per week). Assumes two engineers (one on the critical path, one on parallel epics 1 and 7), each critical-path epic counted as elapsed days, no allowance for holidays, review waits or owner decision latency. Re-baselined at the EPIC-0B go/no-go.
 
 ## Post-v1 backlog (not estimated in v1)
 iOS, push notifications (content-free wake only), multiple hosts, session create/restore, Git review, subagent monitoring, model and profile selection, Engram, GenUI, roles beyond a single paired-device capability, headless host, hosted relay.
