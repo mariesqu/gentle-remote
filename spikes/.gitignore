@@ -1,0 +1,8 @@
+.upstream/
+node_modules/
+target/
+*.sqlite
+*.sqlite-*
+**/keys/
+Cargo.lock
+pnpm-lock.yaml
