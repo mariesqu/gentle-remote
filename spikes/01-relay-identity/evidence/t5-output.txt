@@ -1,0 +1,7 @@
+  0s A(no refresh) active; token exp in 10s
+  0s B(refreshed)   active; token exp in 10s
+  4s B(refreshed)   refreshed (exp +300s)
+ 20s A(no refresh) invite-create at ~20s: invite-create failed {"type":"control-error","reqId":"44ee5a37-9b6b-42bc-b983-8cdeb22df324","code":"authorization_expire
+ 20s B(refreshed)   invite-create at ~20s: OK
+ 75s A(no refresh) closed 4401 "relay authorization expired"
+ 90s B(refreshed)   still open at ~90s

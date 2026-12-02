@@ -1,0 +1,18 @@
+{"dir":"phone->host","size":"512 KiB","bytes":524288,"pass":true,"received":524288,"ms":9}
+{"dir":"phone->host","size":"1 MiB","bytes":1048576,"pass":true,"received":1048576,"ms":3}
+{"dir":"phone->host","size":"1 MiB + 1","bytes":1048577,"pass":true,"received":1048577,"ms":3}
+{"dir":"phone->host","size":"4 MiB","bytes":4194304,"pass":true,"received":4194304,"ms":10}
+{"dir":"phone->host","size":"8 MiB","bytes":8388608,"pass":true,"received":8388608,"ms":25}
+{"dir":"phone->host","size":"8 MiB + 1","bytes":8388609,"pass":false,"why":"receiver closed 4408 peer connection dropped","ms":10}
+{"dir":"phone->host","size":"9 MiB","bytes":9437184,"pass":false,"why":"receiver closed 4408 peer connection dropped","ms":11}
+{"dir":"host->phone","size":"512 KiB","bytes":524288,"pass":true,"received":524288,"ms":2}
+{"dir":"host->phone","size":"1 MiB","bytes":1048576,"pass":true,"received":1048576,"ms":4}
+{"dir":"host->phone","size":"1 MiB + 1","bytes":1048577,"pass":true,"received":1048577,"ms":3}
+(pacing 62s for pre-auth rate limit)
+{"dir":"host->phone","size":"4 MiB","bytes":4194304,"pass":true,"received":4194304,"ms":13}
+{"dir":"host->phone","size":"8 MiB","bytes":8388608,"pass":true,"received":8388608,"ms":30}
+{"dir":"host->phone","size":"8 MiB + 1","bytes":8388609,"pass":false,"why":"receiver closed 4408 peer connection dropped","ms":17}
+{"dir":"host->phone","size":"9 MiB","bytes":9437184,"pass":false,"why":"receiver closed 4408 peer connection dropped","ms":16}
+{"dir":"host->relay control","size":"control 1 MiB - 1 KiB","bytes":1047552,"pass":true,"closed":null}
+{"dir":"host->relay control","size":"control 1 MiB","bytes":1048576,"pass":true,"closed":null}
+{"dir":"host->relay control","size":"control 1 MiB + 1","bytes":1048577,"pass":false,"closed":{"code":1009,"reason":""}}
