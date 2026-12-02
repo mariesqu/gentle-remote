@@ -1,0 +1,18 @@
+[package]
+name = "e2ee-vectors-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+crypto_box = "0.9"
+crypto_secretbox = "0.1"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+salsa20 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+ed25519-dalek = "2"
+serde_json = "1"
+hex = "0.4"
+base64 = "0.22"
