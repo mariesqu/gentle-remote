@@ -1,0 +1,13 @@
+[package]
+name = "spike04-keychain"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "kc"
+path = "src/main.rs"
+
+[dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"

@@ -1,0 +1,30 @@
+   Compiling spike04-rust-client v0.0.0 (/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/rust-client)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.43s
+     Running unittests src/lib.rs (target/debug/build/spike04-rust-client/87ea6a69be91d720/out/spike04_rust_client-87ea6a69be91d720)
+
+running 10 tests
+test tests::tracker_flags_epoch_change_and_does_not_advance ... ok
+test tests::tracker_ignores_duplicates_and_reorders ... ok
+test tests::tracker_detects_gap_and_does_not_advance ... ok
+test tests::tracker_accepts_contiguous_revisions ... ok
+test tests::socket_file_guard_accepts_0600_owner_in_0700_dir ... ok
+test tests::client_refuses_a_non_hello_first_frame_and_an_epoch_change ... ok
+test tests::peer_cred_reports_our_uid_and_mismatch_is_refused ... ok
+test tests::socket_file_guard_rejects_wrong_mode_owner_dir_and_type ... ok
+test tests::client_flags_resync_when_the_bridge_reports_gap_true ... ok
+test tests::client_detects_a_gap_and_replays_in_order ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/spike04-rust-client/213ffe8b8cdce827/out/bridge_client-213ffe8b8cdce827)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests spike04_rust_client
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
