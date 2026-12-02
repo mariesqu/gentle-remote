@@ -1,0 +1,18 @@
+[   0.0s] relayHostId                  FvN_-trtOI28ZP-9
+[   0.2s] POST /v1/assign              200 OK epoch=1 cellUrl="http://127.0.0.1:18080"
+[   0.3s] ws upgrade                   101 Switching Protocols
+[   0.3s] host-hello sent              resume=true
+[   0.3s] host-challenge REJECTED      transcript:resumeRequested
+[   0.3s] STALE-SECRET RESULT          host rejects challenge: transcript:resumeRequested
+--- fresh start after restart (no secret) ---
+[   0.0s] relayHostId                  FvN_-trtOI28ZP-9
+[   0.1s] POST /v1/assign              200 OK epoch=1 cellUrl="http://127.0.0.1:18080"
+[   0.2s] ws upgrade                   101 Switching Protocols
+[   0.2s] host-hello sent              resume=false
+[   0.2s] host-challenge               validated, sending proof
+[   0.2s] host-hello-ack (ACTIVE)      generation=1 active=[] pending=[] (secret held in memory only)
+[   0.2s] auth-refresh sent            fresh token exp=1796210942
+[   0.3s] invite-created               reqId="rust-req-1" maxAttempts=5 expiresAt=1796210912123 (token redacted)
+[  15.2s] ping -> pong                 #1 t=1796210357041
+[  16.7s] still open after refresh     yes (no close frame observed)
+[  16.7s] SESSION 1 OK                 frames=["host-challenge", "host-hello-ack", "invite-created", "ping"] pings=1
