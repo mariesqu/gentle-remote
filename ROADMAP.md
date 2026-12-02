@@ -1,7 +1,7 @@
 # Roadmap
 Planning estimate for v1: 87–104 developer-days (sum of the epic ranges below). Serial critical path 75–89 days, about 15–18 calendar weeks with two engineers (see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#totals-and-critical-path)); re-baselined at the EPIC-0B go/no-go. Scope: lean v1, Android first ([VISION.md](docs/VISION.md#v1-scope)).
 
-- [ ] EPIC-0A Paper audit (3d)
+- [x] EPIC-0A Paper audit (3d) — closed 2026-12-01, audit passes 2–3 in docs/UPSTREAM_AUDIT.md
 - [ ] EPIC-0B Feasibility spikes and go/no-go (10d)
 - [ ] EPIC-1 Gentle Shell bridge (8–10d, parallel with 2 and 3)
 - [ ] EPIC-2 Native Rust relay transport and token issuer (10–13d)

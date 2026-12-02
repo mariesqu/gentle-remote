@@ -105,6 +105,9 @@ Pins: Orca 8e2fc87, Gentle Shell d351ebc. Line numbers are from GitHub raw reads
 - `session.prompt`/`steer`/`abort` add a device-generated command ID, a per-device monotonic counter kept by the extension, and a digest of the command payload. No host nonce is needed; replay is stopped by the counter, the expiry and the idempotency key.
 - To be adopted into PROTOCOL.md and ADR-0010 when EPIC-5 fixes the DTOs.
 
+### Installed version (S10)
+The installed Gentle Shell is 5.1.0 (pi 1.6.0), the same version as the pin. Its feed files (`lib/desktop-feed-actions.ts`, `desktop-feed-store.ts`, `desktop-feed-answers.ts`, `agent-home.ts`, `extensions/gentle-desktop-feed.ts`) are byte-identical to d351ebc, so pass 2 and 3 evidence applies to the installed build. The runtime feed directory under agentDir was not inspected.
+
 ### New EPIC-0B spike questions from this pass
 - Spike 1: does a static-JWKS ES256 issuer pass `/ready` and the host handshake; does `relayOrigin` have to equal the public URL exactly; are resume and grace semantics kept across restarts on SQLite.
 - Spike 3: does Rust `crypto_box` reproduce the host challenge and the v2 transcript byte for byte; is the lack of host-key forward secrecy acceptable or do we need an ephemeral host key signed by the identity key (which would change the wire).
