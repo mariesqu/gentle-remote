@@ -76,3 +76,55 @@ Cleanup: `security delete-keychain <abs path>` exited 0; the keychain file is go
 - Login keychain was deliberately not used; behaviour there (lock timeout, "Always Allow" persistence, iCloud keychain interplay) is expected to be equivalent but unverified.
 - A `SecurityAgent` process started during row 5 was still running afterwards (a launchd-managed system helper); it was left in place.
 - `scratch/` still holds throwaway test files (`bin/`, a throwaway self-signed key/certificate/p12 created for row 11 and the earlier `c.pem`, `k.pem`), git-ignored, for the parent to remove; the scratch keychain itself is deleted.
+
+---
+
+## Self-signed identity (owner decision L7)
+
+Question: is "registry HMAC key in a Keychain item restricted to binaries signed by a locally generated self-signed identity + terminal confirmation of each new approval key" adequate for v1? Run: `bash spikes/04-bridge/keychain/run-selfsigned.sh` (transcript `evidence/run-selfsigned.txt`; same method and safety as above: scratch keychain by absolute path, search list unchanged before/after, interaction disabled for reads, every possibly-prompting step time-limited; exit 124 = still waiting on a prompt). Identifier used: `com.gentle-remote.host`.
+
+### Verdict: **ADEQUATE for v1 against the stated threat (a same-user process that does NOT hold/use the signing key), with one residual risk that is not closed by this design: any same-user process can run `codesign` with the local key silently and then read the registry key.** Steps 1-3 confirmed; step 4 is the residual risk and its mitigation was only half verified (see 4).
+
+| # | Test | Result |
+|---|---|---|
+| 1a | Cert A (self-signed, EKU codeSigning) signs `gr-a`; item created by it; DR = `identifier "com.gentle-remote.host" and certificate leaf = H"f2353c0a…"` (A's SHA-1) | A-signed binary **reads, no prompt** |
+| 1b | Rebuild (new cdhash) re-signed with A, same path | **reads** |
+| 1c | Rebuild of unchanged source, re-signed with A | **reads** (same A-signed copy at another path also reads: trust is by requirement, not path) |
+| 2 | Cert B (different self-signed), impostor, SAME identifier, own path | **denied**, -25293 (errSecAuthFailed) |
+| 2b | B-signed impostor placed at the trusted path (replacing the file) | **denied**, -25293; legit restored reads again |
+| 3 | Ad-hoc impostor, same identifier (own path and at trusted path) | **denied**, -25293 |
+| 4a | Impostor signed with A's private key via plain `codesign` (key imported with `-T /usr/bin/codesign` + partition list `apple-tool:,apple:`) | `codesign` **signs silently** (exit 0, no prompt); the impostor **reads the registry key silently** |
+| 4b | Same via a non-codesign process (`security cms -S`) | **not testable**: `security` could only find the identity if the keychain is on the search list, which this spike must not change; **unproven either way** |
+| 4c | Key imported WITHOUT `-T codesign` and without the apple-tool partition (cert C) | `codesign` **blocks on a user prompt** (still waiting after 10 s, killed, exit 124): this ACL forces a prompt for every signing use |
+
+Notes:
+- "Denied" in 2/3 is with user interaction disabled (-25293, the same class that blocked the `security` CLI on a prompt in the first experiment). In an interactive run these callers would likely show a Keychain prompt, so the ACL is a speed bump the user could click through ("Always Allow" adds the impostor), not a wall. The registry reader must therefore treat the item as inaccessible (fail closed) and must call with interaction disabled, as `kc read` does.
+- The 2/3 results mean a different cert or no cert cannot read the item without the user's help, even when it copies the identifier.
+- The ACL dump (`security dump-keychain -a`) lists the key entries for A and the item entry; the item's application list is bound by requirement, not shown by name.
+
+### What the residual risk is (step 4)
+With a key that `codesign` may use without prompting (what `-T /usr/bin/codesign` + the partition list gives, the usual way to make scripted signing work), any same-user process runs `codesign -s <A>` on any binary and obtains a binary that satisfies the item's requirement. Keychain access then needs no click. 4c shows the fix: do not grant `codesign`/apple-tool access to A's private key; every signing then prompts (user confirms, usually only at release/update time).
+- The production design cannot make this fully safe: if the app re-signs itself or updates are signed on the user's Mac, the key must be usable at that time; a prompt-per-use key is a UI confirmation, which a same-user attacker with screen/accessibility access or a social-engineering click can still pass.
+- Cleaner option: after the first `create`, the setup flow does not need the private key any more at runtime (the running binary only needs the *certificate requirement*). So the setup flow can sign the binary, create the item, and then **delete the private key (keep only the certificate)**. Updates then require creating a new identity and a terminal-confirmed re-key flow. This turns the residual risk into "re-key on every update", which may be too costly; the owner should choose between (i) key kept with prompt-per-use ACL (4c), (ii) key deleted after install (re-key on update).
+
+### What the production setup flow must do
+- Generate cert A at first setup: RSA/EC key, self-signed, `keyUsage=digitalSignature`, `extendedKeyUsage=codeSigning`, long validity (see expiry), CN unique per install (e.g. include a random id) so it never collides with other tools. Keep the key in a **dedicated keychain file** (not the login keychain), created by the host, or in the login keychain with a per-use-prompt ACL (no `-T codesign`, no `set-key-partition-list` for apple-tool), per 4c. If a dedicated keychain is used, its random password must be stored where a same-user impersonator cannot read it silently; the obvious candidate (not tested here) is a password item in the login keychain whose ACL names only the host binary.
+- Sign the release binary with A, then create the HMAC item **from the signed binary** with the ACL naming only itself (`kc create`); never `SecKeychainItemSetAccess` afterwards (it hangs in securityd, first experiment).
+- Do not add A to any trust settings (`security add-trusted-cert`): the ACL does not need a trusted chain (`CSSMERR_TP_NOT_TRUSTED` is fine), and adding trust would change the user's trust store.
+- Renewal/expiry: the ACL records only A's certificate **hash**, not its validity. An expired cert still satisfies the existing requirement (macOS does not enforce expiry of the signer for local ACLs, not run here with an expired cert: **untested**), but `codesign` signing with an expired cert fails. Plan: long validity (10 years), a warning when < 90 days; renewing means a *new* certificate = new hash = existing item no longer matches, i.e. a **re-key flow** (new item, re-MAC registry, terminal-confirm every device again or carry over via the old binary's explicit migration step).
+- If A (key or cert) is deleted: already signed binaries keep working (the requirement hash is baked in the item ACL), but the next update cannot be signed with the same identity; fall back to re-key. If the item itself is deleted: registry cannot be verified; fail closed and re-pair with terminal confirmation.
+- A rebuilt, A-signed binary is accepted without prompts (1b, 1c), so a normal update flow works as long as the key still exists.
+- Distribution to other Macs: the binary is self-signed and not notarized, so Gatekeeper warns; each Mac generates its own cert at setup (setup must build/sign locally or re-sign a downloaded unsigned/ad-hoc binary on install). Official signed releases remain unavailable (owner decision L7).
+
+### Residual risks to list for v1
+1. Same-user process that can use A's signing key (4a). Mitigated only by a prompt-per-use key ACL (4c) or by deleting the key after install.
+2. User clicks "Always Allow" for a rogue binary; the ACL is not a wall against a deceived user.
+3. Code injection / debugging of the legit process (hardened runtime needs a proper signature; self-signed binaries can enable it with `codesign -o runtime`, **not tested**).
+4. Legacy `SecKeychain*` API only; deprecated.
+5. Keychain unlock state: reads fail when locked (use distinct handling).
+6. Fail closed on any verification failure; terminal confirmation of every new approval key remains required, and the registry file itself can still be deleted/rolled back by the same user (detect via a monotonic counter inside the MAC'd payload).
+
+### Gaps / not run
+- `security cms -S` and other non-codesign signers (4b): untested because that requires the scratch keychain on the search list.
+- Expired certificate behaviour, hardened runtime, interactive prompt wording and "Always Allow" outcome.
+- Login-keychain behaviour. Scratch files from this run under `scratch/` (git-ignored: `bin2/`, `gr-local-{A,B,C}.{crt,material,p12}`, `msg*.cms|txt`) remain for the parent to delete (no deletion allowed to me); the scratch keychain is deleted.
