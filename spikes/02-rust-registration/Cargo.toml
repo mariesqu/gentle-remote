@@ -1,0 +1,24 @@
+[package]
+name = "spike02-rust-registration"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "host-register"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+crypto_box = { version = "0.9.1", features = ["std", "salsa20"] }
+futures-util = "0.3.34"
+getrandom = "0.4.3"
+hex = "0.4.3"
+hmac = "0.13.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "process", "signal"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
