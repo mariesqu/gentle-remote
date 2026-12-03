@@ -1,0 +1,127 @@
+//! `gentle-remote-issuer`: keygen | rotate | serve | mint.
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use clap::{Parser, Subcommand};
+use gentle_remote_issuer::{
+    DEFAULT_ACTIVATE_DELAY_SECS, DEFAULT_TTL_SECS, IssuerError, KeyStore, MintRequest, serve,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "gentle-remote-issuer",
+    version,
+    about = "Relay token issuer: ES256 keys, JWKS, token minting"
+)]
+struct Cli {
+    /// Owner-only (0600) key file.
+    #[arg(long, env = "GENTLE_REMOTE_ISSUER_KEY_FILE")]
+    key_file: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create the key file with a first signing key (never overwrites).
+    Keygen {
+        /// Value of the `iss` claim; must equal the relay's ORCA_RELAY_AUTH_ISSUER.
+        #[arg(long)]
+        issuer: String,
+    },
+    /// Add a new key; the previous key stays published until its tokens have expired.
+    Rotate {
+        /// Seconds before the new key signs, so the relay can fetch it first.
+        #[arg(long, default_value_t = DEFAULT_ACTIVATE_DELAY_SECS)]
+        activate_delay_secs: u64,
+    },
+    /// Serve /jwks.json (loopback by default).
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:18081")]
+        bind: SocketAddr,
+    },
+    /// Print a host-control token to stdout.
+    Mint {
+        #[arg(long)]
+        sub: String,
+        #[arg(long)]
+        prof: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long)]
+        host_id: String,
+        #[arg(long, default_value_t = DEFAULT_TTL_SECS)]
+        ttl: u64,
+    },
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+async fn run(cli: Cli) -> Result<(), IssuerError> {
+    let store = KeyStore::new(cli.key_file);
+    match cli.command {
+        Command::Keygen { issuer } => {
+            println!("generated kid={}", store.generate(&issuer, now())?);
+        }
+        Command::Rotate {
+            activate_delay_secs,
+        } => {
+            let r = store.rotate(now(), activate_delay_secs)?;
+            println!("rotated kid={} active_from={}", r.kid, r.active_from);
+        }
+        Command::Mint {
+            sub,
+            prof,
+            org,
+            host_id,
+            ttl,
+        } => {
+            let req = MintRequest {
+                sub,
+                prof,
+                org,
+                relay_host_id: host_id,
+            };
+            println!("{}", store.load()?.mint(&req, ttl, now())?);
+        }
+        Command::Serve { bind } => {
+            store.load()?; // fail at boot on a missing or insecure key file
+            let listener = tokio::net::TcpListener::bind(bind)
+                .await
+                .map_err(|source| IssuerError::Io {
+                    path: bind.to_string(),
+                    source,
+                })?;
+            eprintln!("serving JWKS on http://{bind}/jwks.json");
+            let stop = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            serve(listener, store.path().to_path_buf(), stop)
+                .await
+                .map_err(|source| IssuerError::Io {
+                    path: bind.to_string(),
+                    source,
+                })?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
