@@ -1,0 +1,106 @@
+//! Host control client for the pinned Orca relay (EPIC-2, S7/S8).
+//!
+//! Flow: [`assign::assign`] (`POST /v1/assign`, backoff on 503/429) → [`control::connect`]
+//! (`/v1/host/control`: `host-hello`, host proof, `host-hello-ack`) → a [`control::ControlSession`]
+//! that answers heartbeats, refreshes authorization 60–120 s before `exp` and surfaces every other
+//! frame. [`supervisor::run_host`] chains these with reconnect, backoff and in-memory rebind.
+//!
+//! Rules enforced here (see the host-foundation spec, S7/S8):
+//! * `relayOrigin` is compared by exact bytes against the `cellUrl` that was dialled; never normalized.
+//! * `controlResumeSecret` and the generation live in memory only ([`control::ResumeState`] has no
+//!   serialization), are sent only to rebind, and are dropped for a plain hello when the relay refuses.
+//! * Fresh token per dial; refresh keeps identical identity claims.
+//! * Tokens, leases, resume values and keys are never logged and are redacted in `Debug`.
+//!
+//! Not here yet (T5, next unit): data-leg/splice handling and integration tests against the real
+//! relay. The seam is [`control::ControlEvent::Message`] (raw `connection-open` frames and other
+//! control messages) plus [`control::ControlSession::send`].
+
+pub mod assign;
+pub mod backoff;
+pub mod control;
+pub mod identity;
+pub mod proof;
+pub mod supervisor;
+
+pub use assign::{Assignment, assign, http_client};
+pub use backoff::BackoffConfig;
+pub use control::{
+    ActiveInfo, CloseReason, ControlConfig, ControlEvent, ControlSession, ResumeState, connect,
+};
+pub use identity::{HostIdentity, TokenError, TokenIdentity, TokenProvider};
+pub use proof::ProofError;
+pub use supervisor::{HostConfig, HostEvent, run_host};
+
+use std::{
+    fmt,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// A secret string whose `Debug` never prints its value.
+#[derive(Clone)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+    /// The only way to read the value; call sites are the wire encoders.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret([redacted])")
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RelayError {
+    #[error("assign rejected with HTTP {0}")]
+    AssignStatus(u16),
+    #[error("assign still rate limited after {0} attempts")]
+    AssignExhausted(u32),
+    #[error("invalid assign response: {0}")]
+    AssignResponse(&'static str),
+    #[error(transparent)]
+    Token(#[from] TokenError),
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error(transparent)]
+    Proof(#[from] ProofError),
+    #[error("protocol violation: {0}")]
+    Protocol(&'static str),
+    #[error("relay closed the socket during the handshake (code {0:?})")]
+    ClosedInHandshake(Option<u16>),
+    #[error("handshake timed out")]
+    HandshakeTimeout,
+    #[error("cancelled")]
+    Cancelled,
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+pub(crate) fn random_unit() -> f64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("system randomness");
+    (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Sleeps for `d` unless cancelled first.
+pub(crate) async fn sleep_or_cancel(
+    d: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), RelayError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(RelayError::Cancelled),
+        () = tokio::time::sleep(d) => Ok(()),
+    }
+}
