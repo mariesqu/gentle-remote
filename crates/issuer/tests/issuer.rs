@@ -223,6 +223,46 @@ fn an_immediate_rotation_supersedes_a_still_pending_one() {
     assert!(kids(1_200 + MAX_TTL_SECS).contains(&first));
 }
 
+/// The signing key must stay published until every token it can sign has expired, and some key
+/// must be able to sign at every moment, even when a later rotation replaces a pending one.
+fn assert_continuous_and_covered(ks: &KeyStore, from: u64, until: u64) {
+    let issuer = ks.load().unwrap();
+    for now in from..until {
+        let kid = issuer
+            .active_kid(now)
+            .unwrap_or_else(|_| panic!("no signing key at {now}"));
+        let published = issuer.jwks(now + MAX_TTL_SECS)["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["kid"] == kid.as_str());
+        assert!(
+            published,
+            "key signing at {now} left the JWKS before its tokens expired"
+        );
+    }
+}
+
+#[test]
+fn a_later_rotation_replacing_a_pending_one_keeps_the_signing_key_published() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 0).unwrap();
+    ks.rotate(0, 900).unwrap(); // pending from 900
+    let later = ks.rotate(800, 900).unwrap(); // replaces it, from 1_700
+    assert_continuous_and_covered(&ks, 800, 3_000);
+    assert_eq!(ks.load().unwrap().active_kid(1_700).unwrap(), later.kid);
+}
+
+#[test]
+fn a_much_later_rotation_leaves_no_window_without_a_signing_key() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 0).unwrap();
+    ks.rotate(0, 900).unwrap();
+    let later = ks.rotate(10, 3_600).unwrap(); // from 3_610
+    assert_continuous_and_covered(&ks, 10, 5_000);
+    assert_eq!(ks.load().unwrap().active_kid(3_610).unwrap(), later.kid);
+}
+
 #[test]
 fn wrong_purpose_token_is_possible_only_through_the_test_helper_and_is_otherwise_valid() {
     let (_d, ks) = store();
