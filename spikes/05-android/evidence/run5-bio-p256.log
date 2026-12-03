@@ -1,0 +1,34 @@
+=== cmd=signbio device=SM-A226BR sdk=33 ===
+CAN_AUTH strong=11 weak=11 credential=0 strong|credential=0 (0=SUCCESS,11=NONE_ENROLLED,12=NO_HARDWARE,1=HW_UNAVAILABLE)
+WAITING_FOR_UNLOCK (keyguard locked or no window focus)
+BIO initSign OK; showing BiometricPrompt
+BIO_RESULT SUCCESS authType=1 (1=DEVICE_CREDENTIAL,2=BIOMETRIC)
+MSG_UTF8_B64=Z2VudGxlLXJlbW90ZS92MS9wZXJtaXNzaW9uLnJlc3BvbmR8c2Vzc2lvbj1TMXxlcG9jaD0xfGRldmljZT1EMXxyZXE9UjF8ZGVjaXNpb249YWxsb3ctb25jZQ==
+SIG_DER_B64=MEQCIBp/XNtghrStXU+7K8K9t0jaSRP9O3uaGIw9cJKAEGSzAiAtDFRqGhk3ZUecMbb+x02u+FmGKWpFl7u5Hwg54//0qA==
+REUSE_AFTER_AUTH second sign without new prompt -> FAIL (per-use confirmed) java.security.SignatureException: android.security.KeyStoreException: Key user not authenticated (internal Keystore code: -26 message: In KeystoreOperation::finish
+
+Caused by:
+    0: In finish: Trying to get auth tokens.
+    1: In AuthInfo::get_auth_tokens.
+    2: In get_auth_tokens: No operation auth token received.
+    3: Error::Km(ErrorCode(-26))) (public error code: 2 internal Keystore code: -26) <- cause: android.security.KeyStoreException: Key user not authenticated (internal Keystore code: -26 message: In KeystoreOperation::finish
+
+Caused by:
+    0: In finish: Trying to get auth tokens.
+    1: In AuthInfo::get_auth_tokens.
+    2: In get_auth_tokens: No operation auth token received.
+    3: Error::Km(ErrorCode(-26)))
+REUSE_SAME_OBJECT -> FAIL java.security.SignatureException: android.security.KeyStoreException: Key user not authenticated (internal Keystore code: -26 message: In KeystoreOperation::finish
+
+Caused by:
+    0: In finish: Trying to get auth tokens.
+    1: In AuthInfo::get_auth_tokens.
+    2: In get_auth_tokens: No operation auth token received.
+    3: Error::Km(ErrorCode(-26))) (public error code: 2 internal Keystore code: -26) <- cause: android.security.KeyStoreException: Key user not authenticated (internal Keystore code: -26 message: In KeystoreOperation::finish
+
+Caused by:
+    0: In finish: Trying to get auth tokens.
+    1: In AuthInfo::get_auth_tokens.
+    2: In get_auth_tokens: No operation auth token received.
+    3: Error::Km(ErrorCode(-26)))
+CMD_DONE signbio
