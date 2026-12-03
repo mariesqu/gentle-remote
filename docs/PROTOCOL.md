@@ -1,8 +1,10 @@
 # Protocol design
-Three independent layers: Orca relay wire contract; Orca-compatible authenticated encrypted channel (E2EE v2 only); Gentle application API. First two must match pinned upstream, not an invented protocol. Application DTOs generated from Rust with schema and TS drift checks. Version negotiation and feature discovery (`host.info`); typed errors and request IDs. Validate size, schema and authorization before dispatch. Idempotency scoped to device/session; never blindly replay mutations after disconnect.
+Three independent layers: Orca relay wire contract; Orca-compatible authenticated encrypted channel (E2EE v2 only); Gentle application API. First two must match pinned upstream, not an invented protocol. Application DTOs generated from Rust with schema and TS drift checks. Version negotiation and feature discovery (`host.info`, the single name of the capability advertisement); typed errors and request IDs. Validate size, schema and authorization before dispatch. Idempotency scoped to device/session; never blindly replay mutations after disconnect.
 
 ## v1 methods and authorization
 v1 has a single capability, `session.operate`, granted to a paired device for its allowlisted workspaces. Every method checks pairing state and revocation before dispatch; every method except `host.info` also checks the workspace allowlist. `host.info` needs a paired device but no allowlist check because it names no workspace.
+
+**Pre-activation allowlist.** A device that is paired but not yet activated (no local terminal confirmation of its approval key) may call exactly two methods: `host.info` and the approval-key registration method (see [Approval-key registration](#approval-key-registration)). Every other method, including `session.list`, returns `unauthorized` and has no side effect.
 
 | Method | v1 | Mutating | Idempotency key | Signed (device key) | Authorization |
 |---|---|---|---|---|---|
@@ -30,7 +32,16 @@ The signed fields of `permission.respond` are the single source of truth for the
 The bridge extension is authoritative for permission responses: it verifies the signature against the paired devices' approval public keys, the request digest, the expiry and nonce, and performs atomic one-time resolution, returning a conflict if the request was already resolved (in the terminal or by another device). It trusts no local peer. The host daemon only pre-filters (signature, digest, expiry) to reject obviously bad requests early; its check never replaces the extension's. Remote responses cannot create persistent rules.
 
 ## Approval-key registration
-The approval public key is registered at the application layer as the first message over the established E2EE v2 channel (the Orca pairing wire is unchanged). Fields: algorithm `ecdsa-p256`, SPKI public key, optional attestation chain, label; exact method name and schema are fixed in EPIC-5. The host advertises the capability in `host.info`; until local terminal confirmation (which shows the key fingerprint) the device is pending and only registration is accepted. If an attestation chain is used it is fully verified.
+The approval public key is registered at the application layer as the first message over the established E2EE v2 channel (the Orca pairing wire is unchanged). Fields: algorithm `ecdsa-p256`, SPKI public key, **Android key attestation certificate chain (required)**, label; exact method name and schema are fixed in EPIC-5. The host advertises the capability in `host.info`; until local terminal confirmation the device is pending and only `host.info` and registration are accepted (pre-activation allowlist above).
+
+The attestation challenge is **host-issued**: the registration method is a two-step exchange within the one method. A first call without a key returns a single-use, short-lived challenge bound to the device and the E2EE channel; the second call carries the key and the chain, which must attest exactly that challenge. The host verifies, and fails closed (typed `unauthorized`, nothing stored) unless all hold:
+- the full chain validates to pinned Google attestation roots, and no certificate is revoked per Google's attestation revocation status list;
+- the attested challenge equals the host-issued challenge, unused and unexpired;
+- `attestationSecurityLevel` and `keymasterSecurityLevel` are both TrustedEnvironment or StrongBox (software is rejected);
+- the authorization list shows user authentication required with per-use authentication (timeout 0), purpose SIGN only, algorithm EC, curve P-256, and the attested public key equals the SPKI public key being registered;
+- the attested application id and signing certificate digest are those of Gentle Mobile.
+
+The terminal confirmation shows the key fingerprint **and** the attested security level (TEE or StrongBox).
 
 ## Errors
 Typed error taxonomy (finalized in EPIC-5): `unauthorized` (including a missing or invalid signature), `revoked`, `not_found`, `conflict` (already resolved, stale revision, or reason `expired` for an expired request or nonce), `invalid` (schema/size, request digest mismatch), `rate_limited`, `unavailable` (host shutting down or terminal closed), `version_unsupported`.
