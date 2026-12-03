@@ -198,6 +198,32 @@ fn rotation_prunes_keys_that_already_retired() {
 }
 
 #[test]
+fn an_immediate_rotation_supersedes_a_still_pending_one() {
+    let (_d, ks) = store();
+    let first = ks.generate(ISSUER_URL, 0).unwrap();
+    let pending = ks.rotate(1_100, 900).unwrap(); // would sign from 2_000
+    let urgent = ks.rotate(1_200, 0).unwrap(); // signs from 1_200
+    let issuer = ks.load().unwrap();
+    // The newest rotation keeps signing; the pending key never takes signing back.
+    for now in [1_200, 2_000, 2_459, 2_460, 5_000] {
+        assert_eq!(issuer.active_kid(now).unwrap(), urgent.kid, "at {now}");
+    }
+    // The pending key never signed anything, so it is dropped rather than published.
+    let kids = |now| -> Vec<String> {
+        issuer.jwks(now)["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["kid"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(!kids(1_200).contains(&pending.kid));
+    assert!(!kids(2_000).contains(&pending.kid));
+    // The key that was signing until now stays published for its tokens' lifetime.
+    assert!(kids(1_200 + MAX_TTL_SECS).contains(&first));
+}
+
+#[test]
 fn wrong_purpose_token_is_possible_only_through_the_test_helper_and_is_otherwise_valid() {
     let (_d, ks) = store();
     let now = unix_now();
