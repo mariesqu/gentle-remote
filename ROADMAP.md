@@ -1,11 +1,11 @@
 # Roadmap
-Planning estimate for v1: 95–116 developer-days (sum of the epic ranges below). Serial critical path 80–97 days, about 16–20 calendar weeks with two engineers (see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#totals-and-critical-path)); re-baselined at the EPIC-0B exit on 2026-12-03. Scope: lean v1, Android first ([VISION.md](docs/VISION.md#v1-scope)).
+Planning estimate for v1: 96–118 developer-days (sum of the epic ranges below). Serial critical path 81–99 days, about 16–20 calendar weeks with two engineers (see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#totals-and-critical-path)); re-baselined at the EPIC-0B exit on 2026-12-03. Scope: lean v1, Android first ([VISION.md](docs/VISION.md#v1-scope)).
 
 - [x] EPIC-0A Paper audit (3d) — closed 2026-12-01, audit passes 2–3 in docs/UPSTREAM_AUDIT.md
-- [x] EPIC-0B Feasibility spikes and go/no-go (10d) — closed 2026-12-03, all six spikes GO ([spikes/README.md](spikes/README.md)); open gate: EPIC-1 M2 waits for the interactive Keychain prompt check
+- [x] EPIC-0B Feasibility spikes and go/no-go (10d) — closed 2026-12-03, all six spikes GO ([spikes/README.md](spikes/README.md)); open gate: EPIC-1 M2 waits for the [M2 gate](spikes/README.md#m2-gate-canonical-definition)
 - [ ] EPIC-1 Gentle Shell bridge (10–13d, parallel with 2 and 3; M2 gated)
 - [ ] EPIC-2 Native Rust relay transport and token issuer (10–13d)
-- [ ] EPIC-3 E2EE v2 and device pairing (14–18d)
+- [ ] EPIC-3 E2EE v2 and device pairing (15–20d)
 - [ ] EPIC-4 Walking skeleton: Android read-only subscribe over cellular (5d)
 - [ ] EPIC-5 Remote protocol v1 (8d)
 - [ ] EPIC-6 Gentle Mobile v1, Android (18–25d)
@@ -40,6 +40,7 @@ Planning estimate for v1: 95–116 developer-days (sum of the epic ranges below)
 - 2026-12-03 — Gentle Shell permission hook stays on a local gentle-shell branch, never pushed without owner approval (owner, 2026-12-02).
 - 2026-12-03 — No forward secrecy against host-key compromise accepted as residual risk; fixing it needs an E2EE wire change (owner, 2026-12-02).
 - 2026-12-03 — Approval key is a separate hardware-backed ECDSA P-256 Android Keystore key with per-use user authentication, registered by our own RPC; on-device signature after PIN verified on the host (spike 5).
-- 2026-12-03 — Approval-key registry protected by an HMAC key in a Keychain item restricted to a self-signed local code-signing identity, plus terminal confirmation of each new key; no Developer ID (owner, 2026-12-02); adequate for v1 with documented residual risks.
-- 2026-12-03 — Open gate: EPIC-1 M2 cannot start until the per-use Keychain prompt on the local signing key is observed interactively (inferred only so far), "Always Allow" is tested and the dedicated keychain password location is decided; otherwise approvals and signed commands fall back to terminal-only with owner sign-off.
-- 2026-12-03 — Estimates re-baselined: 95–116 days, critical path 80–97 days (EPIC-1, 3, 6 and 7 changed; see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#re-baseline-after-epic-0b-2026-12-03)).
+- 2026-12-03 — Approval-key registry protected by an HMAC key in a Keychain item restricted to a self-signed local code-signing identity, plus terminal confirmation of each new key; no Developer ID (owner, 2026-12-02); adequate for v1 with documented residual risks, pending owner confirmation at the M2 gate.
+- 2026-12-03 — Open gate: EPIC-1 M2 cannot start until the [M2 gate](spikes/README.md#m2-gate-canonical-definition) is passed (defined once there); otherwise approvals and signed commands fall back to terminal-only with owner sign-off.
+- 2026-12-03 — Android key attestation is mandatory at approval-key registration (full chain to Google roots with revocation list, host-issued challenge, TEE or StrongBox, per-use auth, Gentle Mobile app id); registry carries a rollback counter also stored in the Keychain item; a paired but not activated device may call only `host.info` and registration (owner go-ahead on the EPIC-0B exit review findings, [L13](odd/tasks/epic-0b-spikes.md)). EPIC-3 14–18 → 15–20.
+- 2026-12-03 — Estimates re-baselined: 96–118 days, critical path 81–99 days (EPIC-1, 3, 6 and 7 changed; see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#re-baseline-after-epic-0b-2026-12-03)).

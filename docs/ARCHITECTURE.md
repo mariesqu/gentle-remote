@@ -1,5 +1,5 @@
 # Target architecture
-Direction: native Rust host daemon from day one (accepted constraint, ADR-0001) that attaches to running Gentle Shell CLI (terminal/TUI) sessions (ADR-0015); existing Orca relay server unchanged (ADR-0002, accepted after EPIC-0B spike 1); React Native/Expo mobile reusing Orca transport and pairing with new Gentle screens (ADR-0008, accepted after spike 5). Crate boundaries subject to EPIC-0B. A token issuer we operate (ES256, JWKS) authorizes relay routing only; it is not part of E2EE trust. Gentle Desktop is not a dependency.
+Direction: native Rust host daemon from day one (accepted constraint, ADR-0001) that attaches to running Gentle Shell CLI (terminal/TUI) sessions (ADR-0015); existing Orca relay server unchanged (ADR-0002, accepted after EPIC-0B spike 1); React Native/Expo mobile reusing Orca transport and pairing with new Gentle screens (ADR-0008, accepted after spike 5). Crate boundaries are settled by EPIC-0B (listed below). A token issuer we operate (ES256, JWKS) authorizes relay routing only; it is not part of E2EE trust. Gentle Desktop is not a dependency.
 ```mermaid
 flowchart TD
  M[Gentle Mobile Expo] --> T[Orca mobile transport and pairing]
