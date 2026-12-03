@@ -1,0 +1,134 @@
+[
+  {
+    "root": "mobile/src/transport/encryption",
+    "rootFiles": 13,
+    "closureFiles": 31,
+    "mobileFiles": 15,
+    "sharedFiles": 16,
+    "srcMainFiles": [],
+    "srcRendererFiles": [],
+    "externalPackages": {
+      "@noble/hashes": 1,
+      "@react-native-async-storage/async-storage": 1,
+      "expo-crypto": 1,
+      "expo-modules-core": 1,
+      "fflate": 1,
+      "react-native": 1,
+      "tweetnacl": 4,
+      "zod": 2
+    },
+    "unresolvedCount": 0
+  },
+  {
+    "root": "mobile/src/transport/rpc",
+    "rootFiles": 51,
+    "closureFiles": 185,
+    "mobileFiles": 75,
+    "sharedFiles": 110,
+    "srcMainFiles": [],
+    "srcRendererFiles": [],
+    "externalPackages": {
+      ": {\n      ": 1,
+      "@noble/hashes": 1,
+      "@react-native-async-storage/async-storage": 1,
+      "expo-crypto": 1,
+      "fflate": 2,
+      "i18next": 1,
+      "tweetnacl": 4,
+      "zod": 9
+    },
+    "unresolvedCount": 10
+  },
+  {
+    "root": "mobile/src/transport/relay",
+    "rootFiles": 36,
+    "closureFiles": 212,
+    "mobileFiles": 93,
+    "sharedFiles": 119,
+    "srcMainFiles": [],
+    "srcRendererFiles": [],
+    "externalPackages": {
+      ": {\n      ": 1,
+      "@noble/hashes": 2,
+      "@react-native-async-storage/async-storage": 6,
+      "expo-crypto": 3,
+      "expo-secure-store": 1,
+      "fflate": 2,
+      "i18next": 1,
+      "react-native": 4,
+      "tweetnacl": 4,
+      "zod": 16
+    },
+    "unresolvedCount": 10
+  },
+  {
+    "root": "mobile/src/transport/connection",
+    "rootFiles": 50,
+    "closureFiles": 460,
+    "mobileFiles": 206,
+    "sharedFiles": 254,
+    "srcMainFiles": [],
+    "srcRendererFiles": [],
+    "externalPackages": {
+      ": {\n      ": 1,
+      "@noble/hashes": 4,
+      "@react-native-async-storage/async-storage": 12,
+      "expo-crypto": 6,
+      "expo-file-system": 2,
+      "expo-network": 2,
+      "expo-notifications": 3,
+      "expo-secure-store": 1,
+      "fflate": 3,
+      "i18next": 1,
+      "react": 9,
+      "react-native": 13,
+      "s for a bot made from another\n *  app": 1,
+      "smol-toml": 1,
+      "tweetnacl": 4,
+      "vitest": 1,
+      "zod": 46
+    },
+    "unresolvedCount": 10
+  },
+  {
+    "root": "mobile/src/host-credentials",
+    "rootFiles": 5,
+    "closureFiles": 5,
+    "mobileFiles": 5,
+    "sharedFiles": 0,
+    "srcMainFiles": [],
+    "srcRendererFiles": [],
+    "externalPackages": {
+      "@react-native-async-storage/async-storage": 3,
+      "expo-secure-store": 1,
+      "react-native": 3,
+      "zod": 1
+    },
+    "unresolvedCount": 0
+  },
+  {
+    "root": "mobile/src/pairing",
+    "rootFiles": 22,
+    "closureFiles": 232,
+    "mobileFiles": 115,
+    "sharedFiles": 117,
+    "srcMainFiles": [],
+    "srcRendererFiles": [],
+    "externalPackages": {
+      ": {\n      ": 1,
+      "@noble/hashes": 3,
+      "@react-native-async-storage/async-storage": 7,
+      "expo-crypto": 3,
+      "expo-secure-store": 1,
+      "fflate": 2,
+      "i18next": 1,
+      "lucide-react-native": 1,
+      "react": 5,
+      "react-native": 11,
+      "react-native-reanimated": 1,
+      "tweetnacl": 4,
+      "zod": 17
+    },
+    "unresolvedCount": 10
+  }
+]
