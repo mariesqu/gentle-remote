@@ -152,8 +152,16 @@ impl KeyStore {
         // keeping it would let it take signing back from this newer rotation later.
         file.keys
             .retain(|k| k.retire_after.is_none_or(|r| r > now) && k.not_before <= now);
+        // The key signing now stops when the new key activates, so it retires exactly one grace
+        // period later (any earlier time was computed for a pending key dropped above). Keys that
+        // already stopped signing keep their earlier retirement.
+        let signing = file.keys.iter().map(|k| k.not_before).max();
         for k in &mut file.keys {
-            k.retire_after = Some(k.retire_after.map_or(retire_at, |r| r.min(retire_at)));
+            k.retire_after = if Some(k.not_before) == signing {
+                Some(retire_at)
+            } else {
+                Some(k.retire_after.map_or(retire_at, |r| r.min(retire_at)))
+            };
         }
         let key = stored(&new_signing_key()?, active_from);
         let rotation = Rotation {
