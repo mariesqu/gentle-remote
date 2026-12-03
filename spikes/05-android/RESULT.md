@@ -147,3 +147,11 @@ From source (pinned 8e2fc87):
 - Single device/OS build; Keystore behaviour (software Ed25519, per-use auth) may differ on other OEMs.
 - Q2/Q3 are paper + import-closure analysis (regex-based, native build not attempted; community library claims are from memory).
 - Cleanup: app `com.gentleremote.spike5` was installed; the final `adb uninstall com.gentleremote.spike5` could not run because adb reported the phone `unauthorized` (see the last section update if later resolved). Keystore entries (`approval_p256`, `approval_ed25519`) are removed with the app. Scratch: `spikes/05-android/build/` (git-ignored; contains a throwaway debug keystore for the APK).
+
+## Run 5–7 (2026-12-03, owner present): Q1 closed
+- `bash run-bio.sh p256 evidence/run5-bio-p256.log`: the owner entered the device PIN; `BIO_RESULT SUCCESS authType=1` (device credential), then `SIG_DER_B64` was produced over `gentle-remote/v1/permission.respond|session=S1|epoch=1|device=D1|req=R1|decision=allow-once`.
+- Per-use auth confirmed on device: a second sign after the same authentication failed (`REUSE_AFTER_AUTH -> FAIL`, Keystore -26), and so did reusing the same Signature object.
+- Host verification: `node verify/verify-host.mjs <log with approval_p256 PUBKEY + run5>` gives `HOST_VERIFY OK; tampered message -> REJECTED` (`evidence/run7-host-verify.txt`). The public key comes from the `approval_p256` block in `evidence/run6-keyinfo-after-bio.log`.
+- `verify/verify.mjs` picks the last `PUBKEY_SPKI_B64` in a log, which can be the Ed25519 key, and then fails with `invalid digest`; `verify-host.mjs` must be given the approval key explicitly.
+- The test app was uninstalled (`adb uninstall com.gentleremote.spike5` returned Success).
+- **Q1 verdict: GO.** A user-authentication-bound, TEE-backed P-256 approval key signs only after per-use authentication, and the host verifies it. The S5 fallback is not needed.

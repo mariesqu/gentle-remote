@@ -1,0 +1,13 @@
+import { readFileSync } from 'node:fs';
+import { createPublicKey, verify } from 'node:crypto';
+const log = readFileSync(process.argv[2], 'utf8').split('\n');
+const last = (p) => log.filter((l) => l.startsWith(p + '=')).pop()?.slice(p.length + 1);
+const pub = createPublicKey({ key: Buffer.from(last('PUBKEY_SPKI_B64'), 'base64'), format: 'der', type: 'spki' });
+const msg = Buffer.from(last('MSG_UTF8_B64'), 'base64');
+const sig = Buffer.from(last('SIG_DER_B64'), 'base64');
+const ok = verify('sha256', msg, { key: pub, dsaEncoding: 'der' }, sig);
+const tampered = Buffer.from(msg); tampered[tampered.length - 1] ^= 1;
+const okTampered = verify('sha256', tampered, { key: pub, dsaEncoding: 'der' }, sig);
+console.log(`message: ${msg.toString('utf8')}`);
+console.log(`HOST_VERIFY ${ok ? 'OK' : 'FAIL'}; tampered message -> ${okTampered ? 'ACCEPTED (BAD)' : 'REJECTED'}`);
+process.exit(ok && !okTampered ? 0 : 1);
