@@ -14,10 +14,10 @@ Quoted from docs/IMPLEMENTATION_PLAN.md.
 - S9 (EPIC-2 exit): "integration tests against the unmodified (or 0B-approved) relay and the production issuer in docker-compose cover issuer key rotation without host re-pairing, register, reconnect after relay restart, network drop, oversize frame rejection (splice closed with 4408 above 8 MiB) and clean shutdown, a refused rebind falling back to a fresh hello, an isolated wrong-purpose token negative (signed with a key in the JWKS, so only the purpose claim is wrong), and a run over TLS against the real public origin; frames match golden fixtures."
 
 ## Tasks
-- T1 S2, S3, S4, S5: `packages/gentle-remote-bridge` read-only stream (extension) — writer A — pending
-- T2 S1, S3, S4: `crates/shell-client` read path with `peer_cred`, ordered revisions, gap replay and epoch — writer A — pending
-- T3 S6: `crates/issuer` (ES256 keygen, JWKS, mint, key in secure storage, rotation) — writer B — pending
-- T4 S7, S8: `crates/relay` host control path (assign, hello, host proof, active, heartbeat, auth-refresh, rebind, backoff) — writer B — pending
+- T1 S2, S3, S4, S5: `packages/gentle-remote-bridge` read-only stream (extension) — writer A — done (1e9a54a, review-416f618dcbaba374 approved)
+- T2 S1, S3, S4: `crates/shell-client` read path with `peer_cred`, ordered revisions, gap replay and epoch — writer A — done (9ab53ba not due; e6de5fc, review-bc7802dcf86e6357 approved)
+- T3 S6: `crates/issuer` (ES256 keygen, JWKS, mint, key in secure storage, rotation) — writer B — done (32a93c2 + fixes c0661c6, 9a815df; review-30914df3ca03e329 approved)
+- T4 S7, S8: `crates/relay` host control path (assign, hello, host proof, active, heartbeat, auth-refresh, rebind, backoff) — writer B — done (b37553d, review-c7134bf09393f9cd approved; 99d220f Cargo.lock not due)
 - T5 S9: relay integration tests (unmodified relay plus our issuer) — writer B, follow-up — pending
 - T6 S1, S5: compatibility test against a real TUI session — follow-up, needs owner — pending
 
@@ -25,3 +25,6 @@ Quoted from docs/IMPLEMENTATION_PLAN.md.
 - L1 (user, 2026-12-03): "go ahead for all 1, 2, 3 points". Point 3 is "start EPIC-1 M1 and EPIC-2".
 - L2: Docker is not installed, so EPIC-2 integration tests run the pinned relay natively from source (as spike 1 did). The docker-compose form and the TLS run against a public origin are deferred and recorded as open exit items.
 - L3: Layout: the root Cargo workspace (`crates/*`) and `packages/gentle-remote-bridge` (TypeScript) were created by the parent; writers own disjoint crates.
+- L4: Parent reran checks: cargo fmt/clippy -D warnings clean, 67 Rust tests, 26 TS tests (20 unit + 6 e2e) green.
+- L5: Issuer rotation bug (review-9db767caf2685a30): a pending key could take signing back. Fix 1 (c0661c6) dropped pending keys but its targeted validator found a regression (signing key kept a stale retire time); that lineage ended native_stop_required (one correction allowed). Fix 2 (9a815df) retires the currently signing key relative to the new activation; tests for both traces; fresh review approved.
+- L6: Follow-ups from reviews (next units): bridge — /tmp fallback squat DoS, stale-socket unlink race, oversized frame leaves client in dropping state, replay answer larger than per-client bound disconnects the client, surrogate-splitting clip, redaction of message/tool text before mobile; shell-client — cancel safety during gap repair, unchecked revision arithmetic, request write outside timeout, node tests need timeouts/skip; issuer — backwards clock step drops the signing key on rotate, unlocked concurrent rotate, non-atomic keygen, JWKS 500 not logged, SIGTERM; relay — reject http cellUrl/director, bind resume secret to its cell, redact pendingConns in Debug, bound token fetch with timeout+cancel, minimum refresh interval for short-TTL tokens, backoff for sessions that drop right after active, surface permanent failures.

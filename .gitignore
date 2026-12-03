@@ -1,5 +1,5 @@
 /target/
-node_modules/
 *.sqlite
 *.sqlite-*
 **/keys/
+node_modules
