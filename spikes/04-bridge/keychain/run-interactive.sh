@@ -111,7 +111,7 @@ SETUP_RC=$RC
 echo "Setup done. The keychain password for this scratch run is: $PW"
 
 sign_with_A() { # sign_with_A <file>: A's key lives in $KC only, with the restrictive ACL
-  codesign --keychain "$KC" -f -s gr-local-A -i "$ID" "$1" 2>&1 | tail -1
+  exec codesign --keychain "$KC" -f -s gr-local-A -i "$ID" "$1"  # exec: RC and timeout kill hit codesign itself
 }
 reads() { # does the freshly signed impostor read the registry key silently?
   timed 8 "$1" read "$KC" "$SVC" "$ACCT"
@@ -122,7 +122,7 @@ impostor "$W/imp-p1" 11
 banner "P1 of 5: signing an impostor with cert A's key" "Deny" "codesign wants to use the private key of cert gr-local-A. Expected: signing fails."
 timed "$WAIT" sign_with_A "$W/imp-p1"
 P1_RC=$RC; P1_T=$ELAPSED
-codesign -dvvv "$W/imp-p1" 2>&1 | grep -E '^Signature=' || echo "(impostor not signed with A)"
+codesign -dvvv "$W/imp-p1" 2>&1 | grep -E '^Authority=gr-local-A' || echo "(impostor not signed with A)"
 note "P1 (clicked Deny): codesign exit=$P1_RC after ${P1_T}s (0 = signed without or despite Deny; 124 = no dialog answered within ${WAIT}s; other = refused)"
 
 # ---------------- P2 Allow once
