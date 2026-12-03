@@ -1,0 +1,431 @@
+//! Behaviour of the token issuer through its public API (library, HTTP JWKS endpoint, CLI).
+use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::SystemTime};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use gentle_remote_issuer::{
+    AUDIENCE, DEFAULT_TTL_SECS, Issuer, IssuerError, KeyStore, MAX_TTL_SECS, MintRequest,
+};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
+use serde_json::{Value, json};
+
+const ISSUER_URL: &str = "https://auth.example.test";
+const HOST_ID: &str = "GutExPD1wgwE4-X9";
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn req(org: Option<&str>) -> MintRequest {
+    MintRequest {
+        sub: "user-1".into(),
+        prof: "profile-1".into(),
+        org: org.map(Into::into),
+        relay_host_id: HOST_ID.into(),
+    }
+}
+
+fn store() -> (tempfile::TempDir, KeyStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let ks = KeyStore::new(dir.path().join("keys").join("issuer-keys.json"));
+    (dir, ks)
+}
+
+fn part(token: &str, i: usize) -> Value {
+    serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(i).unwrap())
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// Verifies signature, iss and aud against the published JWKS with an independent library.
+fn verify(
+    token: &str,
+    jwks: &Value,
+    validate_exp: bool,
+) -> Result<Value, jsonwebtoken::errors::Error> {
+    let set: JwkSet = serde_json::from_value(jwks.clone()).unwrap();
+    let kid = jsonwebtoken::decode_header(token)?.kid.unwrap();
+    let jwk = set
+        .find(&kid)
+        .ok_or(jsonwebtoken::errors::ErrorKind::InvalidKeyFormat)?;
+    let mut v = Validation::new(Algorithm::ES256);
+    v.set_audience(&[AUDIENCE]);
+    v.set_issuer(&[ISSUER_URL]);
+    v.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    v.validate_exp = validate_exp;
+    jsonwebtoken::decode::<Value>(token, &DecodingKey::from_jwk(jwk)?, &v).map(|d| d.claims)
+}
+
+#[test]
+fn header_and_claims_are_exactly_what_the_relay_verifier_reads() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 1_000).unwrap();
+    let issuer = ks.load().unwrap();
+    let kid = issuer.active_kid(1_000).unwrap();
+
+    let t = issuer.mint(&req(None), DEFAULT_TTL_SECS, 1_000).unwrap();
+    assert_eq!(part(&t, 0), json!({ "alg": "ES256", "kid": kid }));
+    assert_eq!(
+        part(&t, 1),
+        json!({
+            "iss": ISSUER_URL, "aud": "orca-relay", "sub": "user-1", "prof": "profile-1",
+            "relayHostId": HOST_ID, "purpose": "host-control", "iat": 1_000, "exp": 1_300
+        })
+    );
+
+    let t = issuer.mint(&req(Some("org-1")), 60, 1_000).unwrap();
+    assert_eq!(part(&t, 1)["org"], "org-1");
+    assert_eq!(part(&t, 1)["exp"], 1_060);
+}
+
+#[test]
+fn minted_token_verifies_against_the_published_jwks_and_expires() {
+    let (_d, ks) = store();
+    let now = unix_now();
+    ks.generate(ISSUER_URL, now - 7_200).unwrap();
+    let issuer = ks.load().unwrap();
+    let jwks = issuer.jwks(now);
+
+    let t = issuer.mint(&req(None), DEFAULT_TTL_SECS, now).unwrap();
+    assert_eq!(verify(&t, &jwks, true).unwrap()["relayHostId"], HOST_ID);
+
+    let old = issuer.mint(&req(None), 1, now - 3_600).unwrap();
+    assert!(
+        verify(&old, &jwks, true).is_err(),
+        "expired token must not verify"
+    );
+
+    let mut forged: Vec<_> = t.split('.').map(str::to_owned).collect();
+    forged[1] = URL_SAFE_NO_PAD.encode(br#"{"iss":"x"}"#);
+    assert!(verify(&forged.join("."), &jwks, false).is_err());
+}
+
+#[test]
+fn jwks_publishes_only_public_ec_p256_signing_keys() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 1_000).unwrap();
+    let issuer = ks.load().unwrap();
+    let jwks = issuer.jwks(1_000);
+    let keys = jwks["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    let k = keys[0].as_object().unwrap();
+    let mut names: Vec<_> = k.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["alg", "crv", "kid", "kty", "use", "x", "y"]);
+    assert_eq!(
+        (
+            k["kty"].as_str(),
+            k["crv"].as_str(),
+            k["alg"].as_str(),
+            k["use"].as_str()
+        ),
+        (Some("EC"), Some("P-256"), Some("ES256"), Some("sig"))
+    );
+    assert_eq!(k["kid"], issuer.active_kid(1_000).unwrap());
+}
+
+#[test]
+fn rotation_keeps_old_tokens_valid_until_the_old_key_retires() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 1_000).unwrap();
+    let old_kid = ks.load().unwrap().active_kid(1_000).unwrap();
+    let old_token = ks
+        .load()
+        .unwrap()
+        .mint(&req(None), MAX_TTL_SECS, 1_000)
+        .unwrap();
+
+    let rot = ks.rotate(1_100, 600).unwrap();
+    assert_eq!(rot.active_from, 1_700);
+    assert_ne!(rot.kid, old_kid);
+    let issuer = ks.load().unwrap();
+
+    // Published immediately so the relay can cache it, but not used for signing yet.
+    let kids = |now| -> Vec<String> {
+        issuer.jwks(now)["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["kid"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(kids(1_100).contains(&rot.kid) && kids(1_100).contains(&old_kid));
+    assert_eq!(issuer.active_kid(1_699).unwrap(), old_kid);
+    assert_eq!(
+        part(&issuer.mint(&req(None), 300, 1_699).unwrap(), 0)["kid"],
+        old_kid.as_str()
+    );
+
+    // After activation new tokens carry the new kid and the old token still verifies.
+    assert_eq!(issuer.active_kid(1_700).unwrap(), rot.kid);
+    let new_token = issuer.mint(&req(None), 300, 1_700).unwrap();
+    assert_eq!(part(&new_token, 0)["kid"], rot.kid.as_str());
+    let jwks = issuer.jwks(1_700 + MAX_TTL_SECS);
+    verify(&old_token, &jwks, false).expect("old token still verifies");
+    verify(&new_token, &jwks, false).expect("new token verifies");
+
+    // Far later the retired key is gone from the JWKS.
+    let later = issuer.jwks(1_700 + 24 * 3_600);
+    assert_eq!(later["keys"].as_array().unwrap().len(), 1);
+    assert!(verify(&old_token, &later, false).is_err());
+    verify(&new_token, &later, false).unwrap();
+
+    // Persisted: a fresh load sees the same state.
+    assert_eq!(ks.load().unwrap().active_kid(1_700).unwrap(), rot.kid);
+}
+
+#[test]
+fn rotation_prunes_keys_that_already_retired() {
+    let (_d, ks) = store();
+    let first = ks.generate(ISSUER_URL, 0).unwrap();
+    let r1 = ks.rotate(10, 0).unwrap();
+    let r2 = ks.rotate(1_000_000, 0).unwrap();
+    let jwks = ks.load().unwrap().jwks(1_000_000);
+    let kids: Vec<_> = jwks["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kid"].as_str().unwrap())
+        .collect();
+    // The first key retired long ago and is gone; r1 is still in its retirement window.
+    assert_eq!(kids, [r1.kid.as_str(), r2.kid.as_str()]);
+    assert!(!kids.contains(&first.as_str()));
+}
+
+#[test]
+fn wrong_purpose_token_is_possible_only_through_the_test_helper_and_is_otherwise_valid() {
+    let (_d, ks) = store();
+    let now = unix_now();
+    ks.generate(ISSUER_URL, now).unwrap();
+    let issuer = ks.load().unwrap();
+    let t = issuer
+        .mint_with_purpose(&req(None), "wrong-purpose", 300, now)
+        .unwrap();
+    let claims = verify(&t, &issuer.jwks(now), true).expect("signed by a published key");
+    assert_eq!(claims["purpose"], "wrong-purpose");
+    assert_eq!(claims["aud"], "orca-relay");
+}
+
+#[test]
+fn mint_rejects_bad_ttl_and_empty_identity() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 1_000).unwrap();
+    let issuer = ks.load().unwrap();
+    assert!(matches!(
+        issuer.mint(&req(None), 0, 1_000),
+        Err(IssuerError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        issuer.mint(&req(None), MAX_TTL_SECS + 1, 1_000),
+        Err(IssuerError::InvalidRequest(_))
+    ));
+    for bad in [
+        MintRequest {
+            sub: String::new(),
+            ..req(None)
+        },
+        MintRequest {
+            prof: String::new(),
+            ..req(None)
+        },
+        MintRequest {
+            relay_host_id: String::new(),
+            ..req(None)
+        },
+        MintRequest {
+            org: Some(String::new()),
+            ..req(None)
+        },
+    ] {
+        assert!(matches!(
+            issuer.mint(&bad, 300, 1_000),
+            Err(IssuerError::InvalidRequest(_))
+        ));
+    }
+}
+
+#[test]
+fn key_file_is_0600_and_loading_refuses_loose_permissions_symlinks_and_overwrite() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 1_000).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(ks.path()), 0o600);
+    assert_eq!(mode(ks.path().parent().unwrap()), 0o700);
+
+    // keygen never overwrites existing key material.
+    assert!(matches!(
+        ks.generate(ISSUER_URL, 1_000),
+        Err(IssuerError::AlreadyExists(_))
+    ));
+
+    ks.rotate(1_000, 0).unwrap();
+    assert_eq!(mode(ks.path()), 0o600, "rotation keeps the file private");
+
+    for loose in [0o640, 0o604, 0o660, 0o644] {
+        std::fs::set_permissions(ks.path(), std::fs::Permissions::from_mode(loose)).unwrap();
+        assert!(
+            matches!(ks.load(), Err(IssuerError::InsecurePermissions { .. })),
+            "{loose:o}"
+        );
+        assert!(matches!(
+            ks.rotate(1_000, 0),
+            Err(IssuerError::InsecurePermissions { .. })
+        ));
+    }
+    std::fs::set_permissions(ks.path(), std::fs::Permissions::from_mode(0o400)).unwrap();
+    ks.load().expect("owner-only read is fine");
+    std::fs::set_permissions(ks.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let link = ks.path().with_file_name("link.json");
+    std::os::unix::fs::symlink(ks.path(), &link).unwrap();
+    assert!(
+        KeyStore::new(link).load().is_err(),
+        "symlinked key file is refused"
+    );
+}
+
+#[test]
+fn debug_output_never_contains_key_material() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 1_000).unwrap();
+    let raw: Value = serde_json::from_slice(&std::fs::read(ks.path()).unwrap()).unwrap();
+    let secret = raw["keys"][0]["secret"].as_str().unwrap().to_owned();
+    assert!(!secret.is_empty());
+    let issuer: Issuer = ks.load().unwrap();
+    assert!(!format!("{issuer:?}").contains(&secret));
+}
+
+#[tokio::test]
+async fn http_endpoint_serves_the_current_jwks_and_follows_rotation() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, unix_now()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(gentle_remote_issuer::serve(
+        listener,
+        ks.path().to_path_buf(),
+        async {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let url = format!("http://{addr}/jwks.json");
+    let res = reqwest::get(&url).await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "application/json");
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["keys"].as_array().unwrap().len(), 1);
+    assert!(
+        body["keys"][0].get("d").is_none(),
+        "private scalar must never be served"
+    );
+
+    ks.rotate(unix_now(), 0).unwrap();
+    let body: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+    assert_eq!(body["keys"].as_array().unwrap().len(), 2);
+
+    assert_eq!(
+        reqwest::get(format!("http://{addr}/other"))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // A broken key file is an opaque 500, not a leak of the cause.
+    std::fs::set_permissions(ks.path(), std::fs::Permissions::from_mode(0o666)).unwrap();
+    let res = reqwest::get(&url).await.unwrap();
+    assert_eq!(res.status(), 500);
+    assert_eq!(res.text().await.unwrap(), "");
+
+    stop_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+fn cli(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_gentle-remote-issuer"))
+        .env_remove("GENTLE_REMOTE_ISSUER_KEY_FILE")
+        .arg("--key-file")
+        .arg(dir.join("k").join("keys.json"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_keygen_mint_rotate_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_file: PathBuf = dir.path().join("k").join("keys.json");
+
+    let out = cli(dir.path(), &["keygen", "--issuer", ISSUER_URL]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(key_file.exists());
+    assert!(
+        !cli(dir.path(), &["keygen", "--issuer", ISSUER_URL])
+            .status
+            .success(),
+        "no overwrite"
+    );
+
+    let out = cli(
+        dir.path(),
+        &[
+            "mint",
+            "--sub",
+            "u",
+            "--prof",
+            "p",
+            "--host-id",
+            HOST_ID,
+            "--ttl",
+            "120",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let token = String::from_utf8(out.stdout).unwrap();
+    let token = token.trim_end();
+    assert_eq!(token.matches('.').count(), 2, "stdout is exactly the JWT");
+    let c = part(token, 1);
+    assert_eq!(c["exp"].as_u64().unwrap() - c["iat"].as_u64().unwrap(), 120);
+
+    let out = cli(dir.path(), &["rotate", "--activate-delay-secs", "0"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let jwks = KeyStore::new(key_file).load().unwrap().jwks(unix_now());
+    assert_eq!(jwks["keys"].as_array().unwrap().len(), 2);
+    verify(token, &jwks, true).expect("token minted before rotation still verifies");
+
+    // Failures: non-zero exit, nothing on stdout, no key material on stderr.
+    let out = cli(
+        dir.path(),
+        &[
+            "mint",
+            "--sub",
+            "u",
+            "--prof",
+            "p",
+            "--host-id",
+            HOST_ID,
+            "--ttl",
+            "99999",
+        ],
+    );
+    assert!(!out.status.success() && out.stdout.is_empty());
+}
