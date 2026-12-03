@@ -131,3 +131,14 @@ With a key that `codesign` may use without prompting (what `-T /usr/bin/codesign
 - `security cms -S` and other non-codesign signers (4b): untested because that requires the scratch keychain on the search list.
 - Expired certificate behaviour, hardened runtime, interactive prompt wording and "Always Allow" outcome.
 - Login-keychain behaviour. Scratch files from this run under `scratch/` (git-ignored: `bin2/`, `gr-local-{A,B,C}.{crt,material,p12}`, `msg*.cms|txt`) remain for the parent to delete (no deletion allowed to me); the scratch keychain is deleted.
+
+## Owner-attended run 1 (2026-12-03): inconclusive for the Deny paths
+Transcript: `evidence/run-interactive-1-enter-as-allow.txt` (scratch password redacted).
+- Real dialogs appeared: P1 waited 61 s and P5a 37 s for the owner. Both dialogs had a **password field**. The owner typed the printed password and pressed **Enter**, which triggers the default button (**Allow**), so both steps were effectively *Allow*, not the *Deny* the banners asked for.
+- After P1's Allow, every later `codesign` signing with cert A (P2, P2b, P3, P4) was silent, and the A-signed impostors read the registry key.
+- P5b: `security export` wrote cert A's private key as PKCS12 **with no dialog at all**. This is likely because `security import` adds `/usr/bin/security` to the key's ACL, so the "restrictive" import was not restrictive for `security`.
+- Conclusions so far:
+  1. The per-use prompt exists, but its default action is **Allow**. Enter-to-confirm makes click-through trivial: a real residual risk.
+  2. Production must never create the key or the item through the `security` CLI. The ACL must be set by the host binary at creation, and the `security` tool must be excluded.
+  3. Whether **Deny** blocks, and whether a single **Allow** or only **Always Allow** persists, are **not yet observed**. Run 2 must click Deny with the mouse.
+- The EPIC-1 M2 gate stays **open**.

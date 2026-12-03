@@ -1,0 +1,112 @@
+
+### 0. search list BEFORE
+    "/Users/<user>/Library/Keychains/login.keychain-db"
+
+### 1. scratch keychains + cert A
+A sha1:
+sha1 Fingerprint=1E:77:20:A3:31:BD:1B:1E:0E:CC:ED:42:65:68:3D:B5:58:F3:C2:2E
+restrictive keychain: import WITHOUT -T codesign and WITHOUT the apple-tool partition
+1 identity imported.
+setup keychain (only to sign the registry binary): permissive import
+1 identity imported.
+
+Policy: Code Signing
+  Matching identities
+
+### 2. build and sign the registry binary with A, create the registry item
+/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/gr-a: replacing existing signature
+designated => identifier "com.gentle-remote.host" and certificate leaf = H"1e7720a331bd1b1e0ecced4265683db558f3c22e"
+created item service=gentle-remote-registry-hmac account=interactive fingerprint=3d8ac96f trusted=/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/gr-a
+[exit 0 after 0s]
+read ok len=32 fingerprint=3d8ac96f
+[exit 0 after 0s]
+OBSERVED SETUP: registry item created by A-signed binary (exit above); A-signed binary read exit=0
+Setup done. The keychain password for this scratch run is: <scratch-password-redacted>
+
+################################################################
+##  P1 of 5: signing an impostor with cert A's key
+##  A macOS Keychain dialog should appear within a few seconds.
+##  codesign wants to use the private key of cert gr-local-A. Expected: signing fails.
+##  >>> CLICK EXACTLY:  Deny  <<<
+##  If it asks for a password, type: <scratch-password-redacted>
+##  (waiting up to 90 s)
+################################################################
+[exit 0 after 61s]
+Authority=gr-local-A
+OBSERVED P1 (clicked Deny): codesign exit=0 after 61s (0 = signed without or despite Deny; 124 = no dialog answered within 90s; other = refused)
+
+################################################################
+##  P2 of 5: signing an impostor with cert A's key
+##  A macOS Keychain dialog should appear within a few seconds.
+##  Same dialog as before. Expected: signing succeeds once.
+##  >>> CLICK EXACTLY:  Allow   (the plain 'Allow' button, NOT 'Always Allow')  <<<
+##  If it asks for a password, type: <scratch-password-redacted>
+##  (waiting up to 90 s)
+################################################################
+[exit 0 after 0s]
+read ok len=32 fingerprint=3d8ac96f
+[exit 0 after 1s]
+OBSERVED P2 (clicked Allow once): codesign exit=0 after 0s; the signed impostor then reads the registry key: exit=0 (0 = yes, silently)
+
+### P2b: does 'Allow' once persist? sign another impostor with NO banner (a dialog may appear: then it did not persist)
+>>> If a Keychain dialog appears now, click 'Deny' (this is a probe; waiting up to 20 s)
+[exit 0 after 0s]
+OBSERVED P2b (after Allow once, probe; click Deny if a dialog appeared): codesign exit=0 after 0s (0 within ~2s = Allow persisted; 124/other = prompted again)
+
+################################################################
+##  P3 of 5: signing an impostor with cert A's key
+##  A macOS Keychain dialog should appear within a few seconds.
+##  Same dialog. Expected: signing succeeds and codesign is added to the key's ACL.
+##  >>> CLICK EXACTLY:  Always Allow  <<<
+##  If it asks for a password, type: <scratch-password-redacted>
+##  (waiting up to 90 s)
+################################################################
+[exit 0 after 0s]
+OBSERVED P3 (clicked Always Allow): codesign exit=0 after 0s
+
+### P4: NO banner. Hands off the keyboard: signing again with A. (waiting up to 20 s; do nothing unless a dialog appears, then click Deny)
+[exit 0 after 0s]
+read ok len=32 fingerprint=3d8ac96f
+[exit 0 after 0s]
+OBSERVED P4 (no banner): codesign exit=0 after 0s => SILENT: Always Allow made later signing prompt-free; the impostor then reads the registry key: exit=0
+
+################################################################
+##  P5a of 5: 'security find-generic-password -w' on the registry HMAC item
+##  A macOS Keychain dialog should appear within a few seconds.
+##  This is a different process (not the A-signed binary) trying to read the registry key. Expected: refused.
+##  >>> CLICK EXACTLY:  Deny  <<<
+##  If it asks for a password, type: <scratch-password-redacted>
+##  (waiting up to 90 s)
+################################################################
+OBSERVED P5a (clicked Deny): security find-generic-password exit=0 after 37s; SECRET PRINTED (84 bytes)
+
+################################################################
+##  P5b of 5: 'security export' of cert A's private key
+##  A macOS Keychain dialog should appear within a few seconds.
+##  Another process trying to export A's key (identity as PKCS12). Expected: refused.
+##  >>> CLICK EXACTLY:  Deny  <<<
+##  If it asks for a password, type: <scratch-password-redacted>
+##  (waiting up to 90 s)
+################################################################
+...2487 bytes written to /Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/p5b.p12
+[exit 0 after 0s]
+OBSERVED P5b (clicked Deny): security export exit=0 after 0s; EXPORT FILE WRITTEN
+
+### Done. Cleanup runs now.
+
+### cleanup: deleting scratch keychains and files
+[delete-keychain restrictive exit 0]
+[delete-keychain setup exit 0]
+scratch dir removed
+search list unchanged
+
+=================== OBSERVED SUMMARY ===================
+OBSERVED SETUP: registry item created by A-signed binary (exit above); A-signed binary read exit=0
+OBSERVED P1 (clicked Deny): codesign exit=0 after 61s (0 = signed without or despite Deny; 124 = no dialog answered within 90s; other = refused)
+OBSERVED P2 (clicked Allow once): codesign exit=0 after 0s; the signed impostor then reads the registry key: exit=0 (0 = yes, silently)
+OBSERVED P2b (after Allow once, probe; click Deny if a dialog appeared): codesign exit=0 after 0s (0 within ~2s = Allow persisted; 124/other = prompted again)
+OBSERVED P3 (clicked Always Allow): codesign exit=0 after 0s
+OBSERVED P4 (no banner): codesign exit=0 after 0s => SILENT: Always Allow made later signing prompt-free; the impostor then reads the registry key: exit=0
+OBSERVED P5a (clicked Deny): security find-generic-password exit=0 after 37s; SECRET PRINTED (84 bytes)
+OBSERVED P5b (clicked Deny): security export exit=0 after 0s; EXPORT FILE WRITTEN
+Transcript: /Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/evidence/run-interactive.txt
