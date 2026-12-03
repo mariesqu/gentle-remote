@@ -148,7 +148,10 @@ impl KeyStore {
         let mut file = self.read()?;
         let active_from = now.saturating_add(activate_delay_secs);
         let retire_at = active_from.saturating_add(RETIRE_GRACE_SECS);
-        file.keys.retain(|k| k.retire_after.is_none_or(|r| r > now));
+        // Drop retired keys, and keys still pending activation: a pending key never signed, and
+        // keeping it would let it take signing back from this newer rotation later.
+        file.keys
+            .retain(|k| k.retire_after.is_none_or(|r| r > now) && k.not_before <= now);
         for k in &mut file.keys {
             k.retire_after = Some(k.retire_after.map_or(retire_at, |r| r.min(retire_at)));
         }
