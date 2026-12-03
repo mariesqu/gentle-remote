@@ -1,6 +1,6 @@
 # Spike 5 — Android Keystore, Expo feasibility, mobile coupling, pairing (T7, S5 + S8 spike 5)
 
-Device: Samsung SM-A226BR, Android 13 (SDK 33), serial <phone-serial>, hardware keystore (KeyMint 4, TEE), no StrongBox. Orca pin 8e2fc87 (`spikes/.upstream/orca`, read-only).
+Device: Samsung SM-A226BR, Android 13 (SDK 33), serial <device-serial>, hardware keystore (KeyMint 4, TEE), no StrongBox. Orca pin 8e2fc87 (`spikes/.upstream/orca`, read-only).
 
 ## Summary of verdicts
 
