@@ -1,5 +1,5 @@
 # Target architecture
-Direction: native Rust host daemon from day one (accepted constraint, ADR-0001) that attaches to running Gentle Shell CLI (terminal/TUI) sessions (ADR-0015); existing Orca relay server unchanged where feasible (proposed, gated by EPIC-0B); React Native/Expo mobile reusing Orca transport and pairing with new Gentle screens (proposed, ADR-0008). Crate boundaries subject to EPIC-0B. A token issuer we operate (ES256, JWKS) authorizes relay routing only; it is not part of E2EE trust. Gentle Desktop is not a dependency.
+Direction: native Rust host daemon from day one (accepted constraint, ADR-0001) that attaches to running Gentle Shell CLI (terminal/TUI) sessions (ADR-0015); existing Orca relay server unchanged (ADR-0002, accepted after EPIC-0B spike 1); React Native/Expo mobile reusing Orca transport and pairing with new Gentle screens (ADR-0008, accepted after spike 5). Crate boundaries subject to EPIC-0B. A token issuer we operate (ES256, JWKS) authorizes relay routing only; it is not part of E2EE trust. Gentle Desktop is not a dependency.
 ```mermaid
 flowchart TD
  M[Gentle Mobile Expo] --> T[Orca mobile transport and pairing]
@@ -10,7 +10,7 @@ flowchart TD
  X --- S[Gentle Shell TUI session]
  F --- S
 ```
-The host daemon, the `gentle-remote-bridge` extension, `gentle-desktop-feed` and the Gentle Shell TUI session all run on one machine under one OS user. `gentle-remote-bridge` is our own Gentle Shell/Pi extension package, loaded inside each running Gentle Shell TUI session: it streams ordered session events with revisions and carries remote approvals. The existing gentle-desktop-feed extension (a Gentle Shell component, despite its name) provides the snapshot and the action inbox (prompt, steer, abort, questions). The local channel type (unix socket in agentDir, mode 0600, vs files) is decided in EPIC-0B.
+The host daemon, the `gentle-remote-bridge` extension, `gentle-desktop-feed` and the Gentle Shell TUI session all run on one machine under one OS user. `gentle-remote-bridge` is our own Gentle Shell/Pi extension package, loaded inside each running Gentle Shell TUI session: it streams ordered session events with revisions and carries remote approvals. The existing gentle-desktop-feed extension (a Gentle Shell component, despite its name) provides the snapshot and the action inbox (prompt, steer, abort, questions). The local channel is a unix socket per session in agentDir (directory 0700, socket 0600), decided in EPIC-0B spike 4 ([ADR-0015](adr/0015-attach-to-gentle-shell-cli.md)); the bridge verifies device signatures itself and the extension needs a permission hook carried on a local gentle-shell branch.
 
 Glossary: `gentle-remote` is the Rust host daemon and CLI; `shell-client` is the Rust crate that talks to the feed and the extension; `gentle-remote-bridge` is our Gentle Shell extension; "bridge" alone means the extension.
 
