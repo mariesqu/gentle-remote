@@ -1,0 +1,15 @@
+[package]
+name = "gentle-remote-protocol"
+version = "0.1.0"
+description = "Wire types of the gentle-remote-bridge local channel (EPIC-1 M1, read-only)."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
