@@ -67,7 +67,9 @@ fn open(path: &str) -> Result<Ref, String> {
     check("SecKeychainOpen", unsafe { SecKeychainOpen(c.as_ptr(), &mut kc) })?;
     // The scratch keychain's password is a dummy; unlock it so a locked keychain is never the
     // reason for a prompt. (Production: the login keychain is unlocked by the user session.)
-    check("SecKeychainUnlock", unsafe { SecKeychainUnlock(kc, 5, b"dummy".as_ptr().cast(), 1) })?;
+    // KC_PASSWORD (set by run-interactive.sh) overrides the default dummy password.
+    let pw = std::env::var("KC_PASSWORD").unwrap_or_else(|_| "dummy".into());
+    check("SecKeychainUnlock", unsafe { SecKeychainUnlock(kc, pw.len() as u32, pw.as_ptr().cast(), 1) })?;
     Ok(kc)
 }
 
