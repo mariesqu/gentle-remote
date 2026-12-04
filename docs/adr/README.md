@@ -1,5 +1,5 @@
 # Architecture decision records
-Target decisions; implementation details subject to Phase 0. Native Rust and no temporary architecture are explicit owner requirements; other decisions are proposed baseline for review.
+Target decisions (ADR-0004, 0005 and 0006 are superseded by ADR-0015); implementation details subject to Phase 0 (EPIC-0A/0B). Native Rust and no temporary architecture are explicit owner requirements; other decisions are proposed baseline for review.
 - [Native Rust host](0001-native-rust-host.md)
 - [Reuse Orca relay](0002-reuse-orca-relay.md)
 - [Wire compatibility](0003-wire-compatibility.md)
@@ -14,3 +14,4 @@ Target decisions; implementation details subject to Phase 0. Native Rust and no 
 - [Outbound only](0012-outbound-only.md)
 - [Interoperability CI](0013-interop-ci.md)
 - [Minimize upstream divergence](0014-upstream-divergence.md)
+- [Attach to Gentle Shell CLI](0015-attach-to-gentle-shell-cli.md) (supersedes 0004, 0005, 0006)
