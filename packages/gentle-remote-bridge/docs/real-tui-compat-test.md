@@ -12,7 +12,7 @@ You run it by hand, about 15 minutes. Nothing here changes your Gentle Shell ins
 ```sh
 export AGENT="${GENTLE_PI_AGENT_HOME:-${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}"
 export REPO="$(git rev-parse --show-toplevel)"   # run from inside the gentle-remote checkout
-export BRIDGE="$REPO/packages/gentle-remote-bridge/src/extension.ts
+export BRIDGE="$REPO/packages/gentle-remote-bridge/src/extension.ts"
 mkdir -p /tmp/grc-compat-a /tmp/grc-compat-b
 ```
 
