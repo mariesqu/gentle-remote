@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use gentle_remote_issuer::{
     DEFAULT_ACTIVATE_DELAY_SECS, DEFAULT_TTL_SECS, IssuerError, KeyStore, MintRequest, serve,
 };
+use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Parser)]
 #[command(
@@ -100,9 +101,20 @@ async fn run(cli: Cli) -> Result<(), IssuerError> {
                     path: bind.to_string(),
                     source,
                 })?;
-            eprintln!("serving JWKS on http://{bind}/jwks.json");
-            let stop = async {
-                let _ = tokio::signal::ctrl_c().await;
+            // The address actually bound (differs from `bind` for port 0).
+            let local = listener.local_addr().unwrap_or(bind);
+            // Registered before serving: a SIGTERM (the pod's stop signal) is a graceful stop, and a
+            // handler that cannot be installed refuses to start instead of dying on the first signal.
+            let mut term = signal(SignalKind::terminate()).map_err(|source| IssuerError::Io {
+                path: "SIGTERM handler".into(),
+                source,
+            })?;
+            eprintln!("serving JWKS on http://{local}/jwks.json");
+            let stop = async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
             };
             serve(listener, store.path().to_path_buf(), stop)
                 .await

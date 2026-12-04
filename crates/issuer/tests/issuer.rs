@@ -495,3 +495,261 @@ fn cli_keygen_mint_rotate_round_trip() {
     );
     assert!(!out.status.success() && out.stdout.is_empty());
 }
+
+// ---- hardening (host-foundation L6) ----
+
+fn lock_path(ks: &KeyStore) -> PathBuf {
+    let mut name = ks.path().file_name().unwrap().to_os_string();
+    name.push(".lock");
+    ks.path().with_file_name(name)
+}
+
+fn hold_lock(ks: &KeyStore) -> std::fs::File {
+    std::fs::create_dir_all(ks.path().parent().unwrap()).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path(ks))
+        .unwrap();
+    rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    f
+}
+
+#[test]
+fn rotation_refuses_when_the_clock_is_behind_the_key_file_and_changes_nothing() {
+    let (_d, ks) = store();
+    let kid = ks.generate(ISSUER_URL, 10_000).unwrap();
+    let before = std::fs::read(ks.path()).unwrap();
+    // The clock stepped back: the only signing key looks like it is still in the future.
+    for delay in [0, 900] {
+        let err = ks.rotate(5_000, delay).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                IssuerError::ClockBehindKeyFile {
+                    now: 5_000,
+                    key_valid_from: 10_000
+                }
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("clock"), "{err}");
+    }
+    assert_eq!(
+        std::fs::read(ks.path()).unwrap(),
+        before,
+        "the key file is untouched"
+    );
+    assert_eq!(ks.load().unwrap().active_kid(10_000).unwrap(), kid);
+    // With the clock right again the same rotation works.
+    ks.rotate(10_000, 0).unwrap();
+}
+
+#[test]
+fn a_clock_step_back_after_a_normal_rotation_never_drops_the_signing_key() {
+    let (_d, ks) = store();
+    let first = ks.generate(ISSUER_URL, 0).unwrap();
+    let second = ks.rotate(1_000, 0).unwrap(); // signs from 1_000, first retires at 2_260
+    // The clock is stepped back to 500: first is still the signing key by that clock.
+    let third = ks.rotate(500, 0).unwrap();
+    let issuer = ks.load().unwrap();
+    assert_eq!(issuer.active_kid(500).unwrap(), third.kid);
+    let kids: Vec<String> = issuer.jwks(500)["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kid"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        kids.contains(&first),
+        "the key that signed before stays published"
+    );
+    assert!(
+        !kids.contains(&second.kid),
+        "only a key that never signed by this clock is dropped"
+    );
+}
+
+#[test]
+fn concurrent_commands_serialise_on_an_advisory_lock() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 1_000).unwrap();
+    let held = hold_lock(&ks);
+    let before = std::fs::read(ks.path()).unwrap();
+    let impatient =
+        KeyStore::new(ks.path()).with_lock_timeout(std::time::Duration::from_millis(100));
+    assert!(matches!(
+        impatient.rotate(1_000, 0),
+        Err(IssuerError::LockBusy(_))
+    ));
+    assert_eq!(std::fs::read(ks.path()).unwrap(), before);
+    let fresh = KeyStore::new(ks.path().with_file_name("other.json"))
+        .with_lock_timeout(std::time::Duration::from_millis(100));
+    let _other = hold_lock(&fresh);
+    assert!(matches!(
+        fresh.generate(ISSUER_URL, 1_000),
+        Err(IssuerError::LockBusy(_))
+    ));
+    assert!(!fresh.path().exists(), "a refused keygen creates nothing");
+    drop(held);
+    impatient.rotate(1_000, 0).expect("the lock was released");
+}
+
+#[test]
+fn parallel_rotations_all_land_and_the_file_stays_valid() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 1_000).unwrap();
+    // All at the same instant: a rotation at an earlier time would, by design, drop keys
+    // that are pending by its clock, which is not what this test is about.
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let ks = ks.clone();
+            std::thread::spawn(move || ks.rotate(1_000, 0).unwrap().kid)
+        })
+        .collect();
+    let kids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let jwks = ks.load().unwrap().jwks(1_100);
+    let published: Vec<&str> = jwks["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kid"].as_str().unwrap())
+        .collect();
+    for kid in &kids {
+        assert!(published.contains(&kid.as_str()), "a rotation was lost");
+    }
+    assert_eq!(published.len(), 9, "the original key plus eight rotations");
+}
+
+#[test]
+fn keygen_and_rotate_leave_no_temp_files_and_keygen_never_replaces_a_key() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, 1_000).unwrap();
+    let before = std::fs::read(ks.path()).unwrap();
+    assert!(matches!(
+        ks.generate(ISSUER_URL, 2_000),
+        Err(IssuerError::AlreadyExists(_))
+    ));
+    assert_eq!(std::fs::read(ks.path()).unwrap(), before);
+    ks.rotate(1_000, 0).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(ks.path().parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["issuer-keys.json", "issuer-keys.json.lock"]);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&lock_path(&ks)), 0o600);
+}
+
+#[tokio::test]
+async fn the_public_jwks_is_cached_on_the_key_file_identity_and_follows_any_change() {
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, unix_now()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(gentle_remote_issuer::serve(
+        listener,
+        ks.path().to_path_buf(),
+        async {
+            let _ = stop_rx.await;
+        },
+    ));
+    let url = format!("http://{addr}/jwks.json");
+    let first = reqwest::get(&url).await.unwrap().text().await.unwrap();
+
+    // Same file identity (inode, size, mtime): the parsed public keys are reused, so a request
+    // does not re-read the file. Proven by overwriting the content in place and restoring the mtime.
+    let mtime = std::fs::metadata(ks.path()).unwrap().modified().unwrap();
+    let len = std::fs::metadata(ks.path()).unwrap().len();
+    let garbage = std::fs::OpenOptions::new()
+        .write(true)
+        .open(ks.path())
+        .unwrap();
+    std::io::Write::write_all(&mut &garbage, &vec![b'x'; len as usize]).unwrap();
+    garbage.set_modified(mtime).unwrap();
+    let cached = reqwest::get(&url).await.unwrap();
+    assert_eq!(cached.status(), 200);
+    assert_eq!(cached.text().await.unwrap(), first);
+
+    // A different size or mtime is re-read (and the unreadable content is an opaque 500).
+    garbage
+        .set_modified(mtime + std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), 500);
+
+    stop_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// Starts `serve` on an ephemeral port; returns the child and the URL it announced on stderr.
+fn spawn_serve(dir: &std::path::Path) -> (std::process::Child, String, std::process::ChildStderr) {
+    use std::io::BufRead;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_gentle-remote-issuer"))
+        .env_remove("GENTLE_REMOTE_ISSUER_KEY_FILE")
+        .arg("--key-file")
+        .arg(dir.join("k").join("keys.json"))
+        .args(["serve", "--bind", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    let url = line
+        .trim()
+        .strip_prefix("serving JWKS on ")
+        .unwrap_or_else(|| panic!("unexpected first line {line:?}"))
+        .to_owned();
+    (child, url, stderr.into_inner())
+}
+
+#[tokio::test]
+async fn serve_logs_why_a_jwks_request_failed_without_key_material_and_stops_cleanly_on_sigterm() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        cli(dir.path(), &["keygen", "--issuer", ISSUER_URL])
+            .status
+            .success()
+    );
+    let key_file = dir.path().join("k").join("keys.json");
+    let secret = {
+        let raw: Value = serde_json::from_slice(&std::fs::read(&key_file).unwrap()).unwrap();
+        raw["keys"][0]["secret"].as_str().unwrap().to_owned()
+    };
+    let (mut child, url, mut stderr) = spawn_serve(dir.path());
+    assert!(
+        !url.ends_with(":0/jwks.json"),
+        "the announced address is the bound port: {url}"
+    );
+    assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
+
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let res = reqwest::get(&url).await.unwrap();
+    assert_eq!(res.status(), 500);
+    assert_eq!(
+        res.text().await.unwrap(),
+        "",
+        "the response never carries the cause"
+    );
+
+    let term = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(term.success());
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "SIGTERM is a graceful stop, got {status:?}"
+    );
+    let mut log = String::new();
+    stderr.read_to_string(&mut log).unwrap();
+    assert!(log.contains("jwks request failed"), "{log}");
+    assert!(log.contains("owner-only"), "the cause is logged: {log}");
+    assert!(!log.contains(&secret), "no key material in the log");
+}
