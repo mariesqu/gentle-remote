@@ -1,0 +1,381 @@
+diff --git a/extensions/gentle-ai.ts b/extensions/gentle-ai.ts
+index a9d82b6..9bff31f 100644
+--- a/extensions/gentle-ai.ts
++++ b/extensions/gentle-ai.ts
+@@ -3,6 +3,7 @@ import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbac
+ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+ import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.ts";
+ import { isDeepStrictEqual } from "node:util";
++import { awaitPermissionDecision, type PermissionDetail, type TerminalAttempt } from "../lib/permission-external-resolution.ts";
+ import { AsyncLocalStorage } from "node:async_hooks";
+ import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "../lib/append-system-prompt.ts";
+ import { filterChildSessionContextFiles, type ContextFileOptions } from "../lib/child-context-files.ts";
+@@ -3106,7 +3107,9 @@ async function requestToolConfirmation(
+ 	events: ExtensionAPI["events"],
+ 	herdrLifecycle: HerdrConfirmationLifecycle,
+ 	toolName: string,
+-	confirm: () => Promise<boolean>,
++	confirm: (attempt: TerminalAttempt) => Promise<boolean>,
++	detail: PermissionDetail = { title: "", message: "" },
++	verifyExternalAllow?: () => boolean,
+ ): Promise<boolean> {
+ 	const requestId = randomUUID();
+ 	const emitPermissionRequest = (state: "waiting" | "approved" | "denied"): void => {
+@@ -3119,7 +3122,9 @@ async function requestToolConfirmation(
+ 	emitPermissionRequest("waiting");
+ 	herdrLifecycle.begin();
+ 	try {
+-		approved = await confirm();
++		// SPIKE hook: extensions subscribed through onPermissionPending() get a
++		// first-wins handle to answer this prompt (allow once / deny).
++		approved = (await awaitPermissionDecision({ requestId, toolName, detail, terminal: confirm, verifyExternalAllow })).approved;
+ 		return approved;
+ 	} finally {
+ 		try { emitPermissionRequest(approved ? "approved" : "denied"); }
+@@ -3209,7 +3214,7 @@ async function confirmCommand(
+ 		? "Allow recognized data-loss command?"
+ 		: guardedCommandTitle(evaluation.key, evaluation.matches);
+ 	const preview = guardedCommandPreview(command, evaluation.triggerIndex);
+-	const approved = await requestToolConfirmation(events, herdrLifecycle, "bash", async () => {
++	const approved = await requestToolConfirmation(events, herdrLifecycle, "bash", async (attempt) => {
+ 		if (typeof (ctx.ui as { select?: unknown }).select === "function") {
+ 			// Scoped confirmation: the ask dialog itself carries the allowlist choices.
+ 			const canAlwaysAllow = !evaluation.dataLoss && typeof evaluation.key === "string"
+@@ -3225,8 +3230,10 @@ async function confirmCommand(
+ 				"Deny",
+ 			];
+ 			const selection = await (ctx.ui as unknown as {
+-				select: (title: string, options: string[]) => Promise<string | undefined>;
+-			}).select(`${title}\n${preview}`, choices);
++				select: (title: string, options: string[], ...opts: Array<{ signal?: AbortSignal }>) => Promise<string | undefined>;
++			}).select(`${title}\n${preview}`, choices, ...attempt.dialogArgs);
++			// First resolver wins: an external answer already decided this prompt.
++			if (!attempt.claim()) return false;
+ 			if (selection === "Allow for this session") sessionAllowedRemember(ctx, command, pushVariant);
+ 			if (alwaysLabel !== undefined && selection === alwaysLabel
+ 				&& !saveGuardedCommandAllowAlways(evaluation.key as GuardedCommandKey, {}, pushVariant)) {
+@@ -3234,8 +3241,9 @@ async function confirmCommand(
+ 			}
+ 			return selection === "Allow once" || selection === "Allow for this session" || (alwaysLabel !== undefined && selection === alwaysLabel);
+ 		}
+-		return (await ctx.ui.confirm(title, preview)) === true;
+-	});
++		const confirmed = (await ctx.ui.confirm(title, preview, ...attempt.dialogArgs)) === true;
++		return attempt.claim() && confirmed;
++	}, { title, message: preview });
+ 	if (approved) return undefined;
+ 	return {
+ 		block: true,
+@@ -13487,18 +13495,22 @@ function createGentleAiExtensionForTesting(
+ 		if (!sessionId || !manager) return { block: true, reason: "Session identity is unavailable; access outside the session worktree is blocked." };
+ 		const epoch = reminderEpoch, modeEpoch = yolo.epoch();
+ 		let changed = false;
+-		const approved = await requestToolConfirmation(pi.events, herdrLifecycle, toolName, async () => {
+-			try {
+-				const message = `${toolName}: ${displayedTarget} (approval covers only this target for the rest of the session)`;
+-				if ((await ctx.ui.confirm("Allow access outside the session worktree?", message)) !== true) return false;
+-			} catch { return false; }
++		const pathMessage = `${toolName}: ${displayedTarget} (approval covers only this target for the rest of the session)`;
++		const stillSame = (): boolean => {
+ 			try {
+ 				changed = ctx.signal?.aborted === true || epoch !== reminderEpoch || modeEpoch !== yolo.epoch()
+ 					|| ctx.sessionManager !== manager || ctx.cwd !== cwd
+ 					|| manager.getSessionId() !== sessionId || (manager.getCwd?.() ?? cwd) !== sessionCwd || !sameTarget();
+ 			} catch { changed = true; }
+ 			return !changed;
+-		});
++		};
++		const approved = await requestToolConfirmation(pi.events, herdrLifecycle, toolName, async (attempt) => {
++			try {
++				const answered = (await ctx.ui.confirm("Allow access outside the session worktree?", pathMessage, ...attempt.dialogArgs)) === true;
++				if (!attempt.claim() || !answered) return false;
++			} catch { return false; }
++			return stillSame();
++		}, { title: "Allow access outside the session worktree?", message: pathMessage }, stillSame);
+ 		if (!approved) return { block: true, reason: changed
+ 			? "Gentle AI safety policy blocked the path access because its target or session changed during confirmation. Retry to request fresh consent."
+ 			: "Gentle AI safety policy blocked the path access because it was not confirmed." };
+diff --git a/lib/permission-external-resolution.ts b/lib/permission-external-resolution.ts
+new file mode 100644
+index 0000000..2c45209
+--- /dev/null
++++ b/lib/permission-external-resolution.ts
+@@ -0,0 +1,114 @@
++import { createHash } from "node:crypto";
++
++// SPIKE (gentle-remote EPIC-0B spike 4, local branch spike/remote-approval-hook,
++// never pushed): lets an extension resolve a pending Normal-mode tool-permission
++// confirmation with a decision it has verified itself, while the terminal dialog
++// keeps working. First resolver wins, atomically: the terminal dialog claims the
++// outcome before it applies any side effect (session or always grants), and an
++// external resolution dismisses the terminal dialog through its AbortSignal.
++// The hook only ever grants "allow once"; scoped grants stay terminal-only.
++
++export type PermissionResolver = "terminal" | "external";
++
++export interface PermissionResolution {
++	/** Stable id of this prompt; the same value rides the pi-permission-system event. */
++	requestId: string;
++	toolName: string;
++	title: string;
++	message: string;
++	/** sha256 over requestId, toolName, title and message: what the human sees, bound. */
++	digest: string;
++	/**
++	 * Resolve the prompt once. Returns true when this call decided it, false when
++	 * the terminal (or an earlier external call) already did or the prompt closed.
++	 * An "allow" is downgraded to a denial when the caller-supplied `verify` fails.
++	 */
++	resolve(decision: "allow" | "deny"): boolean;
++}
++
++export interface TerminalAttempt {
++	/**
++	 * Spread as the trailing arguments of ctx.ui.select/confirm: one options object
++	 * whose signal is aborted when an external resolution wins. Empty while no
++	 * extension listens, so the terminal call is argument-identical to before the hook.
++	 */
++	dialogArgs: [] | [{ signal: AbortSignal }];
++	/** Call once the human answered and before any side effect; false means the prompt is already decided. */
++	claim(): boolean;
++}
++
++export interface PermissionDetail { title: string; message: string }
++
++export type PermissionResolutionListener = (resolution: PermissionResolution) => void;
++
++// One registry per process, shared across extension module instances (pi loads
++// each extension through its own loader, so a plain module Set could be split).
++const REGISTRY_KEY = Symbol.for("gentle-shell.permission-external-resolution.listeners");
++function listenerSet(): Set<PermissionResolutionListener> {
++	const holder = globalThis as { [REGISTRY_KEY]?: Set<PermissionResolutionListener> };
++	return holder[REGISTRY_KEY] ??= new Set();
++}
++
++/** An extension subscribes here to be handed every pending Normal-mode tool permission prompt. */
++export function onPermissionPending(listener: PermissionResolutionListener): () => void {
++	const listeners = listenerSet();
++	listeners.add(listener);
++	return () => { listeners.delete(listener); };
++}
++
++export function permissionDigest(requestId: string, toolName: string, detail: PermissionDetail): string {
++	return createHash("sha256").update(JSON.stringify([requestId, toolName, detail.title, detail.message])).digest("hex");
++}
++
++export async function awaitPermissionDecision(options: {
++	requestId: string;
++	toolName: string;
++	detail: PermissionDetail;
++	terminal: (attempt: TerminalAttempt) => Promise<boolean>;
++	/** Re-checks what the terminal path re-checks after its own approval (session or target changed). */
++	verifyExternalAllow?: () => boolean;
++}): Promise<{ approved: boolean; resolvedBy: PermissionResolver }> {
++	let winner: PermissionResolver | undefined;
++	const controller = new AbortController();
++	let settleExternal: (approved: boolean) => void = () => {};
++	const external = new Promise<boolean>((resolve) => { settleExternal = resolve; });
++	const attempt: TerminalAttempt = {
++		dialogArgs: listenerSet().size > 0 ? [{ signal: controller.signal }] : [],
++		claim() {
++			if (winner === undefined) winner = "terminal";
++			return winner === "terminal";
++		},
++	};
++	const resolution: PermissionResolution = {
++		requestId: options.requestId,
++		toolName: options.toolName,
++		title: options.detail.title,
++		message: options.detail.message,
++		digest: permissionDigest(options.requestId, options.toolName, options.detail),
++		resolve(decision) {
++			if (winner !== undefined) return false;
++			winner = "external";
++			let approved = decision === "allow";
++			if (approved && options.verifyExternalAllow) {
++				try { approved = options.verifyExternalAllow() === true; } catch { approved = false; }
++			}
++			settleExternal(approved);
++			controller.abort();
++			return true;
++		},
++	};
++	for (const listener of [...listenerSet()]) {
++		try { listener(resolution); } catch { /* an observer never blocks the prompt */ }
++	}
++	// A rejecting dialog still propagates exactly as before; the no-op handler only
++	// stops a rejection that arrives after an external win from going unhandled.
++	const terminal = options.terminal(attempt);
++	terminal.catch(() => undefined);
++	try {
++		const approved = await Promise.race([external, terminal]);
++		return { approved, resolvedBy: winner ?? "terminal" };
++	} finally {
++		// A prompt that ended without a claim is closed to late external answers.
++		if (winner === undefined) winner = "terminal";
++	}
++}
+diff --git a/tests/permission-external-resolution.test.ts b/tests/permission-external-resolution.test.ts
+new file mode 100644
+index 0000000..3f2f8c8
+--- /dev/null
++++ b/tests/permission-external-resolution.test.ts
+@@ -0,0 +1,158 @@
++import assert from "node:assert/strict";
++import { mkdtempSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import test from "node:test";
++import { __testing } from "../extensions/gentle-ai.ts";
++import { awaitPermissionDecision, onPermissionPending, type PermissionResolution } from "../lib/permission-external-resolution.ts";
++
++// SPIKE (gentle-remote EPIC-0B spike 4): an extension resolves a pending Normal-mode
++// tool permission prompt with its own verified decision; the terminal keeps working
++// and the first resolver wins.
++
++const { confirmCommand } = __testing as {
++	confirmCommand: (command: string, ctx: unknown, events: unknown, herdrLifecycle: unknown) => Promise<{ block: true; reason: string } | undefined>;
++};
++
++const GUARDED = ["git", "push", "origin", "main"].join(" ");
++
++interface Pending { promise: Promise<string | undefined>; resolve(value: string | undefined): void }
++
++function setup() {
++	const home = mkdtempSync(join(tmpdir(), "permission-external-"));
++	const previous = process.env.GENTLE_PI_CONFIG_HOME;
++	process.env.GENTLE_PI_CONFIG_HOME = home;
++	const selectCalls: Array<{ args: unknown[]; signal: AbortSignal | undefined }> = [];
++	const dialogs: Pending[] = [];
++	const emitted: Array<{ state: string }> = [];
++	const sessionManager = { id: "m1" };
++	const ctx = {
++		cwd: home, sessionManager, hasUI: true,
++		ui: {
++			// A terminal dialog that stays open until the human answers or its signal aborts.
++			select: (...args: unknown[]) => {
++				const signal = (args[2] as { signal?: AbortSignal } | undefined)?.signal;
++				selectCalls.push({ args, signal });
++				let resolve!: (value: string | undefined) => void;
++				const promise = new Promise<string | undefined>((r) => { resolve = r; });
++				signal?.addEventListener("abort", () => resolve(undefined), { once: true });
++				dialogs.push({ promise, resolve });
++				return promise;
++			},
++			confirm: async () => false,
++			notify: () => {},
++		},
++	};
++	const events = { emit: (_name: string, payload: { state: string }) => { emitted.push(payload); } };
++	const lifecycle = { began: 0, settled: 0, begin() { this.began += 1; }, settle() { this.settled += 1; } };
++	const cleanup = () => {
++		if (previous === undefined) delete process.env.GENTLE_PI_CONFIG_HOME; else process.env.GENTLE_PI_CONFIG_HOME = previous;
++		rmSync(home, { recursive: true, force: true });
++	};
++	return { ctx, events, lifecycle, selectCalls, dialogs, emitted, cleanup, run: () => confirmCommand(GUARDED, ctx, events, lifecycle) };
++}
++
++const tick = () => new Promise((resolve) => setImmediate(resolve));
++
++test("an external allow resolves the pending prompt, dismisses the terminal dialog and grants nothing beyond once", async () => {
++	const h = setup();
++	let handle: PermissionResolution | undefined;
++	const off = onPermissionPending((resolution) => { handle = resolution; });
++	try {
++		const pending = h.run();
++		await tick();
++		assert.ok(handle, "the listener received the pending prompt");
++		assert.equal(handle.toolName, "bash");
++		assert.ok(handle.message.includes(GUARDED));
++		assert.match(handle.digest, /^[0-9a-f]{64}$/);
++		assert.equal(h.selectCalls[0]!.signal?.aborted, false);
++		assert.equal(handle.resolve("allow"), true);
++		assert.equal(await pending, undefined, "the tool call proceeds");
++		assert.equal(h.selectCalls[0]!.signal?.aborted, true, "the terminal dialog was dismissed");
++		assert.equal(handle.resolve("deny"), false, "a second resolution never changes the outcome");
++		assert.deepEqual(h.emitted.map((event) => event.state), ["waiting", "approved"]);
++		assert.deepEqual([h.lifecycle.began, h.lifecycle.settled], [1, 1]);
++		// "Allow once" only: the same command asks again in the same session.
++		const again = h.run();
++		await tick();
++		assert.equal(h.selectCalls.length, 2, "no session or always grant was created");
++		h.dialogs[1]!.resolve("Deny");
++		assert.ok((await again)?.block);
++	} finally { off(); h.cleanup(); }
++});
++
++test("an external deny blocks the tool call with the standard reason", async () => {
++	const h = setup();
++	const off = onPermissionPending((resolution) => { resolution.resolve("deny"); });
++	try {
++		const result = await h.run();
++		assert.deepEqual(result, { block: true, reason: "Gentle AI safety policy blocked the command because it was not confirmed." });
++		assert.deepEqual(h.emitted.map((event) => event.state), ["waiting", "denied"]);
++	} finally { off(); h.cleanup(); }
++});
++
++test("terminal resolution still works and wins over a later external answer", async () => {
++	const h = setup();
++	let handle: PermissionResolution | undefined;
++	const off = onPermissionPending((resolution) => { handle = resolution; });
++	try {
++		const pending = h.run();
++		await tick();
++		h.dialogs[0]!.resolve("Allow once");
++		assert.equal(await pending, undefined);
++		assert.equal(handle!.resolve("deny"), false, "the closed prompt refuses external answers");
++	} finally { off(); h.cleanup(); }
++});
++
++test("an external answer that lands while the human's choice is in flight wins atomically: no session grant leaks", async () => {
++	const h = setup();
++	let handle: PermissionResolution | undefined;
++	const off = onPermissionPending((resolution) => { handle = resolution; });
++	try {
++		const pending = h.run();
++		await tick();
++		// The human picks "Allow for this session" and the extension denies in the same tick.
++		h.dialogs[0]!.resolve("Allow for this session");
++		assert.equal(handle!.resolve("deny"), true);
++		assert.ok((await pending)?.block, "the external denial decided the prompt");
++		const again = h.run();
++		await tick();
++		assert.equal(h.selectCalls.length, 2, "the discarded terminal choice did not remember a session grant");
++		h.dialogs[1]!.resolve("Deny");
++		await again;
++	} finally { off(); h.cleanup(); }
++});
++
++test("without an extension listening the terminal dialog gets exactly its previous arguments", async () => {
++	const h = setup();
++	try {
++		const pending = h.run();
++		await tick();
++		assert.equal(h.selectCalls[0]!.args.length, 2, "no options argument is added");
++		h.dialogs[0]!.resolve("Deny");
++		assert.ok((await pending)?.block);
++	} finally { h.cleanup(); }
++});
++
++test("a throwing listener never blocks the terminal prompt", async () => {
++	const h = setup();
++	const off = onPermissionPending(() => { throw new Error("observer bug"); });
++	try {
++		const pending = h.run();
++		await tick();
++		h.dialogs[0]!.resolve("Allow once");
++		assert.equal(await pending, undefined);
++	} finally { off(); h.cleanup(); }
++});
++
++test("an external allow is downgraded to a denial when the caller's re-check fails", async () => {
++	const off = onPermissionPending((resolution) => { resolution.resolve("allow"); });
++	try {
++		const outcome = await awaitPermissionDecision({
++			requestId: "r1", toolName: "read", detail: { title: "t", message: "m" },
++			terminal: () => new Promise<boolean>(() => {}),
++			verifyExternalAllow: () => false,
++		});
++		assert.deepEqual(outcome, { approved: false, resolvedBy: "external" });
++	} finally { off(); }
++});

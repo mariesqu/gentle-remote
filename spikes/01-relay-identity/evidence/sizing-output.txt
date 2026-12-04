@@ -1,0 +1,38 @@
+{
+  "typical": {
+    "totalBytes": 20232,
+    "KiB": 19.8,
+    "topSections": {
+      "commands": 14099,
+      "changes": 2241,
+      "todo": 1059,
+      "agents": 716,
+      "jobs": 691,
+      "identity": 377
+    }
+  },
+  "cap-saturated (no profiles)": {
+    "totalBytes": 906225,
+    "KiB": 885,
+    "topSections": {
+      "usage": 259996,
+      "changes": 241569,
+      "agents": 106165,
+      "todo": 104979,
+      "pendingQuestion": 64596,
+      "commands": 56982
+    }
+  },
+  "profiles upper bound (20 profiles x 40 roles, all strings at cap)": {
+    "bytes": 972240,
+    "KiB": 949
+  },
+  "profiles typical (3 profiles x 12 roles ~190 B/role)": {
+    "bytes": 7740,
+    "KiB": 7.6
+  }
+}
+lean (text-only, 1 KiB/msg)                            raw 0.49 MiB | x4/3 0.65 MiB | vs 1 MiB: ok | vs 8 MiB frame: ok
+typical agentic (4 KiB/msg avg incl. tool results)     raw 1.95 MiB | x4/3 2.60 MiB | vs 1 MiB: OVER | vs 8 MiB frame: ok
+heavy (16 KiB/msg: large file reads, diffs)            raw 7.81 MiB | x4/3 10.42 MiB | vs 1 MiB: OVER | vs 8 MiB frame: OVER
+very heavy (64 KiB/msg: unbounded tool output)         raw 31.25 MiB | x4/3 41.67 MiB | vs 1 MiB: OVER | vs 8 MiB frame: OVER

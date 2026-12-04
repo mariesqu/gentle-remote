@@ -1,0 +1,19 @@
+{
+  "name": "spike-03-e2ee-vectors",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "gen": "tsx --tsconfig tsconfig.json gen-vectors.ts",
+    "check": "tsx check-upstream.ts"
+  },
+  "dependencies": {
+    "@noble/hashes": "1.8.0",
+    "tweetnacl": "1.0.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.0.0",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  }
+}

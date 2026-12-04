@@ -1,15 +1,15 @@
 # Roadmap
-Planning estimate for v1: 87–104 developer-days (sum of the epic ranges below). Serial critical path 75–89 days, about 15–18 calendar weeks with two engineers (see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#totals-and-critical-path)); re-baselined at the EPIC-0B go/no-go. Scope: lean v1, Android first ([VISION.md](docs/VISION.md#v1-scope)).
+Planning estimate for v1: 96–118 developer-days (sum of the epic ranges below). Serial critical path 81–99 days, about 16–20 calendar weeks with two engineers (see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#totals-and-critical-path)); re-baselined at the EPIC-0B exit on 2026-12-03. Scope: lean v1, Android first ([VISION.md](docs/VISION.md#v1-scope)).
 
 - [x] EPIC-0A Paper audit (3d) — closed 2026-12-01, audit passes 2–3 in docs/UPSTREAM_AUDIT.md
-- [ ] EPIC-0B Feasibility spikes and go/no-go (10d)
-- [ ] EPIC-1 Gentle Shell bridge (8–10d, parallel with 2 and 3)
+- [x] EPIC-0B Feasibility spikes and go/no-go (10d) — closed 2026-12-03, all six spikes GO ([spikes/README.md](spikes/README.md)); the [M2 gate](spikes/README.md#m2-gate-canonical-definition) closed 2026-12-04 (design B)
+- [ ] EPIC-1 Gentle Shell bridge (10–13d, parallel with 2 and 3; M2 unblocked; EPIC-1 M2 owns the bridge-side fail-closed approval tests against the real registry and exits after EPIC-3, whose own exit is the registry, the verification library and host-side tests; the at most 2-day integration is absorbed by this 10–13d range, no estimate or schedule change, see [the dependency graph](docs/IMPLEMENTATION_PLAN.md#dependency-graph))
 - [ ] EPIC-2 Native Rust relay transport and token issuer (10–13d)
-- [ ] EPIC-3 E2EE v2 and device pairing (12–15d)
+- [ ] EPIC-3 E2EE v2 and device pairing (15–20d)
 - [ ] EPIC-4 Walking skeleton: Android read-only subscribe over cellular (5d)
 - [ ] EPIC-5 Remote protocol v1 (8d)
-- [ ] EPIC-6 Gentle Mobile v1, Android (15–20d)
-- [ ] EPIC-7 Host CLI and lifecycle (4–5d)
+- [ ] EPIC-6 Gentle Mobile v1, Android (18–25d)
+- [ ] EPIC-7 Host CLI and lifecycle (5–6d)
 - [ ] EPIC-8 Hardening and release (12–15d)
 - [ ] Post-v1 backlog: see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#post-v1-backlog-not-estimated-in-v1) (Gentle Desktop is not planned)
 
@@ -36,3 +36,13 @@ Planning estimate for v1: 87–104 developer-days (sum of the epic ranges below)
 - 2026-12-01 — Phase 0 split into a paper audit (0A) and throwaway feasibility spikes (0B) with an explicit go/no-go.
 - 2026-12-01 — CLI-only host target: the host attaches to Gentle Shell CLI (terminal/TUI) sessions; Gentle Desktop is out of scope ([ADR-0015](docs/adr/0015-attach-to-gentle-shell-cli.md)).
 - 2026-12-01 — Own extension package: `gentle-remote-bridge` ships separately; Gentle Shell itself changes only if a permission-policy hook is missing, on a local branch, never pushed without owner approval.
+- 2026-12-03 — EPIC-0B exit: spikes 1, 2, 3, 5 and 6 GO; spike 4 GO with a Gentle Shell change. ADR-0002 (unmodified relay, own ES256 issuer), 0008, 0009 (v2 only), 0011 and 0015 Accepted; ADR-0010 Accepted with condition (condition met 2026-12-04, below).
+- 2026-12-03 — Gentle Shell permission hook stays on a local gentle-shell branch, never pushed without owner approval (owner, 2026-12-02).
+- 2026-12-03 — No forward secrecy against host-key compromise accepted as residual risk; fixing it needs an E2EE wire change (owner, 2026-12-02).
+- 2026-12-03 — Approval key is a separate hardware-backed ECDSA P-256 Android Keystore key with per-use user authentication, registered by our own RPC; on-device signature after PIN verified on the host (spike 5).
+- 2026-12-03 — Approval-key registry protected by an HMAC key in a Keychain item restricted to a self-signed local code-signing identity (owner, 2026-12-02; no Developer ID); superseded on 2026-12-04 (below).
+- 2026-12-03 — Open gate: EPIC-1 M2 cannot start until the [M2 gate](spikes/README.md#m2-gate-canonical-definition) is passed (defined once there); otherwise approvals and signed commands fall back to terminal-only with owner sign-off. Closed 2026-12-04 (below).
+- 2026-12-03 — Android key attestation is mandatory at approval-key registration (full chain to Google roots with revocation list, host-issued challenge, TEE or StrongBox, per-use auth, Gentle Mobile app id); registry carries a rollback counter also stored in the Keychain item; a paired but not activated device may call only `host.info` and registration (owner go-ahead on the EPIC-0B exit review findings, [L13](odd/tasks/epic-0b-spikes.md)). EPIC-3 14–18 → 15–20.
+- 2026-12-03 — Estimates re-baselined: 96–118 days, critical path 81–99 days (EPIC-1, 3, 6 and 7 changed; see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#re-baseline-after-epic-0b-2026-12-03)).
+- 2026-12-04 — M2 gate closed with design B (owner: "Close it with design B (Recommended)"): Secure Enclave presence-signed, hash-chained registry with a head-digest anchor and terminal fingerprint (the host prints it, the operator keeps a copy); paired phones pin the host head digest, counter and the pinned record's SE public key (pin library EPIC-3, wire field EPIC-5, storage and refusal screen EPIC-6, each counted once). The self-signed local identity is superseded for the registry. Residual: wipe plus rogue re-setup is caught only by the phone pin or the operator's kept fingerprint, and a phone's refusal is detection and alert only ([ADR-0010](docs/adr/0010-authorization.md), [L20](odd/tasks/epic-0b-spikes.md)). EPIC-1 M2 unblocked; no estimate change. The design is an owner decision of 2026-12-04, not an EPIC-0B exit decision.
+- 2026-12-04 — Review follow-ups (gate closure notes): EPIC-1 M2 exit needs the EPIC-3 registry and runs the bridge-side fail-closed approval tests against it (EPIC-3 exits on the registry, the verification library and host-side tests); the bridge extension is to re-verify the full chain and anchored head digest every time it loads approval keys (EPIC-3 target; how it acquires the anchor is an open decision, decided in EPIC-3, [ADR-0010](docs/adr/0010-authorization.md#anchor-acquisition-by-the-extension-open-decided-in-epic-3)); the phone pins the head, counter and pinned record's SE public key after its own pairing record is appended and requests records through `host.info` with `since_counter` (head only before activation, bounded per response). Totals unchanged (96–118 days, sum of the epic ranges) and critical path unchanged (81–99 days): the at most 2-day M2 integration is EPIC-1 work absorbed by its 10–13d range and fits inside EPIC-4's 5 days.

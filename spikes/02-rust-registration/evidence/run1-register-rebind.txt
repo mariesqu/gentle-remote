@@ -1,0 +1,23 @@
+[   0.0s] relayHostId                  FvN_-trtOI28ZP-9
+[   0.1s] POST /v1/assign              200 OK epoch=1 cellUrl="http://127.0.0.1:18080"
+[   0.1s] ws upgrade                   101 Switching Protocols
+[   0.1s] host-hello sent              resume=false
+[   0.1s] host-challenge               validated, sending proof
+[   0.1s] host-hello-ack (ACTIVE)      generation=1 active=[] pending=[] (secret held in memory only)
+[   0.2s] auth-refresh sent            fresh token exp=1796210851
+[   0.2s] invite-created               reqId="rust-req-1" maxAttempts=5 expiresAt=1796210821926 (token redacted)
+[  15.2s] ping -> pong                 #1 t=1796210266855
+[  30.2s] ping -> pong                 #2 t=1796210281856
+[  31.7s] still open after refresh     yes (no close frame observed)
+[  31.7s] SESSION 1 OK                 frames=["host-challenge", "host-hello-ack", "invite-created", "ping", "ping"] pings=2
+[  32.7s] POST /v1/assign              200 OK epoch=1 cellUrl="http://127.0.0.1:18080"
+[  32.8s] ws upgrade                   101 Switching Protocols
+[  32.8s] host-hello sent              resume=true
+[  32.8s] host-challenge               validated, sending proof
+[  32.8s] host-hello-ack (ACTIVE)      generation=1 active=[] pending=[] (secret held in memory only)
+[  32.9s] auth-refresh sent            fresh token exp=1796210884
+[  32.9s] invite-created               reqId="rust-req-1" maxAttempts=5 expiresAt=1796210854558 (token redacted)
+[  47.8s] ping -> pong                 #1 t=1796210299499
+[  62.8s] ping -> pong                 #2 t=1796210314499
+[  64.3s] still open after refresh     yes (no close frame observed)
+[  64.3s] SESSION 2 (rebind) OK        generation 1 -> 1, frames=["host-challenge", "host-hello-ack", "invite-created", "ping", "ping"]

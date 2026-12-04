@@ -1,0 +1,678 @@
+//! Control WebSocket: `host-hello`, host proof, `host-hello-ack`, heartbeat and auth-refresh.
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::{net::TcpStream, time::Instant};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{
+        Message,
+        client::IntoClientRequest,
+        protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
+    },
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    RelayError, Secret,
+    assign::Assignment,
+    backoff::refresh_delay,
+    identity::{HostIdentity, TokenIdentity, TokenProvider},
+    now_ms,
+    origin::{TransportPolicy, check_origin, fetch_token},
+    proof::{self, Challenge, Context},
+    random_unit,
+};
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+const CAPABILITIES_HEADER: &str = "x-orca-host-capabilities";
+const LEASE_HEADER: &str = "x-orca-relay-assignment-lease";
+const CAPABILITY_PENDING_CONN_DETAILS: &str = "pending-conn-details";
+const CONTROL_PATH: &str = "/v1/host/control";
+
+#[derive(Debug, Clone)]
+pub struct ControlConfig {
+    pub app_version: String,
+    /// Upgrade, hello, challenge and ack must complete within this.
+    pub handshake_timeout: Duration,
+    /// The relay pings every 15 s; this long without any frame means the link is dead.
+    pub silence_timeout: Duration,
+    /// Refresh fires uniformly in `[min, max]` before token `exp`.
+    pub refresh_lead_min: Duration,
+    pub refresh_lead_max: Duration,
+    /// Wait before retrying a failed token fetch for a refresh.
+    pub refresh_retry: Duration,
+    /// Inbound frame limit; the relay's control socket limit is 1 MiB.
+    pub max_frame_bytes: usize,
+    /// Origin scheme policy and the bound on every token fetch.
+    pub transport: TransportPolicy,
+    /// Minimum time between two token uses (dial or refresh) so short-TTL tokens cannot make the
+    /// host refresh in a tight loop.
+    pub refresh_min_interval: Duration,
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        Self {
+            app_version: format!("gentle-remote-host/{}", env!("CARGO_PKG_VERSION")),
+            handshake_timeout: Duration::from_secs(15),
+            silence_timeout: Duration::from_secs(75),
+            refresh_lead_min: Duration::from_secs(60),
+            refresh_lead_max: Duration::from_secs(120),
+            refresh_retry: Duration::from_secs(5),
+            max_frame_bytes: 1024 * 1024,
+            transport: TransportPolicy::default(),
+            refresh_min_interval: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Rebind material from one active control session. In memory only: no `Serialize`, redacted
+/// `Debug`. Bound to the cell URL that issued it: [`connect`] never sends it to another cell.
+pub struct ResumeState {
+    generation: u64,
+    secret: Secret,
+    cell_url: String,
+}
+
+impl ResumeState {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The cell (exact `cellUrl` bytes) whose relay process issued this state.
+    pub fn cell_url(&self) -> &str {
+        &self.cell_url
+    }
+}
+
+impl fmt::Debug for ResumeState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResumeState")
+            .field("generation", &self.generation)
+            .field("cell_url", &self.cell_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the relay reported in `host-hello-ack`.
+#[derive(Clone)]
+pub struct ActiveInfo {
+    pub generation: u64,
+    pub lease_expires_at: u64,
+    pub active_conn_ids: Vec<String>,
+    /// Raw `pendingConns` entries (`connId`, `connTicket`, ...); the data leg (T5) consumes them.
+    /// Tickets are credentials: they are never printed by `Debug`.
+    pub pending_conns: Vec<Value>,
+}
+
+impl fmt::Debug for ActiveInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveInfo")
+            .field("generation", &self.generation)
+            .field("lease_expires_at", &self.lease_expires_at)
+            .field("active_conns", &self.active_conn_ids.len())
+            .field("pending_conns", &self.pending_conns.len())
+            .finish()
+    }
+}
+
+/// Frame `type` for logs; frame bodies can carry connection tickets and are never printed.
+pub(crate) fn frame_type(v: &Value) -> &str {
+    v.get("type").and_then(Value::as_str).unwrap_or("?")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseReason {
+    /// Local cancellation; a normal close frame was sent.
+    Cancelled,
+    Remote {
+        code: Option<u16>,
+        reason: String,
+    },
+    SilenceTimeout,
+    /// A refresh token had different identity claims; the session was closed rather than send it.
+    RefreshIdentityChanged,
+    Transport(String),
+}
+
+pub enum ControlEvent {
+    /// Any frame that is not heartbeat bookkeeping (`connection-open`, `invite-created`, `drain`, ...).
+    /// `Debug` prints only its `type`.
+    Message(Value),
+    Closed(CloseReason),
+}
+
+impl fmt::Debug for ControlEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(v) => f.debug_tuple("Message").field(&frame_type(v)).finish(),
+            Self::Closed(r) => f.debug_tuple("Closed").field(r).finish(),
+        }
+    }
+}
+
+pub struct ControlSession<P> {
+    ws: Ws,
+    provider: Arc<P>,
+    identity: TokenIdentity,
+    cfg: ControlConfig,
+    cancel: CancellationToken,
+    active: ActiveInfo,
+    resume: Option<ResumeState>,
+    rebound: bool,
+    next_refresh: Instant,
+    /// When the current token was last used (dial or refresh); paces refreshes of short-TTL tokens.
+    last_token_at: Instant,
+    /// A token fetch for a refresh that is in flight. Polled inside `next_event`'s select so pings
+    /// keep being answered while the issuer is slow.
+    fetch: Option<FetchFuture>,
+    /// The shortest token lifetime the floor-above-lifetime warning was logged for.
+    floor_warned_for: Option<Duration>,
+    last_rx: Instant,
+}
+
+type FetchFuture =
+    Pin<Box<dyn Future<Output = Result<(String, TokenIdentity), RelayError>> + Send>>;
+
+impl<P> fmt::Debug for ControlSession<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlSession")
+            .field("generation", &self.active.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+fn transport(e: impl fmt::Display) -> RelayError {
+    RelayError::Transport(e.to_string())
+}
+
+/// Whether the refresh floor warrants a warning for a token of this full `lifetime`: only when
+/// the floor exceeds it, and only for a lifetime shorter than the last one warned about (so
+/// refreshed tokens of the same lifetime stay quiet, a genuinely shorter token warns again).
+fn floor_warning_due(lifetime: Duration, floor: Duration, warned_for: Option<Duration>) -> bool {
+    lifetime < floor && warned_for.is_none_or(|w| lifetime < w)
+}
+
+/// `http(s)://host` → `ws(s)://host/v1/host/control`, touching nothing else.
+fn control_url(cell_url: &str) -> Result<String, RelayError> {
+    let rest = cell_url
+        .strip_prefix("https://")
+        .map(|r| ("wss://", r))
+        .or_else(|| cell_url.strip_prefix("http://").map(|r| ("ws://", r)))
+        .ok_or(RelayError::Protocol("cellUrl is not http(s)"))?;
+    Ok(format!("{}{}{CONTROL_PATH}", rest.0, rest.1))
+}
+
+fn text_frame(v: &Value) -> Message {
+    Message::text(v.to_string())
+}
+
+/// Dials the control socket for `assignment` and completes the handshake. The cell URL must be
+/// `https://` (or loopback `http://` under the test option).
+///
+/// `resume` is the rebind material of a previous session. It is sent only to the cell that issued
+/// it (a different `cell_url` drops it unsent). It is consumed (`None` afterwards) when the relay
+/// refuses the rebind (the transcript disagrees only on the resume fields, or it closes during the
+/// handshake: one plain hello follows on a new socket with a fresh token) or when the rebind
+/// succeeds. On any other failure (transport, timeout, token, cancel) it is kept so the caller can
+/// retry the rebind. The origin checked in the proof is `assignment.cell_url`, byte for byte.
+pub async fn connect<P: TokenProvider>(
+    host: &HostIdentity,
+    assignment: &Assignment,
+    provider: Arc<P>,
+    resume: &mut Option<ResumeState>,
+    cfg: &ControlConfig,
+    cancel: &CancellationToken,
+) -> Result<ControlSession<P>, RelayError> {
+    check_origin(&assignment.cell_url, &cfg.transport)?;
+    if resume
+        .as_ref()
+        .is_some_and(|r| r.cell_url != assignment.cell_url)
+    {
+        tracing::info!("resume state belongs to another cell; dropped without sending");
+        *resume = None;
+    }
+    if let Some(r) = resume.as_ref() {
+        match dial(host, assignment, &provider, Some(r), cfg, cancel).await {
+            Err(RelayError::Proof(p)) if p.is_resume_mismatch() => {
+                tracing::info!(
+                    "relay refused rebind (resume mismatch); falling back to a fresh hello"
+                );
+                *resume = None;
+            }
+            Err(RelayError::ClosedInHandshake(code)) => {
+                tracing::info!(
+                    ?code,
+                    "relay closed during rebind; falling back to a fresh hello"
+                );
+                *resume = None;
+            }
+            Ok(mut s) => {
+                *resume = None;
+                s.rebound = true;
+                return Ok(s);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    dial(host, assignment, &provider, None, cfg, cancel).await
+}
+
+async fn dial<P: TokenProvider>(
+    host: &HostIdentity,
+    assignment: &Assignment,
+    provider: &Arc<P>,
+    resume: Option<&ResumeState>,
+    cfg: &ControlConfig,
+    cancel: &CancellationToken,
+) -> Result<ControlSession<P>, RelayError> {
+    let token = fetch_token(provider.as_ref(), &cfg.transport, cancel).await?;
+    let identity =
+        TokenIdentity::parse(&token).map_err(|e| RelayError::MalformedToken(e.0.clone()))?;
+
+    let mut req = control_url(&assignment.cell_url)?
+        .into_client_request()
+        .map_err(transport)?;
+    let h = req.headers_mut();
+    h.insert(
+        "authorization",
+        format!("Bearer {token}").parse().map_err(transport)?,
+    );
+    h.insert(
+        CAPABILITIES_HEADER,
+        CAPABILITY_PENDING_CONN_DETAILS.parse().map_err(transport)?,
+    );
+    h.insert(
+        LEASE_HEADER,
+        assignment.lease.expose().parse().map_err(transport)?,
+    );
+    drop(token);
+
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(cfg.max_frame_bytes))
+        .max_frame_size(Some(cfg.max_frame_bytes));
+    // Set once the WebSocket upgrade finished: from then on a failure or stall is the relay's.
+    let upgraded = AtomicBool::new(false);
+    let work = async {
+        let (mut ws, _) = connect_async_with_config(req, Some(ws_cfg), true)
+            .await
+            .map_err(|e| RelayError::Dial(e.to_string()))?;
+        upgraded.store(true, Ordering::Relaxed);
+        let active = handshake(
+            &mut ws,
+            host,
+            assignment,
+            &identity,
+            resume,
+            &cfg.app_version,
+        )
+        .await;
+        match active {
+            Ok(active) => Ok((ws, active)),
+            Err(e) => {
+                let _ = ws.close(None).await;
+                Err(e)
+            }
+        }
+    };
+    let (ws, (active, secret)) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(RelayError::Cancelled),
+        r = tokio::time::timeout(cfg.handshake_timeout, work) => r.map_err(|_| {
+            if upgraded.load(Ordering::Relaxed) {
+                RelayError::HandshakeTimeout
+            } else {
+                RelayError::Dial("connect timed out before the upgrade finished".into())
+            }
+        })??,
+    };
+
+    let now = Instant::now();
+    let mut session = ControlSession {
+        ws,
+        provider: Arc::clone(provider),
+        identity,
+        cfg: cfg.clone(),
+        cancel: cancel.clone(),
+        resume: Some(ResumeState {
+            generation: active.generation,
+            secret,
+            cell_url: assignment.cell_url.clone(),
+        }),
+        active,
+        rebound: false,
+        next_refresh: now,
+        last_token_at: now,
+        fetch: None,
+        floor_warned_for: None,
+        last_rx: now,
+    };
+    session.schedule_refresh();
+    Ok(session)
+}
+
+async fn handshake(
+    ws: &mut Ws,
+    host: &HostIdentity,
+    assignment: &Assignment,
+    identity: &TokenIdentity,
+    resume: Option<&ResumeState>,
+    app_version: &str,
+) -> Result<(ActiveInfo, Secret), RelayError> {
+    let mut hello = json!({
+        "type": "host-hello", "v": 1,
+        "relayHostId": host.relay_host_id(),
+        "assignmentEpoch": assignment.assignment_epoch,
+        "hostPublicKeyB64": STANDARD.encode(host.public_key()),
+        "appVersion": app_version,
+    });
+    if let Some(r) = resume {
+        hello["previousGeneration"] = json!(r.generation);
+        hello["controlResumeSecret"] = json!(r.secret.expose());
+    }
+    ws.send(text_frame(&hello)).await.map_err(transport)?;
+    drop(hello);
+
+    let mut answered = false;
+    loop {
+        let msg = match ws.next().await {
+            None => return Err(RelayError::ClosedInHandshake(None)),
+            Some(Err(e)) => return Err(transport(e)),
+            Some(Ok(m)) => m,
+        };
+        let text = match msg {
+            Message::Text(t) => t,
+            Message::Close(f) => {
+                return Err(RelayError::ClosedInHandshake(f.map(|f| u16::from(f.code))));
+            }
+            _ => continue,
+        };
+        let v: Value = serde_json::from_str(text.as_str())
+            .map_err(|_| RelayError::Protocol("frame is not json"))?;
+        let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        match v.get("type").and_then(Value::as_str) {
+            Some("host-challenge") if !answered => {
+                let ch = Challenge {
+                    challenge_id: str_of("challengeId")
+                        .ok_or(RelayError::Protocol("challenge fields"))?,
+                    relay_ephemeral_public_key_b64: str_of("relayEphemeralPublicKeyB64")
+                        .ok_or(RelayError::Protocol("challenge fields"))?,
+                    nonce_b64: str_of("nonceB64")
+                        .ok_or(RelayError::Protocol("challenge fields"))?,
+                    ciphertext_b64: str_of("ciphertextB64")
+                        .ok_or(RelayError::Protocol("challenge fields"))?,
+                    expires_at: v
+                        .get("expiresAt")
+                        .and_then(Value::as_u64)
+                        .ok_or(RelayError::Protocol("challenge fields"))?,
+                };
+                let cx = Context {
+                    // The origin we dialled == the cellUrl from assign, compared by exact bytes.
+                    relay_origin: &assignment.cell_url,
+                    user_id: &identity.sub,
+                    profile_id: &identity.prof,
+                    organization_id: identity.org.as_deref().unwrap_or_default(),
+                    relay_host_id: host.relay_host_id(),
+                    host_public_key: *host.public_key(),
+                    host_secret_key: host.secret_key(),
+                    assignment_epoch: assignment.assignment_epoch,
+                    previous_generation: resume.map(|r| r.generation),
+                    resume_requested: resume.is_some(),
+                };
+                let proof_b64 = proof::answer_challenge(&ch, &cx, now_ms())?;
+                let ack = json!({ "type": "host-challenge-ack", "challengeId": ch.challenge_id, "proofB64": proof_b64 });
+                ws.send(text_frame(&ack)).await.map_err(transport)?;
+                answered = true;
+            }
+            Some("host-hello-ack") if answered => return parse_ack(&v),
+            Some("ping") => ws.send(pong_for(&v)).await.map_err(transport)?,
+            _ => return Err(RelayError::Protocol("unexpected frame during handshake")),
+        }
+    }
+}
+
+fn pong_for(ping: &Value) -> Message {
+    text_frame(&json!({ "type": "pong", "t": ping.get("t").cloned().unwrap_or(Value::Null) }))
+}
+
+fn parse_ack(v: &Value) -> Result<(ActiveInfo, Secret), RelayError> {
+    let bad = RelayError::Protocol("malformed host-hello-ack");
+    let secret = v
+        .get("controlResumeSecret")
+        .and_then(Value::as_str)
+        .ok_or(RelayError::Protocol("malformed host-hello-ack"))?;
+    if URL_SAFE_NO_PAD.decode(secret).map(|b| b.len()) != Ok(32) {
+        return Err(bad);
+    }
+    let strings = |k: &str| -> Option<Vec<String>> {
+        v.get(k)?
+            .as_array()?
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    };
+    let active = ActiveInfo {
+        generation: v
+            .get("generation")
+            .and_then(Value::as_u64)
+            .ok_or(RelayError::Protocol("malformed host-hello-ack"))?,
+        lease_expires_at: v
+            .get("leaseExpiresAt")
+            .and_then(Value::as_u64)
+            .ok_or(RelayError::Protocol("malformed host-hello-ack"))?,
+        active_conn_ids: strings("activeConnIds")
+            .ok_or(RelayError::Protocol("malformed host-hello-ack"))?,
+        pending_conns: v
+            .get("pendingConns")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or(RelayError::Protocol("malformed host-hello-ack"))?,
+    };
+    Ok((active, Secret::new(secret)))
+}
+
+impl<P: TokenProvider> ControlSession<P> {
+    pub fn active(&self) -> &ActiveInfo {
+        &self.active
+    }
+
+    /// True when the relay accepted a rebind of the previous control session.
+    pub fn rebound(&self) -> bool {
+        self.rebound
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.active.generation
+    }
+
+    /// Hands out the rebind material for the *next* dial of the same relay process. Returns
+    /// `None` the second time. The caller must keep it in memory only.
+    pub fn take_resume_state(&mut self) -> Option<ResumeState> {
+        self.resume.take()
+    }
+
+    /// Sends one control message (seam for invite/revoke/data-leg commands, T5).
+    pub async fn send(&mut self, v: &Value) -> Result<(), RelayError> {
+        self.ws.send(text_frame(v)).await.map_err(transport)
+    }
+
+    fn schedule_refresh(&mut self) {
+        let wait = refresh_delay(
+            self.identity.exp,
+            now_ms(),
+            self.cfg.refresh_lead_min,
+            self.cfg.refresh_lead_max,
+            random_unit(),
+        );
+        let lifetime = self.identity.lifetime(now_ms() / 1000);
+        if floor_warning_due(
+            lifetime,
+            self.cfg.refresh_min_interval,
+            self.floor_warned_for,
+        ) {
+            self.floor_warned_for = Some(lifetime);
+            tracing::warn!(
+                floor_ms = self.cfg.refresh_min_interval.as_millis() as u64,
+                token_lifetime_ms = lifetime.as_millis() as u64,
+                lifetime_basis = self.identity.lifetime_basis(),
+                "refresh floor is longer than the token lifetime; tokens may expire before they are refreshed"
+            );
+        }
+        // Short-TTL tokens are always inside the refresh window; never refresh faster than the floor.
+        let earliest = self.last_token_at + self.cfg.refresh_min_interval;
+        self.next_refresh = (Instant::now() + wait).max(earliest);
+    }
+
+    /// Starts a bounded, cancellable token fetch for a refresh. It is polled by `next_event`
+    /// alongside the socket, so a slow issuer never delays pongs.
+    fn start_fetch(&mut self) {
+        let provider = Arc::clone(&self.provider);
+        let policy = self.cfg.transport;
+        let cancel = self.cancel.clone();
+        self.fetch = Some(Box::pin(async move {
+            let t = fetch_token(provider.as_ref(), &policy, &cancel).await?;
+            let i = TokenIdentity::parse(&t).map_err(|e| RelayError::MalformedToken(e.0))?;
+            Ok((t, i))
+        }));
+    }
+
+    /// Sends `auth-refresh` for a fetched token, but only if its identity claims are identical.
+    async fn finish_refresh(
+        &mut self,
+        fetched: Result<(String, TokenIdentity), RelayError>,
+    ) -> Result<(), CloseReason> {
+        let (token, ident) = match fetched {
+            Ok(v) => v,
+            Err(RelayError::Cancelled) => return Err(CloseReason::Cancelled),
+            Err(e) => {
+                tracing::warn!(error = %e, "token refresh failed; will retry");
+                self.next_refresh = Instant::now() + self.cfg.refresh_retry;
+                return Ok(());
+            }
+        };
+        self.last_token_at = Instant::now();
+        if !ident.same_identity(&self.identity) {
+            tracing::error!(
+                "refresh token carries different identity claims; closing instead of sending"
+            );
+            return Err(CloseReason::RefreshIdentityChanged);
+        }
+        self.ws
+            .send(text_frame(
+                &json!({ "type": "auth-refresh", "relayJwt": token }),
+            ))
+            .await
+            .map_err(|e| CloseReason::Transport(e.to_string()))?;
+        self.identity = ident;
+        self.schedule_refresh();
+        Ok(())
+    }
+
+    /// Drives the session: answers pings, refreshes authorization, enforces the silence timeout and
+    /// cancellation, and returns the next frame the caller must handle. After `Closed` the session
+    /// must not be polled again.
+    pub async fn next_event(&mut self) -> ControlEvent {
+        loop {
+            let silence_at = self.last_rx + self.cfg.silence_timeout;
+            let cancel = self.cancel.clone();
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    self.close_gracefully().await;
+                    return ControlEvent::Closed(CloseReason::Cancelled);
+                }
+                () = tokio::time::sleep_until(self.next_refresh), if self.fetch.is_none() => {
+                    self.start_fetch();
+                }
+                fetched = async { self.fetch.as_mut().expect("guarded").await }, if self.fetch.is_some() => {
+                    self.fetch = None;
+                    if let Err(reason) = self.finish_refresh(fetched).await {
+                        self.close_gracefully().await;
+                        return ControlEvent::Closed(reason);
+                    }
+                }
+                () = tokio::time::sleep_until(silence_at) => {
+                    let _ = self.ws.close(None).await;
+                    return ControlEvent::Closed(CloseReason::SilenceTimeout);
+                }
+                msg = self.ws.next() => {
+                    self.last_rx = Instant::now();
+                    match msg {
+                        None => return ControlEvent::Closed(CloseReason::Transport("connection ended".into())),
+                        Some(Err(e)) => return ControlEvent::Closed(CloseReason::Transport(e.to_string())),
+                        Some(Ok(Message::Close(f))) => {
+                            let (code, reason) = f.map_or((None, String::new()), |f| (Some(u16::from(f.code)), f.reason.to_string()));
+                            return ControlEvent::Closed(CloseReason::Remote { code, reason });
+                        }
+                        Some(Ok(Message::Text(t))) => {
+                            let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
+                                let _ = self.ws.close(None).await;
+                                return ControlEvent::Closed(CloseReason::Transport("frame is not json".into()));
+                            };
+                            if v.get("type").and_then(Value::as_str) == Some("ping") {
+                                if let Err(e) = self.ws.send(pong_for(&v)).await {
+                                    return ControlEvent::Closed(CloseReason::Transport(e.to_string()));
+                                }
+                                continue;
+                            }
+                            return ControlEvent::Message(v);
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn close_gracefully(&mut self) {
+        let frame = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "host shutdown".into(),
+        };
+        let ws = &mut self.ws;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            let _ = ws.close(Some(frame)).await;
+            while let Some(Ok(_)) = ws.next().await {}
+        })
+        .await;
+    }
+
+    /// Graceful shutdown independent of the cancellation token: close frame, brief drain.
+    pub async fn shutdown(mut self) {
+        self.close_gracefully().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_floor_warns_for_a_shorter_lifetime_only() {
+        let floor = Duration::from_secs(30);
+        let s = Duration::from_secs;
+        // no warning when the floor fits inside the lifetime
+        assert!(!floor_warning_due(s(60), floor, None));
+        // first short token warns
+        assert!(floor_warning_due(s(10), floor, None));
+        // refreshed tokens of the same lifetime stay quiet
+        assert!(!floor_warning_due(s(10), floor, Some(s(10))));
+        // a longer (still short) token does not warn again
+        assert!(!floor_warning_due(s(20), floor, Some(s(10))));
+        // a genuinely shorter token warns again
+        assert!(floor_warning_due(s(5), floor, Some(s(10))));
+    }
+}

@@ -1,0 +1,2 @@
+message: gentle-remote/v1/permission.respond|session=S1|epoch=1|device=D1|req=R1|decision=allow-once
+HOST_VERIFY OK; tampered message -> REJECTED

@@ -1,0 +1,35 @@
+$ bridge-client <sock> refuse
+  stdout: {"error":"socket mode 666 != 0600","refused":true}
+  stderr: 
+✔ rust client: guard refuses a socket with mode 0666 (107.716458ms)
+$ bridge-client <sock> basic --drop-nth 3
+  stdout: {"contiguous":true,"dropped_for_test":1,"epoch":"7862a4f4aa005fde","epoch_changed":false,"events":14,"extra":{"assistant_answered":true,"bang_error":"terminal_command","prompt_ok":true,"settled_rev":8,"stale_error":"stale_epoch","steer_ok":true},"first_rev":1,"gaps":1,"last_rev":14,"replayed_frames":6,"replays":1,"resync_required":false}
+  stderr: hello epoch=7862a4f4aa005fde rev=0
+          prompt -> {"id":"r2","ok":true,"queued":false,"type":"result"}
+          steer -> {"id":"r4","ok":true,"queued":false,"type":"result"}
+✔ rust client: hello, ordered stream, prompt/steer, refusals, gap detection and replay against the real bridge (107.910917ms)
+$ bridge-client <sock> abort
+  stdout: {"contiguous":true,"dropped_for_test":0,"epoch":"38a811b5613e9828","epoch_changed":false,"events":14,"extra":{"abort_ok":true,"prompt_ok":true},"first_rev":1,"gaps":0,"last_rev":14,"replayed_frames":0,"replays":0,"resync_required":false}
+  stderr: 
+✔ rust client: abort interrupts a running tool turn (102.397125ms)
+$ bridge-client <sock> resume 37beded707f8f219 0
+  stdout: {"contiguous":true,"dropped_for_test":0,"epoch":"37beded707f8f219","epoch_changed":false,"events":0,"extra":{"hello_rev":8,"resume":"replayed:8"},"first_rev":null,"gaps":0,"last_rev":null,"replayed_frames":0,"replays":0,"resync_required":false}
+  stderr: 
+$ bridge-client <sock> resume 37beded707f8f219 0
+  stdout: {"contiguous":true,"dropped_for_test":0,"epoch":"37beded707f8f219","epoch_changed":false,"events":0,"extra":{"hello_rev":368,"resume":"gap"},"first_rev":null,"gaps":0,"last_rev":null,"replayed_frames":0,"replays":0,"resync_required":false}
+  stderr: 
+$ bridge-client <sock> resume 0000000000000000 5
+  stdout: {"contiguous":true,"dropped_for_test":0,"epoch":"37beded707f8f219","epoch_changed":false,"events":0,"extra":{"hello_rev":368,"resume":"new_epoch"},"first_rev":null,"gaps":0,"last_rev":null,"replayed_frames":0,"replays":0,"resync_required":false}
+  stderr: 
+$ bridge-client <sock> resume 37beded707f8f219 5
+  stdout: {"contiguous":true,"dropped_for_test":0,"epoch":"6e12a804461612e7","epoch_changed":false,"events":0,"extra":{"hello_rev":0,"resume":"new_epoch"},"first_rev":null,"gaps":0,"last_rev":null,"replayed_frames":0,"replays":0,"resync_required":false}
+  stderr: 
+✔ rust client: reconnect resume = replay while in the ring, gap=true once the ring overflowed, new epoch after /new (665.228167ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1459.249875
