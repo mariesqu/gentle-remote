@@ -64,6 +64,9 @@ pub(crate) struct PublicCache(Mutex<Option<(Fingerprint, Arc<PublicKeys>)>>);
 pub struct KeyStore {
     path: PathBuf,
     lock_timeout: Duration,
+    /// Test hook: make the directory fsync after publishing fail.
+    #[cfg(feature = "test-helpers")]
+    fail_dir_sync: bool,
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> IssuerError {
@@ -108,7 +111,18 @@ impl KeyStore {
         Self {
             path: path.into(),
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            #[cfg(feature = "test-helpers")]
+            fail_dir_sync: false,
         }
+    }
+
+    /// Makes the directory fsync that follows publishing a key fail, to test that the command
+    /// still succeeds. Never used outside tests.
+    #[cfg(feature = "test-helpers")]
+    #[must_use]
+    pub fn with_failing_dir_sync(mut self) -> Self {
+        self.fail_dir_sync = true;
+        self
     }
 
     /// How long `keygen` and `rotate` wait for the advisory lock before failing with
@@ -141,20 +155,29 @@ impl KeyStore {
     /// by rename, which would orphan a lock held on it.
     fn lock(&self) -> Result<File, IssuerError> {
         let lock_path = self.sibling(".lock");
+        // NOFOLLOW: never through a symlink. NONBLOCK: opening a FIFO nobody reads must fail, not hang.
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
             .open(&lock_path)
             .map_err(|e| io_err(&lock_path, e))?;
-        let deadline = Instant::now() + self.lock_timeout;
+        let meta = file.metadata().map_err(|e| io_err(&lock_path, e))?;
+        if !meta.is_file() {
+            return Err(IssuerError::NotRegularFile(lock_path.display().to_string()));
+        }
+        if meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(IssuerError::WrongOwner(lock_path.display().to_string()));
+        }
+        // A timeout too large to represent means "wait as long as it takes".
+        let deadline = Instant::now().checked_add(self.lock_timeout);
         loop {
             match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => return Ok(file),
                 Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
                         return Err(IssuerError::LockBusy(self.path.display().to_string()));
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -164,9 +187,24 @@ impl KeyStore {
         }
     }
 
+    /// After the key file was published (rename or link) the command has succeeded: a failing
+    /// directory fsync only weakens durability across a power loss, so it is reported on stderr
+    /// and never turned into a failure that would hide the already published key.
+    fn sync_dir_after_publish(&self) {
+        if let Err(e) = self.sync_dir() {
+            eprintln!(
+                "gentle-remote-issuer: warning: the key file was written but fsync of its directory failed ({e}); it may not survive a power loss"
+            );
+        }
+    }
+
     /// Makes a rename or link durable: the directory entry must reach the disk too.
     fn sync_dir(&self) -> Result<(), IssuerError> {
         let dir = self.dir();
+        #[cfg(feature = "test-helpers")]
+        if self.fail_dir_sync {
+            return Err(io_err(dir, std::io::Error::other("injected fsync failure")));
+        }
         File::open(dir)
             .and_then(|d| d.sync_all())
             .map_err(|e| io_err(dir, e))
@@ -228,7 +266,7 @@ impl KeyStore {
             }
             _ => io_err(&self.path, e),
         })?;
-        self.sync_dir()?;
+        self.sync_dir_after_publish();
         Ok(kid)
     }
 
@@ -384,6 +422,7 @@ impl KeyStore {
             let _ = fs::remove_file(&tmp);
             return Err(io_err(&self.path, e));
         }
-        self.sync_dir()
+        self.sync_dir_after_publish();
+        Ok(())
     }
 }

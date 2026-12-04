@@ -1,5 +1,9 @@
 //! Behaviour of the token issuer through its public API (library, HTTP JWKS endpoint, CLI).
-use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::SystemTime};
+use std::{
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::PathBuf,
+    time::SystemTime,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_issuer::{
@@ -752,4 +756,98 @@ async fn serve_logs_why_a_jwks_request_failed_without_key_material_and_stops_cle
     assert!(log.contains("jwks request failed"), "{log}");
     assert!(log.contains("owner-only"), "the cause is logged: {log}");
     assert!(!log.contains(&secret), "no key material in the log");
+}
+
+// ---- review follow-ups (host-foundation L8) ----
+
+#[test]
+fn a_directory_fsync_failure_after_publishing_does_not_fail_the_command() {
+    let (_d, ks) = store();
+    let ks = ks.with_failing_dir_sync();
+    let kid = ks
+        .generate(ISSUER_URL, 1_000)
+        .expect("keygen published the key, so it succeeds");
+    assert_eq!(ks.load().unwrap().active_kid(1_000).unwrap(), kid);
+    let rotation = ks
+        .rotate(1_000, 0)
+        .expect("rotate published the key, so it succeeds");
+    assert_eq!(
+        ks.load().unwrap().active_kid(1_000).unwrap(),
+        rotation.kid,
+        "the rotated key is the one on disk"
+    );
+}
+
+#[test]
+fn an_enormous_lock_timeout_does_not_overflow() {
+    let (_d, ks) = store();
+    let ks = ks.with_lock_timeout(std::time::Duration::MAX);
+    ks.generate(ISSUER_URL, 1_000).expect("no panic, lock free");
+    ks.rotate(1_000, 0).expect("no panic, lock free");
+}
+
+#[test]
+fn the_lock_file_must_be_a_regular_file() {
+    let (_d, ks) = store();
+    std::fs::create_dir_all(ks.path().parent().unwrap()).unwrap();
+    let status = std::process::Command::new("mkfifo")
+        .arg(lock_path(&ks))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // A reader makes opening the FIFO for writing succeed; the type check must still refuse it.
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(lock_path(&ks))
+        .unwrap();
+    assert!(matches!(
+        ks.generate(ISSUER_URL, 1_000),
+        Err(IssuerError::NotRegularFile(_))
+    ));
+    assert!(!ks.path().exists(), "a refused keygen creates nothing");
+}
+
+#[test]
+fn a_lock_file_nobody_reads_does_not_hang_the_command() {
+    let (_d, ks) = store();
+    std::fs::create_dir_all(ks.path().parent().unwrap()).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(lock_path(&ks))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(ks.generate(ISSUER_URL, 1_000).is_err());
+}
+
+#[tokio::test]
+async fn graceful_shutdown_drains_for_a_bounded_time_then_stops_with_a_stuck_connection() {
+    use std::io::Write;
+    let (_d, ks) = store();
+    ks.generate(ISSUER_URL, unix_now()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(gentle_remote_issuer::serve_with_drain(
+        listener,
+        ks.path().to_path_buf(),
+        async {
+            let _ = stop_rx.await;
+        },
+        std::time::Duration::from_millis(300),
+    ));
+    // A client that never finishes its request keeps a plain graceful shutdown waiting forever.
+    let mut stuck = std::net::TcpStream::connect(addr).unwrap();
+    stuck
+        .write_all(b"GET /jwks.json HTTP/1.1\r\nHost: x\r\n")
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    stop_tx.send(()).unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    assert!(
+        matches!(outcome, Ok(Ok(Ok(())))),
+        "serve returned within the drain cap: {outcome:?}"
+    );
 }

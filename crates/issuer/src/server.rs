@@ -79,12 +79,32 @@ async fn jwks(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// Serves `GET /jwks.json` on `listener` until `shutdown` resolves (graceful).
+/// How long in-flight requests may finish after `shutdown` before `serve` returns anyway.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Serves `GET /jwks.json` on `listener` until `shutdown` resolves (graceful, drained for at most
+/// [`DRAIN_TIMEOUT`]).
 pub async fn serve(
     listener: TcpListener,
     key_file: PathBuf,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    serve_with_drain(listener, key_file, shutdown, DRAIN_TIMEOUT).await
+}
+
+/// Like [`serve`] with an explicit drain cap: a client that never finishes its request cannot keep
+/// the process from stopping on SIGTERM past `drain`.
+pub async fn serve_with_drain(
+    listener: TcpListener,
+    key_file: PathBuf,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    drain: Duration,
+) -> std::io::Result<()> {
+    let (fired_tx, fired_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown = async move {
+        shutdown.await;
+        let _ = fired_tx.send(());
+    };
     let app = Router::new()
         .route("/jwks.json", get(jwks))
         .with_state(Arc::new(AppState {
@@ -92,7 +112,12 @@ pub async fn serve(
             cache: PublicCache::default(),
             last_logged: Mutex::new(None),
         }));
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    let serving = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+    tokio::select! {
+        result = serving => result,
+        () = async {
+            let _ = fired_rx.await;
+            tokio::time::sleep(drain).await;
+        } => Ok(()),
+    }
 }

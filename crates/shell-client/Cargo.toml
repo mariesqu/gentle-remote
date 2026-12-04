@@ -19,3 +19,7 @@ tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "tim
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+
+[[example]]
+name = "follow"
+test = true
