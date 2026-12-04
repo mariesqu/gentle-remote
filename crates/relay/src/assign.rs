@@ -9,6 +9,7 @@ use crate::{
     RelayError, Secret,
     backoff::{BackoffConfig, backoff_delay},
     identity::TokenProvider,
+    origin::{TransportPolicy, check_origin, fetch_token},
     random_unit, sleep_or_cancel,
 };
 
@@ -81,6 +82,7 @@ fn retry_after(res: &reqwest::Response) -> Option<Duration> {
 /// A fresh token is requested for every attempt. 503 and 429 are retried with jittered
 /// exponential backoff, honouring `Retry-After` (capped at the backoff cap); any other failure
 /// is returned immediately.
+#[allow(clippy::too_many_arguments)] // one call site per concern; a config struct would only rename them
 pub async fn assign<P: TokenProvider>(
     http: &reqwest::Client,
     origin: &str,
@@ -88,10 +90,12 @@ pub async fn assign<P: TokenProvider>(
     relay_host_id: &str,
     reconnect: bool,
     backoff: &BackoffConfig,
+    policy: &TransportPolicy,
     cancel: &CancellationToken,
 ) -> Result<Assignment, RelayError> {
+    check_origin(origin, policy)?;
     for attempt in 0..backoff.max_attempts {
-        let token = provider.token().await?;
+        let token = fetch_token(provider, policy, cancel).await?;
         let mut body = json!({ "v": 1, "relayHostId": relay_host_id });
         if reconnect {
             body["reconnect"] = json!(true);
@@ -108,7 +112,7 @@ pub async fn assign<P: TokenProvider>(
         };
         let status = res.status().as_u16();
         match status {
-            200 => return parse(res).await,
+            200 => return parse(res, policy).await,
             429 | 503 => {
                 let hinted = retry_after(&res).unwrap_or_default().min(backoff.cap);
                 let wait = backoff_delay(backoff, attempt, random_unit()).max(hinted);
@@ -128,7 +132,10 @@ pub async fn assign<P: TokenProvider>(
     Err(RelayError::AssignExhausted(backoff.max_attempts))
 }
 
-async fn parse(mut res: reqwest::Response) -> Result<Assignment, RelayError> {
+async fn parse(
+    mut res: reqwest::Response,
+    policy: &TransportPolicy,
+) -> Result<Assignment, RelayError> {
     let mut buf = Vec::new();
     while let Some(chunk) = res
         .chunk()
@@ -150,6 +157,11 @@ async fn parse(mut res: reqwest::Response) -> Result<Assignment, RelayError> {
             .any(|c| c.is_whitespace() || c.is_control());
     if b.v != 1 || !has_origin_shape || b.lease.is_empty() {
         return Err(RelayError::AssignResponse("unexpected fields"));
+    }
+    match check_origin(&b.cell_url, policy) {
+        Ok(()) => {}
+        Err(e @ RelayError::InsecureOrigin(_)) => return Err(e),
+        Err(_) => return Err(RelayError::AssignResponse("unexpected fields")),
     }
     Ok(Assignment::new(b.cell_url, b.assignment_epoch, b.lease))
 }

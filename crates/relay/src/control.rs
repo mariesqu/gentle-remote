@@ -21,6 +21,7 @@ use crate::{
     backoff::refresh_delay,
     identity::{HostIdentity, TokenIdentity, TokenProvider},
     now_ms,
+    origin::{TransportPolicy, check_origin, fetch_token},
     proof::{self, Challenge, Context},
     random_unit,
 };
@@ -46,6 +47,11 @@ pub struct ControlConfig {
     pub refresh_retry: Duration,
     /// Inbound frame limit; the relay's control socket limit is 1 MiB.
     pub max_frame_bytes: usize,
+    /// Origin scheme policy and the bound on every token fetch.
+    pub transport: TransportPolicy,
+    /// Minimum time between two token uses (dial or refresh) so short-TTL tokens cannot make the
+    /// host refresh in a tight loop.
+    pub refresh_min_interval: Duration,
 }
 
 impl Default for ControlConfig {
@@ -58,20 +64,28 @@ impl Default for ControlConfig {
             refresh_lead_max: Duration::from_secs(120),
             refresh_retry: Duration::from_secs(5),
             max_frame_bytes: 1024 * 1024,
+            transport: TransportPolicy::default(),
+            refresh_min_interval: Duration::from_secs(15),
         }
     }
 }
 
 /// Rebind material from one active control session. In memory only: no `Serialize`, redacted
-/// `Debug`, consumed by value when used.
+/// `Debug`. Bound to the cell URL that issued it: [`connect`] never sends it to another cell.
 pub struct ResumeState {
     generation: u64,
     secret: Secret,
+    cell_url: String,
 }
 
 impl ResumeState {
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The cell (exact `cellUrl` bytes) whose relay process issued this state.
+    pub fn cell_url(&self) -> &str {
+        &self.cell_url
     }
 }
 
@@ -79,19 +93,36 @@ impl fmt::Debug for ResumeState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResumeState")
             .field("generation", &self.generation)
+            .field("cell_url", &self.cell_url)
             .finish_non_exhaustive()
     }
 }
 
 /// What the relay reported in `host-hello-ack`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ActiveInfo {
     pub generation: u64,
     pub lease_expires_at: u64,
     pub active_conn_ids: Vec<String>,
     /// Raw `pendingConns` entries (`connId`, `connTicket`, ...); the data leg (T5) consumes them.
-    /// Tickets are credentials: never log these.
+    /// Tickets are credentials: they are never printed by `Debug`.
     pub pending_conns: Vec<Value>,
+}
+
+impl fmt::Debug for ActiveInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveInfo")
+            .field("generation", &self.generation)
+            .field("lease_expires_at", &self.lease_expires_at)
+            .field("active_conns", &self.active_conn_ids.len())
+            .field("pending_conns", &self.pending_conns.len())
+            .finish()
+    }
+}
+
+/// Frame `type` for logs; frame bodies can carry connection tickets and are never printed.
+pub(crate) fn frame_type(v: &Value) -> &str {
+    v.get("type").and_then(Value::as_str).unwrap_or("?")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,11 +139,20 @@ pub enum CloseReason {
     Transport(String),
 }
 
-#[derive(Debug)]
 pub enum ControlEvent {
     /// Any frame that is not heartbeat bookkeeping (`connection-open`, `invite-created`, `drain`, ...).
+    /// `Debug` prints only its `type`.
     Message(Value),
     Closed(CloseReason),
+}
+
+impl fmt::Debug for ControlEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(v) => f.debug_tuple("Message").field(&frame_type(v)).finish(),
+            Self::Closed(r) => f.debug_tuple("Closed").field(r).finish(),
+        }
+    }
 }
 
 pub struct ControlSession<P> {
@@ -125,6 +165,8 @@ pub struct ControlSession<P> {
     resume: Option<ResumeState>,
     rebound: bool,
     next_refresh: Instant,
+    /// When the current token was last used (dial or refresh); paces refreshes of short-TTL tokens.
+    last_token_at: Instant,
     last_rx: Instant,
 }
 
@@ -154,39 +196,53 @@ fn text_frame(v: &Value) -> Message {
     Message::text(v.to_string())
 }
 
-/// Dials the control socket for `assignment` and completes the handshake. If `resume` is given the
-/// hello asks to rebind; when the relay refuses (the transcript disagrees only on the resume
-/// fields, or it closes during the handshake) the resume state is dropped and one plain hello is
-/// made on a new socket with a fresh token. The origin checked in the proof is
-/// `assignment.cell_url`, byte for byte.
+/// Dials the control socket for `assignment` and completes the handshake. The cell URL must be
+/// `https://` (or loopback `http://` under the test option).
+///
+/// `resume` is the rebind material of a previous session. It is sent only to the cell that issued
+/// it (a different `cell_url` drops it unsent). It is consumed (`None` afterwards) when the relay
+/// refuses the rebind (the transcript disagrees only on the resume fields, or it closes during the
+/// handshake: one plain hello follows on a new socket with a fresh token) or when the rebind
+/// succeeds. On any other failure (transport, timeout, token, cancel) it is kept so the caller can
+/// retry the rebind. The origin checked in the proof is `assignment.cell_url`, byte for byte.
 pub async fn connect<P: TokenProvider>(
     host: &HostIdentity,
     assignment: &Assignment,
     provider: Arc<P>,
-    resume: Option<ResumeState>,
+    resume: &mut Option<ResumeState>,
     cfg: &ControlConfig,
     cancel: &CancellationToken,
 ) -> Result<ControlSession<P>, RelayError> {
-    if let Some(r) = resume {
-        match dial(host, assignment, &provider, Some(&r), cfg, cancel).await {
+    check_origin(&assignment.cell_url, &cfg.transport)?;
+    if resume
+        .as_ref()
+        .is_some_and(|r| r.cell_url != assignment.cell_url)
+    {
+        tracing::info!("resume state belongs to another cell; dropped without sending");
+        *resume = None;
+    }
+    if let Some(r) = resume.as_ref() {
+        match dial(host, assignment, &provider, Some(r), cfg, cancel).await {
             Err(RelayError::Proof(p)) if p.is_resume_mismatch() => {
                 tracing::info!(
                     "relay refused rebind (resume mismatch); falling back to a fresh hello"
                 );
+                *resume = None;
             }
             Err(RelayError::ClosedInHandshake(code)) => {
                 tracing::info!(
                     ?code,
                     "relay closed during rebind; falling back to a fresh hello"
                 );
+                *resume = None;
             }
             Ok(mut s) => {
+                *resume = None;
                 s.rebound = true;
                 return Ok(s);
             }
             Err(e) => return Err(e),
         }
-        drop(r);
     }
     dial(host, assignment, &provider, None, cfg, cancel).await
 }
@@ -199,8 +255,9 @@ async fn dial<P: TokenProvider>(
     cfg: &ControlConfig,
     cancel: &CancellationToken,
 ) -> Result<ControlSession<P>, RelayError> {
-    let token = provider.token().await?;
-    let identity = TokenIdentity::parse(&token)?;
+    let token = fetch_token(provider.as_ref(), &cfg.transport, cancel).await?;
+    let identity =
+        TokenIdentity::parse(&token).map_err(|e| RelayError::MalformedToken(e.0.clone()))?;
 
     let mut req = control_url(&assignment.cell_url)?
         .into_client_request()
@@ -260,10 +317,12 @@ async fn dial<P: TokenProvider>(
         resume: Some(ResumeState {
             generation: active.generation,
             secret,
+            cell_url: assignment.cell_url.clone(),
         }),
         active,
         rebound: false,
         next_refresh: now,
+        last_token_at: now,
         last_rx: now,
     };
     session.schedule_refresh();
@@ -423,17 +482,24 @@ impl<P: TokenProvider> ControlSession<P> {
             self.cfg.refresh_lead_max,
             random_unit(),
         );
-        self.next_refresh = Instant::now() + wait;
+        // Short-TTL tokens are always inside the refresh window; never refresh faster than the floor.
+        let earliest = self.last_token_at + self.cfg.refresh_min_interval;
+        self.next_refresh = (Instant::now() + wait).max(earliest);
     }
 
-    /// Fetches a fresh token and sends `auth-refresh`, but only if its identity claims are identical.
+    /// Fetches a fresh token (bounded, cancellable) and sends `auth-refresh`, but only if its
+    /// identity claims are identical.
     async fn refresh(&mut self) -> Result<(), CloseReason> {
-        let fresh = match self
-            .provider
-            .token()
-            .await
-            .and_then(|t| TokenIdentity::parse(&t).map(|i| (t, i)))
-        {
+        let fetched = fetch_token(self.provider.as_ref(), &self.cfg.transport, &self.cancel).await;
+        let fresh = match fetched {
+            Err(RelayError::Cancelled) => return Err(CloseReason::Cancelled),
+            r => r.and_then(|t| {
+                TokenIdentity::parse(&t)
+                    .map(|i| (t, i))
+                    .map_err(|e| RelayError::MalformedToken(e.0))
+            }),
+        };
+        let (token, ident) = match fresh {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(error = %e, "token refresh failed; will retry");
@@ -441,7 +507,7 @@ impl<P: TokenProvider> ControlSession<P> {
                 return Ok(());
             }
         };
-        let (token, ident) = fresh;
+        self.last_token_at = Instant::now();
         if !ident.same_identity(&self.identity) {
             tracing::error!(
                 "refresh token carries different identity claims; closing instead of sending"
