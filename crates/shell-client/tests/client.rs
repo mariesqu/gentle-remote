@@ -380,6 +380,116 @@ async fn an_unanswered_replay_times_out_as_an_error() {
     drop(server.await.unwrap());
 }
 
+/// Cancels `client.next()` after 80 ms (the way a `select!` branch or a timeout would).
+async fn cancelled_next(client: &mut Client) {
+    let outcome = tokio::time::timeout(Duration::from_millis(80), client.next()).await;
+    assert!(
+        outcome.is_err(),
+        "next() was expected to still be waiting, got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_next_while_a_gap_is_being_repaired_loses_nothing_and_does_not_fail_the_client()
+{
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (client, server) = start(Config::default(), |mut c| async move {
+        c.handshake(5, 1).await;
+        c.send(&event(8)).await; // 6 and 7 are missing
+        let id = c.expect_replay(5).await;
+        let _ = released.await; // the answer arrives only after the caller cancelled twice
+        c.send(&json!({"type": "replay", "id": id, "epoch": EPOCH, "gap": false, "frames": [body(6), body(7), body(8)]})).await;
+        c.send(&event(9)).await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    cancelled_next(&mut client).await;
+    cancelled_next(&mut client).await;
+    release.send(()).unwrap();
+    let revs = [
+        next_rev(&mut client).await,
+        next_rev(&mut client).await,
+        next_rev(&mut client).await,
+        next_rev(&mut client).await,
+    ];
+    assert_eq!(
+        revs,
+        [6, 7, 8, 9],
+        "the late replay answer is consumed, not a protocol error"
+    );
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn cancelling_next_while_a_resync_is_pending_still_ends_in_the_resync_item() {
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (client, server) = start(Config::default(), |mut c| async move {
+        c.handshake(5, 1).await;
+        c.send(&event(8)).await;
+        let id = c.expect_replay(5).await;
+        c.send(&json!({"type": "replay", "id": id, "epoch": EPOCH, "gap": true, "frames": []}))
+            .await;
+        let command = c.recv().await; // the follow-up hello, answered late
+        assert_eq!(command["cmd"], "hello");
+        let _ = released.await;
+        c.send(&hello(20, 18, command["id"].as_str())).await;
+        c.send(&event(21)).await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    cancelled_next(&mut client).await;
+    release.send(()).unwrap();
+    match client.next().await.expect("next").expect("an item") {
+        Item::Resync(h) => assert_eq!((h.rev, h.oldest_rev), (20, 18)),
+        other => panic!("expected a resync, got {other:?}"),
+    }
+    assert_eq!(next_rev(&mut client).await, 21);
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn revision_arithmetic_is_checked_at_the_top_of_the_range() {
+    let top = u64::MAX;
+    let (client, server) = start(Config::default(), move |mut c| async move {
+        c.handshake(top - 2, 1).await;
+        c.send(&event(top)).await; // top - 1 is missing
+        let id = c.expect_replay(top - 2).await;
+        c.send(&json!({"type": "replay", "id": id, "epoch": EPOCH, "gap": false, "frames": [body(top - 1), body(top)]})).await;
+        c.send(&event(top)).await; // a duplicate at the very top is ignored
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    assert_eq!(next_rev(&mut client).await, top - 1);
+    assert_eq!(next_rev(&mut client).await, top);
+    assert_eq!(client.last_rev(), top);
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn the_handshake_budget_covers_connect_greeting_and_explicit_hello_together() {
+    let config = Config {
+        handshake_timeout: Duration::from_millis(300),
+        ..Config::default()
+    };
+    let (result, server) = start(config, |mut c| async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        c.send(&hello(0, 1, None)).await;
+        let command = c.recv().await;
+        tokio::time::sleep(Duration::from_millis(200)).await; // each step is inside 300 ms, the total is not
+        c.try_send(&hello(0, 1, command["id"].as_str())).await; // the client may be gone already
+        c
+    })
+    .await;
+    assert!(
+        matches!(result, Err(Error::Timeout(_))),
+        "expected a handshake timeout, got {result:?}"
+    );
+    drop(server.await.unwrap());
+}
+
 #[tokio::test]
 async fn an_unsolicited_error_frame_is_an_error() {
     let (client, server) = start(Config::default(), |mut c| async move {

@@ -1,10 +1,10 @@
 //! Test support: scratch dirs under /tmp (short, sun_path-safe) and a scripted fake bridge.
 #![allow(dead_code)]
 
-use std::fs::{DirBuilder, Permissions, remove_dir_all, set_permissions};
+use std::fs::{DirBuilder, File, Permissions, remove_dir_all, set_permissions};
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -13,23 +13,30 @@ use tokio::net::{UnixListener, UnixStream};
 
 pub const EPOCH: &str = "00112233445566aa";
 
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// A 0700 directory removed on drop.
+/// A 0700 directory removed on drop. Its name is random (a predictable name under shared /tmp
+/// could be pre-created by someone else) and the directory is created exclusively.
 pub struct TempDir(PathBuf);
+
+fn random_suffix() -> String {
+    let mut bytes = [0u8; 8];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .expect("read /dev/urandom");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 impl TempDir {
     pub fn new() -> Self {
-        let path = PathBuf::from(format!(
-            "/tmp/grc-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .expect("create scratch dir");
-        TempDir(path)
+        // Short on purpose: unix socket paths are limited to 104 bytes on macOS.
+        for _ in 0..16 {
+            let path = PathBuf::from(format!("/tmp/grc-{}", random_suffix()));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return TempDir(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create scratch dir: {e}"),
+            }
+        }
+        panic!("could not create a scratch dir");
     }
     pub fn path(&self) -> &Path {
         &self.0
@@ -100,6 +107,11 @@ impl Conn {
 
     pub async fn send(&mut self, frame: &Value) {
         self.send_raw(format!("{frame}\n").as_bytes()).await;
+    }
+
+    /// Like `send`, but a client that already hung up is not a test failure.
+    pub async fn try_send(&mut self, frame: &Value) {
+        let _ = self.wr.write_all(format!("{frame}\n").as_bytes()).await;
     }
 
     pub async fn send_raw(&mut self, bytes: &[u8]) {
