@@ -255,6 +255,8 @@ test("sweepStaleSockets skips the caller's path by basename and directory, howev
 		mkdirSync(dir, { mode: 0o700 });
 		const own = join(dir, "s-own.sock");
 		await leaveBehindSocket(own);
+		// Deliberately NOT built with join(): join() would normalize the ./ and x/../ segments away, and the
+		// old exact-string comparison would then pass too.
 		assert.equal(await sweepStaleSockets(dir, { skip: `${dir}/./x/../s-own.sock` }), 0);
 		assert.equal(existsSync(own), true, "an equivalent spelling of the skipped path is still skipped");
 		assert.equal(await sweepStaleSockets(dir, { skip: join(root, "s-own.sock") }), 1, "the same name in another directory is not skipped");
