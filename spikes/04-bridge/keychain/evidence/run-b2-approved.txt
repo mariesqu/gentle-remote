@@ -1,0 +1,4 @@
+$ se sign se.blob se.sig ui && se verify se.pub se.sig   # owner-attended, 2026-12-03, owner approved the presence prompt
+OK reload: key re-created from blob (no prompt yet); signing (ui=true)
+OK sign after 6.43s
+verify with public key only: valid
