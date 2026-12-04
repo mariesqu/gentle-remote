@@ -206,3 +206,14 @@ A3 detail:
 
 ### Owner-attended steps still needed
 Run in Terminal in your logged-in GUI session, at the Mac, about 5 minutes: `bash spikes/04-bridge/keychain/run-gate.sh attended`. **Mouse only, never press Enter or Return** (Enter triggers the default button; run 1). The script prints a banner for each step naming the exact button; each step waits up to 60 s and then moves on. If a dialog asks for a password it is the scratch keychain's random password printed in the banner. The steps: A1 Deny, A2 Allow, A3 Always Allow, A4 hands off (is codesign silent now?), A5 Deny (other-identifier impostor build uses the key through the Security API), A6 `security export` with prompts allowed, A7a Deny / A7b Allow (type password, then click) / A7c hands off for the passphrase-flag key, B1 Cancel, B2 authenticate with Touch ID (or Mac password, then click OK) and the script then verifies the signature with the public key alone, B3 Cancel (second binary, same blob). Output: `evidence/run-gate-attended.txt` plus an `OBSERVED` summary; the scratch keychains are deleted on exit. Leftovers under `scratch/gate/` (git-ignored; set `GATE_RM=1` to have the script remove it): binaries, throwaway certificates (`*.crt`), `se.blob`/`se.pub`, `msg.txt`. A `SecurityAgent`/`coreautha` helper may linger for a few seconds after a timed-out step; the script ends only those of the current user.
+
+## Attended gate run (2026-12-03)
+Transcript: `evidence/run-gate-attended.txt`. The owner reports clicking **Deny or Cancel on every dialog**, including the steps whose banner asked for Allow, Always Allow, or Touch ID. So every observation is a refusal path.
+- Every step that prompted, failed closed: A1, A2, A3, A4, A5, A7a, A7b, A7c, B1, B2 and B3 all exit 1. No signature was produced and no impostor got signed.
+- A6: exporting the non-extractable key is refused (exit 1, no file), with or without a dialog.
+- A5: an other-identifier impostor cannot use the key.
+- Every step left a dialog helper alive past the step. The driver detected it and killed it before the next banner (`STALE` lines), so no click could land on the wrong step.
+- **Still unobserved, both positive paths:**
+  - Design A: does Allow, or Always Allow, make later `codesign` silent?
+  - Design B: does a presence-gated Secure Enclave key sign after Touch ID or the password? That is the one positive needed to adopt B.
+- Gate status: **open**. Proven: refusals hold, and there is no silent path, for this run's choices. Still needed: one B2 run in which the owner approves with Touch ID or the password, then a verification of the signature. That, plus the registry public-key anchor spike, closes the gate for design B.
