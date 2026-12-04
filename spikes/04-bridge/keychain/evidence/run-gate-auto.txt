@@ -1,27 +1,27 @@
 
 ### 0. search list BEFORE
-    "/Users/<user>/Library/Keychains/login.keychain-db"
+    "~/Library/Keychains/login.keychain-db"
 
 ### 1. build + prepare binaries (ad-hoc signed, identifier com.gentle-remote.host)
 warning: unnecessary `unsafe` block
-   --> src/nx.rs:289:77
+   --> src/nx.rs:295:77
     |
-289 | ...   let ac = unsafe { SecAccessControlCreateWithFlags(ptr::null(), kr_s(unsafe { kSecAttrAccessibleWhenUnlockedThisDeviceOnly }),...
+295 | ...   let ac = unsafe { SecAccessControlCreateWithFlags(ptr::null(), kr_s(unsafe { kSecAttrAccessibleWhenUnlockedThisDeviceOnly }),...
     |                ------ because it's nested under this `unsafe` block       ^^^^^^ unnecessary `unsafe` block
     |
     = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
 
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-a: replacing existing signature
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/kc-plain: replacing existing signature
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/se-a: replacing existing signature
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/se-imp: replacing existing signature
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-imp: replacing existing signature
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-a: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/kc-plain: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/se-a: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/se-imp: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-imp: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign: replacing existing signature
 
 ### A1. host binary generates a NON-extractable P-256 key + self-signed code-signing cert over it (key A, ACL = nx-a only)
-A1a key created (extractable=false, ACL=this binary /Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-a)
-A1b self-signed cert (TBS signed through SecKeyCreateSignature) added: /Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/A.crt (331 bytes DER)
-pubpoint=047aa332c69f93010c0cde0bf269e22000de22d50167b05947787a75a5725a10ef9f9fc7e327dd7e176c2a39c500746a8de2a428566cf93fa98934508f4d37eff3
+A1a key created (extractable=false); trusted application list passed to SecAccessCreate: [~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-a]
+A1b self-signed cert (TBS signed through SecKeyCreateSignature) added: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/A.crt (331 bytes DER)
+pubpoint=04b3735e5c34d855f782d8cd6a5a1edc8d66d721800c483e64ed1f6c8710cb1a97ed8c957e49ebeb645e2f3ac1310add545ef9f14f9ab8e14a323e551beced4d0c
 [exit 0]
 cert (openssl):
 subject=CN=gr-gate-A
@@ -37,27 +37,31 @@ X509v3 Extended Key Usage: critical
 
 Policy: Code Signing
   Matching identities
-  1) DE6C121151EC86B8CA4641B08699092BC6BB7325 "gr-gate-A" (CSSMERR_TP_NOT_TRUSTED)
+  1) 3A960B28FD2DC14EFD1083B68F6682CC8F314EEA "gr-gate-A" (CSSMERR_TP_NOT_TRUSTED)
      1 identities found
 
   Valid identities only
      0 valid identities found
 
-### A1d. ACL of key A (security dump-keychain -a, no decrypt)
+### A1d. FULL ACL of the private key A (security dump-keychain -a, no decrypt): every entry with its application list
+access: 3 entries
     entry 0:
-        authorizations (1): any
-        description: <NULL>
-        applications: <null>
+        authorizations (6): decrypt derive export_clear export_wrapped mac sign
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A)
+        applications (1):
+            0: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-a (OK)
+                requirement: cdhash H"671a3600a921c79fe3de6cce4ed155fb0ebaa298"
     entry 1:
-        authorizations (1): change_acl
-        description: <NULL>
-        applications: <null>
-    entry 0:
         authorizations (1): encrypt
+        don't-require-password
         description: gentle-remote cert A signing key (gr-gate-A)
         applications: <null>
-    entry 1:
-        authorizations (6): decrypt derive export_clear export_wrapped mac sign
+    entry 2:
+        authorizations (1): change_acl
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A)
+        applications (0):
 
 ### A2. can security export take key A?
 security: SecKeychainItemExport: The contents of this item cannot be retrieved.
@@ -71,46 +75,63 @@ security: SecKeychainItemExport: The contents of this item cannot be retrieved.
 OBSERVED A2: security export identities/privKeys/all => see exits above (expected 1 = 'The contents of this item cannot be retrieved')
 
 ### A3a. key A (ACL = nx-a only): who can sign with it? (user interaction disabled for nx; codesign limited to 10 s)
-signed ok sig_len=71 sig_prefix=3045022100a7
+signed ok sig_len=72 sig_prefix=3046022100f3
 [creator nx-a exit 0]
 ERROR SecKeyCreateSignature: CFError domain=NSOSStatusErrorDomain code=-25293 (errSecAuthFailed) desc=The operation couldn’t be completed. (OSStatus error -25293 - CSSM Exception: -2147416032 CSSMERR_CSP_OPERATION_AUTH_DENIED)
 [nx-imp: same code, ad-hoc, OTHER identifier (other cdhash) exit 1]
-signed ok sig_len=71 sig_prefix=3045022100cd
+signed ok sig_len=70 sig_prefix=304402206e11
 [byte-identical copy of nx-a at another path exit 0]
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp1: replacing existing signature
-[exit 124 after 10s; dialog-helper-at-timeout='45931 SecurityAgent;']
-OBSERVED A3a: codesign impostor with key A (ACL lacks codesign): exit=124 after 10s dialog-helper='45931 SecurityAgent;'
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp1: replacing existing signature
+[exit 124 after 10s; dialog-helper-at-timeout='59004 SecurityAgent;']
+OBSERVED A3a: codesign impostor with key A (ACL lacks codesign): exit=124 after 10s dialog-helper='59004 SecurityAgent;'
+[reap: helper(s) started by this step still present: 59004 ; killing only these]
 
 ### A3b. key A3 = same, but the host binary ALSO puts /usr/bin/codesign on the key ACL at creation (NX_TRUST)
-A1a key created (extractable=false, ACL=this binary /Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keyc
-A1b self-signed cert (TBS signed through SecKeyCreateSignature) added: /Users/<user>/GitLab/gentle-remote/sp
-pubpoint=042272f4116b87d29045196039a85aa55276d15c0a290e3587cf5471eeabd570d3c112f66f3c8ff63ef349a20fff9fd56d1eb
+A1a key created (extractable=false); trusted application list passed to SecAccessCreate: [~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign, /usr/bin/codesign
+A1b self-signed cert (TBS signed through SecKeyCreateSignature) added: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/A3.crt (334 bytes DER)
+pubpoint=04716a7a141fcb8637085a010232a1ac1173fbbb54ec5e067160e764cb87039ae1fc3546ca070c4f19934c18cda1887dacef8a48b45b72859520d24e6a77da24cb
 [exit 0]
+access: 3 entries
+    entry 0:
+        authorizations (1): encrypt
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A3)
+        applications: <null>
+    entry 1:
+        authorizations (6): decrypt derive export_clear export_wrapped mac sign
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A3)
         applications (2):
-            0: /Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign (OK)
-                requirement: cdhash H"9e1b698ce75993a1b3ae689d329590684bde9ebb"
+            0: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign (OK)
+                requirement: cdhash H"671a3600a921c79fe3de6cce4ed155fb0ebaa298"
             1: /usr/bin/codesign (OK)
                 requirement: identifier "com.apple.security.codesign" and anchor apple
+    entry 2:
+        authorizations (1): change_acl
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A3)
         applications (0):
 security: SecKeychainItemExport: The contents of this item cannot be retrieved.
 [export (all identities incl. A3) exit 1]
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/reg-legit: replacing existing signature
-created item service=gr-reg account=acct fingerprint=392a2070 trusted=/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/reg-legit
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/reg-legit: replacing existing signature
+created item service=gr-reg account=acct fingerprint=120b9809 trusted=~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/reg-legit
 [legit creates registry item exit 0]
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp3: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp3: replacing existing signature
+run-gate.sh: line 53: 66458 Terminated: 15          sleep "$secs"
 [exit 0 after 0s; dialog-helper-at-timeout='']
 OBSERVED A3b: codesign impostor with A3 (codesign on ACL): exit=0 after 0s (0 = silent, no dialog)
-designated => identifier "com.gentle-remote.host" and certificate leaf = H"1fa48ab284839e51c6255b6548fc2166728fcb2a"
-read ok len=32 fingerprint=392a2070
+designated => identifier "com.gentle-remote.host" and certificate leaf = H"52992e2acd17d9f6513222a68e0f5c6b32c19188"
+read ok len=32 fingerprint=120b9809
 OBSERVED A3b: impostor signed by codesign with A3 reads the registry key: exit=0 (0 = silent success)
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-adhoc: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-adhoc: replacing existing signature
 ERROR SecKeychainFindGenericPassword: OSStatus -25293 (errSecAuthFailed)
 OBSERVED A3b control: ad-hoc impostor, same identifier: exit=1 (1 = denied)
 
 ### A3c. attempt: codesign entry that requires the keychain passphrase (SecACLCreateWithSimpleContents, selector=RequirePassphrase)
-A1a key created (extractable=false, ACL=this binary /Users/<user>/GitLab/gentle-remote/s
-A1b self-signed cert (TBS signed through SecKeyCreateSignature) added: /Users/<user>/Git
-pubpoint=04e323025ab70ba2c244e07900c71c7e5a033bac026d0a459ea8b6c785d6ea9c92ba3881259dccb06
+A1a key created (extractable=false); trusted application list passed to SecAccessCreate: [~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign]
+A1a extra ACL entry: sign, applications=/usr/bin/codesign, selector=RequirePassphrase
+A1b self-signed cert (TBS signed through SecKeyCreateSignature) added: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/A4.crt (333 bytes DER)
+pubpoint=04ce95854f2375ef0059f6adbeac9e8e644b2961302a475bff404cf58071edc7b1200449d9780b20b4768d67a3b0d558b74f6265b901b217f2f53b7361b59dfaef
 [exit 0]
 access: 4 entries
     entry 0:
@@ -119,46 +140,62 @@ access: 4 entries
         description: gentle-remote cert A signing key (gr-gate-A4)
         applications: <null>
     entry 1:
+        authorizations (6): decrypt derive export_clear export_wrapped mac sign
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A4)
+        applications (1):
+            0: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign (OK)
+                requirement: cdhash H"671a3600a921c79fe3de6cce4ed155fb0ebaa298"
+    entry 2:
         authorizations (1): sign
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp4: replacing existing signature
-[exit 0 after 0s; dialog-helper-at-timeout='']
-OBSERVED A3c: codesign with the 'require passphrase' ACL entry: exit=0 after 0s (0 = flag NOT honoured, silent)
+        don't-require-password
+        description: codesign sign with passphrase
+        applications (1):
+            0: /usr/bin/codesign (OK)
+                requirement: identifier "com.apple.security.codesign" and anchor apple
+    entry 3:
+        authorizations (1): change_acl
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A4)
+        applications (0):
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp4: replacing existing signature
+[exit 124 after 10s; dialog-helper-at-timeout='72110 SecurityAgent;']
+OBSERVED A3c: codesign with the 'require passphrase' ACL entry: exit=124 after 10s (0 = flag NOT honoured, silent)
+[reap: helper(s) started by this step still present: 72110 ; killing only these]
 
-### B1. Secure Enclave key from an ad-hoc signed Rust binary (SecKeyCreateRandomKey, tokenID SecureEnclave)
+### B1. Secure Enclave key from an ad-hoc signed Rust binary (SecKeyCreateRandomKey, tokenID SecureEnclave; non-permanent only, never a keychain item)
 == mode none
-B create ok mode=none pubpoint_len=65 pub=04c86288f5ef0b2f3e7c7dc684b4b526b81317f47ca3cc6ba10c777426c67539997f9130c222bf1ed80045d58c6530d1491a7763dd785102fa4b4d8b85f2fe528a
+B create ok mode=none pubpoint_len=65 pub=04a29adb4f9307bdb8e1722a603f18bc0e6f7311592538c9a6543259c2df94eb5fd601c6fb362ae66c26185b8179c2536fdd76f86b28107049e65590d113aa78ce
 B export private key: refused: SecKeyCopyExternalRepresentation(private): CFError domain=NSOSStatusErrorDomain code=-4 (errSecUnimplemented) desc=The operation couldn’t be completed. (OSStatus error -4 - export not implemented for key <SecKeyRef:('com.apple.se
 [exit 0]
 == mode pku
-B create ok mode=pku pubpoint_len=65 pub=04c382a9cb6badc4a78df4c6b541323e3e8c9f56e4dd95a8867ca9a21b001cd035a5bdfd4588d9e1a8aaafc41be4a8e1432177c869d59622e40235b759bf34d77a
+B create ok mode=pku pubpoint_len=65 pub=04da79a8e0f645dc757f9a2bb984a5ee4c4a8ba13d997aa8aee106c2a87f3b53048c6dd5b80ceac4aa34cf561d7ea7e58c00d677870ebdcce1d818f927f3f14777
 B export private key: refused: SecKeyCopyExternalRepresentation(private): CFError domain=NSOSStatusErrorDomain code=-4 (errSecUnimplemented) desc=The operation couldn’t be completed. (OSStatus error -4 - export not implemented for key <SecKeyRef:('com.apple.se
 [exit 0]
 == mode pku-up
-B create ok mode=pku-up pubpoint_len=65 pub=04560f4623fa3231a194ba1ac315266f076ebf5bd6ce4eed2ebdc802a94cc434ec117948648bac521cb83100d993ea68e53542bfd8de46dbce17255b6175a7c85f
+B create ok mode=pku-up pubpoint_len=65 pub=04a16e4418af9d034b759dfa2132f4ad44719186f58f59d2cc4ed11ffdcb2d91b24511c4d4d59e94afb36adb97f5586e0a3891223abe2c29f27bdc9f0b6bdf12b9
 B export private key: refused: SecKeyCopyExternalRepresentation(private): CFError domain=NSOSStatusErrorDomain code=-4 (errSecUnimplemented) desc=The operation couldn’t be completed. (OSStatus error -4 - export not implemented for key <SecKeyRef:('com.apple.se
 [exit 0]
-== mode perm
-ERROR SecKeyCreateRandomKey(SecureEnclave): CFError domain=NSOSStatusErrorDomain code=-34018 (errSecMissingEntitlement) desc=The operation couldn’t be completed. (OSStatus error -34018 - failed to add key to keychain: <SecKeyRef:('com.apple.setoken') 0x799cc1d
-[exit 1]
 
 ### B1b. Rust: create + sign + verify (public key only)
 == mode none
 B create ok mode=none; now signing a 32-byte digest (interactive=false)
-B sign ok after 4.486708ms, sig_len=70
-B verify with public key only: valid (pub=046c4379c50da474)
+B sign ok after 4.633333ms, sig_len=71
+B verify with public key only: valid (pub=04332750e16e3f2b)
 [exit 0]
 == mode pku
 B create ok mode=pku; now signing a 32-byte digest (interactive=false)
-B sign ok after 4.482708ms, sig_len=70
-B verify with public key only: valid (pub=04e1f90fd06a6fdf)
+B sign ok after 4.586084ms, sig_len=72
+B verify with public key only: valid (pub=0440ec91ab3b4ef4)
 [exit 0]
 == mode pku-up (userPresence), Rust, interaction allowed, 10 s
 B create ok mode=pku-up; now signing a 32-byte digest (interactive=true)
-[exit 124 after 10s; dialog-helper-at-timeout='57238 coreautha;']
-OBSERVED B2 (Rust SecKey, userPresence): sign exit=124 after 10s dialog-helper='57238 coreautha;' (124 = blocked waiting for user presence, no silent signature)
+[exit 124 after 10s; dialog-helper-at-timeout='74437 coreautha;74441 SecurityAgent;']
+OBSERVED B2 (Rust SecKey, userPresence): sign exit=124 after 10s dialog-helper='74437 coreautha;74441 SecurityAgent;' (124 = blocked waiting for user presence, no silent signature)
+[reap: helper(s) started by this step still present: 74437 74441 ; killing only these]
 
 ### B1c. Swift/CryptoKit: SE key whose wrapped blob the app stores in a 0600 file (no keychain item)
-OK gen: SE key created with userPresence; blob 427 bytes written 0600; pub=046283c03907f686...
+OK gen: SE key created with userPresence; blob 427 bytes written 0600; pub=04a205a5f6c0f0a1...
 [gen exit 0]
 -rw-------@ 427 bytes
 
@@ -166,15 +203,17 @@ OK gen: SE key created with userPresence; blob 427 bytes written 0600; pub=04628
 OK reload: key re-created from blob (no prompt yet); signing (ui=false)
 ERROR reload/sign: domain=com.apple.LocalAuthentication code=-1004 desc=User interaction required.
 [legit binary, no UI exit 1]
-[exit 124 after 10s; dialog-helper-at-timeout='69336 coreautha;']
-OBSERVED B2 (CryptoKit): sign with UI exit=124 after 10s dialog-helper='69336 coreautha;' (124 = waiting for presence)
+[exit 124 after 10s; dialog-helper-at-timeout='74509 coreautha;']
+OBSERVED B2 (CryptoKit): sign with UI exit=124 after 10s dialog-helper='74509 coreautha;' (124 = waiting for presence)
+[reap: helper(s) started by this step still present: 74509 ; killing only these]
 
 ### B3. a different binary (other identifier) given the same blob
 OK reload: key re-created from blob (no prompt yet); signing (ui=false)
 ERROR reload/sign: domain=com.apple.LocalAuthentication code=-1004 desc=User interaction required.
 [impostor, no UI exit 1]
-[exit 124 after 10s; dialog-helper-at-timeout='77238 coreautha;']
+[exit 124 after 10s; dialog-helper-at-timeout='82419 coreautha;']
 OBSERVED B3: impostor binary with blob and UI: exit=124 after 10s (124 = same presence wait, no silent signature); ls sig2: se.sig2: No such file or directory
+[reap: helper(s) started by this step still present: 82419 ; killing only these]
 
 ### cleanup
 [delete-keychain gate.keychain-db exit 0]
@@ -183,12 +222,12 @@ search list unchanged
 
 =================== OBSERVED SUMMARY (auto) ===================
 OBSERVED A2: security export identities/privKeys/all => see exits above (expected 1 = 'The contents of this item cannot be retrieved')
-OBSERVED A3a: codesign impostor with key A (ACL lacks codesign): exit=124 after 10s dialog-helper='45931 SecurityAgent;'
+OBSERVED A3a: codesign impostor with key A (ACL lacks codesign): exit=124 after 10s dialog-helper='59004 SecurityAgent;'
 OBSERVED A3b: codesign impostor with A3 (codesign on ACL): exit=0 after 0s (0 = silent, no dialog)
 OBSERVED A3b: impostor signed by codesign with A3 reads the registry key: exit=0 (0 = silent success)
 OBSERVED A3b control: ad-hoc impostor, same identifier: exit=1 (1 = denied)
-OBSERVED A3c: codesign with the 'require passphrase' ACL entry: exit=0 after 0s (0 = flag NOT honoured, silent)
-OBSERVED B2 (Rust SecKey, userPresence): sign exit=124 after 10s dialog-helper='57238 coreautha;' (124 = blocked waiting for user presence, no silent signature)
-OBSERVED B2 (CryptoKit): sign with UI exit=124 after 10s dialog-helper='69336 coreautha;' (124 = waiting for presence)
+OBSERVED A3c: codesign with the 'require passphrase' ACL entry: exit=124 after 10s (0 = flag NOT honoured, silent)
+OBSERVED B2 (Rust SecKey, userPresence): sign exit=124 after 10s dialog-helper='74437 coreautha;74441 SecurityAgent;' (124 = blocked waiting for user presence, no silent signature)
+OBSERVED B2 (CryptoKit): sign with UI exit=124 after 10s dialog-helper='74509 coreautha;' (124 = waiting for presence)
 OBSERVED B3: impostor binary with blob and UI: exit=124 after 10s (124 = same presence wait, no silent signature); ls sig2: se.sig2: No such file or directory
-Transcript: /Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/evidence/run-gate-auto.txt
+Transcript: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/evidence/run-gate-auto.txt
