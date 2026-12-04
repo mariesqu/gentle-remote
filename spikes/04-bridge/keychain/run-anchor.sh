@@ -191,9 +191,11 @@ FP="$("$HOST" verify "$ST" "$AKC" | sed -n 's/^FINGERPRINT \(.*\) counter.*/\1/p
 echo "operator's saved fingerprint (C3 pin): $FP"
 V "$FP"; ex "T2 verify with correct pin" 0 $?
 V; ex "T2b verify" 0 $?
+recdig() { { echo gr-registry-record-v1; sed -n "$(( $2 * 6 - 2 )),$(( $2 * 6 + 2 ))p" "$1"; } | shasum -a 256 | cut -d' ' -f1; }   # recdig <registry file> <n>: head digest of record n
 log "T3. registry change: signed by the CURRENT key, counter+1, anchor advanced"
 "$HOST" change "$ST" "$AKC" "phoneA"; ex "T3 change" 0 $?
-V "$FP"; ex "T3b verify after change" 0 $?
+V "$FP"; ex "T3b old pin (head digest of counter 1) after a change: operator re-pins the head" 6 $?
+FP="$(V | sed -n 's/^FINGERPRINT \(.*\) counter.*/\1/p' | tr -d ' ')"; V "$FP"; ex "T3c verify after change with the re-pinned head digest" 0 $?
 cp "$ST/registry.txt" "$BK/reg-c2.txt"; cp "$ST/se.blob" "$BK/se-c2.blob"
 log "T4. attacker edits the device list in registry.txt (adds a device) without a signature"
 sed 's/^devices=.*/devices=phoneA,attackerPhone/' "$BK/reg-c2.txt" > "$ST/registry.txt"
@@ -214,24 +216,34 @@ V "$FP"; ex "T6a swap registry + blob only, attacker chain at counter 1 (anchor 
 security delete-keychain "$AKC2"; echo "[attacker scratch keychain deleted exit $?]"
 cp "$AT/registry.txt" "$ST/registry.txt"
 V "$FP"; ex "T6c swap registry + blob, attacker chain at counter 2 (anchor untouched): key does not match the anchor" 6 $?
+log "T6d. SPLICE (review R1-001): attacker genesis + record 2 signed by its own silent key A, record 2 rotates to the VICTIM pubkey with attacker devices; victim anchor intact"
+AKC3="$W/anchor-forge.keychain-db"; security create-keychain -p "$PW" "$AKC3" && security unlock-keychain -p "$PW" "$AKC3"
+"$B/anchor-imp" setup "$R/state-splice" "$AKC3" "attackerPhone"; ex "T6d attacker setup" 0 $?
+VPUB="$(sed -n 's/^new_pubkey=//p' "$BK/reg-c2.txt" | tail -1)"
+"$B/anchor-imp" forge-rotate "$R/state-splice" "$VPUB"; ex "T6d splice record appended" 0 $?
+security delete-keychain "$AKC3"
+cp "$R/state-splice/registry.txt" "$ST/registry.txt"
+V "$FP"; ex "T6d spliced chain ending in the victim pubkey + attacker devices (anchor counter 2, pin = victim head): anchored-record mismatch" 6 $?
+cp "$AT/registry.txt" "$ST/registry.txt"
+
 log "T7. + attacker deletes the anchor item first"
 security delete-generic-password -s gentle-remote-registry-anchor -a se-pubkey "$AKC" >/dev/null 2>&1; echo "[security delete-generic-password exit $?]"
 "$B/anchor-imp" kc-del "$AKC" gentle-remote-registry-anchor se-pubkey; echo "[attacker kc-del exit $?]"
 V "$FP"; ex "T7 forged registry, anchor deleted (host must fail closed on missing anchor)" 4 $?
 log "T8. + attacker creates a fresh anchor with its own ACL (attacker binary only)"
-"$B/anchor-imp" kc-put "$AKC" gentle-remote-registry-anchor se-pubkey "v1 fp=$(printf attacker | shasum -a 256 | cut -d" " -f1) counter=1"; echo "[exit $?]"
+"$B/anchor-imp" kc-put "$AKC" gentle-remote-registry-anchor se-pubkey "v2 head=$(printf attacker | shasum -a 256 | cut -d" " -f1) counter=1"; echo "[exit $?]"
 V "$FP"; ex "T8 attacker-only anchor ACL" 5 $?
 "$B/anchor-imp" kc-del "$AKC" gentle-remote-registry-anchor se-pubkey
 log "T9. ATTACKER does a full rogue setup: own anchor value (own key hash) with an ACL naming the host binary too, own registry, own blob"
-AFP="$(printf '%s' "$(sed -n 's/^new_pubkey=//p' "$AT/registry.txt" | head -1)" | shasum -a 256 | cut -d' ' -f1)"
-echo "attacker key fingerprint: $AFP"
-ANCHOR_TRUST="$HOST" "$B/anchor-imp" kc-put "$AKC" gentle-remote-registry-anchor se-pubkey "v1 fp=$AFP counter=1"; echo "[attacker kc-put exit $?]"
+AFP="$(recdig "$AT/registry.txt" 1)"
+echo "attacker genesis record digest: $AFP"
+ANCHOR_TRUST="$HOST" "$B/anchor-imp" kc-put "$AKC" gentle-remote-registry-anchor se-pubkey "v2 head=$AFP counter=1"; echo "[attacker kc-put exit $?]"
 V; rc=$?; note "T9 host start-up with attacker anchor (ACL names host) + attacker registry, NO operator pin: exit=$rc (0 = ACCEPTED: C1+C2 alone cannot stop a full rogue re-setup)"
 V "$FP"; ex "T9b same, but the operator's pinned fingerprint from setup (C3)" 6 $?
 log "T10. restore the victim state"
 "$B/anchor-imp" kc-del "$AKC" gentle-remote-registry-anchor se-pubkey
 cp "$BK/reg-c2.txt" "$ST/registry.txt"; cp "$BK/se-c2.blob" "$ST/se.blob"
-"$HOST" kc-put "$AKC" gentle-remote-registry-anchor se-pubkey "v1 fp=$FP counter=2"; echo "[host re-creates its anchor exit $?]"
+"$HOST" kc-put "$AKC" gentle-remote-registry-anchor se-pubkey "v2 head=$FP counter=2"; echo "[host re-creates its anchor exit $?]"
 V "$FP"; ex "T10 restored state verifies" 0 $?
 
 log "T11. key replacement needs the OLD key's signature: attacker appends a record whose new_pubkey is its own key, signed by its own key"
@@ -246,7 +258,7 @@ V; ex "T12b verify after rotation" 0 $?
 V "$FP"; ex "T12c old operator pin after a rotation (operator must re-pin; this is the operator cost)" 6 $?
 log "T12d. stale anchor after a rotation: anchor still at the pre-rotation key/counter, chain proves the step"
 cp "$ST/registry.txt" "$BK/reg-rot.txt"; cp "$ST/se.blob" "$BK/se-rot.blob"
-ANCHOR_REPLACE=1 "$HOST" kc-put "$AKC" gentle-remote-registry-anchor se-pubkey "v1 fp=$FP counter=2"
+ANCHOR_REPLACE=1 "$HOST" kc-put "$AKC" gentle-remote-registry-anchor se-pubkey "v2 head=$FP counter=2"
 V; ex "T12d host accepts (old key anchored at counter 2, rotation chain signed by it) and advances the anchor" 0 $?
 
 log "T13. WIPE EVERYTHING (registry, blob, anchor): host must report 'no registry' and fail closed"
@@ -292,3 +304,4 @@ ANCHOR_UI=0 "$HOST" forge-rotate "$ST"; rc=$?; ex "AT6 a same-user process with 
 fi
 fi
 DONE=1
+case "${SUMMARY[*]}" in *MISMATCH*) echo "RESULT: MISMATCH present: run FAILED"; exit 1;; esac
