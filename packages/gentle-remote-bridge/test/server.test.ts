@@ -275,10 +275,10 @@ test("start still fails in_use when the lock stays held past the bounded wait", 
 	let entered!: () => void;
 	const inside = new Promise<void>((resolve) => { entered = resolve; });
 	const held = withSocketLock(sock, () => new Promise<void>((resolve) => { release = resolve; entered(); }));
+	t.after(async () => { release(); await held; });
 	await inside;
 	const started = Date.now();
-	await assert.rejects(BridgeServer.open({ sockPath: sock, sessionId: "busy" }), (error: unknown) => error instanceof BridgeStartError && error.code === "in_use");
-	assert.ok(Date.now() - started < 5_000, "the wait is bounded");
-	release();
-	await held;
+	await assert.rejects(BridgeServer.open({ sockPath: sock, sessionId: "busy", lockWaitMs: 100 }), (error: unknown) => error instanceof BridgeStartError && error.code === "in_use");
+	const waited = Date.now() - started;
+	assert.ok(waited >= 90 && waited < 1_500, `the wait is bounded by lockWaitMs (${waited} ms)`);
 });

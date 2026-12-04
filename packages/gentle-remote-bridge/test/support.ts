@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
@@ -70,4 +71,17 @@ export class TestClient {
 	get events(): Frame[] { return this.frames.filter((frame) => frame.type === "event"); }
 	close(): void { this.socket.destroy(); }
 	async waitClosed(ms = 3000): Promise<void> { await until("the socket to close", () => this.closed, ms); }
+}
+
+/** Leaves a dead socket file at `path` the way kill -9 does (Node unlinks on close): bind in a child, then SIGKILL it. Rejects fast if the child fails before binding. */
+export async function leaveBehindSocket(path: string): Promise<void> {
+	const child = spawn(process.execPath, ["-e", `require("net").createServer().on("error", (e) => { console.error(e); process.exit(2); }).listen(${JSON.stringify(path)}, () => console.log("up"))`], { stdio: ["ignore", "pipe", "inherit"] });
+	await new Promise<void>((resolve, reject) => {
+		child.stdout.once("data", () => resolve());
+		child.once("error", reject);
+		child.once("exit", (code, signal) => reject(new Error(`child exited before binding (code ${code}, signal ${signal})`)));
+	});
+	const exited = new Promise<void>((resolve) => { child.once("exit", () => resolve()); });
+	child.kill("SIGKILL");
+	await exited;
 }

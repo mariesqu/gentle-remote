@@ -35,6 +35,8 @@ export interface BridgeServerOptions {
 	maxClients?: number;
 	/** Snapshot of the session, read when a client says hello. */
 	state?: () => SessionState;
+	/** How long a start waits for this path's lock held by another bridge (default 2000 ms). */
+	lockWaitMs?: number;
 	/** Runtime errors after startup (startup errors are thrown by `open`). */
 	onError?: (error: Error) => void;
 }
@@ -98,7 +100,7 @@ export class BridgeServer {
 				throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_socket", `cannot secure ${options.sockPath}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
 			}
 			return bridge;
-		}, { waitMs: START_LOCK_WAIT_MS });
+		}, { waitMs: options.lockWaitMs ?? START_LOCK_WAIT_MS });
 	}
 
 	get rev(): number { return this.revision; }

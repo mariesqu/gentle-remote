@@ -76,11 +76,12 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 				const server = await BridgeServer.open(serverOptions);
 				if (mine !== generation) { server.close(); return; } // shut down while binding
 				live = { server, sessionId, sockPath };
+				// Leftovers of killed sessions, only after our own socket is bound (so the sweep never holds our own
+				// path's lock while we start) and never our own path. Launched before the steps below so that one
+				// throwing does not skip it. Best effort in the background; only a count is logged.
+				void sweepStaleSockets(socketDirPath, { skip: sockPath }).then((count) => { if (count > 0) console.error(`gentle-remote-bridge: removed ${count} stale socket(s)`); }, () => undefined);
 				server.emit("session", { phase: "start", reason: typeof reason === "string" ? reason : "startup" });
 				options.onLifecycle?.({ kind: "open", epoch: server.epoch, sessionId, sockPath });
-				// Leftovers of killed sessions, only after our own socket is bound (so the sweep never holds our own
-				// path's lock while we start) and never our own path. Best effort in the background; only a count is logged.
-				void sweepStaleSockets(socketDirPath, { skip: sockPath }).then((count) => { if (count > 0) console.error(`gentle-remote-bridge: removed ${count} stale socket(s)`); }, () => undefined);
 			} catch (error) {
 				if (mine === generation) surface(ctx, error);
 			}
