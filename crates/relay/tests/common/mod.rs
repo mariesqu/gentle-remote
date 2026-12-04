@@ -65,6 +65,10 @@ pub struct Config {
     /// Origin the relay claims in the transcript. `None` = the cell URL it is served on.
     pub relay_origin: Option<String>,
     pub accept_rebind: bool,
+    /// `cellUrl` returned by `/v1/assign`. `None` = the cell URL this fake serves.
+    pub assign_cell_url: Option<String>,
+    /// Close the socket right after `host-hello-ack` (a session that flaps).
+    pub drop_after_active: bool,
 }
 
 pub struct State_ {
@@ -73,6 +77,8 @@ pub struct State_ {
     pub assigns: Mutex<Vec<AssignReq>>,
     pub conns: Mutex<Vec<Conn>>,
     generation: AtomicU32,
+    /// The next n TCP connections to the cell are dropped before the WebSocket upgrade.
+    pub refuse_next: AtomicU32,
     known: Mutex<Option<(u64, String)>>,
     cmd: broadcast::Sender<Cmd>,
     cell_url: String,
@@ -102,11 +108,14 @@ impl Fake {
             cfg: Mutex::new(Config {
                 relay_origin: None,
                 accept_rebind: true,
+                assign_cell_url: None,
+                drop_after_active: false,
             }),
             assign_script: Mutex::default(),
             assigns: Mutex::default(),
             conns: Mutex::default(),
             generation: AtomicU32::new(0),
+            refuse_next: AtomicU32::new(0),
             known: Mutex::new(None),
             cmd,
             cell_url: cell_url.clone(),
@@ -187,11 +196,18 @@ async fn assign_handler(
     }
     let status = axum::http::StatusCode::from_u16(status).unwrap();
     if status == 200 {
+        let cell = st
+            .cfg
+            .lock()
+            .unwrap()
+            .assign_cell_url
+            .clone()
+            .unwrap_or_else(|| st.cell_url.clone());
         (
             status,
             h,
             Json(
-                json!({ "v": 1, "cellUrl": st.cell_url, "assignmentEpoch": 7, "lease": "lease-secret-1" }),
+                json!({ "v": 1, "cellUrl": cell, "assignmentEpoch": 7, "lease": "lease-secret-1" }),
             ),
         )
     } else {
@@ -199,7 +215,25 @@ async fn assign_handler(
     }
 }
 
+/// Atomically decrements a non-zero counter; true when it did.
+fn take_one(c: &AtomicU32) -> bool {
+    loop {
+        let n = c.load(Ordering::SeqCst);
+        if n == 0 {
+            return false;
+        }
+        if c.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
 async fn serve_conn(tcp: tokio::net::TcpStream, st: Arc<State_>) {
+    if take_one(&st.refuse_next) {
+        return; // dropped: the dialler sees a transport error
+    }
     let mut conn = Conn::default();
     let captured = Arc::new(Mutex::new(Conn::default()));
     let cap = Arc::clone(&captured);
@@ -339,6 +373,9 @@ async fn serve_conn(tcp: tokio::net::TcpStream, st: Arc<State_>) {
         "leaseExpiresAt": now_ms() + 3_600_000, "activeConnIds": [], "pendingConns": [],
     });
     ws.send(Message::text(ack.to_string())).await.unwrap();
+    if st.cfg.lock().unwrap().drop_after_active {
+        return;
+    }
 
     loop {
         tokio::select! {
@@ -373,6 +410,8 @@ pub struct TestProvider {
     /// Subject for the n-th call (1-based).
     pub sub_for: Box<dyn Fn(u32) -> String + Send + Sync>,
     pub fail_next: AtomicU32,
+    /// The next n calls never return (a hung issuer).
+    pub hang_next: AtomicU32,
 }
 
 impl TestProvider {
@@ -382,6 +421,7 @@ impl TestProvider {
             calls: AtomicU32::new(0),
             sub_for: Box::new(|_| "user-1".into()),
             fail_next: AtomicU32::new(0),
+            hang_next: AtomicU32::new(0),
         })
     }
     pub fn with_sub(ttl_secs: u64, f: impl Fn(u32) -> String + Send + Sync + 'static) -> Arc<Self> {
@@ -390,6 +430,7 @@ impl TestProvider {
             calls: AtomicU32::new(0),
             sub_for: Box::new(f),
             fail_next: AtomicU32::new(0),
+            hang_next: AtomicU32::new(0),
         })
     }
     pub fn calls(&self) -> u32 {
@@ -400,6 +441,9 @@ impl TestProvider {
 impl TokenProvider for TestProvider {
     async fn token(&self) -> Result<String, TokenError> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if take_one(&self.hang_next) {
+            std::future::pending::<()>().await;
+        }
         if self.fail_next.load(Ordering::SeqCst) > 0 {
             self.fail_next.fetch_sub(1, Ordering::SeqCst);
             return Err(TokenError("issuer unreachable".into()));

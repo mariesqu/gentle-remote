@@ -162,6 +162,12 @@ impl ProofError {
     }
 }
 
+/// `now - issued` in milliseconds, saturating at the `i64` range (the inputs are untrusted).
+pub(crate) fn skew_offset_ms(now_ms: u64, issued: u64) -> i64 {
+    let d = i128::from(now_ms) - i128::from(issued);
+    d.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 /// Opens and validates a challenge and returns the base64 proof, or the reason the host must
 /// reject it (and close the socket).
 pub fn answer_challenge(ch: &Challenge, cx: &Context, now_ms: u64) -> Result<String, ProofError> {
@@ -259,7 +265,7 @@ pub fn answer_challenge(ch: &Challenge, cx: &Context, now_ms: u64) -> Result<Str
         && now_ms.saturating_sub(SKEW_MS) <= ch.expires_at)
     {
         return Err(ProofError::ClockSkew {
-            offset_ms: now_ms as i64 - issued as i64,
+            offset_ms: skew_offset_ms(now_ms, issued),
         });
     }
     Ok(STANDARD.encode(proof(&secret, transcript)))
@@ -493,6 +499,19 @@ mod tests {
             answer_challenge(&late, &c.cx(), c.now()),
             Err(ProofError::Window(_))
         ));
+    }
+
+    #[test]
+    fn clock_skew_offset_saturates_instead_of_overflowing() {
+        assert_eq!(skew_offset_ms(1_000, 400), 600);
+        assert_eq!(skew_offset_ms(400, 1_000), -600);
+        // Values above i64::MAX must not wrap or panic; the offset saturates.
+        assert_eq!(skew_offset_ms(0, u64::MAX), i64::MIN);
+        assert_eq!(skew_offset_ms(u64::MAX, 0), i64::MAX);
+        assert_eq!(
+            skew_offset_ms(i64::MAX as u64, u64::MAX - 20_000),
+            -9_223_372_036_854_755_808
+        );
     }
 
     fn clone_ch(c: &Challenge) -> Challenge {

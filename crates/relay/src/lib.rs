@@ -10,16 +10,24 @@
 //! * `controlResumeSecret` and the generation live in memory only ([`control::ResumeState`] has no
 //!   serialization), are sent only to rebind, and are dropped for a plain hello when the relay refuses.
 //! * Fresh token per dial; refresh keeps identical identity claims.
-//! * Tokens, leases, resume values and keys are never logged and are redacted in `Debug`.
+//! * Tokens, leases, resume values, keys and connection tickets are never logged and are redacted
+//!   in `Debug`.
+//! * Origins are `https://` only; plain `http://` to a loopback host needs the explicit
+//!   [`TransportPolicy::allow_insecure_loopback`] test option. Every token fetch is bounded by a
+//!   timeout and cancellable. Resume state is bound to the cell that issued it.
+//! * Permanent failures (assign 401/403, origin mismatch, clock skew, malformed token, insecure
+//!   origin) are reported as [`HostEvent::PermanentFailure`] and end `run_host` with `Err` after a
+//!   bounded number of identical occurrences; everything else is retried with backoff.
 //!
-//! Not here yet (T5, next unit): data-leg/splice handling and integration tests against the real
-//! relay. The seam is [`control::ControlEvent::Message`] (raw `connection-open` frames and other
+//! Integration tests against the real relay live in `crates/relay-it`. Not here yet: data-leg/splice
+//! handling. The seam is [`control::ControlEvent::Message`] (raw `connection-open` frames and other
 //! control messages) plus [`control::ControlSession::send`].
 
 pub mod assign;
 pub mod backoff;
 pub mod control;
 pub mod identity;
+pub mod origin;
 pub mod proof;
 pub mod supervisor;
 
@@ -29,6 +37,7 @@ pub use control::{
     ActiveInfo, CloseReason, ControlConfig, ControlEvent, ControlSession, ResumeState, connect,
 };
 pub use identity::{HostIdentity, TokenError, TokenIdentity, TokenProvider};
+pub use origin::TransportPolicy;
 pub use proof::ProofError;
 pub use supervisor::{HostConfig, HostEvent, run_host};
 
@@ -67,6 +76,10 @@ pub enum RelayError {
     AssignResponse(&'static str),
     #[error(transparent)]
     Token(#[from] TokenError),
+    #[error("refusing insecure origin {0} (https is required)")]
+    InsecureOrigin(String),
+    #[error("malformed token: {0}")]
+    MalformedToken(String),
     #[error("transport error: {0}")]
     Transport(String),
     #[error(transparent)]
@@ -79,6 +92,23 @@ pub enum RelayError {
     HandshakeTimeout,
     #[error("cancelled")]
     Cancelled,
+}
+
+impl RelayError {
+    /// A stable label when retrying cannot fix this failure (the host is unauthorized, the relay
+    /// claims another origin, the clock is off, the token is malformed, or the origin is insecure).
+    pub fn permanent_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::AssignStatus(401 | 403) => Some("assign-unauthorized"),
+            Self::Proof(ProofError::Transcript(f)) if f.iter().any(|n| n == "relayOrigin") => {
+                Some("origin-mismatch")
+            }
+            Self::Proof(ProofError::ClockSkew { .. }) => Some("clock-skew"),
+            Self::MalformedToken(_) => Some("malformed-token"),
+            Self::InsecureOrigin(_) => Some("insecure-origin"),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn now_ms() -> u64 {

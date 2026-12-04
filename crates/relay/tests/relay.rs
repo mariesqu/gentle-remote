@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use common::{Cmd, Fake, TestProvider, wait_until};
 use gentle_remote_relay::{
     Assignment, BackoffConfig, CloseReason, ControlConfig, ControlEvent, ControlSession,
-    HostConfig, HostEvent, HostIdentity, RelayError, TokenIdentity, assign,
+    HostConfig, HostEvent, HostIdentity, RelayError, TokenIdentity, TransportPolicy, assign,
     backoff::{backoff_delay, refresh_delay},
     connect, http_client, run_host,
 };
@@ -22,6 +22,29 @@ fn fast_backoff() -> BackoffConfig {
     }
 }
 
+fn loopback() -> TransportPolicy {
+    TransportPolicy {
+        allow_insecure_loopback: true,
+        ..TransportPolicy::default()
+    }
+}
+
+/// Default control config, allowed to talk plain http/ws to the loopback fake relay.
+fn ctl() -> ControlConfig {
+    ControlConfig {
+        transport: loopback(),
+        ..ControlConfig::default()
+    }
+}
+
+fn host_cfg(f: &Fake) -> HostConfig {
+    HostConfig {
+        control: ctl(),
+        backoff: fast_backoff(),
+        ..HostConfig::new(f.director.clone())
+    }
+}
+
 fn assignment(f: &Fake) -> Assignment {
     Assignment::new(f.cell_url.clone(), 7, "lease-secret-1")
 }
@@ -34,11 +57,12 @@ async fn open(
     cancel: &CancellationToken,
 ) -> Result<ControlSession<TestProvider>, RelayError> {
     let host = HostIdentity::from_secret([3u8; 32]);
+    let mut resume = resume;
     connect(
         &host,
         &assignment(f),
         Arc::clone(provider),
-        resume,
+        &mut resume,
         cfg,
         cancel,
     )
@@ -134,6 +158,7 @@ async fn assign_retries_503_and_429_with_a_fresh_token_each_time_then_succeeds()
         "hostid",
         true,
         &fast_backoff(),
+        &loopback(),
         &CancellationToken::new(),
     )
     .await
@@ -177,6 +202,7 @@ async fn assign_first_time_omits_reconnect_and_honours_retry_after() {
         "hostid",
         false,
         &cfg,
+        &loopback(),
         &CancellationToken::new(),
     )
     .await
@@ -208,6 +234,7 @@ async fn assign_gives_up_after_max_attempts_and_fails_fast_on_other_statuses() {
         "h",
         false,
         &cfg,
+        &loopback(),
         &CancellationToken::new(),
     )
     .await
@@ -223,6 +250,7 @@ async fn assign_gives_up_after_max_attempts_and_fails_fast_on_other_statuses() {
         "h",
         false,
         &cfg,
+        &loopback(),
         &CancellationToken::new(),
     )
     .await
@@ -255,6 +283,7 @@ async fn assign_backoff_is_cancellable() {
         "h",
         false,
         &cfg,
+        &loopback(),
         &cancel,
     )
     .await
@@ -270,15 +299,9 @@ async fn hello_headers_and_active_state() {
     let f = Fake::start().await;
     let provider = TestProvider::new(300);
     let host = HostIdentity::from_secret([3u8; 32]);
-    let s = open(
-        &f,
-        &provider,
-        None,
-        &ControlConfig::default(),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let s = open(&f, &provider, None, &ctl(), &CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(s.generation(), 1);
     assert!(!s.rebound());
 
@@ -318,7 +341,7 @@ async fn relay_origin_is_compared_by_exact_bytes_against_the_dialled_cell_url() 
             &f,
             &TestProvider::new(300),
             None,
-            &ControlConfig::default(),
+            &ctl(),
             &CancellationToken::new(),
         )
         .await
@@ -344,7 +367,7 @@ async fn ping_is_answered_with_pong_carrying_the_same_timestamp() {
         &f,
         &TestProvider::new(300),
         None,
-        &ControlConfig::default(),
+        &ctl(),
         &CancellationToken::new(),
     )
     .await
@@ -381,7 +404,7 @@ async fn silence_beyond_the_timeout_closes_the_session() {
     let f = Fake::start().await;
     let cfg = ControlConfig {
         silence_timeout: Duration::from_millis(300),
-        ..ControlConfig::default()
+        ..ctl()
     };
     let s = open(
         &f,
@@ -406,7 +429,7 @@ async fn an_oversize_control_frame_is_refused() {
         &f,
         &TestProvider::new(300),
         None,
-        &ControlConfig::default(),
+        &ctl(),
         &CancellationToken::new(),
     )
     .await
@@ -427,7 +450,8 @@ fn refresh_cfg() -> ControlConfig {
         refresh_lead_min: Duration::from_millis(1500),
         refresh_lead_max: Duration::from_millis(1500),
         refresh_retry: Duration::from_millis(100),
-        ..ControlConfig::default()
+        refresh_min_interval: Duration::from_millis(100),
+        ..ctl()
     }
 }
 
@@ -526,9 +550,7 @@ async fn rebind_sends_previous_generation_and_secret_and_is_consumed() {
     let f = Fake::start().await;
     let provider = TestProvider::new(300);
     let cancel = CancellationToken::new();
-    let mut s = open(&f, &provider, None, &ControlConfig::default(), &cancel)
-        .await
-        .unwrap();
+    let mut s = open(&f, &provider, None, &ctl(), &cancel).await.unwrap();
     let state = s.take_resume_state().unwrap();
     assert!(s.take_resume_state().is_none());
     assert_eq!(state.generation(), 1);
@@ -540,15 +562,9 @@ async fn rebind_sends_previous_generation_and_secret_and_is_consumed() {
     assert!(!format!("{s:?}").contains(&secret));
     f.command(Cmd::Drop);
 
-    let s2 = open(
-        &f,
-        &provider,
-        Some(state),
-        &ControlConfig::default(),
-        &cancel,
-    )
-    .await
-    .unwrap();
+    let s2 = open(&f, &provider, Some(state), &ctl(), &cancel)
+        .await
+        .unwrap();
     assert!(s2.rebound());
     assert_eq!(s2.generation(), 2);
     let hello = &f.conns()[1].hello;
@@ -562,22 +578,14 @@ async fn refused_rebind_falls_back_to_one_plain_hello_and_drops_the_secret() {
     let f = Fake::start().await;
     let provider = TestProvider::new(300);
     let cancel = CancellationToken::new();
-    let mut s = open(&f, &provider, None, &ControlConfig::default(), &cancel)
-        .await
-        .unwrap();
+    let mut s = open(&f, &provider, None, &ctl(), &cancel).await.unwrap();
     let state = s.take_resume_state().unwrap();
     let old_secret = f.conns()[0].secret_sent_by_relay.clone();
     f.state.cfg.lock().unwrap().accept_rebind = false; // e.g. relay process restarted
 
-    let s2 = open(
-        &f,
-        &provider,
-        Some(state),
-        &ControlConfig::default(),
-        &cancel,
-    )
-    .await
-    .unwrap();
+    let s2 = open(&f, &provider, Some(state), &ctl(), &cancel)
+        .await
+        .unwrap();
     assert!(!s2.rebound(), "this is a fresh session, not a rebind");
     let conns = f.conns();
     assert_eq!(
@@ -607,15 +615,9 @@ async fn refused_rebind_falls_back_to_one_plain_hello_and_drops_the_secret() {
 async fn cancellation_closes_gracefully_with_a_normal_close_frame() {
     let f = Fake::start().await;
     let cancel = CancellationToken::new();
-    let s = open(
-        &f,
-        &TestProvider::new(300),
-        None,
-        &ControlConfig::default(),
-        &cancel,
-    )
-    .await
-    .unwrap();
+    let s = open(&f, &TestProvider::new(300), None, &ctl(), &cancel)
+        .await
+        .unwrap();
     let (mut rx, _h) = drive(s);
     cancel.cancel();
     assert!(matches!(
@@ -631,26 +633,16 @@ async fn cancellation_during_the_handshake_returns_cancelled() {
     let f = Fake::start().await;
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let err = open(
-        &f,
-        &TestProvider::new(300),
-        None,
-        &ControlConfig::default(),
-        &cancel,
-    )
-    .await
-    .unwrap_err();
+    let err = open(&f, &TestProvider::new(300), None, &ctl(), &cancel)
+        .await
+        .unwrap_err();
     assert!(matches!(err, RelayError::Cancelled));
 }
 
 #[tokio::test]
 async fn supervisor_reconnects_rebinds_on_the_same_relay_and_shuts_down_gracefully() {
     let f = Fake::start().await;
-    let cfg = HostConfig {
-        director_origin: f.director.clone(),
-        control: ControlConfig::default(),
-        backoff: fast_backoff(),
-    };
+    let cfg = host_cfg(&f);
     let (tx, mut rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
     let task = tokio::spawn(run_host(
