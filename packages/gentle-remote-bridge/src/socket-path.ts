@@ -133,17 +133,21 @@ const SWEEP_MAX_ENTRIES = 64;
  * per-path lock and probe-then-unlink check as a bridge start, so a socket bound meanwhile is kept; a live,
  * unresponsive or unreadable entry is kept too. Never throws; at most 64 entries per call. Returns how many were removed.
  */
-export async function sweepStaleSockets(dir: string): Promise<number> {
+export async function sweepStaleSockets(dir: string, options: { skip?: string } = {}): Promise<number> {
 	let names: string[];
-	try { names = readdirSync(dir).filter((name) => /^s-.+\.sock$/.test(name)).sort().slice(0, SWEEP_MAX_ENTRIES); } catch { return 0; }
+	try { names = readdirSync(dir).filter((name) => /^s-.+\.sock$/.test(name)).sort(); } catch { return 0; }
 	let uid: number;
 	try { uid = currentUid(); } catch { return 0; }
 	let removed = 0;
+	let probed = 0;
 	for (const name of names) {
+		if (probed >= SWEEP_MAX_ENTRIES) break; // the cap counts probed candidates, so kept entries never starve later ones
 		const path = join(dir, name);
+		if (path === options.skip) continue;
 		try {
 			const stat = lstatSync(path);
 			if (!stat.isSocket() || stat.uid !== uid) continue;
+			probed += 1;
 			const gone = await withSocketLock(path, async () => {
 				await clearStaleSocket(path, { probeTimeoutMs: SWEEP_PROBE_MS }); // throws when live, busy or changed
 				return !existsSync(path);

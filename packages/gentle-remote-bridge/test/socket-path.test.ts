@@ -234,6 +234,32 @@ test("sweepStaleSockets removes dead s-*.sock sockets and keeps live, non-socket
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("sweepStaleSockets never touches the skipped path (the caller's own socket) and caps probes, not names", async () => {
+	const root = scratchDir();
+	try {
+		const dir = join(root, "d");
+		mkdirSync(dir, { mode: 0o700 });
+		const leaveBehind = async (path: string) => {
+			const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(path)}, () => console.log("up"))`], { stdio: ["ignore", "pipe", "inherit"] });
+			const up = new Promise<void>((resolve, reject) => { child.stdout.once("data", () => resolve()); child.once("exit", () => reject(new Error("child exited before binding"))); });
+			await up;
+			const exited = new Promise<void>((resolve) => { child.once("exit", () => resolve()); });
+			child.kill("SIGKILL");
+			await exited;
+		};
+		const own = join(dir, "s-aaa-own.sock");
+		const other = join(dir, "s-zzz-other.sock");
+		await leaveBehind(own);
+		await leaveBehind(other);
+		// Many non-socket entries that sort first must not use up the cap.
+		for (let i = 0; i < 70; i += 1) writeFileSync(join(dir, `s-b${String(i).padStart(3, "0")}.sock`), "x");
+		const removed = await sweepStaleSockets(dir, { skip: own });
+		assert.equal(existsSync(own), true, "the skipped path is left for its owner");
+		assert.equal(existsSync(other), false, "a stale socket after 70 kept non-sockets is still reached");
+		assert.equal(removed, 1);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("sweepStaleSockets does not throw on a missing directory", async () => {
 	const root = scratchDir();
 	try {
