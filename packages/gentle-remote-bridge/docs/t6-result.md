@@ -16,7 +16,7 @@ socket dir drwx------ and socket srw------- owned by me: yes
 4 redaction: [REDACTED] shown, fake values absent: yes (user message text contained [REDACTED] twice; grep count of the literal fake values in all follower logs = 0 for both)
 5 /new: old stream ended with shutdown or clean close: yes (session shutdown reason=new, then closed by the bridge); new tag with different epoch and session: yes; old socket removed: yes
 6 reload: same tag came back: yes; new epoch: yes; same session id: yes
-7 switch session: n/a (not run)
+7 switch session: yes, third pass (`/resume` picker): old stream ended with shutdown reason=resume, then closed; the session switched to came back under its own tag with a new epoch and its own session id; no bridge error (see "Step 7: switch session (third pass)")
 second session: separate tag: yes; events isolated: yes; question_open isolated: not testable (no dialog); no errors: yes
 quit: shutdown event + socket removed: yes (reason=quit, B's socket removed); other session unaffected: yes
 kill -9 then restart: no bridge error: yes (see finding 2: the new session has a different id, so the stale-socket replacement path was NOT exercised)
@@ -63,7 +63,7 @@ Tags differ per session. Session A1 is `s-470326754917`.
 2. **Stale socket path not exercised.** A restart is a new session (new id, so a new tag), because I did not use a resume option. The stale `s-fdf4763ec868.sock` therefore stays on disk, and the "stale socket replaced" behaviour was not tested. A stale socket whose session never resumes is never cleaned up. Check whether the bridge or follower should sweep stale sockets.
 3. **No permission dialog appeared** under "Permissions: NORMAL" for `touch /tmp/grc-compat-test-file`. So `ui_prompt` start and end, and `question_open=true` after a follower restart, are untested in the real TUI. The same applies to the `question_open` isolation between sessions. The T6 coverage gap remains open. It needs an action or setting that triggers a real dialog, which would have to come from the owner (for example a stricter permission mode).
 4. An extra `message role=system start/end` pair appears at the start of the first turn. This is not a failure.
-5. Step 7 (switch session) was not run.
+5. Step 7 (switch session) was not run in the first pass. It was run in the third pass below.
 
 ## Permission dialog run (second pass)
 
@@ -103,3 +103,50 @@ second session: ... question_open isolated: yes (B's hello showed question_open=
 
 - A recursive force delete is hard-blocked by a Gentle AI safety hook (no dialog). The confirmable dialog comes from the guarded `git push` policy, not from `Permissions: NORMAL`.
 - Both sessions quit cleanly (shutdown reason=quit), no socket was left in `$AGENT/remote`, and the follower was stopped.
+
+## Step 7: switch session (third pass)
+
+Same method as before (real Gentle Shell TUI under `expect`, 160x50, `gentle-shell -e <bridge path>`, Rust `follow` example on `$AGENT/remote`). The bridge was loaded from a frozen worktree copy of the source, not the main checkout. The project dir was a fresh `mktemp -d`. Model usage was expected. Message text is removed below.
+
+**Was there a blocker?** No. `/resume` exists in Gentle Shell 5.1.0 (pi 1.6.0) and opens a session picker. Step 7 was skipped in the first pass only because that run was told to do it only if simple.
+
+### Keys used
+
+1. Send one prompt (`say hi in five words`) in session A, then Enter. Wait for `settled`.
+2. `/new` then Enter: session B starts in the same process.
+3. `/resume` then Enter: the picker opens. It showed "Current Folder" with no sessions at first. Tab switches it to the "All" scope, which listed sessions from all folders.
+4. Down arrow twice. Each Down moves the marker one row. I moved it from the first entry to session A, which I recognised by its folder (my `mktemp` project dir) and its 3 messages. Typing a filter in the picker was unreliable, so I used arrows only.
+5. Enter: the picker closed and the TUI showed "Resumed session".
+6. `/quit` then Enter.
+
+The screen was read from the captured pty output. A resize toggle (`stty rows` on the spawned pty) forced a full redraw, because the TUI only sends incremental updates.
+
+### Sanitized follower lines
+
+Session A is tag `s-2c9ce14c197b`, session B is tag `s-6f54437a7fc5`. The session id is the first 8 characters, the epoch the first 4.
+
+```
+[s-2c9ce14c197b] hello epoch=caf4 session=01a24351 rev=1 working=false question_open=false
+[s-2c9ce14c197b] event rev=2..9 kind=agent/message (start, system, user and assistant messages, settled)
+[s-2c9ce14c197b] event rev=10 kind=session {"phase":"shutdown","reason":"new"}
+[s-2c9ce14c197b] closed by the bridge (clean end of stream)
+[s-6f54437a7fc5] hello epoch=1d41 session=01a24352 rev=1 working=false question_open=false
+[s-6f54437a7fc5] event rev=2 kind=session {"phase":"shutdown","reason":"resume"}
+[s-6f54437a7fc5] closed by the bridge (clean end of stream)
+[s-2c9ce14c197b] hello epoch=cba0 session=01a24351 rev=1 working=false question_open=false
+[s-2c9ce14c197b] event rev=2 kind=session {"phase":"shutdown","reason":"quit"}
+[s-2c9ce14c197b] closed by the bridge (clean end of stream)
+```
+
+### Result
+
+- The stream of the session left (B) ended with `shutdown reason=resume`, then a clean close.
+- The session switched to (A) appeared under its own tag with a new epoch (`caf4` to `cba0`) and its own session id (`01a24351`). Its rev started again at 1.
+- Session B had its own id (`01a24352`), so the two sessions did not mix.
+- No bridge error banner (0 matches in the captured screen). No RESYNC. After `/quit` `$AGENT/remote` was empty.
+
+### Not covered
+
+- A switch from the picker to a session in another folder was not tried.
+- `/resume` was the only switch command tried.
+
