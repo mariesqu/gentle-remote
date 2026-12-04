@@ -112,6 +112,13 @@ async fn main() {
         eprintln!("usage: follow <socket path | directory with s-*.sock sockets>");
         std::process::exit(2);
     };
+    if !target.exists() {
+        eprintln!(
+            "follow: {} does not exist (expected a bridge socket or the directory holding s-*.sock sockets)",
+            target.display()
+        );
+        std::process::exit(1);
+    }
     if !target.is_dir() {
         follow(target).await;
         return;

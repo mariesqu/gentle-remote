@@ -7,12 +7,15 @@ You run it by hand, about 15 minutes. Nothing here changes your Gentle Shell ins
 ## Before you start
 - Use a **throwaway project directory** and a model you are happy to spend a few prompts on. The example binary prints the session's own text (messages, tool arguments) to your terminal, so do not paste its output anywhere you would not paste the session.
 - Node 24 or newer is what Gentle Shell already runs on. You need a Rust toolchain for the follower (`. "$HOME/.cargo/env"`).
-- Your agent directory is `$GENTLE_PI_AGENT_HOME`, else `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`. Below it is written `$AGENT` (set it once per terminal):
+- The bridge puts its sockets in `<agent dir>/remote`. Gentle Shell sets the agent directory for its own process (`GENTLE_PI_AGENT_HOME`), but a plain terminal does not have that variable, so set it yourself. With the default isolated home it is `~/.gentle-shell/agent`; with `gentle-shell --link` it is `~/.pi/agent`; with `--home <path>` it is that path. Below it is written `$AGENT`.
+- **Run this block in every terminal you open (B, A and C)**: exported variables exist only in the terminal where you typed them, and an empty `$BRIDGE` makes `gentle-shell -e` try to load the current directory as an extension.
 
 ```sh
-export AGENT="${GENTLE_PI_AGENT_HOME:-${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}"
-export REPO="$(git rev-parse --show-toplevel)"   # run from inside the gentle-remote checkout
+cd /path/to/gentle-remote                      # your checkout
+export AGENT="$HOME/.gentle-shell/agent"       # adjust for --link or --home, see above
+export REPO="$(git rev-parse --show-toplevel)"
 export BRIDGE="$REPO/packages/gentle-remote-bridge/src/extension.ts"
+echo "AGENT=$AGENT BRIDGE=$BRIDGE"            # both must be non-empty absolute paths
 mkdir -p /tmp/grc-compat-a /tmp/grc-compat-b
 ```
 
@@ -26,7 +29,7 @@ cargo build -p gentle-remote-shell-client --example follow
 mkdir -p "$AGENT/remote"; chmod 700 "$AGENT/remote"   # only if it does not exist yet
 cargo run -q -p gentle-remote-shell-client --example follow -- "$AGENT/remote"
 ```
-It prints `watching <dir> for s-*.sock` and then waits. It follows every `s-*.sock` that appears, prints one line per event, and follows a path again when it reappears (a reload). Leave it running. Stop it with Ctrl-C when you are done.
+It prints `watching <dir> for s-*.sock` and then waits. If it prints `does not exist`, `$AGENT` is wrong or empty in this terminal: go back to the setup block. It follows every `s-*.sock` that appears, prints one line per event, and follows a path again when it reappears (a reload). Leave it running. Stop it with Ctrl-C when you are done.
 
 Output lines look like this (the tag in brackets is the socket file name, one per session):
 ```
@@ -53,6 +56,7 @@ Write down what terminal B printed after each action. "Expected" is what must be
 2. **A tool call.** Type `run the bash command: echo hello-from-compat-test`.
    Expected: `kind=tool_execution` with `"phase":"start"`, `"toolName":"bash"` and the command in `args`, then `"phase":"end"` with `"isError":false`.
 3. **A permission prompt.** Ask for an action that makes Gentle Shell show a confirmation or permission dialog under your current permission settings, for example `run the bash command: touch /tmp/grc-compat-test-file`. If nothing asks, say which action you tried.
+   Under the default `Permissions: NORMAL` a `touch` in `/tmp` may run without any dialog (the 2026-12-04 run saw none; see `t6-result.md`); then note the action and move on.
    Expected: `kind=ui_prompt` with `"phase":"start"` and a `title`, while the dialog is still open. While it is open, stop the follower in terminal B (Ctrl-C) and start it again with the same command: its new `hello` line must show `question_open=true` (and `working=true` if the agent is mid-turn). Answer the dialog; the restarted follower prints `kind=ui_prompt {"phase":"end"}`. A restarted follower never errors: it just prints a fresh `hello`.
 4. **A redaction check.** Type `remember this fake secret: password=hunter2hunter2 and token ghp_abcdefghijklmnopqrstuvwxyz0123456789` (both are fake).
    Expected: in the `kind=message` lines the text shows `[REDACTED]` in place of both values; neither value appears anywhere in terminal B. (Redaction is best effort, see `src/redact.ts`; this only checks that the common shapes are masked in a real session.)
@@ -75,7 +79,7 @@ Expected: terminal B now shows a second tag. Send a prompt in terminal C, then o
 
 ## 5. Shutdown and a crash
 1. In terminal C run `/quit` (or Ctrl-D). Expected: its tag prints `kind=session {"phase":"shutdown","reason":"quit"}` and `closed by the bridge`; its socket file disappears; terminal A is unaffected.
-2. Optional: in terminal A's project, find the Gentle Shell process (`pgrep -fl gentle-shell`) and `kill -9` it. Expected: its tag ends with an `error:` or `closed` line, and a stale `s-….sock` file may remain. Start `gentle-shell -e "$BRIDGE"` again in the same directory and resume the same session if you can: it must start without a bridge error (a stale socket nobody listens on is replaced; a live one is never removed).
+2. Optional: find the `pi` process of terminal A's session and `kill -9` it. Do not pick it by `pgrep -fl gentle-shell` alone: other Gentle Shell sessions (including the one you may be working in) match too. Use `ps -o pid,ppid,command -t <tty of terminal A>` (find the tty with `tty` in terminal A before starting the session), and kill the `pi` (node) process, not the `gentle-shell` launcher: killing the launcher only hangs up the terminal and the session shuts down cleanly. Expected: its tag ends with an `error:` or `closed` line, and a stale `s-….sock` file may remain. Start `gentle-shell -e "$BRIDGE"` again in the same directory and resume the same session if you can: it must start without a bridge error (a stale socket nobody listens on is replaced; a live one is never removed).
 3. Quit the remaining sessions and stop the follower with Ctrl-C. Check `ls -l "$AGENT/remote"`: no socket of a quit session remains, and no `*.lock` file is left behind.
 
 ## 6. Checklist to paste back
