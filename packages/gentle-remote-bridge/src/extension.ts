@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BridgeServer, type BridgeServerOptions, type SessionState } from "./server.ts";
 import { clip, safeText } from "./redact.ts";
-import { BridgeStartError, ensureSocketDir, sessionSocketName } from "./socket-path.ts";
+import { BridgeStartError, ensureSocketDir, sessionSocketName, sweepStaleSockets } from "./socket-path.ts";
 
 // gentle-remote-bridge, EPIC-1 M1: a read-only, ordered event stream for one Gentle Shell
 // session. It never accepts a command that changes the session (M2 is gated, see
@@ -65,7 +65,8 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 			openPrompts = 0;
 			try {
 				// Inside the try: a path that cannot be made safely (no per-user temp dir) is a surfaced start failure.
-				const sockPath = join(ensureSocketDir(agentDir, env), sessionSocketName(sessionId));
+				const socketDirPath = ensureSocketDir(agentDir, env);
+				const sockPath = join(socketDirPath, sessionSocketName(sessionId));
 				const serverOptions: BridgeServerOptions = {
 					sockPath, sessionId,
 					ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes,
@@ -77,6 +78,9 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 				live = { server, sessionId, sockPath };
 				server.emit("session", { phase: "start", reason: typeof reason === "string" ? reason : "startup" });
 				options.onLifecycle?.({ kind: "open", epoch: server.epoch, sessionId, sockPath });
+				// Leftovers of killed sessions, only after our own socket is bound (so the sweep never holds our own
+				// path's lock while we start) and never our own path. Best effort in the background; only a count is logged.
+				void sweepStaleSockets(socketDirPath, { skip: sockPath }).then((count) => { if (count > 0) console.error(`gentle-remote-bridge: removed ${count} stale socket(s)`); }, () => undefined);
 			} catch (error) {
 				if (mine === generation) surface(ctx, error);
 			}

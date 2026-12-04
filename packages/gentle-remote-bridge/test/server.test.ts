@@ -3,7 +3,7 @@ import { existsSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { BridgeServer, type BridgeServerOptions } from "../src/server.ts";
-import { BridgeStartError } from "../src/socket-path.ts";
+import { BridgeStartError, withSocketLock } from "../src/socket-path.ts";
 import { scratchDir, TestClient, until } from "./support.ts";
 
 async function open(t: TestContext, options: Partial<BridgeServerOptions> = {}): Promise<{ server: BridgeServer; sock: string; root: string }> {
@@ -250,4 +250,35 @@ test("an event that cannot be encoded does not advance the revision or break the
 	assert.deepEqual(client.events[0]!.data, { truncated: true });
 	assert.equal(server.rev, 2);
 	assert.equal((await client.request({ cmd: "replay", after: 0 })).frames.length, 2, "the ring has the same two events");
+});
+
+test("start waits for a briefly held socket lock (another session's stale-socket sweep) instead of failing in_use", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "s-resumed.sock");
+	// Hold the path's lock the way a sweep probing this socket does, for about the sweep probe timeout.
+	let entered!: () => void;
+	const inside = new Promise<void>((resolve) => { entered = resolve; });
+	const held = withSocketLock(sock, async () => { entered(); await new Promise((resolve) => setTimeout(resolve, 300)); });
+	await inside;
+	const server = await BridgeServer.open({ sockPath: sock, sessionId: "resumed" });
+	t.after(() => server.close());
+	await held;
+	assert.equal(statSync(sock).isSocket(), true, "the bridge bound its socket once the lock was released");
+});
+
+test("start still fails in_use when the lock stays held past the bounded wait", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "s-busy.sock");
+	let release!: () => void;
+	let entered!: () => void;
+	const inside = new Promise<void>((resolve) => { entered = resolve; });
+	const held = withSocketLock(sock, () => new Promise<void>((resolve) => { release = resolve; entered(); }));
+	await inside;
+	const started = Date.now();
+	await assert.rejects(BridgeServer.open({ sockPath: sock, sessionId: "busy" }), (error: unknown) => error instanceof BridgeStartError && error.code === "in_use");
+	assert.ok(Date.now() - started < 5_000, "the wait is bounded");
+	release();
+	await held;
 });
