@@ -1,0 +1,265 @@
+
+### 0. search list BEFORE
+    "~/Library/Keychains/login.keychain-db"
+
+### 1. build + prepare binaries (ad-hoc signed, identifier com.gentle-remote.host)
+warning: unnecessary `unsafe` block
+   --> src/nx.rs:295:77
+    |
+295 | ...   let ac = unsafe { SecAccessControlCreateWithFlags(ptr::null(), kr_s(unsafe { kSecAttrAccessibleWhenUnlockedThisDeviceOnly }),...
+    |                ------ because it's nested under this `unsafe` block       ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-a: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/kc-plain: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/se-a: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/se-imp: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-imp: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign: replacing existing signature
+OWNER-ATTENDED run. Mouse only. NEVER press Enter or Return. Each step waits up to 60 s, then moves on.
+Scratch keychain password (only if a dialog asks): shown on the terminal only, not recorded.
+A1a key created (extractable=false); trusted application list passed to SecAccessCreate: [~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-a]
+A1b self-signed cert (TBS signed through SecKeyCreateSignature) added: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/A.crt (331 bytes DER)
+pubpoint=044c7e88d1e5fea7230170c1a0f50e5733d730c6d11a3e8117c3dcc45490ec2b42cc5c72a129032be2f6d89493bf8be53a68dace8b45712d84531fed6f047c36b2
+access: 3 entries
+    entry 0:
+        authorizations (1): encrypt
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A)
+        applications: <null>
+    entry 1:
+        authorizations (6): decrypt derive export_clear export_wrapped mac sign
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A)
+        applications (1):
+            0: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-a (OK)
+                requirement: cdhash H"671a3600a921c79fe3de6cce4ed155fb0ebaa298"
+    entry 2:
+        authorizations (1): change_acl
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A)
+        applications (0):
+
+################################################################
+##  A1: codesign impostor with key A (ACL = host binary only)
+##  A macOS dialog should appear within a few seconds.
+##  Expected: signing fails.
+##  >>> CLICK WITH THE MOUSE:  Deny  <<<   (NEVER press Enter or Return)
+##  If a password field is shown: the scratch keychain password is on the terminal only (not recorded).
+##  (waiting up to 60 s)
+################################################################
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A1: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A1: errSecInternalComponent
+spikes/04-bridge/keychain/run-gate.sh: line 53: 43125 Terminated: 15          sleep "$secs"
+[exit 1 after 2s; dialog-helper-at-timeout='']
+OBSERVED A1 (Deny): codesign exit=1 after 2s
+[reap: helper(s) started by this step still present: 43126 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 43126 ): killed before the next step
+
+################################################################
+##  A2: codesign impostor with key A (ACL = host binary only)
+##  A macOS dialog should appear within a few seconds.
+##  Does one click let codesign sign with the non-extractable key A?
+##  >>> CLICK WITH THE MOUSE:  Allow (NOT Always Allow)  <<<   (NEVER press Enter or Return)
+##  If a password field is shown: the scratch keychain password is on the terminal only (not recorded).
+##  (waiting up to 60 s)
+################################################################
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A2: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A2: errSecInternalComponent
+spikes/04-bridge/keychain/run-gate.sh: line 53: 48798 Terminated: 15          sleep "$secs"
+[exit 1 after 8s; dialog-helper-at-timeout='']
+OBSERVED A2 (Allow (NOT Always Allow)): codesign exit=1 after 8s
+[reap: helper(s) started by this step still present: 56468 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 56468 ): killed before the next step
+
+################################################################
+##  A3: codesign impostor with key A (ACL = host binary only)
+##  A macOS dialog should appear within a few seconds.
+##  Does Always Allow add codesign for good?
+##  >>> CLICK WITH THE MOUSE:  Always Allow  <<<   (NEVER press Enter or Return)
+##  If a password field is shown: the scratch keychain password is on the terminal only (not recorded).
+##  (waiting up to 60 s)
+################################################################
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A3: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A3: errSecInternalComponent
+spikes/04-bridge/keychain/run-gate.sh: line 53: 57956 Terminated: 15          sleep "$secs"
+[exit 1 after 8s; dialog-helper-at-timeout='']
+OBSERVED A3 (Always Allow): codesign exit=1 after 8s
+[reap: helper(s) started by this step still present: 66158 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 66158 ): killed before the next step
+
+### A4 (no banner, hands off): sign again; if a dialog appears click Deny
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A4: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A4: errSecInternalComponent
+spikes/04-bridge/keychain/run-gate.sh: line 53: 70015 Terminated: 15          sleep "$secs"
+[exit 1 after 9s; dialog-helper-at-timeout='']
+OBSERVED A4: codesign after A2/A3: exit=1 after 9s (0 and fast = silent now)
+[reap: helper(s) started by this step still present: 74800 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 74800 ): killed before the next step
+
+################################################################
+##  A5: other-identifier impostor (com.other.impostor) build of our tool uses key A through the Security API (not codesign)
+##  A macOS dialog should appear within a few seconds.
+##  Expected: refused.
+##  >>> CLICK WITH THE MOUSE:  Deny  <<<   (NEVER press Enter or Return)
+##  If a password field is shown: the scratch keychain password is on the terminal only (not recorded).
+##  (waiting up to 60 s)
+################################################################
+ERROR SecKeyCreateSignature: CFError domain=NSOSStatusErrorDomain code=-128 (user canceled) desc=The operation couldn’t be completed. (OSStatus error -128 - CSSM Exception: -2147415839 CSSMERR_CSP_USER_CANCELED)
+spikes/04-bridge/keychain/run-gate.sh: line 53: 78011 Terminated: 15          sleep "$secs"
+[exit 1 after 8s; dialog-helper-at-timeout='']
+OBSERVED A5 (Deny): other-identifier impostor (com.other.impostor) SecKeyCreateSignature exit=1
+[reap: helper(s) started by this step still present: 84322 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 84322 ): killed before the next step
+
+### A6: security export of key A, with prompts allowed (it may show a dialog: click Deny)
+security: SecKeychainItemExport: The contents of this item cannot be retrieved.
+spikes/04-bridge/keychain/run-gate.sh: line 53: 90296 Terminated: 15          sleep "$secs"
+[exit 1 after 0s; dialog-helper-at-timeout='']
+OBSERVED A6: export exit=1 (1 = refused regardless of dialog, no file)
+
+### A7: key A4 (codesign entry requires the keychain passphrase), created by the host binary
+A1a key created (extractable=false); trusted application list passed to SecAccessCreate: [~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign]
+A1a extra ACL entry: sign, applications=/usr/bin/codesign, selector=RequirePassphrase
+A1b self-signed cert (TBS signed through SecKeyCreateSignature) added: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/A4.crt (334 bytes DER)
+pubpoint=04f2ea01b0139caa8222c3981095126a9aa92cf14ab2b654cabac9a2de4fb9efef999eb563386abdc71fbfca6a31ec474696ecdec2b4fd05acaffd293142634fdb
+access: 4 entries
+    entry 0:
+        authorizations (6): decrypt derive export_clear export_wrapped mac sign
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A4)
+        applications (1):
+            0: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/nx-codesign (OK)
+                requirement: cdhash H"671a3600a921c79fe3de6cce4ed155fb0ebaa298"
+    entry 1:
+        authorizations (1): encrypt
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A4)
+        applications: <null>
+    entry 2:
+        authorizations (1): sign
+        don't-require-password
+        description: codesign sign with passphrase
+        applications (1):
+            0: /usr/bin/codesign (OK)
+                requirement: identifier "com.apple.security.codesign" and anchor apple
+    entry 3:
+        authorizations (1): change_acl
+        don't-require-password
+        description: gentle-remote cert A signing key (gr-gate-A4)
+        applications (0):
+
+################################################################
+##  A7a: codesign impostor with key A4
+##  A macOS dialog should appear within a few seconds.
+##  Expected: signing fails.
+##  >>> CLICK WITH THE MOUSE:  Deny  <<<   (NEVER press Enter or Return)
+##  If a password field is shown: the scratch keychain password is on the terminal only (not recorded).
+##  (waiting up to 60 s)
+################################################################
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A7a: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A7a: errSecInternalComponent
+spikes/04-bridge/keychain/run-gate.sh: line 53: 91659 Terminated: 15          sleep "$secs"
+[exit 1 after 8s; dialog-helper-at-timeout='']
+OBSERVED A7a (Deny): codesign exit=1 after 8s
+[reap: helper(s) started by this step still present: 912 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 912 ): killed before the next step
+
+################################################################
+##  A7b: codesign impostor with key A4
+##  A macOS dialog should appear within a few seconds.
+##  Does a typed password let codesign sign?
+##  >>> CLICK WITH THE MOUSE:  Allow (type the scratch password shown on the terminal in the field first, then click the button)  <<<   (NEVER press Enter or Return)
+##  If a password field is shown: the scratch keychain password is on the terminal only (not recorded).
+##  (waiting up to 60 s)
+################################################################
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A7b: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A7b: errSecInternalComponent
+spikes/04-bridge/keychain/run-gate.sh: line 53:  5446 Terminated: 15          sleep "$secs"
+[exit 1 after 8s; dialog-helper-at-timeout='']
+OBSERVED A7b (Allow (type the scratch password shown on the terminal in the field first, then click the button)): codesign exit=1 after 8s
+[reap: helper(s) started by this step still present: 13601 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 13601 ): killed before the next step
+
+### A7c (no banner, hands off): sign again; if a dialog appears click Deny
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A7c: replacing existing signature
+~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/gate/bin/imp-A7c: errSecInternalComponent
+spikes/04-bridge/keychain/run-gate.sh: line 53: 15085 Terminated: 15          sleep "$secs"
+[exit 1 after 8s; dialog-helper-at-timeout='']
+OBSERVED A7c: codesign after A7b: exit=1 after 8s (0 and fast = silent now)
+[reap: helper(s) started by this step still present: 23164 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 23164 ): killed before the next step
+OK gen: SE key created with userPresence; blob 427 bytes written 0600; pub=04d7f0ac95d13b57...
+
+################################################################
+##  B1: Secure Enclave key, user presence
+##  A macOS dialog should appear within a few seconds.
+##  System presence prompt (Touch ID or password), requested by se-a.
+##  >>> CLICK WITH THE MOUSE:  Cancel  <<<   (NEVER press Enter or Return)
+##  If a password field is shown: the scratch keychain password is on the terminal only (not recorded).
+##  (waiting up to 60 s)
+################################################################
+OK reload: key re-created from blob (no prompt yet); signing (ui=true)
+ERROR reload/sign: domain=com.apple.LocalAuthentication code=-2 desc=Authentication canceled.
+spikes/04-bridge/keychain/run-gate.sh: line 215: 27861 Terminated: 15          sleep 60
+OBSERVED B1 (Cancel): se-a sign exit=1, signature file: se.sig: No such file or directory
+[reap: helper(s) started by this step still present: 27884 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 27884 ): killed before the next step
+
+################################################################
+##  B2: Secure Enclave key, user presence
+##  A macOS dialog should appear within a few seconds.
+##  System presence prompt (Touch ID or password), requested by se-a.
+##  >>> CLICK WITH THE MOUSE:  authenticate with Touch ID, or enter your Mac password and click OK  <<<   (NEVER press Enter or Return)
+##  If a password field is shown: the scratch keychain password is on the terminal only (not recorded).
+##  (waiting up to 60 s)
+################################################################
+OK reload: key re-created from blob (no prompt yet); signing (ui=true)
+ERROR reload/sign: domain=com.apple.LocalAuthentication code=-2 desc=Authentication canceled.
+spikes/04-bridge/keychain/run-gate.sh: line 215: 33843 Terminated: 15          sleep 60
+OBSERVED B2 (authenticate with Touch ID, or enter your Mac password and click OK): se-a sign exit=1, signature file: se.sig: No such file or directory
+[reap: helper(s) started by this step still present: 39047 ; killing only these]
+OBSERVED STALE dialog helper(s) found after step (pids 39047 ): killed before the next step
+
+################################################################
+##  B3: Secure Enclave key, user presence
+##  A macOS dialog should appear within a few seconds.
+##  System presence prompt (Touch ID or password), requested by se-imp.
+##  >>> CLICK WITH THE MOUSE:  Cancel  <<<   (NEVER press Enter or Return)
+##  If a password field is shown: the scratch keychain password is on the terminal only (not recorded).
+##  (waiting up to 60 s)
+################################################################
+OK reload: key re-created from blob (no prompt yet); signing (ui=true)
+ERROR reload/sign: domain=com.apple.LocalAuthentication code=-1000 desc=Authentication failure.
+spikes/04-bridge/keychain/run-gate.sh: line 215: 40574 Terminated: 15          sleep 60
+OBSERVED B3 (Cancel): se-imp sign exit=1, signature file: se.sig: No such file or directory
+
+### cleanup
+[delete-keychain gate.keychain-db exit 0]
+search list unchanged
+
+=================== OBSERVED SUMMARY (attended) ===================
+OBSERVED A1 (Deny): codesign exit=1 after 2s
+OBSERVED STALE dialog helper(s) found after step (pids 43126 ): killed before the next step
+OBSERVED A2 (Allow (NOT Always Allow)): codesign exit=1 after 8s
+OBSERVED STALE dialog helper(s) found after step (pids 56468 ): killed before the next step
+OBSERVED A3 (Always Allow): codesign exit=1 after 8s
+OBSERVED STALE dialog helper(s) found after step (pids 66158 ): killed before the next step
+OBSERVED A4: codesign after A2/A3: exit=1 after 9s (0 and fast = silent now)
+OBSERVED STALE dialog helper(s) found after step (pids 74800 ): killed before the next step
+OBSERVED A5 (Deny): other-identifier impostor (com.other.impostor) SecKeyCreateSignature exit=1
+OBSERVED STALE dialog helper(s) found after step (pids 84322 ): killed before the next step
+OBSERVED A6: export exit=1 (1 = refused regardless of dialog, no file)
+OBSERVED A7a (Deny): codesign exit=1 after 8s
+OBSERVED STALE dialog helper(s) found after step (pids 912 ): killed before the next step
+OBSERVED A7b (Allow (type the scratch password shown on the terminal in the field first, then click the button)): codesign exit=1 after 8s
+OBSERVED STALE dialog helper(s) found after step (pids 13601 ): killed before the next step
+OBSERVED A7c: codesign after A7b: exit=1 after 8s (0 and fast = silent now)
+OBSERVED STALE dialog helper(s) found after step (pids 23164 ): killed before the next step
+OBSERVED B1 (Cancel): se-a sign exit=1, signature file: se.sig: No such file or directory
+OBSERVED STALE dialog helper(s) found after step (pids 27884 ): killed before the next step
+OBSERVED B2 (authenticate with Touch ID, or enter your Mac password and click OK): se-a sign exit=1, signature file: se.sig: No such file or directory
+OBSERVED STALE dialog helper(s) found after step (pids 39047 ): killed before the next step
+OBSERVED B3 (Cancel): se-imp sign exit=1, signature file: se.sig: No such file or directory
+Transcript: ~/GitLab/gentle-remote/spikes/04-bridge/keychain/evidence/run-gate-attended.txt
