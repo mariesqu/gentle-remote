@@ -12,13 +12,13 @@ The host daemon and the `gentle-remote-bridge` extension talk over a same-user l
 
 Residual risks accepted for v1, each ending with its [ADR-0010](docs/adr/0010-authorization.md) cross-reference (ADR-0010 risks 5 to 7, 9 and 10 are listed there only):
 
-- The gentle-desktop-feed inbox cannot be disabled by an extension (not an ADR-0010 item).
-- Registry wipe is a denial of service, all devices unpaired (ADR-0010 risk 1).
-- A wipe followed by a consistent rogue re-setup is undetected by the host itself and is caught only by the phone pins or by the operator comparing the terminal fingerprint with the operator's kept fingerprint. Impact: until the operator re-establishes the registry, the attacker controls the device list. It signs the new registry with its own Secure Enclave key (the registry signing key; no owner presence is involved) and can add a device whose approval key it holds (the approval key of an attacker-added device, not presence-gated), so device-signed approvals, prompt, steer and abort can be forged in that window. A paired phone's refusal is detection and alert only: it does not revoke anything or end the window (ADR-0010 risk 2).
-- A compromised terminal or a click-through of the presence prompt (the prompt does not say what is signed) can sign a registry change (ADR-0010 risk 3).
-- A copy of the key blob can request signatures, each needing the owner's presence (ADR-0010 risk 4).
-- Secure Enclave hardware (Apple silicon or T2) is required (ADR-0010 risk 8).
-- E2EE v2 has no forward secrecy against host-key compromise (owner decision; fixing it needs a wire change, post-v1; recorded in [ADR-0009](docs/adr/0009-e2ee.md)) (not an ADR-0010 item).
+1. The gentle-desktop-feed inbox cannot be disabled by an extension (not an ADR-0010 item).
+2. Registry wipe is a denial of service, all devices unpaired (ADR-0010 risk 1).
+3. A wipe followed by a consistent rogue re-setup is undetected by the host itself and is caught only by the phone pins or by the operator comparing the terminal fingerprint with the operator's kept fingerprint. Impact: until the operator re-establishes the registry, the attacker controls the device list. It signs the new registry with its own Secure Enclave key (the registry signing key; no owner presence is involved) and can add a device whose approval key it holds (the approval key of an attacker-added device, not presence-gated), so device-signed approvals, prompt, steer and abort can be forged in that window. A paired phone's refusal is detection and alert only: it does not revoke anything or end the window (ADR-0010 risk 2).
+4. A compromised terminal or a click-through of the presence prompt (the prompt does not say what is signed) can sign a registry change (ADR-0010 risk 3).
+5. A copy of the key blob can request signatures, each needing the owner's presence (ADR-0010 risk 4).
+6. Secure Enclave hardware (Apple silicon or T2) is required (ADR-0010 risk 8).
+7. E2EE v2 has no forward secrecy against host-key compromise (owner decision, fixing it needs a wire change, post-v1; see [ADR-0009](docs/adr/0009-e2ee.md); not an ADR-0010 item).
 
 Separately from the list, closing the terminal ends the session; nothing beyond the persisted Pi session file is preserved.
 
