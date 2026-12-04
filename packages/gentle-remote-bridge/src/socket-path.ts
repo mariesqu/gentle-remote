@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, linkSync, readdirSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { connect } from "node:net";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 // One socket per session, so concurrent sessions never unlink each other (ADR-0015).
 // macOS sun_path is 104 bytes including the NUL: stay at or below SAFE_PATH_BYTES.
@@ -138,12 +138,14 @@ export async function sweepStaleSockets(dir: string, options: { skip?: string } 
 	try { names = readdirSync(dir).filter((name) => /^s-.+\.sock$/.test(name)).sort(); } catch { return 0; }
 	let uid: number;
 	try { uid = currentUid(); } catch { return 0; }
+	const skipName = options.skip ? basename(options.skip) : undefined;
+	const skipDir = options.skip ? resolve(dirname(options.skip)) : undefined;
 	let removed = 0;
 	let probed = 0;
 	for (const name of names) {
-		if (probed >= SWEEP_MAX_ENTRIES) break; // the cap counts probed candidates, so kept entries never starve later ones
+		if (probed >= SWEEP_MAX_ENTRIES) break; // the cap counts sockets probed, live or stale; names that are not sockets of ours are not counted
 		const path = join(dir, name);
-		if (path === options.skip) continue;
+		if (skipName !== undefined && name === skipName && resolve(dir) === skipDir) continue;
 		try {
 			const stat = lstatSync(path);
 			if (!stat.isSocket() || stat.uid !== uid) continue;

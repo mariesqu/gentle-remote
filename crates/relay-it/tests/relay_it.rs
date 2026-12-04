@@ -656,8 +656,11 @@ async fn start_once_returns_the_spawn_error_unchanged() {
         })
     })
     .await;
-    assert_eq!(got.err(), Some(err.clone()));
-    assert!(common::is_port_race(&err));
+    let returned = got.err();
+    assert_eq!(returned, Some(err));
+    assert!(common::is_port_race(
+        &returned.expect("start_once returned an error")
+    ));
 }
 
 #[test]
