@@ -87,6 +87,10 @@ pub enum RelayError {
     MalformedToken(String),
     #[error("transport error: {0}")]
     Transport(String),
+    /// The control socket could not be opened (DNS, TCP, TLS, WebSocket upgrade, or a timeout
+    /// before the upgrade finished): the host hello was never sent.
+    #[error("could not open the control socket: {0}")]
+    Dial(String),
     #[error(transparent)]
     Proof(#[from] ProofError),
     #[error("protocol violation: {0}")]
@@ -100,6 +104,23 @@ pub enum RelayError {
 }
 
 impl RelayError {
+    /// Whether a connect failing with this error got as far as the relay seeing our hello (or
+    /// the handshake stalling there). Dial-level failures, token trouble and cancellation say
+    /// nothing about whether the relay would accept a rebind.
+    pub fn reached_relay(&self) -> bool {
+        !matches!(
+            self,
+            Self::Dial(_)
+                | Self::Token(_)
+                | Self::MalformedToken(_)
+                | Self::InsecureOrigin(_)
+                | Self::Cancelled
+                | Self::AssignStatus(_)
+                | Self::AssignExhausted(_)
+                | Self::AssignResponse(_)
+        )
+    }
+
     /// A stable label when retrying cannot fix this failure (the host is unauthorized, the relay
     /// claims another origin, the clock is off, the token is malformed, or the origin is insecure).
     pub fn permanent_kind(&self) -> Option<&'static str> {

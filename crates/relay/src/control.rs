@@ -1,5 +1,14 @@
 //! Control WebSocket: `host-hello`, host proof, `host-hello-ack`, heartbeat and auth-refresh.
-use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
@@ -170,8 +179,8 @@ pub struct ControlSession<P> {
     /// A token fetch for a refresh that is in flight. Polled inside `next_event`'s select so pings
     /// keep being answered while the issuer is slow.
     fetch: Option<FetchFuture>,
-    /// The floor-above-lifetime warning is logged once per session.
-    floor_warned: bool,
+    /// The shortest token lifetime the floor-above-lifetime warning was logged for.
+    floor_warned_for: Option<Duration>,
     last_rx: Instant,
 }
 
@@ -188,6 +197,13 @@ impl<P> fmt::Debug for ControlSession<P> {
 
 fn transport(e: impl fmt::Display) -> RelayError {
     RelayError::Transport(e.to_string())
+}
+
+/// Whether the refresh floor warrants a warning for a token of this full `lifetime`: only when
+/// the floor exceeds it, and only for a lifetime shorter than the last one warned about (so
+/// refreshed tokens of the same lifetime stay quiet, a genuinely shorter token warns again).
+fn floor_warning_due(lifetime: Duration, floor: Duration, warned_for: Option<Duration>) -> bool {
+    lifetime < floor && warned_for.is_none_or(|w| lifetime < w)
 }
 
 /// `http(s)://host` → `ws(s)://host/v1/host/control`, touching nothing else.
@@ -288,10 +304,13 @@ async fn dial<P: TokenProvider>(
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(Some(cfg.max_frame_bytes))
         .max_frame_size(Some(cfg.max_frame_bytes));
+    // Set once the WebSocket upgrade finished: from then on a failure or stall is the relay's.
+    let upgraded = AtomicBool::new(false);
     let work = async {
         let (mut ws, _) = connect_async_with_config(req, Some(ws_cfg), true)
             .await
-            .map_err(transport)?;
+            .map_err(|e| RelayError::Dial(e.to_string()))?;
+        upgraded.store(true, Ordering::Relaxed);
         let active = handshake(
             &mut ws,
             host,
@@ -312,7 +331,13 @@ async fn dial<P: TokenProvider>(
     let (ws, (active, secret)) = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(RelayError::Cancelled),
-        r = tokio::time::timeout(cfg.handshake_timeout, work) => r.map_err(|_| RelayError::HandshakeTimeout)??,
+        r = tokio::time::timeout(cfg.handshake_timeout, work) => r.map_err(|_| {
+            if upgraded.load(Ordering::Relaxed) {
+                RelayError::HandshakeTimeout
+            } else {
+                RelayError::Dial("connect timed out before the upgrade finished".into())
+            }
+        })??,
     };
 
     let now = Instant::now();
@@ -332,7 +357,7 @@ async fn dial<P: TokenProvider>(
         next_refresh: now,
         last_token_at: now,
         fetch: None,
-        floor_warned: false,
+        floor_warned_for: None,
         last_rx: now,
     };
     session.schedule_refresh();
@@ -492,17 +517,17 @@ impl<P: TokenProvider> ControlSession<P> {
             self.cfg.refresh_lead_max,
             random_unit(),
         );
-        let remaining_ms = self
-            .identity
-            .exp
-            .saturating_mul(1000)
-            .saturating_sub(now_ms());
-        if !self.floor_warned && Duration::from_millis(remaining_ms) < self.cfg.refresh_min_interval
-        {
-            self.floor_warned = true;
+        let lifetime = self.identity.lifetime(now_ms() / 1000);
+        if floor_warning_due(
+            lifetime,
+            self.cfg.refresh_min_interval,
+            self.floor_warned_for,
+        ) {
+            self.floor_warned_for = Some(lifetime);
             tracing::warn!(
                 floor_ms = self.cfg.refresh_min_interval.as_millis() as u64,
-                token_lifetime_ms = remaining_ms,
+                token_lifetime_ms = lifetime.as_millis() as u64,
+                lifetime_basis = self.identity.lifetime_basis(),
                 "refresh floor is longer than the token lifetime; tokens may expire before they are refreshed"
             );
         }
@@ -628,5 +653,26 @@ impl<P: TokenProvider> ControlSession<P> {
     /// Graceful shutdown independent of the cancellation token: close frame, brief drain.
     pub async fn shutdown(mut self) {
         self.close_gracefully().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_floor_warns_for_a_shorter_lifetime_only() {
+        let floor = Duration::from_secs(30);
+        let s = Duration::from_secs;
+        // no warning when the floor fits inside the lifetime
+        assert!(!floor_warning_due(s(60), floor, None));
+        // first short token warns
+        assert!(floor_warning_due(s(10), floor, None));
+        // refreshed tokens of the same lifetime stay quiet
+        assert!(!floor_warning_due(s(10), floor, Some(s(10))));
+        // a longer (still short) token does not warn again
+        assert!(!floor_warning_due(s(20), floor, Some(s(10))));
+        // a genuinely shorter token warns again
+        assert!(floor_warning_due(s(5), floor, Some(s(10))));
     }
 }

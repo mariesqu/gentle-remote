@@ -1,8 +1,8 @@
 //! Reconnect loop: assign → control session → events, with backoff and in-memory rebind.
 //!
-//! The session task never waits for the consumer: events go into a bounded outbox (oldest
-//! non-critical `Message` dropped when full) that a separate task forwards to the receiver, so
-//! pings keep being answered while the receiver is slow.
+//! The session task never waits for the consumer: events go into a bounded outbox (see
+//! `Outbox::push` for the eviction order; a `Message` never evicts a state event) that a separate
+//! task forwards to the receiver, so pings keep being answered while the receiver is slow.
 use std::{
     collections::VecDeque,
     fmt,
@@ -37,12 +37,14 @@ pub struct HostConfig {
     /// `run_host` gives up with `Err`. Clock-dependent kinds (`clock-skew`, `malformed-token`)
     /// use `time_based_failure_window` instead so a transient boot-time skew can heal.
     pub max_permanent_failures: u32,
-    /// Events buffered for a slow receiver; beyond this the oldest `Message` (then the oldest
-    /// `Active`/`Disconnected`) is dropped and announced by [`HostEvent::Dropped`].
+    /// Events buffered for a slow receiver (plus one merged [`HostEvent::Dropped`] marker); beyond
+    /// this events are dropped and counted there (messages first, state events only as needed).
     pub event_queue_capacity: usize,
-    /// Consecutive failed rebind attempts (no refusal) after which the resume state is dropped and a plain hello is sent.
+    /// Consecutive failed rebind attempts (the resume hello reached the relay and went unanswered or
+    /// was cut; dial-level failures do not count) after which the resume state is dropped and a plain hello is sent.
     pub max_rebind_attempts: u32,
-    /// Same-kind clock-dependent failure persisting this long ends `run_host`.
+    /// A same-kind clock-dependent failure ends `run_host` once it has persisted this long AND
+    /// occurred `max_permanent_failures` times in a row.
     pub time_based_failure_window: Duration,
 }
 
@@ -72,9 +74,10 @@ pub enum HostEvent {
         active_conn_ids: Vec<String>,
         pending_conns: Vec<Value>,
     },
-    /// `count` events were dropped from the full queue at this point in the stream (the receiver
-    /// was too slow). Treat it as "resynchronise from the next `Active`".
-    Dropped { count: u64 },
+    /// Events were dropped from the full queue (the receiver was too slow): `messages` control
+    /// messages and `state_events` (`Active`/`Disconnected`/`PermanentFailure`). One marker
+    /// merges all losses since it was queued. Treat it as "resynchronise from the next `Active`".
+    Dropped { messages: u64, state_events: u64 },
     /// A non-heartbeat control frame. `Debug` prints only its `type`.
     Message(Value),
     /// The session ended; a reconnect follows unless the host was cancelled.
@@ -105,7 +108,14 @@ impl fmt::Debug for HostEvent {
                 .field("active_conns", &active_conn_ids.len())
                 .field("pending_conns", &pending_conns.len())
                 .finish(),
-            Self::Dropped { count } => f.debug_struct("Dropped").field("count", count).finish(),
+            Self::Dropped {
+                messages,
+                state_events,
+            } => f
+                .debug_struct("Dropped")
+                .field("messages", messages)
+                .field("state_events", state_events)
+                .finish(),
             Self::Message(v) => f.debug_tuple("Message").field(&frame_type(v)).finish(),
             Self::Disconnected(r) => f.debug_tuple("Disconnected").field(r).finish(),
             Self::PermanentFailure {
@@ -122,20 +132,69 @@ impl fmt::Debug for HostEvent {
     }
 }
 
-/// Replaces the event at `i` by a loss marker, merged into an adjacent marker when there is one.
-fn mark_dropped(q: &mut VecDeque<HostEvent>, i: usize) {
-    if i > 0 && matches!(q[i - 1], HostEvent::Dropped { .. }) {
-        q.remove(i);
-        if let Some(HostEvent::Dropped { count }) = q.get_mut(i - 1) {
-            *count += 1;
+fn is_marker(e: &HostEvent) -> bool {
+    matches!(e, HostEvent::Dropped { .. })
+}
+
+fn is_state_event(e: &HostEvent) -> bool {
+    matches!(e, HostEvent::Active { .. } | HostEvent::Disconnected(_))
+}
+
+/// Counts one lost event in the queue's single loss marker. `at` is the queued victim (removed;
+/// it becomes the marker when there is none yet); `None` means the incoming event itself was
+/// dropped.
+fn record_loss(q: &mut VecDeque<HostEvent>, at: Option<usize>, message: bool) {
+    if let Some(HostEvent::Dropped {
+        messages,
+        state_events,
+    }) = q.iter_mut().find(|e| is_marker(e))
+    {
+        if message {
+            *messages += 1;
+        } else {
+            *state_events += 1;
         }
-    } else if matches!(q.get(i + 1), Some(HostEvent::Dropped { .. })) {
-        q.remove(i);
-        if let Some(HostEvent::Dropped { count }) = q.get_mut(i) {
-            *count += 1;
+        if let Some(i) = at {
+            q.remove(i);
         }
-    } else {
-        q[i] = HostEvent::Dropped { count: 1 };
+        return;
+    }
+    let marker = HostEvent::Dropped {
+        messages: u64::from(message),
+        state_events: u64::from(!message),
+    };
+    match at {
+        Some(i) => q[i] = marker,
+        None => q.push_back(marker),
+    }
+}
+
+/// The queued event that makes room for `incoming`, if any (see [`Outbox::push`]).
+fn pick_victim(q: &VecDeque<HostEvent>, incoming: &HostEvent) -> Option<usize> {
+    let oldest_message = q.iter().position(|e| matches!(e, HostEvent::Message(_)));
+    match incoming {
+        HostEvent::Message(_) => oldest_message,
+        HostEvent::Active { .. } => oldest_message.or_else(|| q.iter().position(is_state_event)),
+        HostEvent::Disconnected(_) => {
+            // The latest Active is the live session: never evicted by a later event.
+            let latest_active = q
+                .iter()
+                .rposition(|e| matches!(e, HostEvent::Active { .. }));
+            oldest_message.or_else(|| {
+                q.iter()
+                    .enumerate()
+                    .position(|(i, e)| is_state_event(e) && Some(i) != latest_active)
+            })
+        }
+        // A permanent failure means there is no live session: any state event may go, and the
+        // oldest failure of another kind as the last resort.
+        HostEvent::PermanentFailure { .. } => oldest_message
+            .or_else(|| q.iter().position(is_state_event))
+            .or_else(|| {
+                q.iter()
+                    .position(|e| matches!(e, HostEvent::PermanentFailure { .. }))
+            }),
+        HostEvent::Dropped { .. } => None,
     }
 }
 
@@ -155,11 +214,18 @@ impl Outbox {
         }
     }
 
-    /// Never blocks, and the queue stays bounded: at most `capacity` real events plus the
-    /// [`HostEvent::Dropped`] markers between them. At capacity the oldest `Message` is dropped,
-    /// else the oldest `Active`/`Disconnected` (or the new `Message` when only those are queued);
-    /// every drop is counted in a marker at the place of the loss. A repeated `PermanentFailure`
-    /// of the same kind replaces the queued one.
+    /// Never blocks, and the queue stays bounded: at most `capacity` real events plus one merged
+    /// [`HostEvent::Dropped`] marker. A new `PermanentFailure` replaces a queued one of the same
+    /// kind. At capacity:
+    /// * a new `Message` evicts the oldest queued `Message`; with none queued it is itself
+    ///   dropped (it never evicts a state event or a failure);
+    /// * `Active`/`Disconnected` evict the oldest `Message`, else the oldest `Active`/`Disconnected`
+    ///   (never the latest `Active` for a `Disconnected`); with nothing evictable they are
+    ///   dropped;
+    /// * a new failure kind evicts the oldest `Message`, `Active`/`Disconnected`, else the oldest
+    ///   failure.
+    ///
+    /// Every loss is counted in the marker, messages and state events separately.
     fn push(&self, ev: HostEvent) {
         {
             let mut g = self.queue.lock().expect("outbox lock");
@@ -167,48 +233,27 @@ impl Outbox {
                 return;
             }
             let q = &mut g.0;
-            if let (
-                HostEvent::PermanentFailure { kind, .. },
-                Some(HostEvent::PermanentFailure { kind: last, .. }),
-            ) = (&ev, q.back())
-                && kind == last
+            if let HostEvent::PermanentFailure { kind, .. } = &ev
+                && let Some(i) = q.iter().position(
+                    |e| matches!(e, HostEvent::PermanentFailure { kind: k, .. } if k == kind),
+                )
             {
-                *q.back_mut().expect("checked") = ev;
-                drop(g);
-                self.notify.notify_one();
-                return;
+                q.remove(i);
             }
-            let is_message = matches!(ev, HostEvent::Message(_));
-            while q
-                .iter()
-                .filter(|e| !matches!(e, HostEvent::Dropped { .. }))
-                .count()
-                >= self.capacity
-            {
-                let victim = q
-                    .iter()
-                    .position(|e| matches!(e, HostEvent::Message(_)))
-                    .or_else(|| {
-                        q.iter().position(|e| {
-                            matches!(e, HostEvent::Active { .. } | HostEvent::Disconnected(_))
-                        })
-                    });
-                match victim {
+            while q.iter().filter(|e| !is_marker(e)).count() >= self.capacity {
+                match pick_victim(q, &ev) {
                     Some(i) => {
                         tracing::warn!("event queue full; dropping the oldest event");
-                        mark_dropped(q, i);
+                        let message = matches!(q[i], HostEvent::Message(_));
+                        record_loss(q, Some(i), message);
                     }
-                    None if is_message => {
-                        tracing::warn!("event queue full; dropping a control message");
-                        match q.back_mut() {
-                            Some(HostEvent::Dropped { count }) => *count += 1,
-                            _ => q.push_back(HostEvent::Dropped { count: 1 }),
-                        }
+                    None => {
+                        tracing::warn!("event queue full; dropping the new event");
+                        record_loss(q, None, matches!(ev, HostEvent::Message(_)));
                         drop(g);
                         self.notify.notify_one();
                         return;
                     }
-                    None => break,
                 }
             }
             q.push_back(ev);
@@ -309,11 +354,31 @@ fn record_permanent(
         }),
     };
     let give_up = if is_time_based(kind) {
+        // The window must have elapsed AND the streak must be as long as for any other kind:
+        // sparse failures with healthy periods between them are not permanent.
         now.saturating_duration_since(r.since) >= cfg.time_based_failure_window
+            && r.count >= cfg.max_permanent_failures
     } else {
         r.count >= cfg.max_permanent_failures
     };
     (r.count, give_up)
+}
+
+/// The consecutive-failed-rebind counter after one connect attempt. Only a resume hello that
+/// reached the relay and was neither refused nor answered counts (a stall, a drop mid-handshake):
+/// dial-level failures, token trouble and cancellation leave the counter alone, and anything
+/// that consumed the resume state (success, refusal) resets it.
+fn next_rebind_failures(
+    current: u32,
+    had_resume: bool,
+    resume_kept: bool,
+    outcome: Result<(), &RelayError>,
+) -> u32 {
+    match outcome {
+        Err(e) if had_resume && resume_kept && e.reached_relay() => current.saturating_add(1),
+        Err(_) if resume_kept => current,
+        _ => 0,
+    }
 }
 
 async fn supervise<P: TokenProvider>(
@@ -369,24 +434,12 @@ async fn supervise<P: TokenProvider>(
                 cancel,
             )
             .await;
-            // A failure that left the resume state in place was a failed rebind attempt (token
-            // trouble and cancellation say nothing about the relay).
-            rebind_failures = match &r {
-                Err(e)
-                    if had_resume
-                        && resume.is_some()
-                        && !matches!(
-                            e,
-                            RelayError::Token(_)
-                                | RelayError::MalformedToken(_)
-                                | RelayError::Cancelled
-                        ) =>
-                {
-                    rebind_failures.saturating_add(1)
-                }
-                Err(_) if resume.is_some() => rebind_failures,
-                _ => 0,
-            };
+            rebind_failures = next_rebind_failures(
+                rebind_failures,
+                had_resume,
+                resume.is_some(),
+                r.as_ref().map(|_| ()),
+            );
             r
         };
         let mut session = match attempt.await {
@@ -525,5 +578,244 @@ mod tests {
             record_permanent(&mut run, "origin-mismatch", t0, &c),
             (5, true)
         );
+    }
+
+    #[test]
+    fn sparse_clock_failures_are_not_permanent() {
+        let (c, t0) = (cfg(300), Instant::now());
+        let mut run = None;
+        // one at the start and one after the window: two occurrences are not a streak of five
+        assert_eq!(record_permanent(&mut run, "clock-skew", t0, &c), (1, false));
+        assert_eq!(
+            record_permanent(&mut run, "clock-skew", at(t0, 400), &c),
+            (2, false)
+        );
+        // the count is reached only with the window also elapsed
+        for i in 3..=4 {
+            assert!(!record_permanent(&mut run, "clock-skew", at(t0, 400 + i), &c).1);
+        }
+        assert!(record_permanent(&mut run, "clock-skew", at(t0, 405), &c).1);
+    }
+
+    #[test]
+    fn a_full_count_inside_the_window_is_not_permanent_yet() {
+        let (c, t0) = (cfg(300), Instant::now());
+        let mut run = None;
+        for i in 0..10 {
+            assert!(!record_permanent(&mut run, "malformed-token", at(t0, i), &c).1);
+        }
+        assert!(record_permanent(&mut run, "malformed-token", at(t0, 300), &c).1);
+    }
+
+    #[test]
+    fn rebind_counter_transitions() {
+        let stall = RelayError::HandshakeTimeout;
+        let dropped = RelayError::Transport("reset".into());
+        // a stalled or dropped resume hello counts
+        assert_eq!(next_rebind_failures(0, true, true, Err(&stall)), 1);
+        assert_eq!(next_rebind_failures(1, true, true, Err(&dropped)), 2);
+        // dial-level failures, token trouble and cancellation leave it alone
+        for e in [
+            RelayError::Dial("connection refused".into()),
+            RelayError::Token(crate::TokenError("down".into())),
+            RelayError::MalformedToken("x".into()),
+            RelayError::Cancelled,
+        ] {
+            assert_eq!(next_rebind_failures(1, true, true, Err(&e)), 1, "{e:?}");
+        }
+        // success, or a failure that consumed the resume state (refusal, then a failed hello)
+        assert_eq!(next_rebind_failures(1, true, false, Ok(())), 0);
+        assert_eq!(next_rebind_failures(1, true, false, Err(&stall)), 0);
+        // no resume state was in play
+        assert_eq!(next_rebind_failures(0, false, false, Err(&stall)), 0);
+    }
+
+    #[test]
+    fn only_failures_after_the_hello_count_as_reaching_the_relay() {
+        assert!(RelayError::HandshakeTimeout.reached_relay());
+        assert!(RelayError::Transport("x".into()).reached_relay());
+        assert!(RelayError::Protocol("x").reached_relay());
+        assert!(!RelayError::Dial("x".into()).reached_relay());
+        assert!(!RelayError::AssignStatus(500).reached_relay());
+    }
+
+    // ---- outbox bound ----
+
+    fn msg(n: u64) -> HostEvent {
+        HostEvent::Message(serde_json::json!({ "type": "note", "n": n }))
+    }
+    fn active(g: u64) -> HostEvent {
+        HostEvent::Active {
+            generation: g,
+            rebound: false,
+            active_conn_ids: vec![],
+            pending_conns: vec![],
+        }
+    }
+    fn disc() -> HostEvent {
+        HostEvent::Disconnected(CloseReason::SilenceTimeout)
+    }
+    fn perm(kind: &'static str) -> HostEvent {
+        HostEvent::PermanentFailure {
+            kind,
+            error: String::new(),
+            occurrences: 1,
+        }
+    }
+    fn snapshot(o: &Outbox) -> Vec<String> {
+        o.queue
+            .lock()
+            .unwrap()
+            .0
+            .iter()
+            .map(|e| match e {
+                HostEvent::Active { generation, .. } => format!("A{generation}"),
+                HostEvent::Disconnected(_) => "D".into(),
+                HostEvent::Message(v) => format!("M{}", v["n"]),
+                HostEvent::PermanentFailure { kind, .. } => format!("P:{kind}"),
+                HostEvent::Dropped { .. } => {
+                    let (m, s) = loss(e);
+                    format!("X{m}/{s}")
+                }
+            })
+            .collect()
+    }
+    /// (messages, state events) lost, as announced by a marker.
+    fn loss(e: &HostEvent) -> (u64, u64) {
+        match e {
+            HostEvent::Dropped {
+                messages,
+                state_events,
+            } => (*messages, *state_events),
+            _ => panic!("not a marker"),
+        }
+    }
+    fn assert_bounded(o: &Outbox) {
+        let g = o.queue.lock().unwrap();
+        let markers =
+            g.0.iter()
+                .filter(|e| matches!(e, HostEvent::Dropped { .. }))
+                .count();
+        assert!(markers <= 1, "one merged marker at most");
+        assert!(
+            g.0.len() - markers <= o.capacity,
+            "real events within capacity"
+        );
+    }
+
+    #[test]
+    fn a_message_never_evicts_state_events_and_is_itself_counted() {
+        let o = Outbox::new(3);
+        o.push(active(1));
+        o.push(disc());
+        o.push(perm("clock-skew"));
+        o.push(msg(1));
+        o.push(msg(2));
+        assert_eq!(snapshot(&o), ["A1", "D", "P:clock-skew", "X2/0"]);
+        assert_bounded(&o);
+    }
+
+    #[test]
+    fn a_queue_full_of_state_events_drops_the_new_message_and_nothing_else() {
+        let o = Outbox::new(2);
+        o.push(active(1));
+        o.push(disc());
+        o.push(msg(1));
+        assert_eq!(snapshot(&o), ["A1", "D", "X1/0"]);
+        assert_bounded(&o);
+    }
+
+    #[test]
+    fn a_message_evicts_the_oldest_message_when_one_is_queued() {
+        let o = Outbox::new(2);
+        o.push(active(1));
+        o.push(msg(1));
+        o.push(msg(2));
+        assert_eq!(snapshot(&o), ["A1", "X1/0", "M2"]);
+        assert_bounded(&o);
+    }
+
+    #[test]
+    fn state_events_evict_the_oldest_message_first_then_the_oldest_state_event() {
+        let o = Outbox::new(3);
+        o.push(active(1));
+        o.push(msg(1));
+        o.push(disc());
+        o.push(active(2)); // full: the message goes
+        assert_eq!(snapshot(&o), ["A1", "X1/0", "D", "A2"]);
+        o.push(disc()); // no message left: the oldest state event (A1) goes
+        assert_eq!(snapshot(&o), ["X1/1", "D", "A2", "D"]);
+        assert_bounded(&o);
+    }
+
+    #[test]
+    fn the_latest_active_is_never_evicted_by_a_disconnect() {
+        let o = Outbox::new(1);
+        o.push(active(1));
+        o.push(disc());
+        assert_eq!(snapshot(&o), ["A1", "X0/1"]);
+        assert_bounded(&o);
+        let o = Outbox::new(2);
+        o.push(active(1));
+        o.push(disc());
+        o.push(active(2));
+        o.push(disc());
+        o.push(disc());
+        let s = snapshot(&o);
+        assert!(s.contains(&"A2".to_string()), "{s:?}");
+        assert_bounded(&o);
+    }
+
+    #[test]
+    fn a_newer_active_supersedes_the_older_one() {
+        let o = Outbox::new(1);
+        o.push(active(1));
+        o.push(active(2));
+        assert_eq!(snapshot(&o), ["X0/1", "A2"]);
+    }
+
+    #[test]
+    fn alternating_failure_kinds_stay_bounded_at_capacity_one() {
+        let o = Outbox::new(1);
+        let kinds = [
+            "clock-skew",
+            "malformed-token",
+            "origin-mismatch",
+            "assign-unauthorized",
+        ];
+        for i in 0..40 {
+            o.push(perm(kinds[i % kinds.len()]));
+            assert_bounded(&o);
+        }
+        let s = snapshot(&o);
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert_eq!(s[1], format!("P:{}", kinds[39 % kinds.len()]));
+        assert_eq!(s[0], "X0/39");
+    }
+
+    #[test]
+    fn a_repeated_failure_kind_replaces_the_queued_one_anywhere_in_the_queue() {
+        let o = Outbox::new(4);
+        o.push(perm("clock-skew"));
+        o.push(perm("malformed-token"));
+        o.push(perm("clock-skew"));
+        o.push(perm("clock-skew"));
+        assert_eq!(snapshot(&o), ["P:malformed-token", "P:clock-skew"]);
+    }
+
+    #[test]
+    fn the_outbox_stays_bounded_under_every_mix_of_events() {
+        for cap in 1..=4 {
+            let o = Outbox::new(cap);
+            for i in 0..200u64 {
+                match i % 7 {
+                    3 => o.push(active(i)),
+                    4 => o.push(disc()),
+                    5 => o.push(perm(["a", "b", "c"][(i / 7 % 3) as usize])),
+                    _ => o.push(msg(i)),
+                }
+                assert_bounded(&o);
+            }
+        }
     }
 }

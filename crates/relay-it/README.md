@@ -28,7 +28,7 @@ Each test first checks `node` and `pnpm` are on `PATH` and that the relay build 
 
 ### Harness guarantees
 
-- The relay derives its public origin from its port, so it cannot bind port 0. `Relay::start` picks a free port, starts the relay and only succeeds when *that child* logged `listening on <origin>`, is still alive and `/ready` answers; a lost port race (the child exits with EADDRINUSE) is retried with a new port, a restart retries on the same port.
+- The relay derives its public origin from its port, so it cannot bind port 0. `Relay::start` picks a free port, starts the relay and only succeeds when *that child* logged `listening on <origin>`, is still alive and `/ready` answers; only a lost port race (`is_port_race`: the child exits with EADDRINUSE / "address already in use") is retried, through `retry_start`, with a new port and a fresh data directory; any other start failure fails the test at once. A restart retries on the same port. When the wrapper exits early its whole process group is killed before the child is forgotten.
 - The relay runs in its own process group; kill and drop SIGKILL the whole group (not just the `bash` wrapper).
 - Every phone-leg/data-leg wait is bounded (`within`), so a stuck relay fails the test instead of hanging it.
 - Host retry limits cover the relay readiness window (`READY_WINDOW`, 120 s): reconnects are unbounded and assign retries 60 x up to 5 s.

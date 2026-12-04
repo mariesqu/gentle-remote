@@ -264,7 +264,7 @@ async fn a_token_with_only_the_purpose_claim_wrong_is_refused() {
     .await
     .unwrap_err();
     assert!(
-        matches!(&err, RelayError::Transport(m) if m.contains("401")),
+        matches!(&err, RelayError::Dial(m) if m.contains("401")),
         "{err:?}"
     );
     let s = connect(
@@ -607,10 +607,46 @@ fn a_skipped_prerequisite_fails_unless_skipping_is_explicitly_allowed() {
     assert!(skip_allowed(Some("1"), Some("")));
 }
 
+#[test]
+fn only_a_lost_port_race_is_retryable() {
+    for race in [
+        "Error: listen EADDRINUSE: address already in use 127.0.0.1:4000",
+        "relay exited early (exit status: 1); log tail:\nlisten eaddrinuse 127.0.0.1:1",
+        "bind: Address already in use",
+    ] {
+        assert!(common::is_port_race(race), "{race}");
+    }
+    for other in [
+        "relay not ready in 120 s; log tail:\n",
+        "relay exited early (exit status: 1); log tail:\nCannot find module 'tsx'",
+        "EACCES: permission denied",
+        "",
+    ] {
+        assert!(!common::is_port_race(other), "{other}");
+    }
+}
+
+#[tokio::test]
+async fn a_non_port_error_fails_the_start_at_once() {
+    let tried = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let t = std::sync::Arc::clone(&tried);
+    let r = tokio::spawn(common::retry_start(5, common::is_port_race, move |_| {
+        t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Err::<(), _>("Cannot find module 'tsx'".to_owned()) }
+    }))
+    .await;
+    assert!(r.unwrap_err().is_panic());
+    assert_eq!(
+        tried.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no retry"
+    );
+}
+
 #[tokio::test]
 async fn relay_start_retries_a_lost_port_race_with_a_new_port() {
     let mut tried = Vec::new();
-    let got = common::retry_start(5, |attempt| {
+    let got = common::retry_start(5, common::is_port_race, |attempt| {
         tried.push(attempt);
         async move {
             if attempt < 2 {
@@ -624,9 +660,11 @@ async fn relay_start_retries_a_lost_port_race_with_a_new_port() {
     assert_eq!(got, 2);
     assert_eq!(tried, [0, 1, 2]);
 
-    let r = tokio::spawn(common::retry_start(2, |a| async move {
-        Err::<(), _>(format!("still busy {a}"))
-    }))
+    let r = tokio::spawn(common::retry_start(
+        2,
+        common::is_port_race,
+        |a| async move { Err::<(), _>(format!("EADDRINUSE still busy {a}")) },
+    ))
     .await;
     assert!(
         r.unwrap_err().is_panic(),

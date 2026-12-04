@@ -1,6 +1,6 @@
 # Relay integration run (T5)
 
-Re-run 2026-12-04 after the review follow-ups (own process group, port-race retry, bounded phone-leg waits, strict skip policy, restart budget): **9 passed, 0 failed, 86.2 s**, no relay/node process left behind (`pgrep`). The table below is from the first run on 2026-12-03 (same tests, same observations).
+Re-run 2026-12-04 (local time, shortly after midnight; the clock moved past 2026-12-03 during the unit) with `RELAY_IT_REQUIRE=1 cargo test -p gentle-remote-relay-it -- --ignored`, after the second review follow-ups (`Relay::start` retries only a lost port race through `retry_start`, early wrapper exit kills the process group, dial errors are `RelayError::Dial`): **9 passed, 0 failed, 86.9 s**, no relay/node process left behind (`pgrep`). The first run (2026-12-03) and the table below are from the earlier code (same tests, same observations).
 
 Run 2026-12-03 on macOS arm64, Node v24.22.3, pnpm 12.23.0, `cargo test -p gentle-remote-relay-it -- --ignored`. Relay: the pinned Orca `8e2fc87` relay, unmodified, started by `spikes/01-relay-identity/run-relay.sh` (combined role, SQLite in a temp dir). Issuer: `crates/issuer` (file-backed ES256 keys, JWKS on a loopback port). Host: `crates/relay` `run_host` / `connect`, with the `allow_insecure_loopback` test option (plain http/ws on 127.0.0.1).
 

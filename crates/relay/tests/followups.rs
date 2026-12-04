@@ -137,7 +137,13 @@ async fn dropped_messages_are_announced_with_a_count() {
                 messages += 1;
                 last = v["n"].as_u64();
             }
-            HostEvent::Dropped { count } => dropped += count,
+            HostEvent::Dropped {
+                messages: m,
+                state_events,
+            } => {
+                assert_eq!(state_events, 0, "only messages were lost");
+                dropped += m;
+            }
             _ => {}
         }
     }
@@ -150,7 +156,13 @@ async fn dropped_messages_are_announced_with_a_count() {
 #[tokio::test]
 async fn critical_events_are_bounded_too_and_overflow_is_announced() {
     let f = Fake::start().await;
-    f.state.cfg.lock().unwrap().drop_after_active = true; // Active/Disconnected flapping
+    {
+        // Exactly 14 sessions flap (Active/Disconnected); the 15th stays up, so nothing is
+        // produced while the receiver drains and the bound below is exact.
+        let mut c = f.state.cfg.lock().unwrap();
+        c.drop_after_active = true;
+        c.drop_limit = 14;
+    }
     let cfg = HostConfig {
         event_queue_capacity: 4,
         ..host_cfg(&f)
@@ -165,28 +177,65 @@ async fn critical_events_are_bounded_too_and_overflow_is_announced() {
         cancel.clone(),
     ));
     // Nobody reads while the session flaps far more often than the queue can hold.
-    wait_until("many flaps", || f.conns().len() >= 14).await;
+    wait_until("the stable session", || {
+        f.conns().get(14).is_some_and(|c| c.active)
+    })
+    .await;
+    // A pong proves the 15th session's loop is running, i.e. its `Active` is already queued:
+    // production has stopped, so nothing changes while the receiver drains below.
+    f.command(Cmd::Ping(1));
+    wait_until("pong", || {
+        f.conns()[14]
+            .frames
+            .contains(&json!({ "type": "pong", "t": 1 }))
+    })
+    .await;
+    // The bound is checked before cancelling; the drain ends when the receiver has been idle
+    // for a while (waiting longer can only ever add events, never hide an excess).
+    let mut all = Vec::new();
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+        all.push(ev);
+    }
     cancel.cancel();
-    let drain = async {
-        let mut all = Vec::new();
-        while let Some(ev) = rx.recv().await {
-            all.push(ev);
-        }
-        all
-    };
-    let (r, all) = tokio::join!(task, drain);
-    r.unwrap().unwrap();
-    // queue capacity + one loss marker + one in the channel + one in the forwarder's hand
+    task.await.unwrap().unwrap();
+    // queue capacity + one merged loss marker + one in the channel + one in the forwarder's hand
     assert!(
         all.len() <= 4 + 1 + 2,
         "bounded, got {}: {all:?}",
         all.len()
     );
     assert!(
-        all.iter()
-            .any(|e| matches!(e, HostEvent::Dropped { count } if *count > 0)),
+        all.iter().any(|e| matches!(
+            e,
+            HostEvent::Dropped { state_events, .. } if *state_events > 0
+        )),
         "{all:?}"
     );
+}
+
+#[tokio::test]
+async fn a_refused_connection_is_a_dial_error_that_never_reached_the_relay() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let cfg = ControlConfig {
+        transport: loopback(),
+        ..ControlConfig::default()
+    };
+    let a = Assignment::new(format!("http://127.0.0.1:{port}"), 7, "lease-secret-1");
+    let r = connect(
+        &HostIdentity::from_secret([3u8; 32]),
+        &a,
+        TestProvider::new(300),
+        &mut None,
+        &cfg,
+        &CancellationToken::new(),
+    )
+    .await;
+    let e = r.expect_err("nothing listens");
+    assert!(matches!(e, RelayError::Dial(_)), "{e:?}");
+    assert!(!e.reached_relay());
 }
 
 // ---- (3) clock-dependent failures are time based, not count based ----
