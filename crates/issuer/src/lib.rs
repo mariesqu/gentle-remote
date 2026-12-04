@@ -39,7 +39,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub use server::serve;
+pub use server::{DRAIN_TIMEOUT, serve, serve_with_drain};
 pub use store::{KeyStore, Rotation};
 
 /// `aud` claim the pinned relay requires.

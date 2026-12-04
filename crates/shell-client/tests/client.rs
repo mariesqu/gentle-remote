@@ -503,3 +503,42 @@ async fn an_unsolicited_error_frame_is_an_error() {
     assert!(matches!(client.next().await, Err(Error::Server { .. })));
     drop(server.await.unwrap());
 }
+
+#[tokio::test]
+async fn an_unreasonably_large_request_timeout_does_not_overflow_the_deadline() {
+    let config = Config {
+        request_timeout: Duration::MAX,
+        ..Config::default()
+    };
+    let (client, server) = start(config, |mut c| async move {
+        c.handshake(0, 1).await;
+        c.send(&event(2)).await; // a gap: the client issues a replay with a deadline
+        let id = c.expect_replay(0).await;
+        c.send(&json!({"type": "replay", "id": id, "epoch": EPOCH, "gap": false, "frames": [body(1), body(2)]})).await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    assert_eq!(next_rev(&mut client).await, 1);
+    assert_eq!(next_rev(&mut client).await, 2);
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn a_handshake_timeout_names_the_stage_that_was_stuck() {
+    let config = Config {
+        handshake_timeout: Duration::from_millis(150),
+        ..Config::default()
+    };
+    // Connected, but the bridge never greets: stuck waiting for hello.
+    let (result, server) = start(config, |c| async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        c
+    })
+    .await;
+    match result {
+        Err(Error::Timeout(stage)) => assert_eq!(stage, "hello"),
+        other => panic!("expected a hello timeout, got {other:?}"),
+    }
+    drop(server.await.unwrap());
+}

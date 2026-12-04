@@ -1,7 +1,8 @@
 //! Cross-language integration: the Rust client against the real TypeScript `BridgeServer`
 //! (driven by `packages/gentle-remote-bridge/test/launcher.ts`). Needs `node` >= 24 on PATH; when
 //! node or the launcher is missing the tests print a SKIPPED line and pass, so a machine without
-//! node still gets a green Rust run (the skip is visible with `--nocapture`).
+//! node still gets a green Rust run (the skip is visible with `--nocapture`). Set
+//! `GENTLE_REMOTE_REQUIRE_NODE=1` (CI) to turn that skip into a failure.
 
 mod common;
 
@@ -54,9 +55,18 @@ fn skip_reason() -> Option<String> {
     None
 }
 
+/// Whether `GENTLE_REMOTE_REQUIRE_NODE` asks for a missing node to fail the tests (CI sets it to 1).
+fn require_node(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if !v.is_empty() && v != "0")
+}
+
 macro_rules! bridge_or_skip {
     ($options:expr) => {
         if let Some(reason) = skip_reason() {
+            assert!(
+                !require_node(std::env::var("GENTLE_REMOTE_REQUIRE_NODE").ok().as_deref()),
+                "GENTLE_REMOTE_REQUIRE_NODE is set but the cross-language test cannot run: {reason}"
+            );
             eprintln!("SKIPPED (cross-language test): {reason}");
             return;
         } else {
@@ -230,4 +240,13 @@ async fn closing_the_bridge_ends_the_stream_after_a_shutdown_event() {
         "clean EOF after the shutdown event"
     );
     assert!(!bridge.sock.exists(), "the bridge removed its socket");
+}
+
+#[test]
+fn strict_mode_turns_a_missing_node_into_a_failure_only_when_asked() {
+    assert!(!require_node(None));
+    assert!(!require_node(Some("")));
+    assert!(!require_node(Some("0")));
+    assert!(require_node(Some("1")));
+    assert!(require_node(Some("true")));
 }

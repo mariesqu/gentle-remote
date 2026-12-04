@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gentle_remote_protocol::{Command, Event, Frame, Hello, MAX_LINE_BYTES, Replay};
@@ -157,6 +158,13 @@ impl Wire {
     }
 }
 
+/// `now + after`, or a point about 30 years away when the sum would overflow (a huge configured timeout means "no practical limit", never a panic).
+fn deadline_after(after: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(after)
+        .unwrap_or_else(|| now + Duration::from_secs(86400 * 365 * 30))
+}
+
 fn frame_name(frame: &Frame) -> &'static str {
     match frame {
         Frame::Hello(_) => "hello",
@@ -237,14 +245,30 @@ impl Client {
     /// `config.handshake_timeout` bounds all of it together.
     pub async fn connect(path: &Path, config: Config) -> Result<Client, Error> {
         check_socket_file(path, config.expected_uid)?;
-        timeout(config.handshake_timeout, Self::handshake(path, &config))
-            .await
-            .map_err(|_| Error::Timeout("handshake"))?
+        // One budget for everything, but the error says which stage used it up.
+        let connected = AtomicBool::new(false);
+        timeout(
+            config.handshake_timeout,
+            Self::handshake(path, &config, &connected),
+        )
+        .await
+        .map_err(|_| {
+            Error::Timeout(if connected.load(Ordering::Relaxed) {
+                "hello"
+            } else {
+                "connect"
+            })
+        })?
     }
 
-    async fn handshake(path: &Path, config: &Config) -> Result<Client, Error> {
+    async fn handshake(
+        path: &Path,
+        config: &Config,
+        connected: &AtomicBool,
+    ) -> Result<Client, Error> {
         let stream = UnixStream::connect(path).await?;
         check_peer(&stream, config.expected_uid)?;
+        connected.store(true, Ordering::Relaxed);
         let (reader, writer) = stream.into_split();
         let mut wire = Wire {
             reader: BufReader::new(reader),
@@ -406,7 +430,7 @@ impl Client {
         self.pending = Some(Pending {
             id,
             what,
-            deadline: Instant::now() + self.request_timeout,
+            deadline: deadline_after(self.request_timeout),
             wanted,
         });
         Ok(())

@@ -14,12 +14,45 @@
 //! bridge on a best-effort basis), so do not paste it anywhere you would not paste the session.
 //! Each event data is cut at 160 characters. Stop with Ctrl-C.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gentle_remote_shell_client::{Client, Config, Item};
+
+/// Identity of a socket file: it changes when the bridge rebinds (new inode or modification time).
+type Stamp = (u64, i64, i64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.ino(), meta.mtime(), meta.mtime_nsec()))
+}
+
+/// Remembers a failed connect per path until the socket file changes, so a dead socket is not
+/// retried (and its error printed) every scan.
+#[derive(Default)]
+struct Backoff(HashMap<PathBuf, Stamp>);
+
+impl Backoff {
+    fn should_try(&self, path: &Path, now: Option<Stamp>) -> bool {
+        self.0.get(path).is_none_or(|failed| Some(*failed) != now)
+    }
+    fn failed(&mut self, path: PathBuf, at: Option<Stamp>) {
+        match at {
+            Some(stamp) => {
+                self.0.insert(path, stamp);
+            }
+            None => {
+                self.0.remove(&path);
+            }
+        }
+    }
+    fn forget(&mut self, path: &Path) {
+        self.0.remove(path);
+    }
+}
 
 fn tag(path: &Path) -> String {
     path.file_stem()
@@ -34,13 +67,14 @@ fn short(text: &str, max: usize) -> String {
     out
 }
 
-async fn follow(path: PathBuf) {
+/// Follows one socket. `false` means the connect itself failed (the caller backs off).
+async fn follow(path: PathBuf) -> bool {
     let tag = tag(&path);
     let mut client = match Client::connect(&path, Config::default()).await {
         Ok(client) => client,
         Err(e) => {
             println!("[{tag}] connect failed: {e}");
-            return;
+            return false;
         }
     };
     let h = client.hello();
@@ -62,11 +96,11 @@ async fn follow(path: PathBuf) {
             ),
             Ok(None) => {
                 println!("[{tag}] closed by the bridge (clean end of stream)");
-                return;
+                return true;
             }
             Err(e) => {
                 println!("[{tag}] error: {e}");
-                return;
+                return true;
             }
         }
     }
@@ -87,15 +121,28 @@ async fn main() {
         target.display()
     );
     let active: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+    let backoff: Arc<Mutex<Backoff>> = Arc::default();
     loop {
         if let Ok(entries) = std::fs::read_dir(&target) {
             for path in entries.flatten().map(|e| e.path()) {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 let wanted = name.is_some_and(|n| n.starts_with("s-") && n.ends_with(".sock"));
-                if wanted && active.lock().is_ok_and(|mut set| set.insert(path.clone())) {
+                let now = stamp(&path);
+                let allowed = backoff
+                    .lock()
+                    .is_ok_and(|backoff| backoff.should_try(&path, now));
+                if wanted && allowed && active.lock().is_ok_and(|mut set| set.insert(path.clone()))
+                {
                     let active = Arc::clone(&active);
+                    let backoff = Arc::clone(&backoff);
                     tokio::spawn(async move {
-                        follow(path.clone()).await;
+                        if follow(path.clone()).await {
+                            if let Ok(mut backoff) = backoff.lock() {
+                                backoff.forget(&path);
+                            }
+                        } else if let Ok(mut backoff) = backoff.lock() {
+                            backoff.failed(path.clone(), now);
+                        }
                         if let Ok(mut set) = active.lock() {
                             set.remove(&path);
                         }
@@ -104,5 +151,42 @@ async fn main() {
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_path_is_not_retried_until_the_socket_file_changes() {
+        let path = PathBuf::from("/x/s-a.sock");
+        let mut backoff = Backoff::default();
+        assert!(
+            backoff.should_try(&path, Some((1, 10, 0))),
+            "never failed: try"
+        );
+        backoff.failed(path.clone(), Some((1, 10, 0)));
+        assert!(
+            !backoff.should_try(&path, Some((1, 10, 0))),
+            "same file: back off"
+        );
+        assert!(
+            backoff.should_try(&path, Some((2, 10, 0))),
+            "a new inode is a new socket"
+        );
+        assert!(
+            backoff.should_try(&path, Some((1, 11, 0))),
+            "a new mtime is a new socket"
+        );
+        assert!(
+            backoff.should_try(&PathBuf::from("/x/s-b.sock"), Some((1, 10, 0))),
+            "per path"
+        );
+        backoff.forget(&path);
+        assert!(
+            backoff.should_try(&path, Some((1, 10, 0))),
+            "a path that connected is forgotten"
+        );
     }
 }
