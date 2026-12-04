@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BridgeServer, type BridgeServerOptions, type SessionState } from "./server.ts";
+import { clip, safeText } from "./redact.ts";
 import { BridgeStartError, ensureSocketDir, sessionSocketPath } from "./socket-path.ts";
 
 // gentle-remote-bridge, EPIC-1 M1: a read-only, ordered event stream for one Gentle Shell
@@ -21,10 +22,6 @@ export interface BridgeOptions {
 
 type Json = Record<string, unknown>;
 
-const clip = (value: unknown, max = 2000): string => {
-	const text = typeof value === "string" ? value : (() => { try { return JSON.stringify(value) ?? ""; } catch { return ""; } })();
-	return text.length > max ? `${text.slice(0, max)}…` : text;
-};
 const textOf = (content: unknown): string => typeof content === "string"
 	? content
 	: Array.isArray(content) ? content.map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text: unknown }).text) : "")).join("") : "";
@@ -37,7 +34,11 @@ interface Live { server: BridgeServer; sessionId: string; sockPath: string }
 export function createBridgeExtension(options: BridgeOptions = {}) {
 	return (pi: ExtensionAPI): void => {
 		const agentDir = options.agentDir ?? resolveAgentDir(options.env ?? process.env);
-		const status: SessionState = { working: false, questionOpen: false };
+		const env = options.env ?? process.env;
+		// Prompts can overlap (a permission dialog while a select is open): a count, not a flag.
+		let openPrompts = 0;
+		const status = { working: false };
+		const sessionState = (): SessionState => ({ working: status.working, questionOpen: openPrompts > 0 });
 		let live: Live | undefined;
 		let generation = 0;
 
@@ -61,20 +62,22 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 			const sessionId = ctx.sessionManager.getSessionId();
 			if (!sessionId) return;
 			status.working = (() => { try { return ctx.isIdle() === false; } catch { return false; } })();
-			status.questionOpen = false;
-			const serverOptions: BridgeServerOptions = {
-				sockPath: sessionSocketPath(agentDir, sessionId), sessionId,
-				ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes,
-				state: () => status,
-				onError: (error) => surface(ctx, error),
-			};
+			openPrompts = 0;
 			try {
-				ensureSocketDir(agentDir);
+				// Inside the try: a path that cannot be made safely (no per-user temp dir) is a surfaced start failure.
+				const sockPath = sessionSocketPath(agentDir, sessionId, env);
+				const serverOptions: BridgeServerOptions = {
+					sockPath, sessionId,
+					ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes,
+					state: sessionState,
+					onError: (error) => surface(ctx, error),
+				};
+				ensureSocketDir(agentDir, env);
 				const server = await BridgeServer.open(serverOptions);
 				if (mine !== generation) { server.close(); return; } // shut down while binding
-				live = { server, sessionId, sockPath: serverOptions.sockPath };
+				live = { server, sessionId, sockPath };
 				server.emit("session", { phase: "start", reason: typeof reason === "string" ? reason : "startup" });
-				options.onLifecycle?.({ kind: "open", epoch: server.epoch, sessionId, sockPath: serverOptions.sockPath });
+				options.onLifecycle?.({ kind: "open", epoch: server.epoch, sessionId, sockPath });
 			} catch (error) {
 				if (mine === generation) surface(ctx, error);
 			}
@@ -101,22 +104,22 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 		pi.on("message_start", (event, ctx) => emit(ctx, "message", { phase: "start", role: (event as { message?: { role?: string } }).message?.role }));
 		pi.on("message_end", (event, ctx) => {
 			const message = (event as { message?: { role?: string; content?: unknown } }).message;
-			emit(ctx, "message", { phase: "end", role: message?.role, text: clip(textOf(message?.content)) });
+			emit(ctx, "message", { phase: "end", role: message?.role, text: safeText(textOf(message?.content)) });
 		});
 		pi.on("tool_execution_start", (event, ctx) => {
 			const e = event as { toolName: string; toolCallId: string; args?: unknown };
-			emit(ctx, "tool_execution", { phase: "start", toolName: e.toolName, toolCallId: e.toolCallId, args: clip(e.args, 500) });
+			emit(ctx, "tool_execution", { phase: "start", toolName: e.toolName, toolCallId: e.toolCallId, args: safeText(e.args, 500) });
 		});
 		pi.on("tool_execution_end", (event, ctx) => {
 			const e = event as { toolName: string; toolCallId: string; isError?: boolean };
 			emit(ctx, "tool_execution", { phase: "end", toolName: e.toolName, toolCallId: e.toolCallId, isError: e.isError === true });
 		});
 		pi.on("ui_prompt_start", (event, ctx) => {
-			status.questionOpen = true;
+			openPrompts += 1;
 			const e = event as { kind?: string; title?: string };
-			emit(ctx, "ui_prompt", { phase: "start", kind: e.kind, title: clip(e.title ?? "prompt", 200) });
+			emit(ctx, "ui_prompt", { phase: "start", kind: e.kind, title: safeText(e.title ?? "prompt", 200) });
 		});
-		pi.on("ui_prompt_end", (_e, ctx) => { status.questionOpen = false; emit(ctx, "ui_prompt", { phase: "end" }); });
+		pi.on("ui_prompt_end", (_e, ctx) => { openPrompts = Math.max(0, openPrompts - 1); emit(ctx, "ui_prompt", { phase: "end" }); });
 		pi.on("session_compact", (_e, ctx) => emit(ctx, "session", { phase: "compact" }));
 		pi.on("session_compact_failed", (_e, ctx) => emit(ctx, "session", { phase: "compact_failed" }));
 		pi.on("session_tree", (_e, ctx) => emit(ctx, "session", { phase: "tree" }));

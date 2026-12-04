@@ -196,3 +196,58 @@ test("a second bridge on the same path fails loudly and never unlinks the live s
 	server.emit("agent", { state: "start" });
 	await client.waitFor((frame) => frame.type === "event");
 });
+
+test("a single event larger than the per-client bound is delivered when nothing is queued and never leaves the client stuck dropping", async (t) => {
+	const { server, sock } = await open(t, { maxBufferedBytes: 1000 });
+	const client = await connect(t, sock);
+	server.emit("message", { big: "q".repeat(5000) });
+	await client.waitFor((frame) => frame.type === "event" && frame.rev === 1);
+	await until("the queue to drain", () => server.stats().bufferedBytes === 0);
+	server.emit("agent", { n: 2 });
+	await client.waitFor((frame) => frame.type === "event" && frame.rev === 2);
+	assert.equal(server.stats().droppedFrames, 0);
+	assert.ok(!client.frames.some((frame) => frame.type === "gap"));
+});
+
+test("a replay answer larger than the per-client bound is delivered and the healthy client is not disconnected", async (t) => {
+	const { server, sock } = await open(t, { maxBufferedBytes: 32 * 1024, ringMaxBytes: 1024 * 1024 });
+	const client = await connect(t, sock);
+	const filler = "r".repeat(40 * 1024);
+	for (let i = 0; i < 20; i++) server.emit("message", { filler, i });
+	await client.waitFor((frame) => frame.type === "gap"); // the burst overflowed the live bound
+	client.socket.pause();
+	// Two requests back to back while the first answer (~800 KiB) is still queued.
+	client.socket.write(`${JSON.stringify({ cmd: "replay", id: "a", after: 0 })}\n${JSON.stringify({ cmd: "hello", id: "b" })}\n`);
+	await until("both requests to be handled", () => server.stats().bufferedBytes > 600 * 1024);
+	client.socket.resume();
+	const replay = await client.waitFor((frame) => frame.id === "a");
+	assert.deepEqual([replay.type, replay.gap, replay.frames.length], ["replay", false, 20]);
+	assert.equal((await client.waitFor((frame) => frame.id === "b")).type, "hello");
+	assert.equal(server.stats().clients, 1);
+	assert.ok(!client.closed);
+});
+
+test("a peer that keeps asking for replays without reading is still disconnected", async (t) => {
+	const { server, sock } = await open(t, { maxBufferedBytes: 32 * 1024, ringMaxBytes: 256 * 1024 });
+	for (let i = 0; i < 6; i++) server.emit("message", { filler: "s".repeat(40 * 1024), i });
+	const client = await connect(t, sock);
+	client.socket.pause();
+	const ask = JSON.stringify({ cmd: "replay", id: "x", after: 0 });
+	for (let i = 0; i < 60 && !client.closed; i++) { client.socket.write(`${ask}\n`); await new Promise((resolve) => setTimeout(resolve, 5)); }
+	await until("the abusive peer to be disconnected", () => server.stats().clients === 0);
+	assert.ok(server.stats().bufferedBytes < 4 * 1024 * 1024);
+});
+
+test("an event that cannot be encoded does not advance the revision or break the stream", async (t) => {
+	const { server, sock } = await open(t);
+	const client = await connect(t, sock);
+	const circular: Record<string, unknown> = {};
+	circular.self = circular;
+	assert.doesNotThrow(() => server.emit("agent", circular));
+	server.emit("agent", { ok: true });
+	await until("both events", () => client.events.length === 2);
+	assert.deepEqual(client.events.map((e) => e.rev), [1, 2], "revisions stay contiguous");
+	assert.deepEqual(client.events[0]!.data, { truncated: true });
+	assert.equal(server.rev, 2);
+	assert.equal((await client.request({ cmd: "replay", after: 0 })).frames.length, 2, "the ring has the same two events");
+});

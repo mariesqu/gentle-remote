@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { connect } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 // One socket per session, so concurrent sessions never unlink each other (ADR-0015).
 // macOS sun_path is 104 bytes including the NUL: stay at or below SAFE_PATH_BYTES.
@@ -30,16 +30,29 @@ const currentUid = (): number => {
 export const sessionSocketName = (sessionId: string): string => `s-${sha(sessionId, 12)}.sock`;
 
 /**
- * `<agentDir>/remote` when the socket path fits sun_path, else a deterministic short
- * fallback `/tmp/gentle-remote-<uid>/<hash of agentDir>` the host can recompute.
+ * The per-user directory the long-path fallback lives in: `$TMPDIR` (per user on macOS) or
+ * `$XDG_RUNTIME_DIR` (per user on Linux). Never the shared `/tmp`, where another user could
+ * pre-create our directory and deny the bridge. Fails closed when neither is usable.
  */
-export function socketDir(agentDir: string): string {
-	const primary = join(agentDir, "remote");
-	if (Buffer.byteLength(join(primary, sessionSocketName(""))) <= SAFE_PATH_BYTES) return primary;
-	return join("/tmp", `gentle-remote-${currentUid()}`, sha(agentDir, 10));
+function privateBase(env: NodeJS.ProcessEnv): string {
+	for (const value of [env.TMPDIR, env.XDG_RUNTIME_DIR]) if (value && isAbsolute(value)) return value;
+	throw new BridgeStartError("unsafe_dir", "the agent directory is too long for a unix socket path and no per-user temp directory is available (set an absolute TMPDIR or XDG_RUNTIME_DIR that only this user can write)");
 }
 
-export const sessionSocketPath = (agentDir: string, sessionId: string): string => join(socketDir(agentDir), sessionSocketName(sessionId));
+/**
+ * `<agentDir>/remote` when the socket path fits sun_path, else the deterministic short fallback
+ * `<per-user TMPDIR>/gentle-remote/<hash of agentDir>` that a host running as the same user with the
+ * same TMPDIR can recompute. Throws `BridgeStartError` when no safe fallback exists.
+ */
+export function socketDir(agentDir: string, env: NodeJS.ProcessEnv = process.env): string {
+	const primary = join(agentDir, "remote");
+	if (Buffer.byteLength(join(primary, sessionSocketName(""))) <= SAFE_PATH_BYTES) return primary;
+	const dir = join(privateBase(env), "gentle-remote", sha(agentDir, 10));
+	if (Buffer.byteLength(join(dir, sessionSocketName(""))) > SAFE_PATH_BYTES) throw new BridgeStartError("unsafe_dir", `${dir} is too long for a unix socket path; use a shorter TMPDIR`);
+	return dir;
+}
+
+export const sessionSocketPath = (agentDir: string, sessionId: string, env: NodeJS.ProcessEnv = process.env): string => join(socketDir(agentDir, env), sessionSocketName(sessionId));
 
 /** A directory that is ours, not a symlink, and 0700. A loose mode on our own directory is tightened. */
 export function ensurePrivateDir(dir: string): void {
@@ -50,10 +63,22 @@ export function ensurePrivateDir(dir: string): void {
 	if ((stat.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
 }
 
+/** The fallback's base must be a directory of ours that nobody else can write into. */
+function ensureOwnedBase(base: string): void {
+	let stat;
+	try { stat = statSync(base); } catch { throw new BridgeStartError("unsafe_dir", `${base} does not exist`); }
+	if (!stat.isDirectory()) throw new BridgeStartError("unsafe_dir", `${base} is not a directory`);
+	if (stat.uid !== currentUid()) throw new BridgeStartError("unsafe_dir", `${base} is not owned by this user (a shared temp directory is not safe for the bridge socket)`);
+	if ((stat.mode & 0o022) !== 0) throw new BridgeStartError("unsafe_dir", `${base} is writable by other users`);
+}
+
 /** Creates (and checks) the directory that holds this agent dir's session sockets. */
-export function ensureSocketDir(agentDir: string): string {
-	const dir = socketDir(agentDir);
-	if (dir !== join(agentDir, "remote")) ensurePrivateDir(dirname(dir)); // the fallback has a private parent too
+export function ensureSocketDir(agentDir: string, env: NodeJS.ProcessEnv = process.env): string {
+	const dir = socketDir(agentDir, env);
+	if (dir !== join(agentDir, "remote")) {
+		ensureOwnedBase(dirname(dirname(dir)));
+		ensurePrivateDir(dirname(dir)); // the fallback has a private parent too
+	}
 	ensurePrivateDir(dir);
 	return dir;
 }
@@ -75,7 +100,7 @@ function probe(path: string): Promise<boolean> {
  * Makes `path` free to bind. Only a socket file of ours that nobody listens on is removed;
  * regular files, symlinks, foreign-owned files and sockets a live process serves are refused.
  */
-export async function clearStaleSocket(path: string): Promise<void> {
+export async function clearStaleSocket(path: string, hooks: { afterProbe?: () => void } = {}): Promise<void> {
 	let stat;
 	try { stat = lstatSync(path); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
@@ -84,5 +109,48 @@ export async function clearStaleSocket(path: string): Promise<void> {
 	if (!stat.isSocket()) throw new BridgeStartError("not_a_socket", `${path} exists and is not a unix socket; refusing to replace it`);
 	if (stat.uid !== currentUid()) throw new BridgeStartError("foreign_owner", `${path} is owned by another user; refusing to replace it`);
 	if (await probe(path)) throw new BridgeStartError("in_use", `${path} is served by a live process; refusing to replace it`);
+	hooks.afterProbe?.();
+	// The probe took time: only unlink the very node that was probed, never one bound meanwhile.
+	let again;
+	try { again = lstatSync(path); } catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw new BridgeStartError("probe_failed", `cannot inspect ${path}: ${(error as NodeJS.ErrnoException).code}`);
+	}
+	if (again.ino !== stat.ino || again.dev !== stat.dev) throw new BridgeStartError("in_use", `${path} changed while it was being checked; refusing to replace it`);
 	unlinkSync(path);
+}
+
+const LOCK_STALE_MS = 10_000;
+
+function holderAlive(lockPath: string): boolean {
+	try {
+		const stat = lstatSync(lockPath);
+		if (!stat.isFile() || stat.uid !== currentUid()) return true; // not ours to judge: fail closed
+		const pid = Number.parseInt(readFileSync(lockPath, "utf8"), 10);
+		if (!Number.isInteger(pid) || pid <= 0) return Date.now() - stat.mtimeMs < LOCK_STALE_MS; // empty: its owner may be mid-write
+		try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ENOENT"; // gone already: not held
+	}
+}
+
+/**
+ * Serialises the stale-check, unlink and bind of one socket path between bridge instances:
+ * `<path>.lock` is created exclusively and holds the owner's pid. A lock of a dead process is
+ * taken over; a live one makes the caller fail with `in_use`. Released when `work` ends.
+ */
+export async function withSocketLock<T>(sockPath: string, work: () => Promise<T>): Promise<T> {
+	const lockPath = `${sockPath}.lock`;
+	for (let attempt = 0; ; attempt++) {
+		try {
+			const fd = openSync(lockPath, "wx", 0o600);
+			try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new BridgeStartError("probe_failed", `cannot lock ${sockPath}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
+			if (attempt > 0 || holderAlive(lockPath)) throw new BridgeStartError("in_use", `another bridge is starting on ${sockPath} (lock ${lockPath})`);
+			try { unlinkSync(lockPath); } catch { /* raced with another cleaner: retry the exclusive create */ }
+		}
+	}
+	try { return await work(); } finally { try { unlinkSync(lockPath); } catch { /* already gone */ } }
 }
