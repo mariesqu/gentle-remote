@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { existsSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { createBridgeExtension } from "../src/extension.ts";
 import { sessionSocketPath } from "../src/socket-path.ts";
-import { scratchDir, TestClient, until } from "./support.ts";
+import { leaveBehindSocket, scratchDir, TestClient, until } from "./support.ts";
 
 // Extension wiring against a fake pi: no Gentle Shell, no network. The e2e test covers the real one.
 
@@ -19,7 +19,7 @@ class FakePi {
 
 interface Ctx { hasUI: boolean; mode: string; sessionManager: { getSessionId: () => string }; isIdle: () => boolean; ui: { notify: (message: string) => void } }
 
-function setup(t: TestContext, options: { agentDir?: string; env?: NodeJS.ProcessEnv } = {}) {
+function setup(t: TestContext, options: { agentDir?: string; env?: NodeJS.ProcessEnv; failLifecycle?: boolean } = {}) {
 	const root = scratchDir("gre-");
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const agentDir = options.agentDir ?? join(root, "agent");
@@ -28,7 +28,7 @@ function setup(t: TestContext, options: { agentDir?: string; env?: NodeJS.Proces
 	const errors: string[] = [];
 	const notices: string[] = [];
 	const lifecycle: Array<{ kind: string; epoch: string; sessionId: string; sockPath: string }> = [];
-	createBridgeExtension({ agentDir, env, onError: (m) => errors.push(m), onLifecycle: (e) => lifecycle.push(e) })(pi as never);
+	createBridgeExtension({ agentDir, env, onError: (m) => errors.push(m), onLifecycle: (e) => { if (options.failLifecycle && e.kind === "open") throw new Error("lifecycle boom"); lifecycle.push(e); } })(pi as never);
 	const ctx = (sessionId: string, extra: Partial<Ctx> = {}): Ctx => ({
 		hasUI: true, mode: "tui", sessionManager: { getSessionId: () => sessionId }, isIdle: () => true, ui: { notify: (m) => notices.push(m) }, ...extra,
 	});
@@ -136,6 +136,29 @@ test("session_shutdown ends the stream with a clipped reason and removes the soc
 	const last = client.events.at(-1)!;
 	assert.deepEqual([last.kind, last.data], ["session", { phase: "shutdown", reason: "reload" }]);
 	assert.ok(!existsSync(sock("s1")));
+});
+
+test("session start with its own kill -9 leftover succeeds, and the sweep then removes only another session's leftover", async (t) => {
+	const { pi, ctx, sock, errors } = setup(t);
+	mkdirSync(dirname(sock("own")), { recursive: true, mode: 0o700 });
+	await leaveBehindSocket(sock("own"));
+	await leaveBehindSocket(sock("other"));
+	await pi.fire("session_start", { reason: "startup" }, ctx("own"));
+	assert.deepEqual(errors, []);
+	await until("the other session's leftover is swept", () => !existsSync(sock("other")));
+	const client = await TestClient.connect(sock("own"));
+	t.after(() => client.close());
+	await client.waitFor((frame) => frame.type === "hello");
+});
+
+test("the sweep still runs when a step after the bind throws", async (t) => {
+	const { pi, ctx, sock, errors } = setup(t, { failLifecycle: true });
+	mkdirSync(dirname(sock("own")), { recursive: true, mode: 0o700 });
+	await leaveBehindSocket(sock("other"));
+	await pi.fire("session_start", { reason: "startup" }, ctx("own"));
+	assert.equal(errors.length, 1, "the failure is surfaced");
+	assert.match(errors[0]!, /lifecycle boom/);
+	await until("the other session's leftover is swept", () => !existsSync(sock("other")));
 });
 
 test("a startup failure is surfaced (onError and the UI), never thrown into the session", async (t) => {

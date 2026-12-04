@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { BridgeServer, type BridgeServerOptions } from "../src/server.ts";
+import { BridgeServer, type BridgeServerOptions, resolveLockWaitMs, START_LOCK_WAIT_MS } from "../src/server.ts";
 import { BridgeStartError, withSocketLock } from "../src/socket-path.ts";
 import { scratchDir, TestClient, until } from "./support.ts";
 
@@ -267,7 +267,8 @@ test("start waits for a briefly held socket lock (another session's stale-socket
 	assert.equal(statSync(sock).isSocket(), true, "the bridge bound its socket once the lock was released");
 });
 
-test("start still fails in_use when the lock stays held past the bounded wait", async (t) => {
+/** Holds the start lock of a fresh socket path for the rest of the test and returns that path. */
+async function heldLock(t: TestContext): Promise<string> {
 	const root = scratchDir();
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const sock = join(root, "s-busy.sock");
@@ -275,10 +276,39 @@ test("start still fails in_use when the lock stays held past the bounded wait", 
 	let entered!: () => void;
 	const inside = new Promise<void>((resolve) => { entered = resolve; });
 	const held = withSocketLock(sock, () => new Promise<void>((resolve) => { release = resolve; entered(); }));
+	t.after(async () => { release(); await held; });
 	await inside;
+	return sock;
+}
+
+/** Opens against a held lock; returns how long it took to fail with in_use. */
+async function timeInUse(sockPath: string, lockWaitMs?: number): Promise<number> {
 	const started = Date.now();
-	await assert.rejects(BridgeServer.open({ sockPath: sock, sessionId: "busy" }), (error: unknown) => error instanceof BridgeStartError && error.code === "in_use");
-	assert.ok(Date.now() - started < 5_000, "the wait is bounded");
-	release();
-	await held;
+	await assert.rejects(BridgeServer.open({ sockPath, sessionId: "busy", lockWaitMs }), (error: unknown) => error instanceof BridgeStartError && error.code === "in_use");
+	return Date.now() - started;
+}
+
+test("start still fails in_use when the lock stays held past the bounded wait", async (t) => {
+	const waited = await timeInUse(await heldLock(t), 100);
+	// The upper bound stays well below the default wait, so an ignored lockWaitMs would fail this test.
+	assert.ok(waited >= 50 && waited < START_LOCK_WAIT_MS / 2, `the wait is bounded by lockWaitMs (${waited} ms)`);
+});
+
+test("without lockWaitMs the start waits the default before failing in_use (about 2 s of real time)", async (t) => {
+	const waited = await timeInUse(await heldLock(t));
+	assert.ok(waited >= START_LOCK_WAIT_MS * 0.75 && waited < START_LOCK_WAIT_MS * 2.5, `the default wait applies (${waited} ms)`);
+});
+
+test("lockWaitMs 0 and negative values fail at once; NaN and Infinity use the default", async (t) => {
+	const sock = await heldLock(t);
+	for (const value of [0, -5_000]) {
+		const waited = await timeInUse(sock, value);
+		assert.ok(waited < START_LOCK_WAIT_MS / 2, `lockWaitMs ${value} does not wait (${waited} ms)`);
+	}
+	assert.equal(resolveLockWaitMs(0), 0);
+	assert.equal(resolveLockWaitMs(-5_000), 0);
+	assert.equal(resolveLockWaitMs(250), 250);
+	assert.equal(resolveLockWaitMs(undefined), START_LOCK_WAIT_MS);
+	assert.equal(resolveLockWaitMs(Number.NaN), START_LOCK_WAIT_MS);
+	assert.equal(resolveLockWaitMs(Number.POSITIVE_INFINITY), START_LOCK_WAIT_MS, "Infinity never means an unbounded wait");
 });

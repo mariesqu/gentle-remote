@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
 import { BridgeStartError, clearStaleSocket, ensureSocketDir, sessionSocketPath, socketDir, sweepStaleSockets, withSocketLock } from "../src/socket-path.ts";
-import { scratchDir, until } from "./support.ts";
+import { leaveBehindSocket, scratchDir, until } from "./support.ts";
 
 const SUN_PATH_LIMIT = 104;
 
@@ -210,12 +210,7 @@ test("sweepStaleSockets removes dead s-*.sock sockets and keeps live, non-socket
 		mkdirSync(dir, { mode: 0o700 });
 		const bind = (path: string) => new Promise<ReturnType<typeof createServer>>((resolve) => { const s = createServer(); s.listen(path, () => resolve(s)); });
 		const stale = join(dir, "s-stale.sock");
-		// Node unlinks on close, so leave the file behind the way kill -9 does: bind in a child and SIGKILL it.
-		const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(stale)}, () => console.log("up"))`], { stdio: ["ignore", "pipe", "inherit"] });
-		await new Promise<void>((resolve) => { child.stdout.once("data", () => resolve()); });
-		const exited = new Promise<void>((resolve) => { child.once("exit", () => resolve()); });
-		child.kill("SIGKILL");
-		await exited;
+		await leaveBehindSocket(stale);
 		assert.equal(existsSync(stale), true, "the killed process left its socket behind");
 		const live = join(dir, "s-live.sock");
 		const server = await bind(live);
@@ -239,14 +234,7 @@ test("sweepStaleSockets never touches the skipped path (the caller's own socket)
 	try {
 		const dir = join(root, "d");
 		mkdirSync(dir, { mode: 0o700 });
-		const leaveBehind = async (path: string) => {
-			const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(path)}, () => console.log("up"))`], { stdio: ["ignore", "pipe", "inherit"] });
-			const up = new Promise<void>((resolve, reject) => { child.stdout.once("data", () => resolve()); child.once("exit", () => reject(new Error("child exited before binding"))); });
-			await up;
-			const exited = new Promise<void>((resolve) => { child.once("exit", () => resolve()); });
-			child.kill("SIGKILL");
-			await exited;
-		};
+		const leaveBehind = leaveBehindSocket;
 		const own = join(dir, "s-aaa-own.sock");
 		const other = join(dir, "s-zzz-other.sock");
 		await leaveBehind(own);
@@ -257,6 +245,43 @@ test("sweepStaleSockets never touches the skipped path (the caller's own socket)
 		assert.equal(existsSync(own), true, "the skipped path is left for its owner");
 		assert.equal(existsSync(other), false, "a stale socket after 70 kept non-sockets is still reached");
 		assert.equal(removed, 1);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("sweepStaleSockets skips the caller's path by basename and directory, however the path is spelled", async () => {
+	const root = scratchDir();
+	try {
+		const dir = join(root, "d");
+		mkdirSync(dir, { mode: 0o700 });
+		const own = join(dir, "s-own.sock");
+		await leaveBehindSocket(own);
+		// Deliberately NOT built with join(): join() would normalize the ./ and x/../ segments away, and the
+		// old exact-string comparison would then pass too.
+		assert.equal(await sweepStaleSockets(dir, { skip: `${dir}/./x/../s-own.sock` }), 0);
+		assert.equal(existsSync(own), true, "an equivalent spelling of the skipped path is still skipped");
+		assert.equal(await sweepStaleSockets(dir, { skip: join(root, "s-own.sock") }), 1, "the same name in another directory is not skipped");
+		assert.equal(existsSync(own), false);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("sweepStaleSockets stops after 64 probes, live or stale", async () => {
+	const root = scratchDir();
+	try {
+		const dir = join(root, "d");
+		mkdirSync(dir, { mode: 0o700 });
+		const servers: Array<ReturnType<typeof createServer>> = [];
+		try {
+			await Promise.all(Array.from({ length: 65 }, (_, i) => new Promise<void>((resolve, reject) => {
+				const s = createServer();
+				servers.push(s);
+				s.once("error", reject);
+				s.listen(join(dir, `s-a${String(i).padStart(3, "0")}.sock`), () => resolve());
+			})));
+			const stale = join(dir, "s-z-stale.sock");
+			await leaveBehindSocket(stale);
+			assert.equal(await sweepStaleSockets(dir), 0);
+			assert.equal(existsSync(stale), true, "the stale socket after 65 live ones is beyond the cap of 64 probes");
+		} finally { for (const s of servers) s.close(); }
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
