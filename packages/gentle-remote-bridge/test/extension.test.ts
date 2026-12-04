@@ -148,3 +148,20 @@ test("a startup failure is surfaced (onError and the UI), never thrown into the 
 	assert.equal(notices.length, 1);
 	assert.deepEqual(lifecycle, []);
 });
+
+test("a missed ui_prompt_end does not leave question_open stuck: agent_settled and a new session reset it", async (t) => {
+	const { pi, ctx, connect } = setup(t);
+	const c = ctx("s1");
+	await pi.fire("session_start", { reason: "startup" }, c);
+	const client = await connect("s1");
+	const open = async () => (await client.request({ cmd: "hello" })).question_open;
+	pi.fireSync("ui_prompt_start", { kind: "confirm", title: "a" }, c);
+	assert.equal(await open(), true);
+	pi.fireSync("agent_settled", {}, c); // the end event was lost
+	assert.equal(await open(), false, "settling the agent clears the prompt count");
+	pi.fireSync("ui_prompt_start", { kind: "confirm", title: "b" }, c);
+	assert.equal(await open(), true);
+	await pi.fire("session_start", { reason: "reload" }, c);
+	const again = await connect("s1");
+	assert.equal((await again.request({ cmd: "hello" })).question_open, false, "a new session starts with no open prompt");
+});

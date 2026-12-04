@@ -56,3 +56,31 @@ test("safeText redacts before it clips, so a secret is never cut in half and lef
 	assert.ok(safeText("😀".repeat(5000), 7).isWellFormed());
 	assert.ok(safeText("a".repeat(1_000_000)).length <= 2001, "huge input stays bounded");
 });
+
+test("redact masks double-quoted secrets inside JSON-stringified tool args", () => {
+	const cases: unknown[] = [
+		{ command: 'echo {"password":"hunter2hunter2"} > cfg.json' },
+		{ nested: { body: JSON.stringify({ api_key: "abcd-1234-efgh-5678", token: "zzzzyyyyxxxx1111" }) } },
+		['curl -d "secret=topsecretvalue99"'],
+	];
+	for (const value of cases) {
+		const out = safeText(value, 2000);
+		assert.match(out, /\[REDACTED\]/, out);
+		for (const needle of ["hunter2hunter2", "abcd-1234-efgh-5678", "zzzzyyyyxxxx1111", "topsecretvalue99"]) assert.ok(!out.includes(needle), `${needle} leaks: ${out}`);
+	}
+	assert.equal(safeText({ a: 1, b: ["x", true] }), '{"a":1,"b":["x",true]}', "ordinary structures are unchanged");
+	const circular: Record<string, unknown> = {};
+	circular.self = circular;
+	assert.equal(safeText(circular), "");
+});
+
+test("redact does not mask ordinary prose after basic or bearer, but still masks credential-shaped tokens", () => {
+	for (const text of ["a basic implementation of the parser", "Basic authentication is weak", "the bearer certificates were renewed", "Bearer token rotation", "Basic configuration"]) {
+		assert.equal(redact(text), text);
+	}
+	for (const text of ["Authorization: Basic dXNlcjpwYXNzd29yZA==", "Bearer eyJhbGciOiJIUzI1NiJ9", "bearer abcDEF1234567890xyz", "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ"]) {
+		const out = redact(text);
+		assert.match(out, /\[REDACTED\]/, text);
+		assert.ok(!/dXNlcjpwYXNzd29yZA|eyJhbGci|abcDEF1234|QWxhZGRpbjpv/.test(out), out);
+	}
+});

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BridgeServer, type BridgeServerOptions, type SessionState } from "./server.ts";
 import { clip, safeText } from "./redact.ts";
-import { BridgeStartError, ensureSocketDir, sessionSocketPath } from "./socket-path.ts";
+import { BridgeStartError, ensureSocketDir, sessionSocketName } from "./socket-path.ts";
 
 // gentle-remote-bridge, EPIC-1 M1: a read-only, ordered event stream for one Gentle Shell
 // session. It never accepts a command that changes the session (M2 is gated, see
@@ -65,14 +65,13 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 			openPrompts = 0;
 			try {
 				// Inside the try: a path that cannot be made safely (no per-user temp dir) is a surfaced start failure.
-				const sockPath = sessionSocketPath(agentDir, sessionId, env);
+				const sockPath = join(ensureSocketDir(agentDir, env), sessionSocketName(sessionId));
 				const serverOptions: BridgeServerOptions = {
 					sockPath, sessionId,
 					ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes,
 					state: sessionState,
 					onError: (error) => surface(ctx, error),
 				};
-				ensureSocketDir(agentDir, env);
 				const server = await BridgeServer.open(serverOptions);
 				if (mine !== generation) { server.close(); return; } // shut down while binding
 				live = { server, sessionId, sockPath };
@@ -90,6 +89,7 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 		const emit = (ctx: ExtensionContext | undefined, kind: Parameters<BridgeServer["emit"]>[0], data: Json): void => { owns(ctx)?.server.emit(kind, data); };
 
 		pi.on("session_start", async (event, ctx) => {
+			openPrompts = 0;
 			close(); // a replaced session never keeps its predecessor's stream or epoch
 			if (!ctx.hasUI && ctx.mode === "print") return;
 			await open(ctx, (event as { reason?: unknown }).reason);
@@ -100,7 +100,8 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 		});
 
 		pi.on("agent_start", (_e, ctx) => { status.working = true; emit(ctx, "agent", { state: "start" }); });
-		pi.on("agent_settled", (_e, ctx) => { status.working = false; emit(ctx, "agent", { state: "settled" }); });
+		// An idle agent has no open prompt: settling heals a lost ui_prompt_end.
+		pi.on("agent_settled", (_e, ctx) => { status.working = false; openPrompts = 0; emit(ctx, "agent", { state: "settled" }); });
 		pi.on("message_start", (event, ctx) => emit(ctx, "message", { phase: "start", role: (event as { message?: { role?: string } }).message?.role }));
 		pi.on("message_end", (event, ctx) => {
 			const message = (event as { message?: { role?: string; content?: unknown } }).message;

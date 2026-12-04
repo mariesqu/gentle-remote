@@ -13,6 +13,12 @@ const MASK = "[REDACTED]";
 
 const KEY_NAMES = "password|passwd|pwd|passphrase|secret|token(?!s)|api[_-]?key|access[_-]?key|authorization|credentials?|private[_-]?key";
 
+/** A base64/JWT-like token: has a digit, base64 punctuation, or several capitals mixed with lowercase. Plain words do not qualify. */
+function looksLikeCredential(token: string): boolean {
+	if (/\d/.test(token) || /[+/=]/.test(token) || token.split(".").length === 3) return true;
+	return /[a-z]/.test(token) && (token.match(/[A-Z]/g)?.length ?? 0) >= 2;
+}
+
 const RULES: Array<[RegExp, string | ((...match: string[]) => string)]> = [
 	// PEM private key blocks, also when the block is cut off before its END line.
 	[/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g, "[REDACTED private key]"],
@@ -24,8 +30,8 @@ const RULES: Array<[RegExp, string | ((...match: string[]) => string)]> = [
 	[/\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA)[A-Z0-9]{16}\b/g, MASK],
 	// Credentials inside a URL: scheme://user:password@host
 	[/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, `$1${MASK}@`],
-	// Authorization schemes.
-	[/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${MASK}`],
+	// Authorization schemes: only a credential-shaped token follows (see looksLikeCredential), never prose.
+	[/\b(Bearer|Basic)(\s+)([A-Za-z0-9._~+/=-]{12,})/gi, (all: string, scheme: string, space: string, token: string) => (looksLikeCredential(token) ? `${scheme}${space}${MASK}` : all)],
 	// key = value, key: value, "key": "value" for secret-looking key names.
 	[
 		new RegExp(`(["']?[\\w-]{0,40}(?:${KEY_NAMES})[\\w-]{0,40}["']?\\s*[:=]\\s*)("(?:[^"\\\\]|\\\\.)*"|'[^']*'|[^\\s,;&"']+)`, "gi"),
@@ -37,6 +43,22 @@ const RULES: Array<[RegExp, string | ((...match: string[]) => string)]> = [
 export function redact(text: string): string {
 	let out = text.length > REDACT_INPUT_CAP ? clip(text, REDACT_INPUT_CAP) : text;
 	for (const [pattern, replacement] of RULES) out = out.replace(pattern, replacement as never);
+	return out;
+}
+
+const LEAF_BUDGET = 2000;
+const MAX_DEPTH = 8;
+
+/** Copies `value` with every string leaf redacted on its own, so quotes that JSON.stringify would escape cannot hide a secret. */
+function redactLeaves(value: unknown, budget: { left: number }, depth = 0): unknown {
+	if (typeof value === "string") return redact(value);
+	if (value === null || typeof value !== "object" || depth >= MAX_DEPTH || budget.left <= 0) return value;
+	if (Array.isArray(value)) return value.map((item) => { budget.left -= 1; return redactLeaves(item, budget, depth + 1); });
+	const out: Record<string, unknown> = {};
+	for (const [key, item] of Object.entries(value)) {
+		if (budget.left-- <= 0) break;
+		out[key] = redactLeaves(item, budget, depth + 1);
+	}
 	return out;
 }
 
@@ -56,4 +78,4 @@ export function clip(value: unknown, max = 2000): string {
 }
 
 /** What the extension sends for free text: redacted first (so a secret is never cut in half), then clipped. */
-export const safeText = (value: unknown, max = 2000): string => clip(redact(toText(value)), max);
+export const safeText = (value: unknown, max = 2000): string => clip(redact(toText(typeof value === "string" ? value : redactLeaves(value, { left: LEAF_BUDGET }))), max);

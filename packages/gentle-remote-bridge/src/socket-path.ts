@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -34,8 +34,12 @@ export const sessionSocketName = (sessionId: string): string => `s-${sha(session
  * `$XDG_RUNTIME_DIR` (per user on Linux). Never the shared `/tmp`, where another user could
  * pre-create our directory and deny the bridge. Fails closed when neither is usable.
  */
-function privateBase(env: NodeJS.ProcessEnv): string {
-	for (const value of [env.TMPDIR, env.XDG_RUNTIME_DIR]) if (value && isAbsolute(value)) return value;
+function privateBase(env: NodeJS.ProcessEnv, verify: boolean): string {
+	for (const value of [env.TMPDIR, env.XDG_RUNTIME_DIR]) {
+		if (!value || !isAbsolute(value)) continue;
+		if (verify) { try { ensureOwnedBase(value); } catch { continue; } } // unsafe candidate: try the next one
+		return value;
+	}
 	throw new BridgeStartError("unsafe_dir", "the agent directory is too long for a unix socket path and no per-user temp directory is available (set an absolute TMPDIR or XDG_RUNTIME_DIR that only this user can write)");
 }
 
@@ -44,10 +48,10 @@ function privateBase(env: NodeJS.ProcessEnv): string {
  * `<per-user TMPDIR>/gentle-remote/<hash of agentDir>` that a host running as the same user with the
  * same TMPDIR can recompute. Throws `BridgeStartError` when no safe fallback exists.
  */
-export function socketDir(agentDir: string, env: NodeJS.ProcessEnv = process.env): string {
+export function socketDir(agentDir: string, env: NodeJS.ProcessEnv = process.env, verify = false): string {
 	const primary = join(agentDir, "remote");
 	if (Buffer.byteLength(join(primary, sessionSocketName(""))) <= SAFE_PATH_BYTES) return primary;
-	const dir = join(privateBase(env), "gentle-remote", sha(agentDir, 10));
+	const dir = join(privateBase(env, verify), "gentle-remote", sha(agentDir, 10));
 	if (Buffer.byteLength(join(dir, sessionSocketName(""))) > SAFE_PATH_BYTES) throw new BridgeStartError("unsafe_dir", `${dir} is too long for a unix socket path; use a shorter TMPDIR`);
 	return dir;
 }
@@ -74,7 +78,7 @@ function ensureOwnedBase(base: string): void {
 
 /** Creates (and checks) the directory that holds this agent dir's session sockets. */
 export function ensureSocketDir(agentDir: string, env: NodeJS.ProcessEnv = process.env): string {
-	const dir = socketDir(agentDir, env);
+	const dir = socketDir(agentDir, env, true);
 	if (dir !== join(agentDir, "remote")) {
 		ensureOwnedBase(dirname(dirname(dir)));
 		ensurePrivateDir(dirname(dir)); // the fallback has a private parent too
@@ -134,23 +138,43 @@ function holderAlive(lockPath: string): boolean {
 	}
 }
 
+const readLock = (path: string): string | undefined => { try { return readFileSync(path, "utf8"); } catch { return undefined; } };
+
+/**
+ * Removes the lock at `lockPath` only if its content is `expected`. The lock is first renamed to a
+ * unique name (atomic), then its content is verified: if somebody replaced it meanwhile, it is put
+ * back (never overwriting a newer lock) and `false` is returned.
+ */
+function removeLockIf(lockPath: string, expected: string): boolean {
+	const aside = `${lockPath}.${process.pid}.${randomBytes(6).toString("hex")}`;
+	try { renameSync(lockPath, aside); } catch { return false; }
+	if (readLock(aside) === expected) { try { unlinkSync(aside); } catch { /* best effort */ } return true; }
+	try { linkSync(aside, lockPath); } catch { /* a newer lock exists: ours is a stale copy */ }
+	try { unlinkSync(aside); } catch { /* best effort */ }
+	return false;
+}
+
 /**
  * Serialises the stale-check, unlink and bind of one socket path between bridge instances:
- * `<path>.lock` is created exclusively and holds the owner's pid. A lock of a dead process is
- * taken over; a live one makes the caller fail with `in_use`. Released when `work` ends.
+ * `<path>.lock` is created exclusively and holds `<pid>:<nonce>`. A lock of a dead process is taken
+ * over atomically (renamed aside, then verified to be the very lock judged stale); a live one makes
+ * the caller fail with `in_use`. Only a lock still carrying our nonce is released when `work` ends.
  */
-export async function withSocketLock<T>(sockPath: string, work: () => Promise<T>): Promise<T> {
+export async function withSocketLock<T>(sockPath: string, work: () => Promise<T>, hooks: { afterStaleCheck?: () => void } = {}): Promise<T> {
 	const lockPath = `${sockPath}.lock`;
+	const token = `${process.pid}:${randomBytes(8).toString("hex")}`;
 	for (let attempt = 0; ; attempt++) {
 		try {
 			const fd = openSync(lockPath, "wx", 0o600);
-			try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
+			try { writeSync(fd, token); } finally { closeSync(fd); }
 			break;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new BridgeStartError("probe_failed", `cannot lock ${sockPath}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
-			if (attempt > 0 || holderAlive(lockPath)) throw new BridgeStartError("in_use", `another bridge is starting on ${sockPath} (lock ${lockPath})`);
-			try { unlinkSync(lockPath); } catch { /* raced with another cleaner: retry the exclusive create */ }
+			const judged = readLock(lockPath);
+			if (attempt > 0 || judged === undefined || holderAlive(lockPath)) throw new BridgeStartError("in_use", `another bridge is starting on ${sockPath} (lock ${lockPath})`);
+			hooks.afterStaleCheck?.();
+			if (!removeLockIf(lockPath, judged)) throw new BridgeStartError("in_use", `another bridge is starting on ${sockPath} (lock ${lockPath})`);
 		}
 	}
-	try { return await work(); } finally { try { unlinkSync(lockPath); } catch { /* already gone */ } }
+	try { return await work(); } finally { removeLockIf(lockPath, token); }
 }

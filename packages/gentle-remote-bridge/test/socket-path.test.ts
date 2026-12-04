@@ -155,6 +155,50 @@ test("withSocketLock serialises bridges of one path, refuses a live holder, take
 	const deadPid = child.pid!;
 	await new Promise((resolve) => child.once("exit", resolve));
 	writeFileSync(lock, String(deadPid), { mode: 0o600 });
-	assert.equal(await withSocketLock(sock, async () => readFileSync(lock, "utf8")), String(process.pid), "a crashed holder's lock is replaced by ours");
+	assert.match(await withSocketLock(sock, async () => readFileSync(lock, "utf8")), /^\d+:[0-9a-f]{16}$/, "a crashed holder's lock is replaced by ours");
 	assert.ok(!existsSync(lock));
+});
+
+test("withSocketLock: a stale lock replaced by a live one between the check and the takeover is not stolen", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "s.sock");
+	const lock = `${sock}.lock`;
+	const child = spawn(process.execPath, ["-e", "0"]);
+	const deadPid = child.pid!;
+	await new Promise((resolve) => child.once("exit", resolve));
+	writeFileSync(lock, String(deadPid), { mode: 0o600 });
+	let ran = false;
+	const live = `${process.pid}:someone-elses-nonce`;
+	await assert.rejects(withSocketLock(sock, async () => { ran = true; }, {
+		afterStaleCheck: () => { rmSync(lock); writeFileSync(lock, live, { mode: 0o600 }); },
+	}), startError("in_use"));
+	assert.equal(ran, false);
+	assert.equal(readFileSync(lock, "utf8"), live, "the live holder's lock is intact");
+});
+
+test("withSocketLock releases only a lock that is still ours", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "s.sock");
+	const lock = `${sock}.lock`;
+	await withSocketLock(sock, async () => { rmSync(lock); writeFileSync(lock, `${process.pid}:another`, { mode: 0o600 }); });
+	assert.equal(readFileSync(lock, "utf8"), `${process.pid}:another`, "a lock someone else now holds is left alone");
+	rmSync(lock);
+	await withSocketLock(sock, async () => undefined);
+	assert.ok(!existsSync(lock), "our own lock is removed");
+});
+
+test("the long-path fallback skips an unsafe TMPDIR and falls through to XDG_RUNTIME_DIR before failing closed", () => {
+	const longDir = `/${"x".repeat(150)}/agent`;
+	const bad = scratchDir();
+	const good = scratchDir();
+	try {
+		chmodSync(bad, 0o777);
+		const dir = ensureSocketDir(longDir, { TMPDIR: bad, XDG_RUNTIME_DIR: good });
+		assert.ok(dir.startsWith(good), `fell through to the second candidate: ${dir}`);
+		assert.ok(!existsSync(join(bad, "gentle-remote")), "nothing was created in the unsafe candidate");
+		assert.throws(() => ensureSocketDir(longDir, { TMPDIR: bad, XDG_RUNTIME_DIR: join(good, "missing") }), startError("unsafe_dir"));
+		assert.throws(() => ensureSocketDir(longDir, { TMPDIR: bad }), startError("unsafe_dir"));
+	} finally { rmSync(bad, { recursive: true, force: true }); rmSync(good, { recursive: true, force: true }); }
 });
