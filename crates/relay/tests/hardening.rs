@@ -650,7 +650,7 @@ impl TokenProvider for GarbageProvider {
 async fn a_malformed_token_is_permanent() {
     let f = Fake::start().await;
     let cfg = HostConfig {
-        max_permanent_failures: 2,
+        time_based_failure_window: Duration::from_millis(100),
         ..host_cfg(&f)
     };
     let (tx, mut rx) = mpsc::channel(32);

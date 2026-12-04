@@ -24,13 +24,14 @@ All tests are `#[ignore]` so a plain `cargo test` never starts a relay. Each tes
 
 ### Preflight
 
-Each test first checks `node` and `pnpm` are on `PATH` and that the relay build exists (`run-relay.sh`, `work/cloud/apps/relay/src/index.ts`, `node_modules/tsx`, the built `relay-contract` and `postgres-schema`, and the pinned `spikes/.upstream/orca` checkout). If something is missing the test prints
+Each test first checks `node` and `pnpm` are on `PATH` and that the relay build exists (`run-relay.sh`, `work/cloud/apps/relay/src/index.ts`, `node_modules/tsx`, the built `relay-contract` and `postgres-schema`, and the pinned `spikes/.upstream/orca` checkout). If something is missing the test **fails** with what is missing and how to fix it (an explicitly requested `--ignored` run must not pass without testing anything). Set `RELAY_IT_ALLOW_SKIP=1` (exact value `1` or `true`) to turn that into a visible `SKIPPED relay integration test ...` that returns; `RELAY_IT_REQUIRE=1`/`true` is strict and wins over it.
 
-```
-SKIPPED relay integration test: <what is missing and how to fix it>
-```
+### Harness guarantees
 
-and returns (it passes without testing anything, so read the output). Set `RELAY_IT_REQUIRE=1` to turn a missing prerequisite into a failure (use this in CI).
+- The relay derives its public origin from its port, so it cannot bind port 0. `Relay::start` picks a free port, starts the relay and only succeeds when *that child* logged `listening on <origin>`, is still alive and `/ready` answers; a lost port race (the child exits with EADDRINUSE) is retried with a new port, a restart retries on the same port.
+- The relay runs in its own process group; kill and drop SIGKILL the whole group (not just the `bash` wrapper).
+- Every phone-leg/data-leg wait is bounded (`within`), so a stuck relay fails the test instead of hanging it.
+- Host retry limits cover the relay readiness window (`READY_WINDOW`, 120 s): reconnects are unbounded and assign retries 60 x up to 5 s.
 
 ## What is covered
 

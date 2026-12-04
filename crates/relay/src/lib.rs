@@ -17,7 +17,12 @@
 //!   timeout and cancellable. Resume state is bound to the cell that issued it.
 //! * Permanent failures (assign 401/403, origin mismatch, clock skew, malformed token, insecure
 //!   origin) are reported as [`HostEvent::PermanentFailure`] and end `run_host` with `Err` after a
-//!   bounded number of identical occurrences; everything else is retried with backoff.
+//!   bounded number of identical occurrences (clock skew and malformed tokens: after persisting for
+//!   `HostConfig::time_based_failure_window`, so a transient boot-time skew self-heals; any rejected
+//!   director origin: at once, kind `invalid-origin`); everything else is retried with backoff.
+//! * A rebind that fails `HostConfig::max_rebind_attempts` times without a refusal is abandoned for
+//!   a plain hello. Events for a slow receiver are bounded: overflow is announced by
+//!   [`HostEvent::Dropped`]. Token fetches for refreshes run beside the socket, never blocking pongs.
 //!
 //! Integration tests against the real relay live in `crates/relay-it`. Not here yet: data-leg/splice
 //! handling. The seam is [`control::ControlEvent::Message`] (raw `connection-open` frames and other

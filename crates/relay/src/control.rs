@@ -1,5 +1,5 @@
 //! Control WebSocket: `host-hello`, host proof, `host-hello-ack`, heartbeat and auth-refresh.
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
@@ -167,8 +167,16 @@ pub struct ControlSession<P> {
     next_refresh: Instant,
     /// When the current token was last used (dial or refresh); paces refreshes of short-TTL tokens.
     last_token_at: Instant,
+    /// A token fetch for a refresh that is in flight. Polled inside `next_event`'s select so pings
+    /// keep being answered while the issuer is slow.
+    fetch: Option<FetchFuture>,
+    /// The floor-above-lifetime warning is logged once per session.
+    floor_warned: bool,
     last_rx: Instant,
 }
+
+type FetchFuture =
+    Pin<Box<dyn Future<Output = Result<(String, TokenIdentity), RelayError>> + Send>>;
 
 impl<P> fmt::Debug for ControlSession<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -323,6 +331,8 @@ async fn dial<P: TokenProvider>(
         rebound: false,
         next_refresh: now,
         last_token_at: now,
+        fetch: None,
+        floor_warned: false,
         last_rx: now,
     };
     session.schedule_refresh();
@@ -482,25 +492,46 @@ impl<P: TokenProvider> ControlSession<P> {
             self.cfg.refresh_lead_max,
             random_unit(),
         );
+        let remaining_ms = self
+            .identity
+            .exp
+            .saturating_mul(1000)
+            .saturating_sub(now_ms());
+        if !self.floor_warned && Duration::from_millis(remaining_ms) < self.cfg.refresh_min_interval
+        {
+            self.floor_warned = true;
+            tracing::warn!(
+                floor_ms = self.cfg.refresh_min_interval.as_millis() as u64,
+                token_lifetime_ms = remaining_ms,
+                "refresh floor is longer than the token lifetime; tokens may expire before they are refreshed"
+            );
+        }
         // Short-TTL tokens are always inside the refresh window; never refresh faster than the floor.
         let earliest = self.last_token_at + self.cfg.refresh_min_interval;
         self.next_refresh = (Instant::now() + wait).max(earliest);
     }
 
-    /// Fetches a fresh token (bounded, cancellable) and sends `auth-refresh`, but only if its
-    /// identity claims are identical.
-    async fn refresh(&mut self) -> Result<(), CloseReason> {
-        let fetched = fetch_token(self.provider.as_ref(), &self.cfg.transport, &self.cancel).await;
-        let fresh = match fetched {
-            Err(RelayError::Cancelled) => return Err(CloseReason::Cancelled),
-            r => r.and_then(|t| {
-                TokenIdentity::parse(&t)
-                    .map(|i| (t, i))
-                    .map_err(|e| RelayError::MalformedToken(e.0))
-            }),
-        };
-        let (token, ident) = match fresh {
+    /// Starts a bounded, cancellable token fetch for a refresh. It is polled by `next_event`
+    /// alongside the socket, so a slow issuer never delays pongs.
+    fn start_fetch(&mut self) {
+        let provider = Arc::clone(&self.provider);
+        let policy = self.cfg.transport;
+        let cancel = self.cancel.clone();
+        self.fetch = Some(Box::pin(async move {
+            let t = fetch_token(provider.as_ref(), &policy, &cancel).await?;
+            let i = TokenIdentity::parse(&t).map_err(|e| RelayError::MalformedToken(e.0))?;
+            Ok((t, i))
+        }));
+    }
+
+    /// Sends `auth-refresh` for a fetched token, but only if its identity claims are identical.
+    async fn finish_refresh(
+        &mut self,
+        fetched: Result<(String, TokenIdentity), RelayError>,
+    ) -> Result<(), CloseReason> {
+        let (token, ident) = match fetched {
             Ok(v) => v,
+            Err(RelayError::Cancelled) => return Err(CloseReason::Cancelled),
             Err(e) => {
                 tracing::warn!(error = %e, "token refresh failed; will retry");
                 self.next_refresh = Instant::now() + self.cfg.refresh_retry;
@@ -538,8 +569,12 @@ impl<P: TokenProvider> ControlSession<P> {
                     self.close_gracefully().await;
                     return ControlEvent::Closed(CloseReason::Cancelled);
                 }
-                () = tokio::time::sleep_until(self.next_refresh) => {
-                    if let Err(reason) = self.refresh().await {
+                () = tokio::time::sleep_until(self.next_refresh), if self.fetch.is_none() => {
+                    self.start_fetch();
+                }
+                fetched = async { self.fetch.as_mut().expect("guarded").await }, if self.fetch.is_some() => {
+                    self.fetch = None;
+                    if let Err(reason) = self.finish_refresh(fetched).await {
                         self.close_gracefully().await;
                         return ControlEvent::Closed(reason);
                     }

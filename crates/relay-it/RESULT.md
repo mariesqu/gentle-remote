@@ -1,5 +1,7 @@
 # Relay integration run (T5)
 
+Re-run 2026-12-04 after the review follow-ups (own process group, port-race retry, bounded phone-leg waits, strict skip policy, restart budget): **9 passed, 0 failed, 86.2 s**, no relay/node process left behind (`pgrep`). The table below is from the first run on 2026-12-03 (same tests, same observations).
+
 Run 2026-12-03 on macOS arm64, Node v24.22.3, pnpm 12.23.0, `cargo test -p gentle-remote-relay-it -- --ignored`. Relay: the pinned Orca `8e2fc87` relay, unmodified, started by `spikes/01-relay-identity/run-relay.sh` (combined role, SQLite in a temp dir). Issuer: `crates/issuer` (file-backed ES256 keys, JWKS on a loopback port). Host: `crates/relay` `run_host` / `connect`, with the `allow_insecure_loopback` test option (plain http/ws on 127.0.0.1).
 
 Result: **9 passed, 0 failed, 85.7 s** (tests run in parallel, one relay each). No relay or node process was left running afterwards.
@@ -24,4 +26,4 @@ Findings recorded while writing these (not defects):
 ## Not run
 
 - TLS against a public origin, and the docker-compose form of relay + issuer (see README): open S9 exit items.
-- The preflight skip path was checked by running the test binary with an empty `PATH` (prints `SKIPPED relay integration test: node is not on PATH ...`; `RELAY_IT_REQUIRE=1` makes it fail).
+- The preflight skip path: without `RELAY_IT_ALLOW_SKIP=1` a missing prerequisite now **fails** the test (default); with `RELAY_IT_ALLOW_SKIP=1` (or `true`) it prints `SKIPPED relay integration test ...` and returns; `RELAY_IT_REQUIRE=1`/`true` is strict and wins. Only the exact values `1` and `true` count. Covered by the hermetic test `a_skipped_prerequisite_fails_unless_skipping_is_explicitly_allowed`.

@@ -33,10 +33,17 @@ pub struct HostConfig {
     /// A session that ends sooner than this after becoming active counts as a flap: reconnect
     /// backoff grows exponentially across consecutive flaps.
     pub min_stable_session: Duration,
-    /// Consecutive identical permanent failures after which `run_host` gives up with `Err`.
+    /// Consecutive identical permanent failures (assign 401/403, origin mismatch) after which
+    /// `run_host` gives up with `Err`. Clock-dependent kinds (`clock-skew`, `malformed-token`)
+    /// use `time_based_failure_window` instead so a transient boot-time skew can heal.
     pub max_permanent_failures: u32,
-    /// Events buffered for a slow receiver; beyond this the oldest `Message` is dropped.
+    /// Events buffered for a slow receiver; beyond this the oldest `Message` (then the oldest
+    /// `Active`/`Disconnected`) is dropped and announced by [`HostEvent::Dropped`].
     pub event_queue_capacity: usize,
+    /// Consecutive failed rebind attempts (no refusal) after which the resume state is dropped and a plain hello is sent.
+    pub max_rebind_attempts: u32,
+    /// Same-kind clock-dependent failure persisting this long ends `run_host`.
+    pub time_based_failure_window: Duration,
 }
 
 impl HostConfig {
@@ -49,6 +56,8 @@ impl HostConfig {
             min_stable_session: Duration::from_secs(30),
             max_permanent_failures: 5,
             event_queue_capacity: 256,
+            max_rebind_attempts: 2,
+            time_based_failure_window: Duration::from_secs(300),
         }
     }
 }
@@ -63,13 +72,17 @@ pub enum HostEvent {
         active_conn_ids: Vec<String>,
         pending_conns: Vec<Value>,
     },
+    /// `count` events were dropped from the full queue at this point in the stream (the receiver
+    /// was too slow). Treat it as "resynchronise from the next `Active`".
+    Dropped { count: u64 },
     /// A non-heartbeat control frame. `Debug` prints only its `type`.
     Message(Value),
     /// The session ended; a reconnect follows unless the host was cancelled.
     Disconnected(CloseReason),
     /// A failure that retrying cannot fix (`kind` is a stable label, see
-    /// [`RelayError::permanent_kind`]). After `max_permanent_failures` identical occurrences in a
-    /// row `run_host` returns `Err`.
+    /// [`RelayError::permanent_kind`], or `invalid-origin` for a director origin that is rejected
+    /// for any other reason). After `max_permanent_failures` identical occurrences in a row (or the
+    /// time window for clock-dependent kinds) `run_host` returns `Err`.
     PermanentFailure {
         kind: &'static str,
         error: String,
@@ -92,6 +105,7 @@ impl fmt::Debug for HostEvent {
                 .field("active_conns", &active_conn_ids.len())
                 .field("pending_conns", &pending_conns.len())
                 .finish(),
+            Self::Dropped { count } => f.debug_struct("Dropped").field("count", count).finish(),
             Self::Message(v) => f.debug_tuple("Message").field(&frame_type(v)).finish(),
             Self::Disconnected(r) => f.debug_tuple("Disconnected").field(r).finish(),
             Self::PermanentFailure {
@@ -105,6 +119,23 @@ impl fmt::Debug for HostEvent {
                 .field("occurrences", occurrences)
                 .finish(),
         }
+    }
+}
+
+/// Replaces the event at `i` by a loss marker, merged into an adjacent marker when there is one.
+fn mark_dropped(q: &mut VecDeque<HostEvent>, i: usize) {
+    if i > 0 && matches!(q[i - 1], HostEvent::Dropped { .. }) {
+        q.remove(i);
+        if let Some(HostEvent::Dropped { count }) = q.get_mut(i - 1) {
+            *count += 1;
+        }
+    } else if matches!(q.get(i + 1), Some(HostEvent::Dropped { .. })) {
+        q.remove(i);
+        if let Some(HostEvent::Dropped { count }) = q.get_mut(i) {
+            *count += 1;
+        }
+    } else {
+        q[i] = HostEvent::Dropped { count: 1 };
     }
 }
 
@@ -124,24 +155,63 @@ impl Outbox {
         }
     }
 
-    /// Never blocks. Only `Message` is droppable: at capacity the oldest queued `Message` goes
-    /// (or the new one when only critical events are queued).
+    /// Never blocks, and the queue stays bounded: at most `capacity` real events plus the
+    /// [`HostEvent::Dropped`] markers between them. At capacity the oldest `Message` is dropped,
+    /// else the oldest `Active`/`Disconnected` (or the new `Message` when only those are queued);
+    /// every drop is counted in a marker at the place of the loss. A repeated `PermanentFailure`
+    /// of the same kind replaces the queued one.
     fn push(&self, ev: HostEvent) {
         {
             let mut g = self.queue.lock().expect("outbox lock");
             if g.1 {
                 return;
             }
-            if matches!(ev, HostEvent::Message(_)) && g.0.len() >= self.capacity {
-                tracing::warn!("event queue full; dropping the oldest control message");
-                match g.0.iter().position(|e| matches!(e, HostEvent::Message(_))) {
+            let q = &mut g.0;
+            if let (
+                HostEvent::PermanentFailure { kind, .. },
+                Some(HostEvent::PermanentFailure { kind: last, .. }),
+            ) = (&ev, q.back())
+                && kind == last
+            {
+                *q.back_mut().expect("checked") = ev;
+                drop(g);
+                self.notify.notify_one();
+                return;
+            }
+            let is_message = matches!(ev, HostEvent::Message(_));
+            while q
+                .iter()
+                .filter(|e| !matches!(e, HostEvent::Dropped { .. }))
+                .count()
+                >= self.capacity
+            {
+                let victim = q
+                    .iter()
+                    .position(|e| matches!(e, HostEvent::Message(_)))
+                    .or_else(|| {
+                        q.iter().position(|e| {
+                            matches!(e, HostEvent::Active { .. } | HostEvent::Disconnected(_))
+                        })
+                    });
+                match victim {
                     Some(i) => {
-                        g.0.remove(i);
+                        tracing::warn!("event queue full; dropping the oldest event");
+                        mark_dropped(q, i);
                     }
-                    None => return,
+                    None if is_message => {
+                        tracing::warn!("event queue full; dropping a control message");
+                        match q.back_mut() {
+                            Some(HostEvent::Dropped { count }) => *count += 1,
+                            _ => q.push_back(HostEvent::Dropped { count: 1 }),
+                        }
+                        drop(g);
+                        self.notify.notify_one();
+                        return;
+                    }
+                    None => break,
                 }
             }
-            g.0.push_back(ev);
+            q.push_back(ev);
         }
         self.notify.notify_one();
     }
@@ -207,6 +277,45 @@ pub async fn run_host<P: TokenProvider>(
     result
 }
 
+/// Failures that can come from a transiently wrong clock or a not-yet-ready issuer: they end
+/// `run_host` only after persisting for `time_based_failure_window`, not after a count.
+fn is_time_based(kind: &str) -> bool {
+    matches!(kind, "clock-skew" | "malformed-token")
+}
+
+/// The current streak of one permanent failure kind.
+struct PermanentRun {
+    kind: &'static str,
+    count: u32,
+    since: Instant,
+}
+
+/// Records one permanent failure at `now`; returns the streak length and whether to give up.
+fn record_permanent(
+    run: &mut Option<PermanentRun>,
+    kind: &'static str,
+    now: Instant,
+    cfg: &HostConfig,
+) -> (u32, bool) {
+    let r = match run {
+        Some(r) if r.kind == kind => {
+            r.count = r.count.saturating_add(1);
+            r
+        }
+        _ => run.insert(PermanentRun {
+            kind,
+            count: 1,
+            since: now,
+        }),
+    };
+    let give_up = if is_time_based(kind) {
+        now.saturating_duration_since(r.since) >= cfg.time_based_failure_window
+    } else {
+        r.count >= cfg.max_permanent_failures
+    };
+    (r.count, give_up)
+}
+
 async fn supervise<P: TokenProvider>(
     cfg: &HostConfig,
     host: &Arc<HostIdentity>,
@@ -215,13 +324,12 @@ async fn supervise<P: TokenProvider>(
     cancel: &CancellationToken,
 ) -> Result<(), RelayError> {
     if let Err(e) = check_origin(&cfg.director_origin, &cfg.control.transport) {
-        if let Some(kind) = e.permanent_kind() {
-            outbox.push(HostEvent::PermanentFailure {
-                kind,
-                error: e.to_string(),
-                occurrences: 1,
-            });
-        }
+        // Any rejected director origin is final, whether insecure or malformed.
+        outbox.push(HostEvent::PermanentFailure {
+            kind: e.permanent_kind().unwrap_or("invalid-origin"),
+            error: e.to_string(),
+            occurrences: 1,
+        });
         return Err(e);
     }
     let http = http_client();
@@ -229,7 +337,8 @@ async fn supervise<P: TokenProvider>(
     let mut ever_connected = false;
     let mut failures: u32 = 0; // consecutive failed connects (backoff exponent)
     let mut flaps: u32 = 0; // consecutive sessions that ended soon after becoming active
-    let mut permanent: Option<(&'static str, u32)> = None;
+    let mut permanent: Option<PermanentRun> = None;
+    let mut rebind_failures: u32 = 0; // consecutive rebind attempts that failed without a refusal
     loop {
         let attempt = async {
             let a = assign(
@@ -243,7 +352,15 @@ async fn supervise<P: TokenProvider>(
                 cancel,
             )
             .await?;
-            connect(
+            if resume.is_some() && rebind_failures >= cfg.max_rebind_attempts {
+                tracing::info!(
+                    rebind_failures,
+                    "rebind kept failing without a refusal; dropping the resume state"
+                );
+                resume = None;
+            }
+            let had_resume = resume.is_some();
+            let r = connect(
                 host,
                 &a,
                 Arc::clone(provider),
@@ -251,24 +368,40 @@ async fn supervise<P: TokenProvider>(
                 &cfg.control,
                 cancel,
             )
-            .await
+            .await;
+            // A failure that left the resume state in place was a failed rebind attempt (token
+            // trouble and cancellation say nothing about the relay).
+            rebind_failures = match &r {
+                Err(e)
+                    if had_resume
+                        && resume.is_some()
+                        && !matches!(
+                            e,
+                            RelayError::Token(_)
+                                | RelayError::MalformedToken(_)
+                                | RelayError::Cancelled
+                        ) =>
+                {
+                    rebind_failures.saturating_add(1)
+                }
+                Err(_) if resume.is_some() => rebind_failures,
+                _ => 0,
+            };
+            r
         };
         let mut session = match attempt.await {
             Ok(v) => v,
             Err(RelayError::Cancelled) => return Ok(()),
             Err(e) => {
                 if let Some(kind) = e.permanent_kind() {
-                    let occurrences = match permanent {
-                        Some((k, n)) if k == kind => n.saturating_add(1),
-                        _ => 1,
-                    };
-                    permanent = Some((kind, occurrences));
+                    let (occurrences, give_up) =
+                        record_permanent(&mut permanent, kind, Instant::now(), cfg);
                     outbox.push(HostEvent::PermanentFailure {
                         kind,
                         error: e.to_string(),
                         occurrences,
                     });
-                    if occurrences >= cfg.max_permanent_failures {
+                    if give_up {
                         tracing::error!(kind, occurrences, "permanent relay failure; giving up");
                         return Err(e);
                     }
@@ -324,5 +457,73 @@ async fn supervise<P: TokenProvider>(
         {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(window_secs: u64) -> HostConfig {
+        HostConfig {
+            time_based_failure_window: Duration::from_secs(window_secs),
+            max_permanent_failures: 5,
+            ..HostConfig::new("https://relay.example.test")
+        }
+    }
+
+    /// A fake clock: instants are the test's start plus an offset in seconds.
+    fn at(base: Instant, secs: u64) -> Instant {
+        base + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn clock_dependent_failures_give_up_only_after_the_window_not_after_a_count() {
+        let (c, t0) = (cfg(300), Instant::now());
+        for kind in ["clock-skew", "malformed-token"] {
+            let mut run = None;
+            // Twenty attempts in the first minute never end the run.
+            for i in 0..20 {
+                let (n, give_up) = record_permanent(&mut run, kind, at(t0, i * 3), &c);
+                assert_eq!(n, i as u32 + 1);
+                assert!(!give_up, "{kind} attempt {i}");
+            }
+            assert!(!record_permanent(&mut run, kind, at(t0, 299), &c).1);
+            assert!(
+                record_permanent(&mut run, kind, at(t0, 300), &c).1,
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_healed_or_different_failure_restarts_the_window() {
+        let (c, t0) = (cfg(300), Instant::now());
+        let mut run = None;
+        record_permanent(&mut run, "clock-skew", t0, &c);
+        record_permanent(&mut run, "clock-skew", at(t0, 200), &c);
+        // another kind interrupts the streak: the window restarts
+        let (n, give_up) = record_permanent(&mut run, "malformed-token", at(t0, 250), &c);
+        assert_eq!((n, give_up), (1, false));
+        assert!(!record_permanent(&mut run, "malformed-token", at(t0, 540), &c).1);
+        // success (the caller clears the run) restarts it as well
+        run = None;
+        assert!(!record_permanent(&mut run, "malformed-token", at(t0, 900), &c).1);
+    }
+
+    #[test]
+    fn other_permanent_failures_still_count_attempts() {
+        let (c, t0) = (cfg(300), Instant::now());
+        let mut run = None;
+        for i in 1..=4 {
+            assert_eq!(
+                record_permanent(&mut run, "origin-mismatch", t0, &c),
+                (i, false)
+            );
+        }
+        assert_eq!(
+            record_permanent(&mut run, "origin-mismatch", t0, &c),
+            (5, true)
+        );
     }
 }

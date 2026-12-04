@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Fixture, KeyProvider, Proxy, Relay, host_config, spawn_host, unix_now};
+use common::{Fixture, KeyProvider, Proxy, Relay, host_config, spawn_host, unix_now, within};
 use futures_util::{SinkExt, StreamExt};
 use gentle_remote_issuer::DEFAULT_TTL_SECS;
 use gentle_remote_relay::{
@@ -138,9 +138,11 @@ async fn relay_restart_refuses_the_rebind_and_the_host_falls_back_to_a_fresh_hel
     })
     .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // restart() returns once the relay is ready again (its own window is READY_WINDOW); the host
+    // keeps retrying meanwhile (see host_config) and reconnects within one backoff cap.
     fx.relay.restart().await;
 
-    match host.active(90).await {
+    match host.active(45).await {
         HostEvent::Active { rebound, .. } => assert!(
             !rebound,
             "a restarted relay has no session to rebind: plain hello expected"
@@ -289,10 +291,14 @@ async fn ws_connect(url: &str) -> Ws {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(64 * MIB))
         .max_frame_size(Some(64 * MIB));
-    connect_async_with_config(url, Some(cfg), true)
-        .await
-        .unwrap_or_else(|e| panic!("ws connect {url}: {e}"))
-        .0
+    within(
+        15,
+        "websocket connect",
+        connect_async_with_config(url, Some(cfg), true),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("ws connect {url}: {e}"))
+    .0
 }
 
 fn ws_url(origin: &str, path: &str) -> String {
@@ -334,13 +340,20 @@ async fn splice(
     let url = ws_url(&relay.origin, &format!("/v1/connect/{host_id}"));
     let phone = tokio::spawn(async move {
         let mut ws = ws_connect(&url).await;
-        ws.send(Message::text(
-            json!({ "type": "relay-auth", "v": 1, "mode": "connect", "credential": credential })
-                .to_string(),
-        ))
+        within(
+            15,
+            "phone relay-auth send",
+            ws.send(Message::text(
+                json!({ "type": "relay-auth", "v": 1, "mode": "connect", "credential": credential })
+                    .to_string(),
+            )),
+        )
         .await
         .unwrap();
-        let hello = ws.next().await.expect("relay-hello").expect("relay-hello");
+        let hello = within(30, "relay-hello on the phone leg", ws.next())
+            .await
+            .expect("relay-hello")
+            .expect("relay-hello");
         assert!(
             hello.is_text(),
             "relay-hello arrives once the host data leg is attached"
@@ -350,13 +363,16 @@ async fn splice(
     let open = next_message(s, "conn-open").await;
     let conn_id = open["connId"].as_str().expect("connId");
     let mut data = ws_connect(&ws_url(&relay.origin, &format!("/v1/host/data/{conn_id}"))).await;
-    data.send(Message::text(
+    within(15, "host-data-auth send", data.send(Message::text(
         json!({ "type": "host-data-auth", "v": 1, "connTicket": open["connTicket"], "generation": s.generation() })
             .to_string(),
-    ))
+    )))
     .await
     .unwrap();
-    (phone.await.expect("phone leg"), data)
+    let phone = within(35, "phone leg handshake", phone)
+        .await
+        .expect("phone leg");
+    (phone, data)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -395,10 +411,13 @@ async fn an_oversize_frame_on_the_data_path_closes_the_splice_with_4408() {
 
     // At the limit: 8 MiB passes untouched.
     let (mut phone, mut data) = splice(&fx.relay, &rid, &mut session, 1).await;
-    phone
-        .send(Message::Binary(vec![0x61; 8 * MIB].into()))
-        .await
-        .unwrap();
+    within(
+        30,
+        "phone sends 8 MiB",
+        phone.send(Message::Binary(vec![0x61; 8 * MIB].into())),
+    )
+    .await
+    .unwrap();
     let got = tokio::time::timeout(Duration::from_secs(20), data.next())
         .await
         .expect("frame forwarded")
@@ -412,9 +431,12 @@ async fn an_oversize_frame_on_the_data_path_closes_the_splice_with_4408() {
 
     // One byte over: the relay kills the whole splice with 4408 (PEER_DROPPED).
     let (mut phone, mut data) = splice(&fx.relay, &rid, &mut session, 2).await;
-    let _ = phone
-        .send(Message::Binary(vec![0x61; 8 * MIB + 1].into()))
-        .await;
+    let _ = within(
+        30,
+        "phone sends 8 MiB + 1",
+        phone.send(Message::Binary(vec![0x61; 8 * MIB + 1].into())),
+    )
+    .await;
     let mut closed = None;
     let phone_side = tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(m) = phone.next().await {
@@ -562,4 +584,86 @@ async fn clean_shutdown_closes_the_control_socket_and_returns_ok() {
         "relay log shows code=1000 host shutdown:\n{}",
         fx.relay.log_tail(12)
     );
+}
+
+// ---- harness self-tests (hermetic: no relay needed, run in a plain `cargo test`) ----
+
+#[test]
+fn a_skipped_prerequisite_fails_unless_skipping_is_explicitly_allowed() {
+    use common::skip_allowed;
+    assert!(!skip_allowed(None, None), "default: fail loudly");
+    assert!(skip_allowed(Some("1"), None));
+    assert!(skip_allowed(Some("true"), None));
+    for not_true in ["0", "", "false", "yes", "TRUE", "2"] {
+        assert!(
+            !skip_allowed(Some(not_true), None),
+            "ALLOW_SKIP={not_true:?}"
+        );
+    }
+    // RELAY_IT_REQUIRE (strict) wins; only "1" and "true" count as strict.
+    assert!(!skip_allowed(Some("1"), Some("1")));
+    assert!(!skip_allowed(Some("true"), Some("true")));
+    assert!(skip_allowed(Some("1"), Some("0")));
+    assert!(skip_allowed(Some("1"), Some("")));
+}
+
+#[tokio::test]
+async fn relay_start_retries_a_lost_port_race_with_a_new_port() {
+    let mut tried = Vec::new();
+    let got = common::retry_start(5, |attempt| {
+        tried.push(attempt);
+        async move {
+            if attempt < 2 {
+                Err(format!("EADDRINUSE on attempt {attempt}"))
+            } else {
+                Ok(attempt)
+            }
+        }
+    })
+    .await;
+    assert_eq!(got, 2);
+    assert_eq!(tried, [0, 1, 2]);
+
+    let r = tokio::spawn(common::retry_start(2, |a| async move {
+        Err::<(), _>(format!("still busy {a}"))
+    }))
+    .await;
+    assert!(
+        r.unwrap_err().is_panic(),
+        "gives up loudly after the budget"
+    );
+}
+
+#[tokio::test]
+async fn killing_the_process_group_reaches_grandchildren() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-c", "sleep 300 & echo $!; wait"])
+        .stdout(std::process::Stdio::piped());
+    let mut child = common::spawn_grouped(cmd).expect("spawn");
+    let pid = child.id().expect("pid");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let grandchild: u32 = line.trim().parse().expect("grandchild pid");
+    assert!(common::pid_alive(grandchild));
+    common::kill_group(pid);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    let mut gone = false;
+    for _ in 0..50 {
+        if !common::pid_alive(grandchild) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !gone {
+        // do not leak the sleeper when the assertion below fails
+        let _ = std::process::Command::new("kill")
+            .arg(grandchild.to_string())
+            .status();
+    }
+    assert!(gone, "the grandchild died with its group");
 }
