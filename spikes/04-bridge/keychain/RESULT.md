@@ -217,3 +217,11 @@ Transcript: `evidence/run-gate-attended.txt`. The owner reports clicking **Deny 
   - Design A: does Allow, or Always Allow, make later `codesign` silent?
   - Design B: does a presence-gated Secure Enclave key sign after Touch ID or the password? That is the one positive needed to adopt B.
 - Gate status: **open**. Proven: refusals hold, and there is no silent path, for this run's choices. Still needed: one B2 run in which the owner approves with Touch ID or the password, then a verification of the signature. That, plus the registry public-key anchor spike, closes the gate for design B.
+
+## B2 positive path (2026-12-03, owner-attended)
+Evidence: `evidence/run-b2-approved.txt`. A Secure Enclave P-256 key with `privateKeyUsage | userPresence` was created by the ad-hoc `se` tool; no prompt appeared at creation. The key blob was reloaded with no prompt, and signing then waited for the owner's presence approval (`OK sign after 6.43s`). The signature verified with the public key only, without a prompt (`valid`).
+**Design B is confirmed end to end:**
+- Refusing the presence prompt yields no signature (attended run, B1/B2/B3).
+- Approving it yields a valid signature (this run).
+- The key cannot be exported (Secure Enclave).
+Remaining for the M2 gate: the **registry public-key anchor**, which stops a same-user process from swapping in its own Secure Enclave key and public key. One small spike.
