@@ -12,7 +12,7 @@ flowchart TD
 ```
 The host daemon, the `gentle-remote-bridge` extension, `gentle-desktop-feed` and the Gentle Shell TUI session all run on one machine under one OS user. `gentle-remote-bridge` is our own Gentle Shell/Pi extension package, loaded inside each running Gentle Shell TUI session: it streams ordered session events with revisions and carries remote approvals. The existing gentle-desktop-feed extension (a Gentle Shell component, despite its name) provides the snapshot and the action inbox (prompt, steer, abort, questions). The local channel is a unix socket per session in agentDir (directory 0700, socket 0600), decided in EPIC-0B spike 4 ([ADR-0015](adr/0015-attach-to-gentle-shell-cli.md)); the bridge verifies device signatures itself and the extension needs a permission hook carried on a local gentle-shell branch.
 
-Glossary: `gentle-remote` is the Rust host daemon and CLI; `shell-client` is the Rust crate that talks to the feed and the extension; `gentle-remote-bridge` is our Gentle Shell extension; "bridge" alone means the extension. "Terminal fingerprint" (printed by the host) and "phone pin" (stored on the phone) are defined once in [PROTOCOL.md](PROTOCOL.md#registry-head-and-phone-pin).
+Glossary: `gentle-remote` is the Rust host daemon and CLI; `shell-client` is the Rust crate that talks to the feed and the extension; `gentle-remote-bridge` is our Gentle Shell extension; "bridge" alone means the extension. "Terminal fingerprint" (printed by the host), "operator's kept fingerprint" (the operator's copy) and "phone pin" (stored on the phone) are defined once in [PROTOCOL.md](PROTOCOL.md#registry-head-and-phone-pin).
 
 ## Crates
 - protocol: versioned DTOs, snapshots, events and generated TS/JSON Schema.
