@@ -1,19 +1,23 @@
-//! Owner-only key file: load with permission/owner checks, atomic rewrite.
+//! Owner-only key file: load with permission/owner checks, locked atomic rewrite.
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use p256::ecdsa::SigningKey;
-use rustix::fs::OFlags;
+use rustix::fs::{FlockOperation, OFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::{Issuer, IssuerError, RETIRE_GRACE_SECS, SigningEntry, kid_for};
+use crate::{Issuer, IssuerError, PublicKey, PublicKeys, RETIRE_GRACE_SECS, SigningEntry, kid_for};
 
 const FILE_VERSION: u32 = 1;
+/// How long a command waits for another `keygen`/`rotate` that holds the key file lock.
+const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
 struct KeyFile {
@@ -39,10 +43,27 @@ pub struct Rotation {
     pub active_from: u64,
 }
 
+/// Identity of a key file version: a rewrite is a rename of a new file, so the inode changes;
+/// size and mtime also catch an in-place edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fingerprint {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+}
+
+/// Parsed public keys of the last key file version served; see [`KeyStore::public_keys`].
+#[derive(Default)]
+pub(crate) struct PublicCache(Mutex<Option<(Fingerprint, Arc<PublicKeys>)>>);
+
 /// Handle to the key file; every operation re-reads it so a running `serve` sees rotations.
+/// `keygen` and `rotate` take an advisory `flock` on `<key file>.lock` for their whole
+/// read-modify-write, so two of them (in this or another process) never lose each other's update.
 #[derive(Debug, Clone)]
 pub struct KeyStore {
     path: PathBuf,
+    lock_timeout: Duration,
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> IssuerError {
@@ -71,16 +92,113 @@ fn stored(key: &SigningKey, not_before: u64) -> StoredKey {
     }
 }
 
+fn signing_key_of(k: &StoredKey) -> Result<SigningKey, IssuerError> {
+    let secret = URL_SAFE_NO_PAD
+        .decode(&k.secret)
+        .map_err(|_| IssuerError::Corrupt("key encoding"))?;
+    let key = SigningKey::from_slice(&secret).map_err(|_| IssuerError::Corrupt("key value"))?;
+    if kid_for(&key) != k.kid {
+        return Err(IssuerError::Corrupt("kid does not match key"));
+    }
+    Ok(key)
+}
+
 impl KeyStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+        }
+    }
+
+    /// How long `keygen` and `rotate` wait for the advisory lock before failing with
+    /// [`IssuerError::LockBusy`] (default 10 s).
+    #[must_use]
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    fn sibling(&self, suffix: &str) -> PathBuf {
+        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        self.path.with_file_name(name)
+    }
+
+    fn dir(&self) -> &Path {
+        self.path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    }
+
+    /// Takes the exclusive advisory lock; released when the returned file is dropped (or the
+    /// process dies). The lock file is separate from the key file because the key file is replaced
+    /// by rename, which would orphan a lock held on it.
+    fn lock(&self) -> Result<File, IssuerError> {
+        let lock_path = self.sibling(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&lock_path)
+            .map_err(|e| io_err(&lock_path, e))?;
+        let deadline = Instant::now() + self.lock_timeout;
+        loop {
+            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(file),
+                Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
+                    if Instant::now() >= deadline {
+                        return Err(IssuerError::LockBusy(self.path.display().to_string()));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(io_err(&lock_path, e.into())),
+            }
+        }
+    }
+
+    /// Makes a rename or link durable: the directory entry must reach the disk too.
+    fn sync_dir(&self) -> Result<(), IssuerError> {
+        let dir = self.dir();
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| io_err(dir, e))
+    }
+
+    /// Writes `file` to a private temp file next to the key file and fsyncs it. The caller
+    /// publishes it (rename or link) and removes the temp file.
+    fn write_temp(&self, file: &KeyFile) -> Result<PathBuf, IssuerError> {
+        let mut nonce = [0u8; 6];
+        getrandom::fill(&mut nonce).map_err(|_| IssuerError::Random)?;
+        let tmp = self.sibling(&format!(".tmp-{}", URL_SAFE_NO_PAD.encode(nonce)));
+        let result = (|| {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&serde_json::to_vec(file).expect("key file serializes"))?;
+            f.sync_all()
+        })();
+        match result {
+            Ok(()) => Ok(tmp),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(io_err(&self.path, e))
+            }
+        }
+    }
+
     /// Creates the key file with one active key. Never overwrites existing key material.
+    /// The file appears atomically and complete: written to a temp file, fsynced, then published
+    /// with a hard link (which fails if the key file exists), and the directory is fsynced.
     /// Returns the new `kid`.
     pub fn generate(&self, issuer: &str, now: u64) -> Result<String, IssuerError> {
         if issuer.is_empty() {
@@ -93,6 +211,7 @@ impl KeyStore {
                 .create(dir)
                 .map_err(|e| io_err(dir, e))?;
         }
+        let _lock = self.lock()?;
         let key = stored(&new_signing_key()?, now);
         let kid = key.kid.clone();
         let file = KeyFile {
@@ -100,20 +219,16 @@ impl KeyStore {
             issuer: issuer.to_owned(),
             keys: vec![key],
         };
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&self.path)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    IssuerError::AlreadyExists(self.path.display().to_string())
-                }
-                _ => io_err(&self.path, e),
-            })?;
-        f.write_all(&serde_json::to_vec(&file).expect("key file serializes"))
-            .map_err(|e| io_err(&self.path, e))?;
-        f.sync_all().map_err(|e| io_err(&self.path, e))?;
+        let tmp = self.write_temp(&file)?;
+        let published = fs::hard_link(&tmp, &self.path);
+        let _ = fs::remove_file(&tmp);
+        published.map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                IssuerError::AlreadyExists(self.path.display().to_string())
+            }
+            _ => io_err(&self.path, e),
+        })?;
+        self.sync_dir()?;
         Ok(kid)
     }
 
@@ -121,14 +236,7 @@ impl KeyStore {
         let file = self.read()?;
         let mut keys = Vec::with_capacity(file.keys.len());
         for k in file.keys {
-            let secret = URL_SAFE_NO_PAD
-                .decode(&k.secret)
-                .map_err(|_| IssuerError::Corrupt("key encoding"))?;
-            let key =
-                SigningKey::from_slice(&secret).map_err(|_| IssuerError::Corrupt("key value"))?;
-            if kid_for(&key) != k.kid {
-                return Err(IssuerError::Corrupt("kid does not match key"));
-            }
+            let key = signing_key_of(&k)?;
             keys.push(SigningEntry {
                 kid: k.kid,
                 key,
@@ -142,10 +250,62 @@ impl KeyStore {
         })
     }
 
+    /// The public keys of the current key file version. The file is opened and checked (mode,
+    /// owner, not a symlink) on every call, but only parsed when its identity (inode, size, mtime)
+    /// changed since the last call, and only public material is kept in memory.
+    pub(crate) fn public_keys(&self, cache: &PublicCache) -> Result<Arc<PublicKeys>, IssuerError> {
+        let (mut f, meta) = self.open_checked()?;
+        let fingerprint = Fingerprint {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        };
+        let mut slot = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((cached, keys)) = slot.as_ref()
+            && *cached == fingerprint
+        {
+            return Ok(Arc::clone(keys));
+        }
+        let file = self.parse(&mut f)?;
+        let mut keys = Vec::with_capacity(file.keys.len());
+        for k in &file.keys {
+            let key = signing_key_of(k)?;
+            keys.push(PublicKey::new(&key, k.kid.clone(), k.retire_after));
+        }
+        let keys = Arc::new(PublicKeys(keys));
+        *slot = Some((fingerprint, Arc::clone(&keys)));
+        Ok(keys)
+    }
+
     /// Adds a new key that signs from `now + activate_delay_secs`, schedules the previous keys for
     /// retirement and prunes keys that already retired.
+    ///
+    /// Refuses (changing nothing) when no key can sign at `now`: with the clock behind the key
+    /// file the signing key would look pending and be pruned, which would drop the key that is
+    /// really signing.
     pub fn rotate(&self, now: u64, activate_delay_secs: u64) -> Result<Rotation, IssuerError> {
+        let _lock = self.lock()?;
         let mut file = self.read()?;
+        let signs_now =
+            |k: &StoredKey| k.retire_after.is_none_or(|r| r > now) && k.not_before <= now;
+        if !file.keys.iter().any(signs_now) {
+            return Err(
+                match file
+                    .keys
+                    .iter()
+                    .map(|k| k.not_before)
+                    .filter(|nb| *nb > now)
+                    .min()
+                {
+                    Some(key_valid_from) => IssuerError::ClockBehindKeyFile {
+                        now,
+                        key_valid_from,
+                    },
+                    None => IssuerError::NoActiveKey,
+                },
+            );
+        }
         let active_from = now.saturating_add(activate_delay_secs);
         let retire_at = active_from.saturating_add(RETIRE_GRACE_SECS);
         // Drop retired keys, and keys still pending activation: a pending key never signed, and
@@ -173,14 +333,15 @@ impl KeyStore {
         Ok(rotation)
     }
 
-    fn read(&self) -> Result<KeyFile, IssuerError> {
+    /// Opens the key file and checks it on the descriptor (so the checks cannot be raced by
+    /// swapping the path): a regular file, owner-only, ours, not reached through a symlink.
+    fn open_checked(&self) -> Result<(File, fs::Metadata), IssuerError> {
         let path = self.path.display().to_string();
         let f: File = OpenOptions::new()
             .read(true)
             .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&self.path)
             .map_err(|e| io_err(&self.path, e))?;
-        // Checks run on the opened descriptor, so they cannot be raced by swapping the path.
         let meta = f.metadata().map_err(|e| io_err(&self.path, e))?;
         if !meta.is_file() {
             return Err(IssuerError::NotRegularFile(path));
@@ -194,6 +355,10 @@ impl KeyStore {
         if meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(IssuerError::WrongOwner(path));
         }
+        Ok((f, meta))
+    }
+
+    fn parse(&self, f: &mut File) -> Result<KeyFile, IssuerError> {
         let mut buf = Vec::new();
         f.take(1024 * 1024)
             .read_to_end(&mut buf)
@@ -206,27 +371,19 @@ impl KeyStore {
         Ok(file)
     }
 
-    /// Atomic replace: write a private temp file next to the target, fsync, rename.
+    fn read(&self) -> Result<KeyFile, IssuerError> {
+        let (mut f, _) = self.open_checked()?;
+        self.parse(&mut f)
+    }
+
+    /// Atomic replace: write a private temp file next to the target, fsync, rename, fsync the
+    /// directory so the new name is durable.
     fn write(&self, file: &KeyFile) -> Result<(), IssuerError> {
-        let mut tmp_name = self.path.file_name().unwrap_or_default().to_os_string();
-        let mut nonce = [0u8; 6];
-        getrandom::fill(&mut nonce).map_err(|_| IssuerError::Random)?;
-        tmp_name.push(format!(".tmp-{}", URL_SAFE_NO_PAD.encode(nonce)));
-        let tmp = self.path.with_file_name(tmp_name);
-        let result = (|| {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(&serde_json::to_vec(file).expect("key file serializes"))?;
-            f.sync_all()?;
-            fs::rename(&tmp, &self.path)
-        })();
-        if let Err(e) = result {
+        let tmp = self.write_temp(file)?;
+        if let Err(e) = fs::rename(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
             return Err(io_err(&self.path, e));
         }
-        Ok(())
+        self.sync_dir()
     }
 }

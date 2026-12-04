@@ -18,6 +18,14 @@
 //! in the JWKS until every token it could have signed has expired (plus the relay's expiry grace and
 //! JWKS cache age, see [`RETIRE_GRACE_SECS`]) and is then pruned.
 //!
+//! `keygen` and `rotate` hold an advisory `flock` on `<key file>.lock` for their whole
+//! read-modify-write (a second one waits up to 10 s, then fails with [`IssuerError::LockBusy`]) and
+//! replace the key file atomically (temp file, fsync, rename or hard link, directory fsync). `rotate`
+//! refuses, changing nothing, when no key can sign at the given time (typically the clock stepped
+//! back behind the key file): pruning would otherwise drop the key that is really signing.
+//! `serve` logs why a `/jwks.json` request failed (never key material) and re-parses the key file
+//! only when its inode, size or mtime changed.
+//!
 //! All time inputs are explicit Unix seconds so behaviour is deterministic under test.
 
 mod server;
@@ -60,6 +68,12 @@ pub enum IssuerError {
     NotRegularFile(String),
     #[error("key file is corrupt or unsupported: {0}")]
     Corrupt(&'static str),
+    #[error(
+        "refusing to rotate: the clock ({now}) is behind the key file (a key is valid from {key_valid_from}); fix the clock and retry"
+    )]
+    ClockBehindKeyFile { now: u64, key_valid_from: u64 },
+    #[error("key file {0} is locked by another issuer command; try again")]
+    LockBusy(String),
     #[error("no signing key is active at this time")]
     NoActiveKey,
     #[error("invalid request: {0}")]
@@ -88,6 +102,44 @@ pub(crate) struct SigningEntry {
     pub key: SigningKey,
     pub not_before: u64,
     pub retire_after: Option<u64>,
+}
+
+/// The public half of one key, enough to publish it. Holds no private material.
+pub(crate) struct PublicKey {
+    kid: String,
+    x: String,
+    y: String,
+    retire_after: Option<u64>,
+}
+
+impl PublicKey {
+    pub(crate) fn new(key: &SigningKey, kid: String, retire_after: Option<u64>) -> Self {
+        let (x, y) = public_xy(key);
+        Self {
+            kid,
+            x,
+            y,
+            retire_after,
+        }
+    }
+}
+
+/// What `GET /jwks.json` serves: public keys only, so it can be cached without keeping secrets.
+pub(crate) struct PublicKeys(pub(crate) Vec<PublicKey>);
+
+impl PublicKeys {
+    /// Keys published at `now`: the active key, pending keys and not-yet-retired previous keys.
+    pub(crate) fn jwks(&self, now: u64) -> Value {
+        let keys: Vec<Value> = self
+            .0
+            .iter()
+            .filter(|k| k.retire_after.is_none_or(|r| r > now))
+            .map(|k| {
+                json!({ "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": k.kid, "x": k.x, "y": k.y })
+            })
+            .collect();
+        json!({ "keys": keys })
+    }
 }
 
 /// Loaded key set. `Debug` prints key ids only.
@@ -167,16 +219,13 @@ impl Issuer {
 
     /// Public keys published at `now`: the active key, pending keys and not-yet-retired previous keys.
     pub fn jwks(&self, now: u64) -> Value {
-        let keys: Vec<Value> = self
-            .keys
-            .iter()
-            .filter(|k| k.retire_after.is_none_or(|r| r > now))
-            .map(|k| {
-                let (x, y) = public_xy(&k.key);
-                json!({ "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": k.kid, "x": x, "y": y })
-            })
-            .collect();
-        json!({ "keys": keys })
+        PublicKeys(
+            self.keys
+                .iter()
+                .map(|k| PublicKey::new(&k.key, k.kid.clone(), k.retire_after))
+                .collect(),
+        )
+        .jwks(now)
     }
 
     /// Mints a host-control token valid for `ttl_secs` from `now`.
