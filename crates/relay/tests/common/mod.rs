@@ -69,6 +69,8 @@ pub struct Config {
     pub assign_cell_url: Option<String>,
     /// Close the socket right after `host-hello-ack` (a session that flaps).
     pub drop_after_active: bool,
+    /// Never answer a hello that asks to rebind (neither refuse nor accept: the dialler times out).
+    pub stall_rebind: bool,
 }
 
 pub struct State_ {
@@ -110,6 +112,7 @@ impl Fake {
                 accept_rebind: true,
                 assign_cell_url: None,
                 drop_after_active: false,
+                stall_rebind: false,
             }),
             assign_script: Mutex::default(),
             assigns: Mutex::default(),
@@ -272,6 +275,9 @@ async fn serve_conn(tcp: tokio::net::TcpStream, st: Arc<State_>) {
     };
     let hello: Value = serde_json::from_str(t.as_str()).unwrap();
     update(&|c| c.hello = hello.clone());
+    if st.cfg.lock().unwrap().stall_rebind && hello.get("controlResumeSecret").is_some() {
+        std::future::pending::<()>().await;
+    }
 
     // Relay-side state: a rebind is honoured only if this "process" knows the secret.
     let (resume_requested, previous_generation) = {

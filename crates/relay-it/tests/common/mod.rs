@@ -85,16 +85,21 @@ pub fn missing_prerequisite() -> Option<String> {
     None
 }
 
-/// Returns early from the test with a clear message when the environment is not prepared.
-/// Set `RELAY_IT_REQUIRE=1` to turn the skip into a failure (CI).
+/// Fails the test with a clear message when the environment is not prepared.
+/// Fails by default; `RELAY_IT_ALLOW_SKIP=1` turns it into a visible skip (`RELAY_IT_REQUIRE=1` wins).
 #[macro_export]
 macro_rules! require_env {
     () => {
         if let Some(why) = $crate::common::missing_prerequisite() {
-            if std::env::var_os("RELAY_IT_REQUIRE").is_some() {
-                panic!("relay integration prerequisites missing: {why}");
+            if !$crate::common::skip_allowed(
+                std::env::var("RELAY_IT_ALLOW_SKIP").ok().as_deref(),
+                std::env::var("RELAY_IT_REQUIRE").ok().as_deref(),
+            ) {
+                panic!(
+                    "relay integration prerequisites missing: {why} (set RELAY_IT_ALLOW_SKIP=1 to skip instead)"
+                );
             }
-            eprintln!("SKIPPED relay integration test: {why}");
+            eprintln!("SKIPPED relay integration test (RELAY_IT_ALLOW_SKIP): {why}");
             return;
         }
     };
@@ -253,6 +258,11 @@ pub struct Relay {
     log: PathBuf,
 }
 
+/// A port that was free a moment ago. The relay derives its public origin (the transcript's
+/// `relayOrigin`) from its port, so it cannot bind port 0: the port must be chosen first.
+/// The race with other processes is closed by [`Relay::spawn`], which only reports success when
+/// *this* child logged `listening on <origin>` and is still alive (a squatter makes the child
+/// exit with EADDRINUSE), and by the retry in [`Relay::start`].
 pub async fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     l.local_addr().unwrap().port()
@@ -260,32 +270,43 @@ pub async fn free_port() -> u16 {
 
 impl Relay {
     /// Starts the relay trusting `issuer_origin`. `public_port` differs from the listen port when
-    /// a proxy sits in front.
+    /// a proxy sits in front. A lost port race is retried with a new port.
     pub async fn start(issuer_origin: &str, public_port: Option<u16>) -> Self {
-        let port = free_port().await;
-        let origin = format!("http://127.0.0.1:{}", public_port.unwrap_or(port));
         let data = tempfile::tempdir().expect("tempdir");
         let log = data.path().join("relay.log");
         let mut r = Self {
             child: None,
-            port,
-            origin,
+            port: 0,
+            origin: String::new(),
             issuer_origin: issuer_origin.to_owned(),
             data,
             log,
         };
-        r.spawn().await;
-        r
+        for attempt in 0..5 {
+            r.port = free_port().await;
+            r.origin = format!("http://127.0.0.1:{}", public_port.unwrap_or(r.port));
+            match r.spawn().await {
+                Ok(()) => return r,
+                Err(e) => eprintln!("relay start attempt {attempt} failed, retrying: {e}"),
+            }
+        }
+        panic!(
+            "relay did not start in 5 attempts; log tail:\n{}",
+            r.log_tail(40)
+        );
     }
 
-    async fn spawn(&mut self) {
+    /// Spawns the relay on `self.port` in its own process group and waits until *this* child is
+    /// listening and ready. `Err` means the start failed in a way a new port can fix.
+    async fn spawn(&mut self) -> Result<(), String> {
+        let before = std::fs::metadata(&self.log).map_or(0, |m| m.len() as usize);
         let logfile = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.log)
             .expect("relay log");
-        let child = Command::new("bash")
-            .arg(spike_dir().join("run-relay.sh"))
+        let mut cmd = Command::new("bash");
+        cmd.arg(spike_dir().join("run-relay.sh"))
             .arg(self.data.path().join("data"))
             .env("PORT", self.port.to_string())
             .env("ORCA_RELAY_PUBLIC_URL", &self.origin)
@@ -293,49 +314,66 @@ impl Relay {
             .env("SPIKE_ISSUER_ORIGIN", &self.issuer_origin)
             .stdin(Stdio::null())
             .stdout(Stdio::from(logfile.try_clone().expect("clone log")))
-            .stderr(Stdio::from(logfile))
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn run-relay.sh");
-        self.child = Some(child);
-        self.wait_ready().await;
-    }
-
-    async fn wait_ready(&mut self) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            .stderr(Stdio::from(logfile));
+        self.child = Some(spawn_grouped(cmd).expect("spawn run-relay.sh"));
+        let deadline = tokio::time::Instant::now() + READY_WINDOW;
+        let marker = format!("listening on {}", self.origin);
         loop {
-            if let Some(c) = self.child.as_mut()
-                && let Ok(Some(status)) = c.try_wait()
-            {
-                panic!(
+            let status = self
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten());
+            if let Some(status) = status {
+                self.child = None;
+                return Err(format!(
                     "relay exited early ({status}); log tail:\n{}",
+                    self.log_tail(20)
+                ));
+            }
+            // Identity: our own child announced this origin and is still alive, and the port
+            // answers /ready. A foreign process on the port would have made our child exit.
+            let ours = std::fs::read_to_string(&self.log)
+                .is_ok_and(|s| s.get(before..).is_some_and(|new| new.contains(&marker)));
+            if ours && http_status(self.port, "/ready").await == Some(200) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.kill().await;
+                return Err(format!(
+                    "relay not ready in {} s; log tail:\n{}",
+                    READY_WINDOW.as_secs(),
                     self.log_tail(40)
-                );
+                ));
             }
-            if http_status(self.port, "/ready").await == Some(200) {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "relay not ready in 120 s; log tail:\n{}",
-                self.log_tail(40)
-            );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
-    /// SIGKILL: the relay process and every socket it holds are gone.
+    /// SIGKILL of the whole process group: the relay process, anything it started, and every
+    /// socket they hold are gone.
     pub async fn kill(&mut self) {
         if let Some(mut c) = self.child.take() {
+            if let Some(pid) = c.id() {
+                kill_group(pid);
+            }
             let _ = c.kill().await;
             let _ = c.wait().await;
         }
     }
 
-    /// Same port, origin and data directory (assignments persist, sessions do not).
+    /// Same port, origin and data directory (assignments persist, sessions do not). The port was
+    /// held by the killed relay a moment ago, so a bind failure is retried on the same port.
     pub async fn restart(&mut self) {
         self.kill().await;
-        self.spawn().await;
+        let mut last = String::new();
+        for _ in 0..3 {
+            match self.spawn().await {
+                Ok(()) => return,
+                Err(e) => last = e,
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        panic!("relay restart failed: {last}");
     }
 
     pub fn log_tail(&self, lines: usize) -> String {
@@ -346,6 +384,14 @@ impl Relay {
 
     pub fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.as_ref().and_then(Child::id) {
+            kill_group(pid);
+        }
     }
 }
 
@@ -436,7 +482,10 @@ pub fn host_config(director: &str) -> HostConfig {
     cfg.backoff = gentle_remote_relay::BackoffConfig {
         base: Duration::from_millis(500),
         cap: Duration::from_secs(5),
-        max_attempts: 10,
+        // The host must still be retrying when a restarted relay finishes its readiness window:
+        // reconnects are unbounded, and an assign that is throttled retries for
+        // `max_attempts` x `cap` (60 x 5 s) before the supervisor backs off again.
+        max_attempts: 60,
     };
     cfg
 }
@@ -520,4 +569,67 @@ impl Fixture {
     pub fn spawn(&self, provider: &Arc<KeyProvider>) -> Host {
         spawn_host(host_config(&self.relay.origin), &self.identity, provider)
     }
+}
+
+// ---- harness policies and helpers (also covered by hermetic tests in relay_it.rs) ----
+
+/// How long the relay may take to become ready (cold node + tsx start); host retry budgets and
+/// waits that span a relay restart are derived from this.
+pub const READY_WINDOW: Duration = Duration::from_secs(120);
+
+fn truthy(v: Option<&str>) -> bool {
+    matches!(v, Some("1" | "true"))
+}
+
+/// Whether a missing prerequisite may skip a test. Default: no (a run that was explicitly asked
+/// for must not pass without testing anything). `RELAY_IT_ALLOW_SKIP` = "1"/"true" allows it;
+/// `RELAY_IT_REQUIRE` = "1"/"true" is strict and wins.
+pub fn skip_allowed(allow_skip: Option<&str>, require: Option<&str>) -> bool {
+    !truthy(require) && truthy(allow_skip)
+}
+
+/// Runs `f(attempt)` until it succeeds, at most `attempts` times; panics with the last error.
+/// Used to retry a relay start that lost a free-port race.
+pub async fn retry_start<T, F, Fut>(attempts: u32, mut f: F) -> T
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut last = String::new();
+    for attempt in 0..attempts {
+        match f(attempt).await {
+            Ok(v) => return v,
+            Err(e) => last = e,
+        }
+    }
+    panic!("gave up after {attempts} attempts: {last}");
+}
+
+/// Spawns `cmd` as the leader of its own process group, killed on drop.
+pub fn spawn_grouped(mut cmd: Command) -> std::io::Result<Child> {
+    cmd.process_group(0).kill_on_drop(true).spawn()
+}
+
+/// SIGKILLs the whole process group led by `pid` (the relay's node and anything it started).
+pub fn kill_group(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Bounds one wait on the phone leg or the data leg: a stuck relay fails the test with a message
+/// instead of hanging it.
+pub async fn within<T>(secs: u64, what: &str, f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(secs), f)
+        .await
+        .unwrap_or_else(|_| panic!("timed out after {secs} s: {what}"))
 }
