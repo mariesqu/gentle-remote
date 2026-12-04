@@ -64,3 +64,42 @@ Tags differ per session. Session A1 is `s-470326754917`.
 3. **No permission dialog appeared** under "Permissions: NORMAL" for `touch /tmp/grc-compat-test-file`. So `ui_prompt` start and end, and `question_open=true` after a follower restart, are untested in the real TUI. The same applies to the `question_open` isolation between sessions. The T6 coverage gap remains open. It needs an action or setting that triggers a real dialog, which would have to come from the owner (for example a stricter permission mode).
 4. An extra `message role=system start/end` pair appears at the start of the first turn. This is not a failure.
 5. Step 7 (switch session) was not run.
+
+## Permission dialog run (second pass)
+
+Same method as the first pass (real Gentle Shell TUI under `expect`, 160x50, bridge loaded with `-e`, Rust `follow` example on `$AGENT/remote`). Sessions ran in fresh `mktemp -d` project dirs. Model usage was expected. Message text is removed below.
+
+### Attempts
+
+1. `run the bash command: <recursive force delete of ./grc-probe-dir>` (empty dir created first): NO dialog. A Gentle AI safety hook blocked it outright (tool_execution end `isError:true`, no `ui_prompt` event). Not a confirmation.
+2. `run the bash command: cd <throwaway git repo, no remote> && git push origin HEAD`: DIALOG appeared, "Allow guarded git push?" with options "Allow once", "Allow for this session", "Deny". Answered **Deny** (two Down keys, Enter). Nothing was pushed. Attempts 3 and 4 were not needed.
+
+### Sanitized follower lines
+
+Session A, tag `s-1dcdf66ef9f1`:
+```
+[s-1dcdf66ef9f1] event rev=21 kind=tool_execution {"phase":"start","toolName":"bash"}
+[s-1dcdf66ef9f1] event rev=22 kind=ui_prompt {"kind":"select","phase":"start","title":"Allow guarded git push?..."}
+[s-1dcdf66ef9f1] hello rev=22 oldest_rev=1 working=true question_open=true     (follower restarted while the dialog was open)
+[s-1dcdf66ef9f1] event rev=23 kind=ui_prompt {"phase":"end"}                     (after Deny, seen by a follower restarted a second time)
+[s-1dcdf66ef9f1] event rev=24 kind=tool_execution {"isError":true,"phase":"end","toolName":"bash"}
+[s-1dcdf66ef9f1] event rev=29 kind=agent {"state":"settled"}
+[s-1dcdf66ef9f1] event rev=30 kind=session {"phase":"shutdown","reason":"quit"}
+```
+Second session B, tag `s-c2e896c500a6`, opened while A's dialog was open, and seen by both the live follower and a follower restarted during that dialog:
+```
+[s-c2e896c500a6] hello rev=1 oldest_rev=1 working=false question_open=false
+[s-c2e896c500a6] event rev=2 kind=session {"phase":"shutdown","reason":"quit"}
+```
+
+### Updated checklist lines
+
+```
+3 permission prompt: ui_prompt start seen: yes (action: `git push origin HEAD` in a throwaway repo with no remote; dialog "Allow guarded git push?", answered Deny); restarted follower hello showed question_open=true: yes (also working=true); ui_prompt end seen: yes (rev=23 {"phase":"end"})
+second session: ... question_open isolated: yes (B's hello showed question_open=false while A's dialog was open)
+```
+
+### Findings
+
+- A recursive force delete is hard-blocked by a Gentle AI safety hook (no dialog). The confirmable dialog comes from the guarded `git push` policy, not from `Permissions: NORMAL`.
+- Both sessions quit cleanly (shutdown reason=quit), no socket was left in `$AGENT/remote`, and the follower was stopped.
