@@ -11,7 +11,8 @@ You run it by hand, about 15 minutes. Nothing here changes your Gentle Shell ins
 
 ```sh
 export AGENT="${GENTLE_PI_AGENT_HOME:-${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}"
-export BRIDGE=/Users/<user>/GitLab/gentle-remote/packages/gentle-remote-bridge/src/extension.ts
+export REPO="$(git rev-parse --show-toplevel)"   # run from inside the gentle-remote checkout
+export BRIDGE="$REPO/packages/gentle-remote-bridge/src/extension.ts
 mkdir -p /tmp/grc-compat-a /tmp/grc-compat-b
 ```
 
@@ -19,7 +20,7 @@ If `$AGENT/remote` ends up too long for a unix socket (over 100 bytes) the bridg
 
 ## 1. Build the follower and start it (terminal B)
 ```sh
-cd /Users/<user>/GitLab/gentle-remote
+cd "$REPO"
 . "$HOME/.cargo/env"
 cargo build -p gentle-remote-shell-client --example follow
 mkdir -p "$AGENT/remote"; chmod 700 "$AGENT/remote"   # only if it does not exist yet
