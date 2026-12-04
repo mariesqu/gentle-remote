@@ -212,6 +212,20 @@ fn floor_warning_due(lifetime: Duration, floor: Duration, warned_for: Option<Dur
         })
 }
 
+/// The update `schedule_refresh` performs per scheduled refresh: decides whether to warn and, if
+/// so, records the lifetime warned for. Returns whether to warn.
+fn note_floor_warning(
+    warned_for: &mut Option<Duration>,
+    lifetime: Duration,
+    floor: Duration,
+) -> bool {
+    let due = floor_warning_due(lifetime, floor, *warned_for);
+    if due {
+        *warned_for = Some(lifetime);
+    }
+    due
+}
+
 /// `http(s)://host` → `ws(s)://host/v1/host/control`, touching nothing else.
 fn control_url(cell_url: &str) -> Result<String, RelayError> {
     let rest = cell_url
@@ -524,12 +538,11 @@ impl<P: TokenProvider> ControlSession<P> {
             random_unit(),
         );
         let lifetime = self.identity.lifetime(now_ms() / 1000);
-        if floor_warning_due(
+        if note_floor_warning(
+            &mut self.floor_warned_for,
             lifetime,
             self.cfg.refresh_min_interval,
-            self.floor_warned_for,
         ) {
-            self.floor_warned_for = Some(lifetime);
             tracing::warn!(
                 floor_ms = self.cfg.refresh_min_interval.as_millis() as u64,
                 token_lifetime_ms = lifetime.as_millis() as u64,
@@ -665,6 +678,23 @@ impl<P: TokenProvider> ControlSession<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successive_refreshes_each_one_second_shorter_warn_once() {
+        let floor = Duration::from_secs(300);
+        let s = Duration::from_secs;
+        let mut warned = None;
+        // no iat: each refreshed token arrives with a lifetime 1 s shorter than the last
+        let emitted: Vec<bool> = (0..=6)
+            .map(|i| note_floor_warning(&mut warned, s(60 - i), floor))
+            .collect();
+        // first refresh warns; 59..=57 s are within the 3 s (5%) tolerance of 60 s; 56 s is not
+        assert_eq!(emitted, [true, false, false, false, true, false, false]);
+        assert_eq!(warned, Some(s(56)));
+        // a lifetime that fits the floor never warns and leaves the record alone
+        assert!(!note_floor_warning(&mut warned, s(400), floor));
+        assert_eq!(warned, Some(s(56)));
+    }
 
     #[test]
     fn the_floor_warns_for_a_shorter_lifetime_only() {

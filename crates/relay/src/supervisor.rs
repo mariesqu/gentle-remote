@@ -681,13 +681,31 @@ mod tests {
             queues.push(VecDeque::from([o(), marker()]));
             queues.push(VecDeque::from([o(), marker(), o()]));
         }
+        let mut some_victim = 0;
         for q in &queues {
             let m = q.iter().position(is_marker);
             for ev in &incoming {
                 let v = pick_victim(q, ev);
                 assert!(v.is_none() || v != m, "{ev:?} picked the marker in {q:?}");
+                some_victim += usize::from(v.is_some());
             }
         }
+        // the sweep is not vacuous: many (queue, incoming) pairs do pick a victim
+        assert!(some_victim > 0, "no pair picked a victim");
+
+        // pinned victims for representative queues (the marker sits at index 0)
+        let msg = || HostEvent::Message(Value::Null);
+        let disc = || HostEvent::Disconnected(crate::CloseReason::SilenceTimeout);
+        let pick = |q: Vec<HostEvent>, ev: HostEvent| pick_victim(&VecDeque::from(q), &ev);
+        // a message incoming evicts the oldest queued message
+        assert_eq!(pick(vec![marker(), msg(), active()], msg()), Some(1));
+        // without messages, Active evicts the oldest state event
+        assert_eq!(pick(vec![marker(), active(), disc()], active()), Some(1));
+        // Disconnected never evicts the latest Active: it takes the older state event
+        assert_eq!(pick(vec![marker(), disc(), active()], disc()), Some(1));
+        assert_eq!(pick(vec![marker(), active()], disc()), None);
+        // a marker incoming never evicts anything
+        assert_eq!(pick(vec![marker(), msg(), active()], marker()), None);
     }
 
     #[test]
