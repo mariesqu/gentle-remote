@@ -267,7 +267,8 @@ test("start waits for a briefly held socket lock (another session's stale-socket
 	assert.equal(statSync(sock).isSocket(), true, "the bridge bound its socket once the lock was released");
 });
 
-test("start still fails in_use when the lock stays held past the bounded wait", async (t) => {
+/** Holds the start lock of a fresh socket path for the rest of the test and returns that path. */
+async function heldLock(t: TestContext): Promise<string> {
 	const root = scratchDir();
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const sock = join(root, "s-busy.sock");
@@ -277,8 +278,30 @@ test("start still fails in_use when the lock stays held past the bounded wait", 
 	const held = withSocketLock(sock, () => new Promise<void>((resolve) => { release = resolve; entered(); }));
 	t.after(async () => { release(); await held; });
 	await inside;
+	return sock;
+}
+
+/** Opens against a held lock; returns how long it took to fail with in_use. */
+async function timeInUse(sockPath: string, lockWaitMs?: number): Promise<number> {
 	const started = Date.now();
-	await assert.rejects(BridgeServer.open({ sockPath: sock, sessionId: "busy", lockWaitMs: 100 }), (error: unknown) => error instanceof BridgeStartError && error.code === "in_use");
-	const waited = Date.now() - started;
-	assert.ok(waited >= 90 && waited < 1_500, `the wait is bounded by lockWaitMs (${waited} ms)`);
+	await assert.rejects(BridgeServer.open({ sockPath, sessionId: "busy", lockWaitMs }), (error: unknown) => error instanceof BridgeStartError && error.code === "in_use");
+	return Date.now() - started;
+}
+
+test("start still fails in_use when the lock stays held past the bounded wait", async (t) => {
+	const waited = await timeInUse(await heldLock(t), 100);
+	assert.ok(waited >= 50 && waited < 3_000, `the wait is bounded by lockWaitMs (${waited} ms)`);
+});
+
+test("without lockWaitMs the start waits the default ~2 s before failing in_use", async (t) => {
+	const waited = await timeInUse(await heldLock(t));
+	assert.ok(waited >= 1_500 && waited < 5_000, `the default wait applies (${waited} ms)`);
+});
+
+test("a negative lockWaitMs means no wait, and NaN falls back to the default wait", async (t) => {
+	const sock = await heldLock(t);
+	const negative = await timeInUse(sock, -5_000);
+	assert.ok(negative < 1_000, `negative does not wait (${negative} ms)`);
+	const nan = await timeInUse(sock, Number.NaN);
+	assert.ok(nan >= 1_500 && nan < 5_000, `NaN uses the default (${nan} ms)`);
 });

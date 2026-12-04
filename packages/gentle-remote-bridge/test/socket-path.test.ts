@@ -255,7 +255,7 @@ test("sweepStaleSockets skips the caller's path by basename and directory, howev
 		mkdirSync(dir, { mode: 0o700 });
 		const own = join(dir, "s-own.sock");
 		await leaveBehindSocket(own);
-		assert.equal(await sweepStaleSockets(dir, { skip: join(dir, ".", "x", "..", "s-own.sock") }), 0);
+		assert.equal(await sweepStaleSockets(dir, { skip: `${dir}/./x/../s-own.sock` }), 0);
 		assert.equal(existsSync(own), true, "an equivalent spelling of the skipped path is still skipped");
 		assert.equal(await sweepStaleSockets(dir, { skip: join(root, "s-own.sock") }), 1, "the same name in another directory is not skipped");
 		assert.equal(existsSync(own), false);
@@ -267,8 +267,14 @@ test("sweepStaleSockets stops after 64 probes, live or stale", async () => {
 	try {
 		const dir = join(root, "d");
 		mkdirSync(dir, { mode: 0o700 });
-		const servers = await Promise.all(Array.from({ length: 65 }, (_, i) => new Promise<ReturnType<typeof createServer>>((resolve) => { const s = createServer(); s.listen(join(dir, `s-a${String(i).padStart(3, "0")}.sock`), () => resolve(s)); })));
+		const servers: Array<ReturnType<typeof createServer>> = [];
 		try {
+			await Promise.all(Array.from({ length: 65 }, (_, i) => new Promise<void>((resolve, reject) => {
+				const s = createServer();
+				servers.push(s);
+				s.once("error", reject);
+				s.listen(join(dir, `s-a${String(i).padStart(3, "0")}.sock`), () => resolve());
+			})));
 			const stale = join(dir, "s-z-stale.sock");
 			await leaveBehindSocket(stale);
 			assert.equal(await sweepStaleSockets(dir), 0);
