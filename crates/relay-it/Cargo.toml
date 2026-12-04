@@ -1,0 +1,22 @@
+[package]
+name = "gentle-remote-relay-it"
+version = "0.1.0"
+description = "Integration tests of the host relay client against the unmodified pinned Orca relay (test-only)"
+edition.workspace = true
+license.workspace = true
+publish = false
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# No production code: everything lives in tests/.
+[dev-dependencies]
+gentle-remote-relay = { path = "../relay" }
+gentle-remote-issuer = { path = "../issuer", features = ["test-helpers"] }
+futures-util = "0.3.34"
+serde_json = "1.0.154"
+tempfile = { version = "3.27.0", default-features = false }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "process", "io-util"] }
+tokio-tungstenite = "0.30.0"
+tokio-util = "0.7.20"
