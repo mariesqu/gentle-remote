@@ -608,6 +608,35 @@ fn a_skipped_prerequisite_fails_unless_skipping_is_explicitly_allowed() {
 }
 
 #[test]
+fn the_real_early_exit_error_is_classified_through_the_production_builder() {
+    let race = common::exited_early_error(
+        "exit status: 1",
+        "Error: listen EADDRINUSE: address already in use 127.0.0.1:4000",
+    );
+    assert!(common::is_port_race(&race), "{race}");
+    let other = common::exited_early_error("exit status: 1", "Cannot find module 'tsx'");
+    assert!(!common::is_port_race(&other), "{other}");
+    // the error reaches the predicate unwrapped: retry_start hands it over as is
+    let seen = std::sync::Mutex::new(Vec::new());
+    let got = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(common::retry_start(
+            2,
+            |e| {
+                assert!(e.starts_with("relay exited early"), "wrapped: {e}");
+                true
+            },
+            |attempt| {
+                seen.lock().unwrap().push(attempt);
+                let r = race.clone();
+                async move { if attempt == 0 { Err(r) } else { Ok(7) } }
+            },
+        ));
+    assert_eq!(got, 7);
+}
+
+#[test]
 fn only_a_lost_port_race_is_retryable() {
     for race in [
         "relay exited early (exit status: 1); log tail:\nError: listen EADDRINUSE: address already in use 127.0.0.1:4000",
