@@ -225,3 +225,57 @@ Evidence: `evidence/run-b2-approved.txt`. A Secure Enclave P-256 key with `priva
 - Approving it yields a valid signature (this run).
 - The key cannot be exported (Secure Enclave).
 Remaining for the M2 gate: the **registry public-key anchor**, which stops a same-user process from swapping in its own Secure Enclave key and public key. One small spike.
+
+## Registry anchor (gate)
+Question: Design B signs registry changes with a Secure Enclave key that needs user presence. A same-user attacker cannot sign with OUR key, but can silently create THEIR OWN SE key (no presence flag) and replace the stored public key and the registry. What makes the verifying key tamper-evident?
+
+Code: `swift/anchor.swift` (Swift, CryptoKit + legacy SecKeychain ACL API, no custom crypto; ~300 lines). Driver: `run-anchor.sh`. Unattended transcript: `evidence/run-anchor-auto.txt` (`bash spikes/04-bridge/keychain/run-anchor.sh auto`, 0 MISMATCH lines). Same safety as the gate run: two scratch file keychains by absolute path (ad-hoc and self-signed variants), deleted with `security delete-keychain`; search list unchanged; every possibly-prompting step cut at 10 s; dialog-helper PID baseline (a helper that pre-existed the run, pid 42576, was reported and left alone); scratch password terminal-only.
+
+**Protocol implemented (C2).** `registry.txt` = device list + a chain of records `{counter, prev = SHA-256 of the previous record, devices_digest, new_pubkey, sig}`. Every record is signed by the key that is current BEFORE it (genesis: by its own new key); a rotation record carries the new key and is signed by the OLD key. The host at every start (`verify`) checks the chain, the device list against the last record, the counter against the anchor, and that the key current at the anchored counter hashes to the anchored fingerprint. The anchor (C1) is `v1 fp=<SHA-256 of the SE public key> counter=<n>`, advanced after each verified change or rotation. Test keys had no `userPresence` (logic tests); the presence flag itself is shown by P0/P0b below and by the attended steps.
+
+### C1: keychain anchor item (ACL = host binary only), ad-hoc (cdhash ACL) and self-signed cert A (requirement ACL)
+Identical in both variants.
+| Question | Observed |
+|---|---|
+| Host reads it silently | **Yes**, exit 0, interaction disabled. ACL dump: `applications (1)` = the host's cdhash / its cert-A requirement; `change_acl` has `applications (0)`. |
+| Other-identifier binary (ad-hoc), or same identifier signed by cert B | **Denied**, -25293, no prompt possible with interaction disabled. |
+| `security find-generic-password -w` | **Blocks on a SecurityAgent dialog** (exit 124 after 10 s). Not silent. |
+| `security add-generic-password -U` (replace the value) | **SILENT, exit 0 in 0 s, no dialog; the value changed (21 bytes to 14 bytes, different hash).** The ACL does not protect writes. |
+| Create a second item with the same service/account | Refused, -25299 duplicate. |
+| `security delete-generic-password` | **SILENT, exit 0 in 0 s, no dialog.** The ACL does not protect deletion. |
+| Can the host tell "missing" from "replaced by someone else"? | **Missing: yes** (`-25300`, host exit 10, fails closed). **Replaced by an attacker-only-ACL item: yes** (host read denied -25293, exit 11, fails closed). **Replaced by an item whose ACL names attacker AND the host binary: NO** (any process can put any path on an ACL; the host reads it silently, exit 0, nothing to see). |
+
+Verdict C1: **speed bump and tamper evidence against careless replacement only.** Delete or in-place update is silent for a same-user attacker, and recreating the item with the host named on its ACL is silent. It cannot be the root of trust, but missing/denied are distinguishable and fail closed, so keep it as defence in depth. (The attacker-binary delete via the API was not run separately; the `security` CLI delete already succeeds silently.)
+
+### C2: presence-bound chain
+| Test | Observed |
+|---|---|
+| P0 genesis with a `userPresence` key, no UI | Refused, exit 20 (`com.apple.LocalAuthentication` -1004), no registry file and no anchor written. |
+| P0b same with UI allowed | Blocks (exit 124 at 10 s, SecurityAgent helper present); nothing written while waiting. |
+| T4 attacker adds a device to `registry.txt` without a signature | Refused, exit 7 (device list does not match the last signed record). |
+| T5 rollback to an older valid registry | Refused, exit 8 (counter below anchor). |
+| T6a/T6c attacker builds a complete registry with its OWN silent SE key (T6 setup exit 0, no prompt) and swaps registry + blob, anchor untouched | Refused: exit 8 when its chain is at a lower counter, **exit 6 (key does not match the anchor)** when its chain is at the same counter. Loud terminal banner each time. |
+| T7 + attacker deletes the anchor | Refused, exit 4 (registry without anchor). |
+| T8 + attacker creates its own anchor, ACL attacker-only | Refused, exit 5 (anchor unreadable). |
+| T11 replace the key: append a record with the attacker's key as `new_pubkey`, signed by the attacker's key | Refused, exit 7 (**signature does not verify under the previous key; a key change needs the OLD key's signature**). |
+| T12 legitimate rotation (old key signs the record carrying the new key) | Accepted; anchor advances; **old operator pin now mismatches** (exit 6): the operator must re-pin after a rotation. T12d: a stale anchor (old key, old counter) is accepted because the chain from the anchored key proves each step, then advanced. |
+| T13 wipe EVERYTHING (registry, blob, anchor) | Host reports no registry, exit 3, fail closed, all devices unpaired (T13a, registry missing but anchor present, also exit 3 with its own message). |
+| T14 re-pairing from nothing | Needs a controlling terminal (exit 9 with piped input and no tty, via `setsid`) and presence (exit 20 with a presence key and no human). The typed-confirmation code path (`fgets` from `/dev/tty`, must type the first 8 hex chars of the fingerprint) exists but was not exercised with a real tty. |
+
+### C3: fingerprint pin
+The host prints `FINGERPRINT <sha256 of the SE public key, 8 groups>` at setup and at every start, and takes an operator-held expected value: mismatch exits 6 with a loud banner. It compares the CURRENT chain key, so it changes on a legitimate rotation (T12c). Also T9b below.
+
+### The residual that C1+C2 do NOT close (T9)
+T9: the attacker does a **full rogue re-setup without running the host**: writes its own chain, its own blob, and an anchor item with its key hash and an ACL naming itself and the host binary. The host **accepts it (exit 0)**. Locally this is indistinguishable from a legitimate first setup, because the host cannot verify that the genesis key had a presence flag (no SE attestation on macOS) or who created the anchor. This is more than "wipe everything": wipe-then-forge is silent and consistent. Only an out-of-band value catches it: T9b, the fingerprint the operator pinned at setup, refuses it (exit 6).
+
+### Conclusion
+- **Closes the gate: C2 + C3, with C1 as defence in depth.**
+  - C2 makes any change of the registry key, device list or counter require a signature by the current key, which needs presence (P0/P0b, attended steps, earlier B2 run). Replacing key or registry without wiping the anchor is refused (T4, T5, T6, T11). Missing or foreign anchor fails closed (T7, T8, T13).
+  - C3 is what catches the rogue re-setup (T9b), but only if the pin is NOT held in a user-writable file the attacker can also rewrite. It is a human check (the terminal banner, a note the owner keeps) or a **phone-side pin**.
+  - C1 alone fails (silent update and delete, silent recreate with the host on the ACL); keep it because missing and denied states fail closed and it costs nothing.
+- **Requirement for EPIC-1 (recommend, not tested here):** each paired phone stores the host registry fingerprint and counter at pairing (displayed at the terminal, confirmed there) and refuses a host whose registry does not chain from the pinned key via old-key-signed rotations. Then a rogue re-setup yields a host no existing phone trusts. Also verify in EPIC-1 that an approval is accepted only through a relay channel and E2EE session created by the terminal-confirmed pairing, so a forged registry alone cannot approve anything.
+- **Residual risks:** (1) the rogue re-setup above is detected only by a human or a phone; (2) an attacker who wipes state forces re-pairing (denial of service only, all devices unpaired, fail closed); (3) an attacker controlling the terminal, or tricking the owner into approving a presence prompt (the prompt does not say what is signed); (4) a blob copy lets anyone request a signature, but each one needs the owner's presence (B3); (5) the new key of a rotation is not proven by a countersignature in this spike (add proof of possession in production); (6) the SE key blob is not bound to an app identity; (7) legacy SecKeychain API; (8) anchor/registry write is not atomic here (a crash between the two is healed by T12d logic only for the forward case).
+- **Operator cost:** Touch ID or Mac password for each pairing, revocation and rotation (one prompt per registry change); the terminal confirmation (type 8 hex chars) at setup; keep the printed fingerprint; re-pin after a rotation; after a wipe, re-pair every device. SE hardware (Apple silicon/T2) required.
+
+### Owner-attended steps (optional, none required for the verdicts above)
+The unattended run covers the logic with presence-less test keys, and presence behaviour with the Secure Enclave key only at genesis (refusal and block). The real-key `change` and `rotate` presence behaviour is covered only by the attended script. Run in Terminal in the GUI session, about 2 minutes: `bash spikes/04-bridge/keychain/run-anchor.sh attended`. **Mouse / Touch ID only, never Enter.** Each step waits up to 60 s. AT1 authenticate (setup, genesis signature), AT2 authenticate (add `phoneA`), AT3 **Cancel** (a change that must not be signed; the registry must stay byte-identical), AT4 authenticate (rotation signed by the old key). AT5/AT6 need no human (verify after rotation; a process with the blob and no human is refused with exit 20). The terminal confirmation is auto-given in this script because typing it needs Enter. Output: `evidence/run-anchor-attended.txt` (not yet produced). Leftovers (git-ignored): `scratch/anchor/` (binaries, throwaway test certs with their private keys, `run-<pid>/` state dirs) and `scratch/dev/`; set `ANCHOR_RM=1` to have the script remove `scratch/anchor`.
