@@ -6,7 +6,7 @@ import {
 	encode, errorFrame, eventFrame, gapFrame, helloFrame, MAX_COMMAND_BYTES, parseCommand, replayFrame,
 	type Command, type EventBody, type EventKind, type ServerFrame,
 } from "./protocol.ts";
-import { BridgeStartError, clearStaleSocket, ensurePrivateDir } from "./socket-path.ts";
+import { BridgeStartError, clearStaleSocket, ensurePrivateDir, withSocketLock } from "./socket-path.ts";
 
 const MiB = 1024 * 1024;
 /** A replay answer is one line and the Rust client caps lines at 8 MiB: the ring can never exceed this. */
@@ -14,6 +14,8 @@ export const MAX_RING_BYTES = 4 * MiB;
 export const DEFAULT_RING_BYTES = 2 * MiB;
 export const DEFAULT_MAX_BUFFERED_BYTES = 1 * MiB;
 const DEFAULT_MAX_CLIENTS = 16;
+/** Room for the replay envelope on top of the ring when bounding queued replay answers. */
+const REPLAY_SLACK_BYTES = 64 * 1024;
 const MAX_EVENT_BYTES = 256 * 1024;
 const CLOSE_GRACE_MS = 500;
 /** Commands that exist later (M2) and are refused in the read-only M1 stream. */
@@ -35,7 +37,8 @@ export interface BridgeServerOptions {
 	onError?: (error: Error) => void;
 }
 
-interface Client { socket: Socket; pending: number; dropping: boolean }
+/** `pending` counts every queued byte; `replayPending` the part of it that answers a replay request. */
+interface Client { socket: Socket; pending: number; replayPending: number; dropping: boolean }
 interface RingEntry { body: EventBody; bytes: number }
 
 export interface BridgeStats { clients: number; bufferedBytes: number; droppedFrames: number; ringBytes: number; ringFrames: number }
@@ -70,27 +73,30 @@ export class BridgeServer {
 	/** Binds the socket. Throws `BridgeStartError` (never swallowed) when it cannot be made private and safe. */
 	static async open(options: BridgeServerOptions): Promise<BridgeServer> {
 		ensurePrivateDir(dirname(options.sockPath));
-		await clearStaleSocket(options.sockPath);
-		const server = createServer();
-		const bridge = new BridgeServer(server, options);
-		server.on("connection", (socket) => bridge.accept(socket));
-		await new Promise<void>((resolve, reject) => {
-			const failed = (error: NodeJS.ErrnoException) => reject(new BridgeStartError("bind_failed", `cannot listen on ${options.sockPath}: ${error.code ?? error.message}`));
-			server.once("error", failed);
-			// bind() runs synchronously inside listen(): the node is created 0600 from the start.
-			const previousUmask = process.umask(0o177);
-			try { server.listen(options.sockPath, () => { server.off("error", failed); resolve(); }); } finally { process.umask(previousUmask); }
+		// One bridge at a time checks, clears and binds this path, so a stale-socket unlink can never remove a socket another bridge just bound.
+		return withSocketLock(options.sockPath, async () => {
+			await clearStaleSocket(options.sockPath);
+			const server = createServer();
+			const bridge = new BridgeServer(server, options);
+			server.on("connection", (socket) => bridge.accept(socket));
+			await new Promise<void>((resolve, reject) => {
+				const failed = (error: NodeJS.ErrnoException) => reject(new BridgeStartError("bind_failed", `cannot listen on ${options.sockPath}: ${error.code ?? error.message}`));
+				server.once("error", failed);
+				// bind() runs synchronously inside listen(): the node is created 0600 from the start.
+				const previousUmask = process.umask(0o177);
+				try { server.listen(options.sockPath, () => { server.off("error", failed); resolve(); }); } finally { process.umask(previousUmask); }
+			});
+			server.on("error", (error) => options.onError?.(error));
+			try {
+				chmodSync(options.sockPath, 0o600);
+				const stat = lstatSync(options.sockPath);
+				if (!stat.isSocket() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600) throw new BridgeStartError("unsafe_socket", `${options.sockPath} is not a private socket owned by this user`);
+			} catch (error) {
+				server.close();
+				throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_socket", `cannot secure ${options.sockPath}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
+			}
+			return bridge;
 		});
-		server.on("error", (error) => options.onError?.(error));
-		try {
-			chmodSync(options.sockPath, 0o600);
-			const stat = lstatSync(options.sockPath);
-			if (!stat.isSocket() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600) throw new BridgeStartError("unsafe_socket", `${options.sockPath} is not a private socket owned by this user`);
-		} catch (error) {
-			server.close();
-			throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_socket", `cannot secure ${options.sockPath}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
-		}
-		return bridge;
 	}
 
 	get rev(): number { return this.revision; }
@@ -105,15 +111,21 @@ export class BridgeServer {
 	/** Appends one event to the stream. Returns its revision, or undefined once closed. */
 	emit(kind: EventKind, data: Record<string, unknown>): number | undefined {
 		if (this.closed) return undefined;
-		this.revision += 1;
-		let body: EventBody = { epoch: this.epoch, rev: this.revision, kind, data };
-		let line = encode(eventFrame(body));
+		const rev = this.revision + 1;
+		const truncated: Record<string, unknown> = { truncated: true };
+		let body: EventBody = { epoch: this.epoch, rev, kind, data };
+		let line: string;
+		try { line = encode(eventFrame(body)); } catch { // not serialisable (circular, BigInt): keep the revision, lose the content
+			body = { ...body, data: truncated };
+			line = encode(eventFrame(body));
+		}
 		let bytes = Buffer.byteLength(line);
 		if (bytes > MAX_EVENT_BYTES) {
-			body = { ...body, data: { truncated: true } };
+			body = { ...body, data: truncated };
 			line = encode(eventFrame(body));
 			bytes = Buffer.byteLength(line);
 		}
+		this.revision = rev; // advanced only once the event is encoded, so a failure never leaves a hole in the stream
 		this.ring.push({ body, bytes });
 		this.ringBytes += bytes;
 		while (this.ringBytes > this.options.ringMaxBytes && this.ring.length > 0) this.ringBytes -= this.ring.shift()!.bytes;
@@ -136,7 +148,7 @@ export class BridgeServer {
 
 	private accept(socket: Socket): void {
 		if (this.closed || this.clients.size >= this.options.maxClients) { socket.destroy(); return; }
-		const client: Client = { socket, pending: 0, dropping: false };
+		const client: Client = { socket, pending: 0, replayPending: 0, dropping: false };
 		this.clients.add(client);
 		socket.setEncoding("utf8");
 		let buffer = "";
@@ -187,12 +199,20 @@ export class BridgeServer {
 		}
 		const gap = after + 1 < this.oldestRev;
 		const frames = gap ? [] : this.ring.filter((entry) => entry.body.rev > after).map((entry) => entry.body);
-		this.reply(client, replayFrame({ id, epoch: this.epoch, gap, frames }));
+		this.reply(client, replayFrame({ id, epoch: this.epoch, gap, frames }), true);
 	}
 
-	/** Live stream: a client that is not reading loses frames (never memory) and is told about the gap once it drains. */
+	/** Bytes queued for a client that are not the answer to one of its replay requests. */
+	private queued(client: Client): number { return client.pending - client.replayPending; }
+
+	/**
+	 * Live stream: a client that is not reading loses frames (never memory) and is told about the gap once it drains.
+	 * A frame always goes out when nothing else is queued (it is at most MAX_EVENT_BYTES), so dropping only ever
+	 * starts while a write is outstanding and the drain callback is guaranteed to send the marker.
+	 */
 	private sendLive(client: Client, line: string, bytes: number): void {
-		if (client.dropping || client.pending + bytes > this.options.maxBufferedBytes) {
+		const queued = this.queued(client);
+		if (client.dropping || (queued > 0 && queued + bytes > this.options.maxBufferedBytes)) {
 			client.dropping = true;
 			this.dropped += 1;
 			return;
@@ -200,17 +220,26 @@ export class BridgeServer {
 		this.write(client, line, bytes);
 	}
 
-	/** Answers to a client's own request. A peer that keeps asking without reading is disconnected. */
-	private reply(client: Client, frame: ServerFrame): void {
-		if (client.pending > this.options.maxBufferedBytes) { client.socket.destroy(); return; }
+	/**
+	 * Answers to a client's own request. A peer that keeps asking without reading is disconnected. A replay
+	 * answer is as large as the ring by design, so it has its own bound (twice the ring) instead of the live one.
+	 */
+	private reply(client: Client, frame: ServerFrame, replay = false): void {
 		const line = encode(frame);
-		this.write(client, line, Buffer.byteLength(line));
+		const bytes = Buffer.byteLength(line);
+		const over = replay
+			? client.replayPending + bytes > 2 * this.options.ringMaxBytes + REPLAY_SLACK_BYTES
+			: this.queued(client) > this.options.maxBufferedBytes;
+		if (over) { client.socket.destroy(); return; }
+		this.write(client, line, bytes, replay);
 	}
 
-	private write(client: Client, line: string, bytes: number): void {
+	private write(client: Client, line: string, bytes: number, replay = false): void {
 		client.pending += bytes;
+		if (replay) client.replayPending += bytes;
 		client.socket.write(line, () => {
 			client.pending -= bytes;
+			if (replay) client.replayPending -= bytes;
 			if (client.dropping && client.pending === 0 && !client.socket.destroyed && !this.closed) {
 				client.dropping = false;
 				const marker = encode(gapFrame({ epoch: this.epoch, rev: this.revision }));

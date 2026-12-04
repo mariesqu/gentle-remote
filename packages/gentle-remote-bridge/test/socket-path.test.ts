@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { BridgeStartError, clearStaleSocket, ensureSocketDir, sessionSocketPath, socketDir } from "../src/socket-path.ts";
+import { BridgeStartError, clearStaleSocket, ensureSocketDir, sessionSocketPath, socketDir, withSocketLock } from "../src/socket-path.ts";
 import { scratchDir, until } from "./support.ts";
 
 const SUN_PATH_LIMIT = 104;
@@ -16,12 +16,14 @@ test("socket path is per session, deterministic and below the sun_path limit for
 	assert.match(a, /\/remote\/s-[0-9a-f]{12}\.sock$/);
 	assert.ok(a.startsWith("/home/u/.pi/agent/remote/"), "short agent dirs keep the socket inside the agent dir");
 
+	const env = { TMPDIR: "/var/folders/3r/r3j3kvxj4jqb4hzdlvlt92b00000gn/T/" }; // a typical per-user macOS TMPDIR
 	const longDir = `/${"x".repeat(150)}/agent`;
-	const long = sessionSocketPath(longDir, "session-a");
+	const long = sessionSocketPath(longDir, "session-a", env);
 	assert.ok(Buffer.byteLength(long) < SUN_PATH_LIMIT, `fallback fits sun_path (${Buffer.byteLength(long)})`);
-	assert.equal(long, sessionSocketPath(longDir, "session-a"), "the fallback is deterministic so the host can recompute it");
-	assert.notEqual(socketDir(longDir), socketDir(`/${"y".repeat(150)}/agent`), "different agent dirs do not share a fallback dir");
-	assert.ok(Buffer.byteLength(sessionSocketPath("/a".repeat(45), "s")) < SUN_PATH_LIMIT, "boundary agent dir also fits");
+	assert.ok(long.startsWith("/var/folders/"), "the fallback lives under the per-user TMPDIR, not under shared /tmp");
+	assert.equal(long, sessionSocketPath(longDir, "session-a", env), "the fallback is deterministic so the host can recompute it");
+	assert.notEqual(socketDir(longDir, env), socketDir(`/${"y".repeat(150)}/agent`, env), "different agent dirs do not share a fallback dir");
+	assert.ok(Buffer.byteLength(sessionSocketPath("/a".repeat(45), "s", env)) < SUN_PATH_LIMIT, "boundary agent dir also fits");
 });
 
 test("ensureSocketDir creates a 0700 owned dir, tightens a loose one and refuses a symlink", () => {
@@ -80,4 +82,79 @@ test("clearStaleSocket never unlinks a socket another live process still serves,
 	await until("the stale file", () => existsSync(stale));
 	await clearStaleSocket(stale);
 	assert.ok(!existsSync(stale), "a socket nobody listens on is removed");
+});
+
+const startError = (code: string) => (error: unknown) => error instanceof BridgeStartError && error.code === code;
+
+test("the long-path fallback fails closed: no per-user temp dir, a relative one or a shared one is refused, never /tmp", () => {
+	const longDir = `/${"x".repeat(150)}/agent`;
+	assert.throws(() => socketDir(longDir, {}), startError("unsafe_dir"), "no TMPDIR and no XDG_RUNTIME_DIR");
+	assert.throws(() => socketDir(longDir, { TMPDIR: "relative/tmp" }), startError("unsafe_dir"), "a relative TMPDIR");
+	assert.throws(() => socketDir(longDir, { TMPDIR: `/${"t".repeat(90)}` }), startError("unsafe_dir"), "a base so long the socket cannot fit sun_path");
+	// /tmp is shared and root-owned: another user could pre-create our directory there.
+	assert.throws(() => ensureSocketDir(longDir, { TMPDIR: "/tmp" }), startError("unsafe_dir"));
+	assert.ok(!existsSync("/tmp/gentle-remote"), "nothing was created in shared /tmp");
+
+	const root = scratchDir();
+	try {
+		const dir = ensureSocketDir(longDir, { TMPDIR: root });
+		assert.ok(dir.startsWith(root));
+		assert.equal(statSync(dir).mode & 0o777, 0o700);
+		assert.equal(socketDir(longDir, { XDG_RUNTIME_DIR: root }), dir, "XDG_RUNTIME_DIR is used when TMPDIR is unset");
+		chmodSync(root, 0o777);
+		assert.throws(() => ensureSocketDir(longDir, { TMPDIR: root }), startError("unsafe_dir"), "a group or world writable base is refused");
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("clearStaleSocket re-checks the file right before unlinking: a socket bound meanwhile survives", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "s.sock");
+	// A process killed hard leaves a stale socket node behind.
+	const child = spawn(process.execPath, ["-e", `require("node:net").createServer().listen(process.argv[1], () => console.log("up"))`, sock], { stdio: ["ignore", "pipe", "inherit"] });
+	await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+	child.kill("SIGKILL");
+	await new Promise((resolve) => child.once("exit", resolve));
+	await until("the stale file", () => existsSync(sock));
+
+	let live: ReturnType<typeof createServer> | undefined;
+	await assert.rejects(clearStaleSocket(sock, {
+		afterProbe: () => {
+			// Someone else replaces the stale node with a live socket between our probe and our unlink.
+			rmSync(sock);
+			live = createServer();
+			live.listen(sock);
+		},
+	}), startError("in_use"));
+	await until("the live socket", () => live?.listening === true);
+	t.after(() => live?.close());
+	assert.ok(existsSync(sock), "the live replacement was not unlinked");
+});
+
+test("withSocketLock serialises bridges of one path, refuses a live holder, takes over a dead holder's lock and always releases", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "s.sock");
+	const lock = `${sock}.lock`;
+
+	let inside = 0;
+	let release!: () => void;
+	const held = withSocketLock(sock, () => new Promise<string>((resolve) => { inside += 1; release = () => resolve("first"); }));
+	await until("the lock to be held", () => inside === 1);
+	assert.equal(statSync(lock).mode & 0o777, 0o600);
+	await assert.rejects(withSocketLock(sock, async () => "second"), startError("in_use"));
+	assert.equal(inside, 1, "the second holder never ran");
+	release();
+	assert.equal(await held, "first");
+	assert.ok(!existsSync(lock), "the lock is released");
+
+	await assert.rejects(withSocketLock(sock, async () => { throw new Error("boom"); }), /boom/);
+	assert.ok(!existsSync(lock), "the lock is released when the work throws");
+
+	const child = spawn(process.execPath, ["-e", "0"]);
+	const deadPid = child.pid!;
+	await new Promise((resolve) => child.once("exit", resolve));
+	writeFileSync(lock, String(deadPid), { mode: 0o600 });
+	assert.equal(await withSocketLock(sock, async () => readFileSync(lock, "utf8")), String(process.pid), "a crashed holder's lock is replaced by ours");
+	assert.ok(!existsSync(lock));
 });

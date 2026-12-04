@@ -10,7 +10,7 @@
     "extensions": ["./src/extension.ts"]
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test test/protocol.test.ts test/socket-path.test.ts test/server.test.ts",
+    "test": "node --experimental-strip-types --test test/protocol.test.ts test/redact.test.ts test/socket-path.test.ts test/server.test.ts test/extension.test.ts",
     "test:e2e": "node --experimental-strip-types --test test/e2e.test.ts",
     "link-upstream": "node scripts/link-upstream.mjs"
   }
