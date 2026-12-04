@@ -1,7 +1,7 @@
 # Phase 0: upstream audit
 Status: incomplete; prior inspection identified candidate modules, not compiled interoperability. Pin exact commit SHAs and record file/line evidence, license, dependencies and reuse/port decision for each.
 - https://github.com/Gentleman-Programming/gentle-shell : Tower, RPC, interactive host environment, permissions and extensions.
-- https://github.com/Gentleman-Programming/gentle-shell-gpui : Cargo workspace core/pi-rpc/app; core transcript, hydration, gentle_state, activity, sessions, tools, tower, profiles, engram, GenUI, Git; pi-rpc PiProcess spawn/request/respond_ui/shutdown and Incoming event handling. Trace actual GPUI ownership and serialization.
+- https://github.com/Gentleman-Programming/gentle-shell-gpui (Gentle Desktop; no longer a dependency after ADR-0015, pass 1 evidence kept as history): Cargo workspace core/pi-rpc/app; core transcript, hydration, gentle_state, activity, sessions, tools, tower, profiles, engram, GenUI, Git; pi-rpc PiProcess spawn/request/respond_ui/shutdown and Incoming event handling.
 - https://github.com/stablyai/orca : cloud/packages/relay-contract, cloud/apps/relay, src/main/runtime/rpc/relay-transport.ts, mobile-socket-wiring.ts, mobile/src/transport and mobile/app (candidate paths; verify at pinned commit).
 Audit registration/admission, director/cell routing, framing, limits, heartbeats, handshake, key derivation, nonce/counter rules, QR format, trust persistence, revocation, mobile coupling, hosted-service dependencies and self-host deployment. Extract golden fixtures and verify licensing/attribution. Record unknowns and blockers. Do not invent missing wire formats or assume all mobile code is portable.
 
@@ -12,6 +12,7 @@ Pinned complete recursive trees:
 - [Orca 8e2fc87](https://github.com/stablyai/orca/tree/8e2fc8760f659832fbe5e1d948526348839034f4)
 
 ### Gentle integration evidence
+Gentle Desktop items below are history; superseded by ADR-0015 and audit pass 2.
 - [Tower server L169–222](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/tower-server.ts#L169-L222): loopback binding, origin/token checks. Keep local; not remote gateway.
 - [Cargo workspace L1–17](https://github.com/Gentleman-Programming/gentle-shell-gpui/blob/767ebe3d393204443b8d7c859173cf9dbdeb885e/Cargo.toml#L1-L17): three crates, Rust 2024, MIT metadata, serde and async-channel existing.
 - [Core L1–61](https://github.com/Gentleman-Programming/gentle-shell-gpui/blob/767ebe3d393204443b8d7c859173cf9dbdeb885e/crates/core/src/lib.rs#L1-L61): UI/OS-independent logic.
@@ -34,12 +35,82 @@ Pinned complete recursive trees:
 Gentle Shell root LICENSE MIT (Mario Zechner); Orca root LICENSE MIT (Lovecast Inc.); Gentle Desktop Cargo metadata MIT, no root LICENSE located in recursive tree. Verify notices and transitive dependencies before copying or distributing; no upstream code copied in this pass.
 
 ### Remaining exit gates
+Open gates split on 2026-12-01: tracing gates belong to EPIC-0A (paper audit); gates that need running code belong to EPIC-0B (spikes). See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 - [x] Pin source revisions and inspect trees.
 - [x] Identify core/GPUI integration and current Orca host boundaries.
 - [x] Identify relay configuration and identity dependency.
-- [ ] Trace director/control/attach/resume state machines and all credentials to exact handlers.
-- [ ] Identify independent issuer and deployment topology; execute unmodified combined relay integration test.
-- [ ] Trace E2EE v2 primitives, key schedule, transcript, counters, device registry and revocation; generate cross-language golden vectors.
-- [ ] Trace session owner, commands, permissions and all GPUI-bound reducers; define extraction inventory and DTO allowlist.
-- [ ] Map mobile dependency graph and validate reuse; verify licenses and attribution.
+- [ ] (0A) Trace director/control/attach/resume state machines and all credentials to exact handlers.
+- [ ] (0B) Identify independent issuer and deployment topology; execute unmodified combined relay integration test.
+- [ ] (0A) Trace E2EE v2 primitives, key schedule, transcript, counters, device registry and revocation.
+- [ ] (0B) Generate cross-language golden vectors.
+- [x] ~~(0A) Trace session owner, commands, permissions and all GPUI-bound reducers~~ Not needed after ADR-0015.
+- [x] ~~(0B, spike 4) Classify the GPUI extraction inventory, prove executor bridging~~ Not needed after ADR-0015; the DTO allowlist is defined in EPIC-5, not in a spike.
+- [ ] (0A) Map mobile dependency graph; verify licenses and attribution (Orca, Gentle Shell; Gentle Desktop no longer needed).
+- [ ] (0B) Validate standalone build of reused modules.
+- [ ] (0A) Confirm from source whether Orca pairing already includes host-side confirmation.
+- [ ] (0B, spike 5) Prove whether adding one changes the wire.
+- [ ] (0B) Confirm the 1 MiB payload limit against realistic snapshot and history sizes.
+- [ ] (0A) Verify the installed Gentle Shell version ships the gentle-desktop-feed snapshot and the send_prompt/abort inbox; record exact inbox filenames; resolve agentDir (`lib/agent-home.ts`); read `lib/desktop-feed-answers.ts`.
+- [ ] (0A) Determine whether a Gentle Shell permission-policy hook exists for remote approvals.
+- [ ] (0B, spike 4) Bridge spike: stream events from a live TUI session to a Rust client over the chosen local channel; prove whether a remote approval can resolve a permission prompt (go/no-go, ADR-0015).
 Phase 0 remains open. No production implementation, crypto selection or successful self-hosting claimed.
+
+
+## Audit pass 2 — 2026-12-01: Gentle Shell CLI attach point
+Source-read, not executed. Base: [Gentle Shell d351ebc](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b). Decision: [ADR-0015](adr/0015-attach-to-gentle-shell-cli.md).
+- [extensions/gentle-desktop-feed.ts](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/extensions/gentle-desktop-feed.ts) and [lib/desktop-feed-actions.ts](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/desktop-feed-actions.ts): runs in TUI sessions; writes a bounded, debounced snapshot to `<agentDir>/desktop/sessions/<sessionId>.json` (pendingQuestion, permission mode, todo, jobs, agents). Accepts action files in `<agentDir>/desktop/inbox/<session>/<id>.json`, results in `outbox/`; schema `gentle-shell.desktop-action/v1`. Kinds: `send_prompt` (plain text only, no /commands or `!`, refused while a question is open, steers if busy), `abort_turn`, `answer_question` (ask_user_* tools only), `set_permission_mode` (raising requires terminal confirmation), `cancel_job`, `cancel_subagent`, `refresh_usage`, `apply_profile`. Files 0700/0600, max 16 KiB, 60 s expiry, same-owner check.
+- [lib/tower-server.ts](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/tower-server.ts) and [lib/tower-actions.ts](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/tower-actions.ts): Tower is a loopback browser dashboard with polled summaries (700 ms), no abort, no prompt answering. Rejected as attach point.
+- Pi RPC mode is exclusive per process (`ctx.mode` tui|rpc|json|print); Pi session files are JSONL under `~/.pi/agent/sessions` with no concurrent-writer lock (earendil-works/pi issues #8848, #12266, titles only). A second RPC process on a live session file is rejected.
+- Pi extension API (`pi.on` message/tool_execution/agent/session/ui_prompt events, `pi.sendUserMessage` with `deliverAs` steer|followUp, `ctx.abort`) lets an in-process extension observe and drive the session. `ui_prompt_*` events are notification-only, so tool-permission confirmations cannot currently be answered from outside. The Gentle Shell README states it does not count RPC input as a live human decision.
+
+(Superseded in part by [audit pass 3](#audit-pass-3--2026-12-01-epic-0a-source-read-not-executed), which resolves the feed paths, agentDir and answers handle, and corrects the RPC 'live human decision' claim.) Gaps (assumptions to verify in EPIC-0A): installed Gentle Shell version actually ships the send_prompt/abort inbox; exact inbox filenames; agentDir resolution ([lib/agent-home.ts](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/agent-home.ts)); [lib/desktop-feed-answers.ts](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/desktop-feed-answers.ts) unread; whether any permission-policy hook exists.
+
+
+## Audit pass 3 — 2026-12-01 (EPIC-0A, source-read, not executed)
+Pins: Orca 8e2fc87, Gentle Shell d351ebc. Line numbers are from GitHub raw reads and may be off by up to ±4 in long files; spikes re-check them. Task record: [odd/tasks/epic-0a-paper-audit.md](../odd/tasks/epic-0a-paper-audit.md).
+
+### Orca relay (S2)
+- Relay JWT: ES256, audience `orca-relay`, claims `sub`, `prof`, `org?`, `relayHostId`, `purpose:'host-control'`, `exp`; checked before the WebSocket upgrade and on `/v1/assign` ([verifier](https://github.com/stablyai/orca/blob/8e2fc8760f659832fbe5e1d948526348839034f4/cloud/apps/relay/src/authentication/relay-token-verifier.ts#L6-L33)). Refresh via `auth-refresh` needs identical identity claims and a later `exp`; after `exp` the session drains, after `exp`+60 s it closes with 4401 (`host-session-registry.ts` ~L2216–2361).
+- Host key binding: `relayHostId = base64url(sha256(hostPubKey))[:16]`. Host proof: NaCl box challenge plus HMAC-SHA256 over a domain-separated transcript, 10 s challenge expiry ([transcript](https://github.com/stablyai/orca/blob/8e2fc8760f659832fbe5e1d948526348839034f4/cloud/packages/relay-contract/src/host-proof-transcript.ts#L60-L103)).
+- Credentials: invite (32 random bytes, stored hashed, TTL 10 min − 30 s, 5 attempts, 30 mints/min/account), resume ticket (30-day TTL, 24 h grace, confirm within 30 s of attach), per-connection `connTicket`, `controlResumeSecret` keeps the generation on rebind (`credential-store.ts`, `host-session-registry.ts`).
+- Limits: 8 MiB frame, 1 MiB control socket, 8.25 MiB splice queue, 8 connections per host, ping 15 s, close 4408 after 75 s without pong, 6 h control lease. Content after `relay-hello` is opaque to the relay.
+- **Self-host (resolves part of spike 1):** combined mode is the default role and stores state in SQLite when `DATABASE_URL` is unset. It needs seven config values ([config](https://github.com/stablyai/orca/blob/8e2fc8760f659832fbe5e1d948526348839034f4/cloud/apps/relay/src/config.ts#L39-L85)); the deployment account and admin audience feed only the `/v1/admin/*` verifier (Google RS256) and can be dummies. `/ready` probes the JWKS URL. No relay JWT minter exists in the repo, so our own ES256 issuer is required (ADR-0002 option 1 holds on paper). `cloud/README.md` L99–100 understates the required config.
+- Decisions: reuse the relay server (combined role) unmodified; port relay-contract schemas, limits, close codes and the host-proof transcript to Rust with byte-exact vectors; replace the token minter with our issuer.
+
+### Orca E2EE v2 and pairing (S3)
+- Primitives: static persisted host NaCl box keypair, ephemeral client key, XSalsa20-Poly1305 secretbox; HKDF-SHA256 → 96 bytes (two direction keys plus 32-byte sessionId); transcript is length-prefixed fields under `orca-mobile-e2ee/v2/transcript` covering keys, nonces, capabilities and relay context ([key schedule](https://github.com/stablyai/orca/blob/8e2fc8760f659832fbe5e1d948526348839034f4/src/shared/remote-runtime/e2ee/paired-e2ee-v2-key-schedule.ts#L6-L28), [contract](https://github.com/stablyai/orca/blob/8e2fc8760f659832fbe5e1d948526348839034f4/src/shared/remote-runtime/e2ee/mobile-e2ee-v2-contract.ts#L45-L146)).
+- Frames: 24-byte nonce from sessionId, version, direction, kind and a u64 counter; strictly sequential counters per direction (no gaps, no replay).
+- **No forward secrecy against host key compromise** (inference): the host half is static, so a leaked host secret plus recorded traffic decrypts past sessions. New spike-3 question.
+- Legacy: the relay path already requires v2 (`requireV2` when transport is relay, [wiring](https://github.com/stablyai/orca/blob/8e2fc8760f659832fbe5e1d948526348839034f4/src/main/runtime/rpc/mobile/mobile-socket-wiring.ts#L223)); our host requires v2 unconditionally. The phone's downgrade latch is trust-on-first-use.
+- Device identity: Ed25519 device keys registered with a `register` proof signed over the transcript hash under `orca-device-proof/v1` ([device-key-proof](https://github.com/stablyai/orca/blob/8e2fc8760f659832fbe5e1d948526348839034f4/src/shared/remote-runtime/pairing/device-key-proof.ts#L6-L70)). Candidate carrier for our approval key; whether a user-authentication-bound Android Keystore key can produce these signatures is a spike-5 question.
+- Pairing: the QR offer (`orca://pair?code=`, v2) carries a **bearer device token** and the pinned host key; the host mints the registry row immediately and accepts the token at first auth. **No host-side confirmation exists**; the only confirmation is on the phone. Our Rust host adds local confirmation and key-based activation; the phone wire is unchanged because confirmation is host-local (to confirm in spike 5).
+- Revocation: cascades, closes live connections, re-resolves the device on every message (close 4001); port the semantics.
+
+### Orca mobile and licenses (S4)
+- Transport layers (`mobile/src/transport/{rpc,encryption,relay,connection}`, `host-credentials`) import only `src/shared/*`, never `src/main`. No modules named "pairing journal" or "connection supervisor" exist; nearest are the direct-upgrade journal and the reconnect controller. `mobile/app` and other `mobile/src` areas were not scanned.
+- Stack: Expo ~58, React Native 0.88, React 19.3, `react-native-libsodium`, `tweetnacl`, `@noble/hashes`, `expo-secure-store` (`WHEN_UNLOCKED_THIS_DEVICE_ONLY`), six local Expo modules.
+- Licenses: Gentle Desktop's missing root LICENSE no longer matters (not a dependency after ADR-0015); Orca root MIT (Lovecast Inc.); `mobile/package.json` has no license field, assumed covered by the root MIT; third-party licenses unverified (EPIC-8).
+
+### Gentle Shell feed, permissions and command path (S5–S7)
+- Feed paths: agentDir = `GENTLE_PI_AGENT_HOME` || `PI_CODING_AGENT_DIR` || `~/.pi/agent` ([agent-home](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/agent-home.ts#L11-L32)); snapshot `<agentDir>/desktop/sessions/<name>.json`, inbox and outbox `desktop/{inbox,outbox}/<name>/<id>.json`, where `name` is the session id or its SHA-256 ([store](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/desktop-feed-store.ts#L19-L31)). The feed only runs with `PI_PROGRAM_STATUS_APP=gentle-shell`.
+- Action schema `gentle-shell.desktop-action/v1`: keys `schema,id,sessionId,kind,args,createdAt`, no signature slot; `send_prompt` ≤4000 chars; files O_NOFOLLOW, owner, nlink 1, ≤16 KiB; 60 s staleness, 256-id replay window; results `gentle-shell.desktop-action-result/v1` ([actions](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/desktop-feed-actions.ts#L54-L183)).
+- **Permissions (S6): no API or hook lets an extension resolve a pending permission prompt.** The only programmatic lever is the permission mode, and raising it needs terminal confirmation and an idle agent ([desktop-feed-actions](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/desktop-feed-actions.ts#L429-L432), [yolo-session-policy](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/yolo-session-policy.ts#L173-L290)); ask-tool answers refuse `granted`/`declined` tokens ([desktop-feed-answers](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/lib/desktop-feed-answers.ts#L55-L92)). Where Normal-mode confirmations are raised was not located. Remote approvals therefore need a Gentle Shell change (ADR-0015 path: local branch, never pushed) or the terminal-only fallback.
+- Correction to pass 2: the phrase "does not count RPC input as a live human decision" was not found at the pin; the nearest rules are that a headless RPC host without `GENTLE_SHELL_INTERACTIVE_HOST=1` counts as no human, and Auto requires a live human request.
+- **Command path (S7):** extensions call `pi.sendUserMessage` and `ctx.abort()` from non-event callbacks (the feed does it from an `fs.watch` callback, [feed](https://github.com/Gentleman-Programming/gentle-shell/blob/d351ebcde747ff4be9ef18a633510f5c7e8b776b/extensions/gentle-desktop-feed.ts#L574-L596)). Decision proposal: signed prompt, steer and abort go to the bridge extension over its own channel; it verifies the signature and executes them with these APIs, porting the feed's guards (no `!`/`/` commands, hold during compaction, refuse while a question is open). The unsigned feed inbox remains a same-user path (accepted residual risk; whether the bridge setup disables it is a spike-4 question).
+
+### S8 decision proposal: signed command context
+- Every signed message starts with a domain tag `gentle-remote/v1/<method>` so a signature for one method can never verify as another.
+- Common fields: host identity key fingerprint, session ID, session epoch, device ID, expiry timestamp, idempotency key.
+- `permission.respond` adds the extension-issued request ID and nonce, request digest and decision. The nonce is issued by the bridge extension inside the permission-request event, so the extension never relies on a nonce from the host daemon.
+- `session.prompt`/`steer`/`abort` add a device-generated command ID, a per-device monotonic counter kept by the extension, and a digest of the command payload. No host nonce is needed; replay is stopped by the counter, the expiry and the idempotency key.
+- To be adopted into PROTOCOL.md and ADR-0010 when EPIC-5 fixes the DTOs.
+
+### Installed version (S10)
+The installed Gentle Shell is 5.1.0 (pi 1.6.0), the same version as the pin. Its feed files (`lib/desktop-feed-actions.ts`, `desktop-feed-store.ts`, `desktop-feed-answers.ts`, `agent-home.ts`, `extensions/gentle-desktop-feed.ts`) are byte-identical to d351ebc, so pass 2 and 3 evidence applies to the installed build. The runtime feed directory under agentDir was not inspected.
+
+### New EPIC-0B spike questions from this pass
+- Spike 1: does a static-JWKS ES256 issuer pass `/ready` and the host handshake; does `relayOrigin` have to equal the public URL exactly; are resume and grace semantics kept across restarts on SQLite.
+- Spike 3: does Rust `crypto_box` reproduce the host challenge and the v2 transcript byte for byte; is the lack of host-key forward secrecy acceptable or do we need an ephemeral host key signed by the identity key (which would change the wire).
+- Spike 4: `sendUserMessage`/`ctx.abort` from a socket callback across `/new`, session switch and reload; where Normal-mode confirmations are raised and whether a hook can be added; whether the bridge disables the feed inbox.
+- Spike 5: which `mobile/app` and other unscanned `mobile/src` areas import `src/main`; can an Android Keystore key with per-use user authentication produce Orca device-proof signatures (Ed25519) or must the approval key be a separate ECDSA P-256 key; does host-local confirmation need any phone-side change.
+
