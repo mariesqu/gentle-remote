@@ -76,7 +76,9 @@ pub enum HostEvent {
     },
     /// Events were dropped from the full queue (the receiver was too slow): `messages` control
     /// messages and `state_events` (`Active`/`Disconnected`/`PermanentFailure`). One marker
-    /// merges all losses since it was queued. Treat it as "resynchronise from the next `Active`".
+    /// merges all losses since it was queued and sits at the point of the newest loss, so every
+    /// event before it in the stream was queued before that loss. Treat it as "resynchronise from
+    /// the next `Active`".
     Dropped { messages: u64, state_events: u64 },
     /// A non-heartbeat control frame. `Debug` prints only its `type`.
     Message(Value),
@@ -140,28 +142,28 @@ fn is_state_event(e: &HostEvent) -> bool {
     matches!(e, HostEvent::Active { .. } | HostEvent::Disconnected(_))
 }
 
-/// Counts one lost event in the queue's single loss marker. `at` is the queued victim (removed;
-/// it becomes the marker when there is none yet); `None` means the incoming event itself was
-/// dropped.
+/// Counts one lost event in the queue's single loss marker and moves that marker to the place of
+/// this, the newest, loss: `at` is the queued victim (replaced by the marker); `None` means the
+/// incoming event itself was dropped (the marker goes to the back). Earlier losses are therefore
+/// announced late, never early, so no event queued before a loss (such as an `Active`) is read
+/// after the marker that reports it.
 fn record_loss(q: &mut VecDeque<HostEvent>, at: Option<usize>, message: bool) {
-    if let Some(HostEvent::Dropped {
-        messages,
-        state_events,
-    }) = q.iter_mut().find(|e| is_marker(e))
-    {
-        if message {
-            *messages += 1;
-        } else {
-            *state_events += 1;
+    let (mut messages, mut state_events) = (u64::from(message), u64::from(!message));
+    let mut at = at;
+    if let Some(m) = q.iter().position(is_marker) {
+        if let Some(HostEvent::Dropped {
+            messages: old_messages,
+            state_events: old_state,
+        }) = q.remove(m)
+        {
+            messages += old_messages;
+            state_events += old_state;
         }
-        if let Some(i) = at {
-            q.remove(i);
-        }
-        return;
+        at = at.map(|i| if m < i { i - 1 } else { i });
     }
     let marker = HostEvent::Dropped {
-        messages: u64::from(message),
-        state_events: u64::from(!message),
+        messages,
+        state_events,
     };
     match at {
         Some(i) => q[i] = marker,
@@ -745,6 +747,27 @@ mod tests {
         assert_eq!(snapshot(&o), ["A1", "X1/0", "D", "A2"]);
         o.push(disc()); // no message left: the oldest state event (A1) goes
         assert_eq!(snapshot(&o), ["X1/1", "D", "A2", "D"]);
+        assert_bounded(&o);
+    }
+
+    #[test]
+    fn a_loss_after_an_active_is_announced_after_that_active() {
+        let o = Outbox::new(2);
+        o.push(msg(1));
+        o.push(msg(2));
+        o.push(msg(3)); // M1 goes: the marker exists before the session restarts
+        o.push(disc());
+        o.push(active(2));
+        assert_eq!(snapshot(&o), ["X3/0", "D", "A2"]);
+        o.push(msg(4)); // only state events queued: M4 itself is lost, after A2
+        assert_eq!(snapshot(&o), ["D", "A2", "X4/0"]);
+        assert_bounded(&o);
+        // At capacity 1 a Disconnected that cannot evict the live Active is reported after it.
+        let o = Outbox::new(1);
+        o.push(active(1));
+        o.push(active(2));
+        o.push(disc());
+        assert_eq!(snapshot(&o), ["A2", "X0/2"]);
         assert_bounded(&o);
     }
 
