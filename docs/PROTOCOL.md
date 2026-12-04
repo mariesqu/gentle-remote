@@ -8,7 +8,7 @@ v1 has a single capability, `session.operate`, granted to a paired device for it
 
 | Method | v1 | Mutating | Idempotency key | Signed (device key) | Authorization |
 |---|---|---|---|---|---|
-| `host.info` (version, feature discovery) | yes | no | no | no | paired, not revoked |
+| `host.info` (version, feature discovery, registry head) | yes | no | no | no | paired, not revoked |
 | `session.list` | yes | no | no | no | paired, not revoked; allowlisted workspaces only |
 | `session.subscribe` / `unsubscribe` | yes | no | no | no | paired, not revoked; workspace allowlisted |
 | `session.history` (paginated) | yes | no | no | no | paired, not revoked; workspace allowlisted |
@@ -17,7 +17,7 @@ v1 has a single capability, `session.operate`, granted to a paired device for it
 | `session.abort` | yes | yes | required | yes | paired, not revoked; workspace allowlisted; valid device signature |
 | `permission.respond` | yes | yes | required; bound to request digest | yes | paired, not revoked; workspace allowlisted; valid device signature over the request digest |
 
-`host.info` reports supported protocol versions and optional features (feature discovery). It is not a permission check; the only authorization capability is `session.operate`.
+`host.info` reports supported protocol versions and optional features (feature discovery) and the approved-device registry head: head record digest and counter ([Registry head and phone pin](#registry-head-and-phone-pin)). It is not a permission check; the only authorization capability is `session.operate`.
 
 Post-v1: `session.create`, `agent.list/stop`, `git.diff`, `model.list/set`, `task.list`, plus a role matrix if roles are introduced.
 
@@ -42,6 +42,15 @@ The attestation challenge is **host-issued**: the registration method is a two-s
 - the attested application id and signing certificate digest are those of Gentle Mobile.
 
 The terminal confirmation shows the key fingerprint **and** the attested security level (TEE or StrongBox).
+
+## Registry head and phone pin
+The host's approved-device registry is a hash-chained list of records signed by a Secure Enclave key with user presence ([ADR-0010](adr/0010-authorization.md)). `host.info` returns the **head record digest** (SHA-256 of the full canonical head record) and the **counter** of that head. Pinning only the key is not enough (splice forgery, spike review R1-001); the digest covers the whole chain through each record's `prev` field.
+
+Phone behaviour (exact fields fixed in EPIC-5):
+- **Pin at pairing.** Pairing stores the host head digest and counter; the terminal prints the same head fingerprint at confirmation and the operator confirms it there.
+- **Check on every connection**, before any request other than `host.info` and before any signed message is sent. The head is accepted if it equals the pin, or if the registry extends the pin: the host supplies the records after the pinned counter, each chained by `prev` from the pinned record and signed by the key current before it (a rotation by the old key). On acceptance the phone advances its pin (the head digest changes on every registry change, so a legitimate pairing or revocation moves it).
+- **Refusal.** If the head does not extend the pin (digest mismatch at the pinned counter, lower counter, broken chain or bad signature), the phone refuses the host: it closes the session, sends nothing signed, and shows "This host's device registry changed unexpectedly and does not match what this phone pinned. It may have been reset or tampered with. Do not approve anything. Check the fingerprint printed in the host terminal; if you trust it, remove this host and pair again." No automatic re-pin, and re-pinning needs a fresh terminal-confirmed pairing. This is a client-side check, so there is no host error code; the host answers `host.info` as usual.
+- A host that wiped its state fails closed with every device unpaired (registry missing or mismatched), so a returning phone cannot connect until re-paired; a wipe followed by a rogue re-setup is caught here, because the new chain does not contain the pinned record.
 
 ## Errors
 Typed error taxonomy (finalized in EPIC-5): `unauthorized` (including a missing or invalid signature), `revoked`, `not_found`, `conflict` (already resolved, stale revision, or reason `expired` for an expired request or nonce), `invalid` (schema/size, request digest mismatch), `rate_limited`, `unavailable` (host shutting down or terminal closed), `version_unsupported`.
