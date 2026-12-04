@@ -1,0 +1,8 @@
+     Running unittests src/main.rs (target/debug/build/spike02-rust-registration/39c211b6296fe410/out/host_register-39c211b6296fe410)
+
+running 2 tests
+test proof::tests::transcript_plaintext_box_mac_and_proof_match_vectors_byte_for_byte ... ok
+test proof::tests::host_rejects_wrong_origin_epoch_resume_flag_corruption_and_skew ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

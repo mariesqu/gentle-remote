@@ -1,0 +1,64 @@
+{
+  "_comment": "Golden frames of the gentle-remote-bridge local channel (M1, read-only). Shared by the TypeScript bridge tests and the Rust protocol crate: change both sides together.",
+  "hello": {
+    "type": "hello",
+    "id": "c1",
+    "epoch": "00112233445566aa",
+    "rev": 7,
+    "oldest_rev": 3,
+    "sessionId": "session-1",
+    "working": true,
+    "question_open": false
+  },
+  "hello_unsolicited": {
+    "type": "hello",
+    "epoch": "00112233445566aa",
+    "rev": 0,
+    "oldest_rev": 1,
+    "sessionId": "session-1",
+    "working": false,
+    "question_open": false
+  },
+  "event": {
+    "type": "event",
+    "epoch": "00112233445566aa",
+    "rev": 8,
+    "kind": "message",
+    "data": { "phase": "end", "role": "assistant", "text": "hi" }
+  },
+  "replay": {
+    "type": "replay",
+    "id": "c2",
+    "epoch": "00112233445566aa",
+    "gap": false,
+    "frames": [
+      { "epoch": "00112233445566aa", "rev": 6, "kind": "agent", "data": { "state": "start" } },
+      { "epoch": "00112233445566aa", "rev": 7, "kind": "agent", "data": { "state": "settled" } }
+    ]
+  },
+  "replay_gap": {
+    "type": "replay",
+    "id": "c3",
+    "epoch": "00112233445566aa",
+    "gap": true,
+    "frames": []
+  },
+  "gap": {
+    "type": "gap",
+    "epoch": "00112233445566aa",
+    "rev": 42
+  },
+  "error": {
+    "type": "error",
+    "id": "c4",
+    "code": "read_only",
+    "message": "the bridge stream is read-only in this version"
+  },
+  "error_without_id": {
+    "type": "error",
+    "code": "invalid",
+    "message": "not json"
+  },
+  "command_hello": { "cmd": "hello", "id": "c1" },
+  "command_replay": { "cmd": "replay", "id": "c2", "after": 5, "epoch": "00112233445566aa" }
+}

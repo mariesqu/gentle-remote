@@ -1,5 +1,5 @@
 # Architecture decision records
-Target decisions (ADR-0004, 0005 and 0006 are superseded by ADR-0015); implementation details subject to Phase 0 (EPIC-0A/0B). Native Rust and no temporary architecture are explicit owner requirements; other decisions are proposed baseline for review.
+Target decisions (ADR-0004, 0005 and 0006 are superseded by ADR-0015); implementation details subject to Phase 0 (EPIC-0A/0B). Native Rust and no temporary architecture are explicit owner requirements; other decisions are proposed baseline for review. EPIC-0B closed 2026-12-03 ([spikes/README.md](../../spikes/README.md)): ADR-0002, 0008, 0009, 0011 and 0015 are Accepted and ADR-0010 is Accepted with condition (interactive Keychain prompt check before EPIC-1 M2).
 - [Native Rust host](0001-native-rust-host.md)
 - [Reuse Orca relay](0002-reuse-orca-relay.md)
 - [Wire compatibility](0003-wire-compatibility.md)

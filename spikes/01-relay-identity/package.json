@@ -1,0 +1,13 @@
+{
+  "name": "spike-01-relay-identity",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24 <27" },
+  "dependencies": {
+    "@orca-cloud/relay-contract": "link:./work/cloud/packages/relay-contract",
+    "jose": "^6.2.16",
+    "tweetnacl": "^1.0.3",
+    "ws": "^8.22.2",
+    "zod": "^4.6.7"
+  }
+}
