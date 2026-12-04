@@ -14,6 +14,8 @@ export const MAX_RING_BYTES = 4 * MiB;
 export const DEFAULT_RING_BYTES = 2 * MiB;
 export const DEFAULT_MAX_BUFFERED_BYTES = 1 * MiB;
 const DEFAULT_MAX_CLIENTS = 16;
+/** How long a start waits for this path's lock held by another bridge (for example a stale-socket sweep probing it, 200 ms). */
+const START_LOCK_WAIT_MS = 2_000;
 /** Room for the replay envelope on top of the ring when bounding queued replay answers. */
 const REPLAY_SLACK_BYTES = 64 * 1024;
 const MAX_EVENT_BYTES = 256 * 1024;
@@ -96,7 +98,7 @@ export class BridgeServer {
 				throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_socket", `cannot secure ${options.sockPath}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
 			}
 			return bridge;
-		});
+		}, { waitMs: START_LOCK_WAIT_MS });
 	}
 
 	get rev(): number { return this.revision; }

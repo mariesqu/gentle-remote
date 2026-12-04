@@ -192,9 +192,25 @@ function removeLockIf(lockPath: string, expected: string): boolean {
  * Serialises the stale-check, unlink and bind of one socket path between bridge instances:
  * `<path>.lock` is created exclusively and holds `<pid>:<nonce>`. A lock of a dead process is taken
  * over atomically (renamed aside, then verified to be the very lock judged stale); a live one makes
- * the caller fail with `in_use`. Only a lock still carrying our nonce is released when `work` ends.
+ * the caller fail with `in_use`, after waiting up to `waitMs` (default 0) for it to be released.
+ * Only a lock still carrying our nonce is released when `work` ends.
  */
-export async function withSocketLock<T>(sockPath: string, work: () => Promise<T>, hooks: { afterStaleCheck?: () => void } = {}): Promise<T> {
+export async function withSocketLock<T>(sockPath: string, work: () => Promise<T>, hooks: { afterStaleCheck?: () => void; waitMs?: number } = {}): Promise<T> {
+	const deadline = Date.now() + Math.max(0, hooks.waitMs ?? 0);
+	for (;;) {
+		try {
+			return await lockOnce(sockPath, work, hooks);
+		} catch (error) {
+			// Only contention before `work` ran is retried: lockOnce never throws in_use from inside work.
+			if (!(error instanceof BridgeStartError && error.code === "in_use" && !(error as { workStarted?: boolean }).workStarted) || Date.now() >= deadline) throw error;
+			await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+		}
+	}
+}
+
+const LOCK_RETRY_MS = 25;
+
+async function lockOnce<T>(sockPath: string, work: () => Promise<T>, hooks: { afterStaleCheck?: () => void }): Promise<T> {
 	const lockPath = `${sockPath}.lock`;
 	const token = `${process.pid}:${randomBytes(8).toString("hex")}`;
 	for (let attempt = 0; ; attempt++) {
@@ -210,5 +226,11 @@ export async function withSocketLock<T>(sockPath: string, work: () => Promise<T>
 			if (!removeLockIf(lockPath, judged)) throw new BridgeStartError("in_use", `another bridge is starting on ${sockPath} (lock ${lockPath})`);
 		}
 	}
-	try { return await work(); } finally { removeLockIf(lockPath, token); }
+	try {
+		return await work();
+	} catch (error) {
+		// An in_use raised inside work (for example a live socket found by the stale check) is final, never retried.
+		if (error instanceof BridgeStartError && error.code === "in_use") Object.assign(error, { workStarted: true });
+		throw error;
+	} finally { removeLockIf(lockPath, token); }
 }
