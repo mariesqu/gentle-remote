@@ -7,7 +7,8 @@
 //!   nx a-sign <keychain> <cn> <file>      find the private key by label, sign <file> (ECDSA-SHA256) with user
 //!                                         interaction DISABLED (a needed prompt fails instead); NX_INTERACTIVE=1
 //!                                         allows the prompt
-//! Design B (Secure Enclave key, SecAccessControl privateKeyUsage|userPresence), mode in {pku-up, pku, none, perm}:
+//! Design B (Secure Enclave key, SecAccessControl privateKeyUsage|userPresence), mode in {pku-up, pku, none} (never keychain-persistent: a
+//! `perm` mode was removed because SecKeyCreateRandomKey without kSecUseKeychain would target the DEFAULT keychain):
 //!   nx b-gen  <mode>                      create the key (not saved), print result or error
 //!   nx b-sign <mode>                      create then sign a digest and verify with the public key (NX_INTERACTIVE=1
 //!                                         lets the system show its prompt)
@@ -189,6 +190,7 @@ fn a_gen(kc_path: &str, cn: &str, out: &str) -> Result<(), String> {
     let mut app: Ref = ptr::null_mut();
     status("SecTrustedApplicationCreateFromPath", unsafe { SecTrustedApplicationCreateFromPath(me_c.as_ptr(), &mut app) })?;
     let mut apps = vec![kr(app)];
+    let mut trusted_paths = vec![me.display().to_string()];
     // NX_TRUST=/usr/bin/codesign[:...] adds extra trusted applications (variant A', to test the codesign tension).
     if let Ok(extra) = std::env::var("NX_TRUST") {
         for p in extra.split(':').filter(|s| !s.is_empty()) {
@@ -196,12 +198,14 @@ fn a_gen(kc_path: &str, cn: &str, out: &str) -> Result<(), String> {
             let mut a2: Ref = ptr::null_mut();
             status("SecTrustedApplicationCreateFromPath(extra)", unsafe { SecTrustedApplicationCreateFromPath(pc.as_ptr(), &mut a2) })?;
             apps.push(unsafe { CFType::wrap_under_create_rule(a2 as CFTypeRef) });
+            trusted_paths.push(p.to_string());
         }
     }
     let trusted = core_foundation::array::CFArray::from_CFTypes(&apps);
     let desc = CFString::new(&format!("gentle-remote cert A signing key ({cn})"));
     let mut access: Ref = ptr::null_mut();
     status("SecAccessCreate", unsafe { SecAccessCreate(desc.as_concrete_TypeRef(), trusted.as_concrete_TypeRef() as *const c_void, &mut access) })?;
+    let mut extra_entries: Vec<String> = Vec::new();
     // NX_CODESIGN_PW=1: an extra ACL entry that lets /usr/bin/codesign use the key for `sign` ONLY after the keychain
     // passphrase is entered (kSecKeychainPromptRequirePassphase = 1), while this binary keeps no-prompt access.
     if std::env::var("NX_CODESIGN_PW").map(|v| v == "1").unwrap_or(false) {
@@ -216,6 +220,7 @@ fn a_gen(kc_path: &str, cn: &str, out: &str) -> Result<(), String> {
         status("SecACLCreateWithSimpleContents", unsafe { SecACLCreateWithSimpleContents(access, apps_ptr, d2.as_concrete_TypeRef(), 1, &mut acl) })?;
         let auths = core_foundation::array::CFArray::from_CFTypes(&[ks(unsafe { kSecACLAuthorizationSign })]);
         status("SecACLUpdateAuthorizations", unsafe { SecACLUpdateAuthorizations(acl, auths.as_concrete_TypeRef() as *const c_void) })?;
+        extra_entries.push(format!("extra ACL entry: sign, applications={}, selector=RequirePassphrase", if apps_ptr.is_null() { "<any>" } else { "/usr/bin/codesign" }));
     }
     let params = dict(vec![
         (ks(unsafe { kSecAttrKeyType }), ks(unsafe { kSecAttrKeyTypeECSECPrimeRandom })),
@@ -229,7 +234,8 @@ fn a_gen(kc_path: &str, cn: &str, out: &str) -> Result<(), String> {
     let mut e: CFErrorRef = ptr::null_mut();
     let key = unsafe { SecKeyCreateRandomKey(params.as_concrete_TypeRef(), &mut e) };
     if key.is_null() { return Err(cferr("SecKeyCreateRandomKey", e)); }
-    println!("A1a key created (extractable=false, ACL=this binary {})", me.display());
+    println!("A1a key created (extractable=false); trusted application list passed to SecAccessCreate: [{}]", trusted_paths.join(", "));
+    for e in &extra_entries { println!("A1a {e}"); }
     let point = pub_point(key)?;
     let alg = unsafe { kSecKeyAlgorithmECDSASignatureMessageX962SHA256 };
     let cert = build_cert(cn, &point, &|tbs| sign_with(key, alg, tbs))?;
@@ -274,24 +280,21 @@ fn a_sign(kc_path: &str, cn: &str, file: &str) -> Result<(), String> {
 // ---------- Design B ----------
 fn b_key(mode: &str) -> Result<Ref, String> {
     let mut flags: usize = 0;
-    let mut permanent = false;
+    let permanent = false;
     let mut with_ac = true;
     match mode {
         "pku-up" => flags = (1 << 30) | 1,
         "pku" => flags = 1 << 30,
         "none" => with_ac = false,
-        "perm" => { flags = (1 << 30) | 1; permanent = true }
-        _ => return Err("mode must be pku-up|pku|none|perm".into()),
+        _ => return Err("mode must be pku-up|pku|none".into()),
     }
+    #[allow(unused_mut)]
     let mut priv_attrs = vec![(ks(unsafe { kSecAttrIsPermanent }), b(permanent))];
     if with_ac {
         let mut e: CFErrorRef = ptr::null_mut();
         let ac = unsafe { SecAccessControlCreateWithFlags(ptr::null(), kr_s(unsafe { kSecAttrAccessibleWhenUnlockedThisDeviceOnly }), flags, &mut e) };
         if ac.is_null() { return Err(cferr("SecAccessControlCreateWithFlags", e)); }
         priv_attrs.push((ks(unsafe { kSecAttrAccessControl }), kr(ac)));
-    }
-    if permanent {
-        priv_attrs.push((ks(unsafe { kSecAttrLabel }), CFString::new("nx-spike-se-key").as_CFType()));
     }
     let params = dict(vec![
         (ks(unsafe { kSecAttrKeyType }), ks(unsafe { kSecAttrKeyTypeECSECPrimeRandom })),
@@ -314,7 +317,11 @@ fn b_gen(mode: &str) -> Result<(), String> {
     let mut e: CFErrorRef = ptr::null_mut();
     let r = unsafe { SecKeyCopyExternalRepresentation(key, &mut e) };
     if r.is_null() { println!("B export private key: refused: {}", cferr("SecKeyCopyExternalRepresentation(private)", e)); }
-    else { unsafe { CFRelease(r as CFTypeRef) }; println!("B export private key: UNEXPECTEDLY returned data"); }
+    else {
+        unsafe { CFRelease(r as CFTypeRef) };
+        println!("B export private key: UNEXPECTEDLY returned data");
+        return Err("private key unexpectedly exportable".into());
+    }
     Ok(())
 }
 
@@ -331,6 +338,7 @@ fn b_sign(mode: &str) -> Result<(), String> {
     let mut e: CFErrorRef = ptr::null_mut();
     let ok = unsafe { SecKeyVerifySignature(p, kSecKeyAlgorithmECDSASignatureDigestX962SHA256, CFData::from_buffer(&digest).as_concrete_TypeRef(), CFData::from_buffer(&sig).as_concrete_TypeRef(), &mut e) };
     println!("B verify with public key only: {} (pub={})", if ok != 0 { "valid" } else { "INVALID" }, hex(&point[..8]));
+    if ok == 0 { return Err(cferr("verification INVALID", e)); }
     Ok(())
 }
 
