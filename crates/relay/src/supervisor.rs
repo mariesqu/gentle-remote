@@ -142,31 +142,55 @@ fn is_state_event(e: &HostEvent) -> bool {
     matches!(e, HostEvent::Active { .. } | HostEvent::Disconnected(_))
 }
 
-/// Counts one lost event in the queue's single loss marker and moves that marker to the place of
-/// this, the newest, loss: `at` is the queued victim (replaced by the marker); `None` means the
-/// incoming event itself was dropped (the marker goes to the back). Earlier losses are therefore
-/// announced late, never early, so no event queued before a loss (such as an `Active`) is read
-/// after the marker that reports it.
+/// Counts one lost event in the queue's single loss marker. `at` is the queued victim; `None`
+/// means the incoming event itself was dropped (a loss at the back). The marker ends at the later
+/// of its current place and the place of this loss, never earlier: losses are announced late,
+/// never early, so no event queued before a loss (such as an `Active`) is read after the marker
+/// that reports it.
 fn record_loss(q: &mut VecDeque<HostEvent>, at: Option<usize>, message: bool) {
     let (mut messages, mut state_events) = (u64::from(message), u64::from(!message));
-    let mut at = at;
-    if let Some(m) = q.iter().position(is_marker) {
-        if let Some(HostEvent::Dropped {
-            messages: old_messages,
-            state_events: old_state,
-        }) = q.remove(m)
-        {
-            messages += old_messages;
-            state_events += old_state;
+    let Some(m) = q.iter().position(is_marker) else {
+        let marker = HostEvent::Dropped {
+            messages,
+            state_events,
+        };
+        match at {
+            Some(i) => q[i] = marker,
+            None => q.push_back(marker),
         }
-        at = at.map(|i| if m < i { i - 1 } else { i });
+        return;
+    };
+    if let Some(i) = at
+        && i < m
+    {
+        // The loss is ahead of the marker: drop the victim and count it where the marker is.
+        q.remove(i);
+        if let Some(HostEvent::Dropped {
+            messages: mm,
+            state_events: ms,
+        }) = q.get_mut(m - 1)
+        {
+            *mm += messages;
+            *ms += state_events;
+        }
+        return;
+    }
+    // The loss is behind the marker (a later victim, or the incoming event): move the marker
+    // back to it.
+    if let Some(HostEvent::Dropped {
+        messages: mm,
+        state_events: ms,
+    }) = q.remove(m)
+    {
+        messages += mm;
+        state_events += ms;
     }
     let marker = HostEvent::Dropped {
         messages,
         state_events,
     };
     match at {
-        Some(i) => q[i] = marker,
+        Some(i) => q[i - 1] = marker,
         None => q.push_back(marker),
     }
 }
@@ -768,6 +792,15 @@ mod tests {
         o.push(active(2));
         o.push(disc());
         assert_eq!(snapshot(&o), ["A2", "X0/2"]);
+        assert_bounded(&o);
+        // A victim ahead of the marker never pulls the marker in front of an Active it follows.
+        let o = Outbox::new(2);
+        o.push(active(1));
+        o.push(active(2));
+        o.push(msg(4)); // only state events queued: M4 is lost after A2
+        assert_eq!(snapshot(&o), ["A1", "A2", "X1/0"]);
+        o.push(active(3)); // evicts A1, ahead of the marker
+        assert_eq!(snapshot(&o), ["A2", "X1/1", "A3"]);
         assert_bounded(&o);
     }
 
