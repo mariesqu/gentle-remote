@@ -100,7 +100,7 @@ export class BridgeServer {
 				throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_socket", `cannot secure ${options.sockPath}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
 			}
 			return bridge;
-		}, { waitMs: options.lockWaitMs ?? START_LOCK_WAIT_MS });
+		}, { waitMs: Number.isFinite(options.lockWaitMs) ? Math.max(0, options.lockWaitMs!) : START_LOCK_WAIT_MS });
 	}
 
 	get rev(): number { return this.revision; }
