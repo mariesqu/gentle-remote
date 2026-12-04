@@ -338,7 +338,7 @@ impl Relay {
                 }
                 self.child = None;
                 return Err(format!(
-                    "relay exited early ({status}); log tail:\n{}",
+                    "{EXITED_EARLY} ({status}); log tail:\n{}",
                     self.log_tail(20)
                 ));
             }
@@ -600,12 +600,17 @@ pub fn skip_allowed(allow_skip: Option<&str>, require: Option<&str>) -> bool {
     !truthy(require) && truthy(allow_skip)
 }
 
-/// The retry decision for a failed relay start: only a lost port race (the child could not bind
-/// because another process took the port: EADDRINUSE / "address already in use" in the error or
-/// the log tail it carries). Any other failure is not fixed by a new port.
+/// Start of the error for a relay child that exited before it was ready.
+const EXITED_EARLY: &str = "relay exited early";
+
+/// The retry decision for a failed relay start: only a lost port race, i.e. the child exited early
+/// and its log tail says it could not bind (EADDRINUSE / "address already in use"). A readiness
+/// timeout is never a race, even when its log contains the phrase (the relay was alive and our own
+/// bind may be the one in the log). Any other failure is not fixed by a new port.
 pub fn is_port_race(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    e.contains("eaddrinuse") || e.contains("address already in use")
+    e.starts_with(EXITED_EARLY)
+        && (e.contains("eaddrinuse") || e.contains("address already in use"))
 }
 
 /// Runs `f(attempt)` until it succeeds, at most `attempts` times, retrying only errors for which
