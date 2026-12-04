@@ -10,10 +10,10 @@ pre-existing dialog helper(s) at start (left alone, never killed): 42576
 1 identity imported.
 ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/anchor/bin/anchor-ss: replacing existing signature
 ~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/anchor/bin/anchor-ssB: replacing existing signature
-anchor-host: # designated => cdhash H"b4a6134a.."
-anchor-imp: # designated => cdhash H"460a3e04.."
-anchor-ss: designated => identifier "com.gentle-remote.host" and certificate leaf = H"a3185b08.."
-anchor-ssB: designated => identifier "com.gentle-remote.host" and certificate leaf = H"487c4430.."
+anchor-host: # designated => cdhash H"ad3c8370.."
+anchor-imp: # designated => cdhash H"9cb8d4c3.."
+anchor-ss: designated => identifier "com.gentle-remote.host" and certificate leaf = H"86464609.."
+anchor-ssB: designated => identifier "com.gentle-remote.host" and certificate leaf = H"67d9ff39.."
 
 ### C1[adhoc]. anchor = generic-password item in a scratch file keychain, ACL = host binary only
 OK put
@@ -23,7 +23,7 @@ ACL as recorded (dump-keychain -a, no decrypt):
         authorizations (6): decrypt derive export_clear export_wrapped mac sign
         description: gentle-remote registry anchor (spike)
         applications (1):
-                requirement: cdhash H"b4a6134ac426ad90d53e0918f51128c43fc39f13"
+                requirement: cdhash H"ad3c83708782d7da37521ddcb2956b41bb932abc"
     entry 1:
         authorizations (1): encrypt
         description: gentle-remote registry anchor (spike)
@@ -38,12 +38,12 @@ DENIED OSStatus -25293 (silent read refused; would need a prompt)
 OBSERVED C1[adhoc] attacker binary (~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/anchor/bin/anchor-imp) reads silently: rc=11 (expected 11) PASS
 
 ### C1[adhoc] security find-generic-password -w (10 s; 124 = blocked on a dialog)
-[exit 124 after 10s; dialog-helper-at-timeout='23186 SecurityAgent;']
-OBSERVED C1[adhoc] security find-generic-password -w: exit=124 after 10s dialog-helper='23186 SecurityAgent;' (124 = needs a human, 0 fast = silent read)
-[reap: helper(s) started by this step still present: 23186 ; killing only these]
+[exit 124 after 10s; dialog-helper-at-timeout='73184 SecurityAgent;']
+OBSERVED C1[adhoc] security find-generic-password -w: exit=124 after 10s dialog-helper='73184 SecurityAgent;' (124 = needs a human, 0 fast = silent read)
+[reap: helper(s) started by this step still present: 73184 ; killing only these]
 
 ### C1[adhoc] attacker tries to replace in place: security add-generic-password -U (10 s)
-run-anchor.sh: line 48: 23308 Terminated: 15          sleep "$secs"
+spikes/04-bridge/keychain/run-anchor.sh: line 48: 81324 Terminated: 15          sleep "$secs"
 [exit 0 after 0s; dialog-helper-at-timeout='']
 OBSERVED C1[adhoc] security add-generic-password -U on the host item: exit=0 after 0s dialog-helper=''
 FOUND len=14 sha256-prefix=55e93828
@@ -61,20 +61,20 @@ attributes:
     0x00000007 <blob>="c1-adhoc"
     0x00000008 <blob>=<NULL>
     "acct"<blob>="anchor"
-    "cdat"<timedate>=0x32303236313230343033313231375A00  "20261204031217Z\000"
+    "cdat"<timedate>=0x32303236313230343033323432325A00  "20261204032422Z\000"
     "crtr"<uint32>=<NULL>
     "cusi"<sint32>=<NULL>
     "desc"<blob>=<NULL>
     "gena"<blob>=<NULL>
     "icmt"<blob>=<NULL>
     "invi"<sint32>=<NULL>
-    "mdat"<timedate>=0x32303236313230343033313233315A00  "20261204031231Z\000"
+    "mdat"<timedate>=0x32303236313230343033323433365A00  "20261204032436Z\000"
     "nega"<sint32>=<NULL>
     "prot"<blob>=<NULL>
     "scrp"<sint32>=<NULL>
     "svce"<blob>="c1-adhoc"
     "type"<uint32>=<NULL>
-run-anchor.sh: line 48: 23342 Terminated: 15          sleep "$secs"
+spikes/04-bridge/keychain/run-anchor.sh: line 48: 81353 Terminated: 15          sleep "$secs"
 [exit 0 after 0s; dialog-helper-at-timeout='']
 OBSERVED C1[adhoc] security delete-generic-password: exit=0 after 0s dialog-helper=''
 NOT_FOUND (-25300)
@@ -97,8 +97,8 @@ ACL:
         authorizations (6): decrypt derive export_clear export_wrapped mac sign
         description: gentle-remote registry anchor (spike)
         applications (2):
-                requirement: cdhash H"460a3e045335f65f5b9fdc6130844e8aa4f25ea9"
-                requirement: cdhash H"b4a6134ac426ad90d53e0918f51128c43fc39f13"
+                requirement: cdhash H"9cb8d4c3d2af4d9b478bdda90b9428198c65df38"
+                requirement: cdhash H"ad3c83708782d7da37521ddcb2956b41bb932abc"
     entry 1:
         authorizations (1): encrypt
         description: gentle-remote registry anchor (spike)
@@ -123,7 +123,7 @@ ACL as recorded (dump-keychain -a, no decrypt):
         authorizations (6): decrypt derive export_clear export_wrapped mac sign
         description: gentle-remote registry anchor (spike)
         applications (1):
-                requirement: identifier "com.gentle-remote.host" and certificate leaf = H"a3185b0832ac9659305d6379b54be706f4507742"
+                requirement: identifier "com.gentle-remote.host" and certificate leaf = H"864646098236245178b2c5f9e09ba6e265c6d6ca"
     entry 2:
         authorizations (1): change_acl
         description: gentle-remote registry anchor (spike)
@@ -134,12 +134,12 @@ DENIED OSStatus -25293 (silent read refused; would need a prompt)
 OBSERVED C1[selfsigned] attacker binary (~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/anchor/bin/anchor-ssB) reads silently: rc=11 (expected 11) PASS
 
 ### C1[selfsigned] security find-generic-password -w (10 s; 124 = blocked on a dialog)
-[exit 124 after 10s; dialog-helper-at-timeout='25134 SecurityAgent;']
-OBSERVED C1[selfsigned] security find-generic-password -w: exit=124 after 10s dialog-helper='25134 SecurityAgent;' (124 = needs a human, 0 fast = silent read)
-[reap: helper(s) started by this step still present: 25134 ; killing only these]
+[exit 124 after 10s; dialog-helper-at-timeout='81423 SecurityAgent;']
+OBSERVED C1[selfsigned] security find-generic-password -w: exit=124 after 10s dialog-helper='81423 SecurityAgent;' (124 = needs a human, 0 fast = silent read)
+[reap: helper(s) started by this step still present: 81423 ; killing only these]
 
 ### C1[selfsigned] attacker tries to replace in place: security add-generic-password -U (10 s)
-run-anchor.sh: line 48: 31334 Terminated: 15          sleep "$secs"
+spikes/04-bridge/keychain/run-anchor.sh: line 48: 81554 Terminated: 15          sleep "$secs"
 [exit 0 after 0s; dialog-helper-at-timeout='']
 OBSERVED C1[selfsigned] security add-generic-password -U on the host item: exit=0 after 0s dialog-helper=''
 FOUND len=14 sha256-prefix=55e93828
@@ -157,20 +157,20 @@ attributes:
     0x00000007 <blob>="c1-selfsigned"
     0x00000008 <blob>=<NULL>
     "acct"<blob>="anchor"
-    "cdat"<timedate>=0x32303236313230343033313233325A00  "20261204031232Z\000"
+    "cdat"<timedate>=0x32303236313230343033323433375A00  "20261204032437Z\000"
     "crtr"<uint32>=<NULL>
     "cusi"<sint32>=<NULL>
     "desc"<blob>=<NULL>
     "gena"<blob>=<NULL>
     "icmt"<blob>=<NULL>
     "invi"<sint32>=<NULL>
-    "mdat"<timedate>=0x32303236313230343033313234345A00  "20261204031244Z\000"
+    "mdat"<timedate>=0x32303236313230343033323434395A00  "20261204032449Z\000"
     "nega"<sint32>=<NULL>
     "prot"<blob>=<NULL>
     "scrp"<sint32>=<NULL>
     "svce"<blob>="c1-selfsigned"
     "type"<uint32>=<NULL>
-run-anchor.sh: line 48: 31368 Terminated: 15          sleep "$secs"
+spikes/04-bridge/keychain/run-anchor.sh: line 48: 81589 Terminated: 15          sleep "$secs"
 [exit 0 after 0s; dialog-helper-at-timeout='']
 OBSERVED C1[selfsigned] security delete-generic-password: exit=0 after 0s dialog-helper=''
 NOT_FOUND (-25300)
@@ -197,8 +197,8 @@ ACL:
         authorizations (6): decrypt derive export_clear export_wrapped mac sign
         description: gentle-remote registry anchor (spike)
         applications (2):
-                requirement: identifier "com.gentle-remote.host" and certificate leaf = H"487c4430186fc9a5939dfb662dbf99866b2d4ad7"
-                requirement: identifier "com.gentle-remote.host" and certificate leaf = H"a3185b0832ac9659305d6379b54be706f4507742"
+                requirement: identifier "com.gentle-remote.host" and certificate leaf = H"67d9ff3900d949d33c619cddda9a3d505c45ea4f"
+                requirement: identifier "com.gentle-remote.host" and certificate leaf = H"864646098236245178b2c5f9e09ba6e265c6d6ca"
     entry 2:
         authorizations (1): change_acl
         description: gentle-remote registry anchor (spike)
@@ -209,7 +209,7 @@ OK deleted
 
 ### P0. registry write needs presence: a USERPRESENCE key (the production flag), setup attempted with interaction disabled
 REFUSED: no signature without user presence (domain=com.apple.LocalAuthentication code=-1004 User interaction required.)
-FINGERPRINT a9f2f97e 686d4113 79f82c6b ab5fed94 2e702224 7cc3b3ec 56b9a994 1373860d
+FINGERPRINT 48a57da7 6bfa538a d34417f0 4a9bcce5 4aea2a65 1f3b47df 07e46079 5ac783b7
 [test mode: terminal confirmation auto-given]
 OBSERVED P0 setup (genesis signature) with a userPresence key, no UI: rc=20 (expected 20) PASS
 OBSERVED P0 no registry file written after the refused signature
@@ -217,40 +217,49 @@ NOT_FOUND (-25300)
 OBSERVED P0 no anchor written after the refused signature: rc=10 (expected 10) PASS
 
 ### P0b. same with the system prompt allowed (ANCHOR_UI=1), cut at 10 s
-[exit 124 after 10s; dialog-helper-at-timeout='31416 SecurityAgent;']
-OBSERVED P0b setup with presence prompt allowed: exit=124 after 10s dialog-helper='31416 SecurityAgent;' (124 = waiting for a human, no signature, nothing written)
-[reap: helper(s) started by this step still present: 31416 ; killing only these]
+[exit 124 after 10s; dialog-helper-at-timeout='81651 SecurityAgent;']
+OBSERVED P0b setup with presence prompt allowed: exit=124 after 10s dialog-helper='81651 SecurityAgent;' (124 = waiting for a human, no signature, nothing written)
+[reap: helper(s) started by this step still present: 81651 ; killing only these]
 OBSERVED P0b no registry file written while waiting
 NOT_FOUND (-25300)
 OBSERVED P0b no anchor written: rc=10 (expected 10) PASS
 
 ### P0c. terminal confirmation: no controlling terminal (setsid), piped input is not accepted
 REFUSED: no controlling terminal (confirmation must be typed at the terminal; piped stdin is ignored)
-FINGERPRINT 0114e35b 3feb60c7 9bf4b484 6fd14cf1 5d64eb46 436ca739 35b5baee 0a1c9a0c
+FINGERPRINT 9bf85db2 0c00c5ea bca6afd2 a36d7c9f ff19b9fc 0d95bd0c 7fa10179 6741f904
 OBSERVED P0c setup confirmation via pipe, no tty: rc=9 (expected 9) PASS
 OBSERVED P0c nothing written without terminal confirmation
 
 ### T1. setup (TEST key without presence; confirmation auto-given in test mode)
-FINGERPRINT 15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a
+FINGERPRINT 4d2bd48f 3abd70fc 4d95e2cf 2b22c843 2fc0558c 762eb345 911e67e6 27115cd7
 [test mode: terminal confirmation auto-given]
 OK setup counter=1 anchored
 OBSERVED T1 setup: rc=0 (expected 0) PASS
-operator's saved fingerprint (C3 pin): 15bd595cc445f4b43aa8d0d727e2422eda2fcb0307422f37680649a9eb3c853a
-FINGERPRINT 15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a counter=1
+operator's saved fingerprint (C3 pin): 1308af2508ce69957119eb7145269809e5aa180c82c55a9a4c8eebce9fc887e0
+FINGERPRINT 1308af25 08ce6995 7119eb71 45269809 e5aa180c 82c55a9a 4c8eebce 9fc887e0 counter=1 pubkey-fp=4d2bd48f 3abd70fc 4d95e2cf 2b22c843 2fc0558c 762eb345 911e67e6 27115cd7
 OK devices= counter=1
 OBSERVED T2 verify with correct pin: rc=0 (expected 0) PASS
-FINGERPRINT 15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a counter=1
+FINGERPRINT 1308af25 08ce6995 7119eb71 45269809 e5aa180c 82c55a9a 4c8eebce 9fc887e0 counter=1 pubkey-fp=4d2bd48f 3abd70fc 4d95e2cf 2b22c843 2fc0558c 762eb345 911e67e6 27115cd7
 OK devices= counter=1
 OBSERVED T2b verify: rc=0 (expected 0) PASS
 
 ### T3. registry change: signed by the CURRENT key, counter+1, anchor advanced
-FINGERPRINT 15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a counter=1
+FINGERPRINT 1308af25 08ce6995 7119eb71 45269809 e5aa180c 82c55a9a 4c8eebce 9fc887e0 counter=1 pubkey-fp=4d2bd48f 3abd70fc 4d95e2cf 2b22c843 2fc0558c 762eb345 911e67e6 27115cd7
 OK devices= counter=1
 OK change counter=2 anchored
 OBSERVED T3 change: rc=0 (expected 0) PASS
-FINGERPRINT 15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a counter=2
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+!! FINGERPRINT DIFFERS FROM THE ONE YOU PINNED
+!!   pinned:  1308af25 08ce6995 7119eb71 45269809 e5aa180c 82c55a9a 4c8eebce 9fc887e0
+!!   current: 5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9
+!!   FAIL CLOSED.
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+FINGERPRINT 5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9 counter=2 pubkey-fp=4d2bd48f 3abd70fc 4d95e2cf 2b22c843 2fc0558c 762eb345 911e67e6 27115cd7
+REFUSE pin-mismatch
+OBSERVED T3b old pin (head digest of counter 1) after a change: operator re-pins the head: rc=6 (expected 6) PASS
+FINGERPRINT 5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9 counter=2 pubkey-fp=4d2bd48f 3abd70fc 4d95e2cf 2b22c843 2fc0558c 762eb345 911e67e6 27115cd7
 OK devices=phoneA counter=2
-OBSERVED T3b verify after change: rc=0 (expected 0) PASS
+OBSERVED T3c verify after change with the re-pinned head digest: rc=0 (expected 0) PASS
 
 ### T4. attacker edits the device list in registry.txt (adds a device) without a signature
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -269,12 +278,12 @@ OBSERVED T4 tampered device list: rc=7 (expected 7) PASS
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 REFUSE rollback
 OBSERVED T5 rollback to counter 1: rc=8 (expected 8) PASS
-FINGERPRINT 15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a counter=2
+FINGERPRINT 5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9 counter=2 pubkey-fp=4d2bd48f 3abd70fc 4d95e2cf 2b22c843 2fc0558c 762eb345 911e67e6 27115cd7
 OK devices=phoneA counter=2
 OBSERVED T5b restored: rc=0 (expected 0) PASS
 
 ### T6. ATTACKER builds a complete registry of their own (own SE key, silent because it has no presence flag) and swaps registry + blob
-FINGERPRINT e753c9e9 88d950d6 38b93aa4 d98e27f8 391cf618 7e70015b d982a5a8 a677fee5
+FINGERPRINT 8b2b4b06 46563519 ffe8ffd2 49c9552c 545d2e3a 590ebc7f 6065b241 5403a7dc
 [test mode: terminal confirmation auto-given]
 OK setup counter=1 anchored
 OBSERVED T6 attacker's own setup (no prompt, silent): rc=0 (expected 0) PASS
@@ -285,19 +294,35 @@ OBSERVED T6 attacker's own setup (no prompt, silent): rc=0 (expected 0) PASS
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 REFUSE rollback
 OBSERVED T6a swap registry + blob only, attacker chain at counter 1 (anchor untouched): refused as rollback: rc=8 (expected 8) PASS
-FINGERPRINT e753c9e9 88d950d6 38b93aa4 d98e27f8 391cf618 7e70015b d982a5a8 a677fee5 counter=1
+FINGERPRINT fe65d8a1 42e6a163 cdc61944 0d75ac1f 3cc95db3 b642265b 4a1b7d8b e96c91e2 counter=1 pubkey-fp=8b2b4b06 46563519 ffe8ffd2 49c9552c 545d2e3a 590ebc7f 6065b241 5403a7dc
 OK devices=attackerPhone counter=1
 OK change counter=2 anchored
 OBSERVED T6b attacker advances its own chain to counter 2 (silent): rc=0 (expected 0) PASS
 [attacker scratch keychain deleted exit 0]
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-!! REGISTRY KEY DOES NOT MATCH THE ANCHOR
-!!   anchored fingerprint: 15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a
-!!   registry key at counter 2: e753c9e9 88d950d6 38b93aa4 d98e27f8 391cf618 7e70015b d982a5a8 a677fee5
-!!   FAIL CLOSED. Someone replaced the registry key; do not re-anchor unless YOU did a rotation.
+!! REGISTRY RECORD DOES NOT MATCH THE ANCHOR
+!!   anchored record digest: 5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9
+!!   registry record at counter 2: c84c534c 94072639 1026fd27 3debf823 1e1f1c9f c60b2bb5 46d6321b 5b47ee2d
+!!   FAIL CLOSED. Someone replaced the registry chain; do not re-anchor unless YOU did a rotation.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 REFUSE anchor-mismatch
 OBSERVED T6c swap registry + blob, attacker chain at counter 2 (anchor untouched): key does not match the anchor: rc=6 (expected 6) PASS
+
+### T6d. SPLICE (review R1-001): attacker genesis + record 2 signed by its own silent key A, record 2 rotates to the VICTIM pubkey with attacker devices; victim anchor intact
+FINGERPRINT 8657472c b02537e6 c70300e2 7b1f18d0 3dcdf307 c655dcc4 185ab902 fc52b830
+[test mode: terminal confirmation auto-given]
+OK setup counter=1 anchored
+OBSERVED T6d attacker setup: rc=0 (expected 0) PASS
+forged record appended (signed by the attacker's key, not by the previous key)
+OBSERVED T6d splice record appended: rc=0 (expected 0) PASS
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+!! REGISTRY RECORD DOES NOT MATCH THE ANCHOR
+!!   anchored record digest: 5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9
+!!   registry record at counter 2: d2bd9602 ceb97829 97c0abc3 4407a15b db6b2eb0 04eaf6cd 598ea9bd cd13eac1
+!!   FAIL CLOSED. Someone replaced the registry chain; do not re-anchor unless YOU did a rotation.
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+REFUSE anchor-mismatch
+OBSERVED T6d spliced chain ending in the victim pubkey + attacker devices (anchor counter 2, pin = victim head): anchored-record mismatch: rc=6 (expected 6) PASS
 
 ### T7. + attacker deletes the anchor item first
 [security delete-generic-password exit 0]
@@ -324,20 +349,20 @@ OBSERVED T8 attacker-only anchor ACL: rc=5 (expected 5) PASS
 OK deleted
 
 ### T9. ATTACKER does a full rogue setup: own anchor value (own key hash) with an ACL naming the host binary too, own registry, own blob
-attacker key fingerprint: e753c9e988d950d638b93aa4d98e27f8391cf6187e70015bd982a5a8a677fee5
+attacker genesis record digest: fe65d8a142e6a163cdc619440d75ac1f3cc95db3b642265b4a1b7d8be96c91e2
 OK put
 [attacker kc-put exit 0]
-FINGERPRINT e753c9e9 88d950d6 38b93aa4 d98e27f8 391cf618 7e70015b d982a5a8 a677fee5 counter=2
+FINGERPRINT c84c534c 94072639 1026fd27 3debf823 1e1f1c9f c60b2bb5 46d6321b 5b47ee2d counter=2 pubkey-fp=8b2b4b06 46563519 ffe8ffd2 49c9552c 545d2e3a 590ebc7f 6065b241 5403a7dc
 anchor advanced 1 -> 2 (chain verified from the anchored key)
 OK devices=attackerPhone,x counter=2
 OBSERVED T9 host start-up with attacker anchor (ACL names host) + attacker registry, NO operator pin: exit=0 (0 = ACCEPTED: C1+C2 alone cannot stop a full rogue re-setup)
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 !! FINGERPRINT DIFFERS FROM THE ONE YOU PINNED
-!!   pinned:  15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a
-!!   current: e753c9e9 88d950d6 38b93aa4 d98e27f8 391cf618 7e70015b d982a5a8 a677fee5
+!!   pinned:  5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9
+!!   current: c84c534c 94072639 1026fd27 3debf823 1e1f1c9f c60b2bb5 46d6321b 5b47ee2d
 !!   FAIL CLOSED.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-FINGERPRINT e753c9e9 88d950d6 38b93aa4 d98e27f8 391cf618 7e70015b d982a5a8 a677fee5 counter=2
+FINGERPRINT c84c534c 94072639 1026fd27 3debf823 1e1f1c9f c60b2bb5 46d6321b 5b47ee2d counter=2 pubkey-fp=8b2b4b06 46563519 ffe8ffd2 49c9552c 545d2e3a 590ebc7f 6065b241 5403a7dc
 REFUSE pin-mismatch
 OBSERVED T9b same, but the operator's pinned fingerprint from setup (C3): rc=6 (expected 6) PASS
 
@@ -345,7 +370,7 @@ OBSERVED T9b same, but the operator's pinned fingerprint from setup (C3): rc=6 (
 OK deleted
 OK put
 [host re-creates its anchor exit 0]
-FINGERPRINT 15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a counter=2
+FINGERPRINT 5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9 counter=2 pubkey-fp=4d2bd48f 3abd70fc 4d95e2cf 2b22c843 2fc0558c 762eb345 911e67e6 27115cd7
 OK devices=phoneA counter=2
 OBSERVED T10 restored state verifies: rc=0 (expected 0) PASS
 
@@ -361,27 +386,27 @@ REFUSE chain: record 3: signature does not verify under the previous key (a key 
 OBSERVED T11 forged rotation (signed by the new key, not the old): rc=7 (expected 7) PASS
 
 ### T12. a legitimate rotation (old key signs the record carrying the new key) and the anchor/pin consequences
-FINGERPRINT 15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a counter=2
+FINGERPRINT 5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9 counter=2 pubkey-fp=4d2bd48f 3abd70fc 4d95e2cf 2b22c843 2fc0558c 762eb345 911e67e6 27115cd7
 OK devices=phoneA counter=2
-rotated: new FINGERPRINT b57ddb5e 7848670f 53da57ce be4bf273 03c6b757 4dca5ec1 beac0969 9c370626 (re-pin it)
+rotated: new FINGERPRINT 2e315745 493f5c13 69b47a10 3e1ef6b5 9d08316f bcc6b7c8 2540e18d ce2e962d (re-pin it)
 OK rotate counter=3 anchored
 OBSERVED T12 rotate: rc=0 (expected 0) PASS
-FINGERPRINT b57ddb5e 7848670f 53da57ce be4bf273 03c6b757 4dca5ec1 beac0969 9c370626 counter=3
+FINGERPRINT 6ea0f05c 90ead967 30c31a02 108e00fd def6a57d ff7c64d3 70e74876 ed20cf7c counter=3 pubkey-fp=2e315745 493f5c13 69b47a10 3e1ef6b5 9d08316f bcc6b7c8 2540e18d ce2e962d
 OK devices=phoneA counter=3
 OBSERVED T12b verify after rotation: rc=0 (expected 0) PASS
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 !! FINGERPRINT DIFFERS FROM THE ONE YOU PINNED
-!!   pinned:  15bd595c c445f4b4 3aa8d0d7 27e2422e da2fcb03 07422f37 680649a9 eb3c853a
-!!   current: b57ddb5e 7848670f 53da57ce be4bf273 03c6b757 4dca5ec1 beac0969 9c370626
+!!   pinned:  5620b62f a923749f 492a1a89 e4785660 8c5a7bcb 9604f070 8cd3539a 18b133c9
+!!   current: 6ea0f05c 90ead967 30c31a02 108e00fd def6a57d ff7c64d3 70e74876 ed20cf7c
 !!   FAIL CLOSED.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-FINGERPRINT b57ddb5e 7848670f 53da57ce be4bf273 03c6b757 4dca5ec1 beac0969 9c370626 counter=3
+FINGERPRINT 6ea0f05c 90ead967 30c31a02 108e00fd def6a57d ff7c64d3 70e74876 ed20cf7c counter=3 pubkey-fp=2e315745 493f5c13 69b47a10 3e1ef6b5 9d08316f bcc6b7c8 2540e18d ce2e962d
 REFUSE pin-mismatch
 OBSERVED T12c old operator pin after a rotation (operator must re-pin; this is the operator cost): rc=6 (expected 6) PASS
 
 ### T12d. stale anchor after a rotation: anchor still at the pre-rotation key/counter, chain proves the step
 OK put
-FINGERPRINT b57ddb5e 7848670f 53da57ce be4bf273 03c6b757 4dca5ec1 beac0969 9c370626 counter=3
+FINGERPRINT 6ea0f05c 90ead967 30c31a02 108e00fd def6a57d ff7c64d3 70e74876 ed20cf7c counter=3 pubkey-fp=2e315745 493f5c13 69b47a10 3e1ef6b5 9d08316f bcc6b7c8 2540e18d ce2e962d
 anchor advanced 2 -> 3 (chain verified from the anchored key)
 OK devices=phoneA counter=3
 OBSERVED T12d host accepts (old key anchored at counter 2, rotation chain signed by it) and advances the anchor: rc=0 (expected 0) PASS
@@ -392,7 +417,7 @@ OBSERVED T12d host accepts (old key anchored at counter 2, rotation chain signed
 !!   registry.txt was removed or never written.
 !!   FAIL CLOSED: no devices trusted. Re-pairing needs terminal confirmation + presence.
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-REFUSE no-registry (anchor: ok(fp: "b57ddb5e7848670f53da57cebe4bf27303c6b7574dca5ec1beac09699c370626", counter: 3))
+REFUSE no-registry (anchor: ok(head: "6ea0f05c90ead96730c31a02108e00fddef6a57dff7c64d370e74876ed20cf7c", counter: 3))
 OBSERVED T13a registry gone, anchor still there: rc=3 (expected 3) PASS
 NOT_FOUND (-25300)
 [anchor item state exit 10; 10 = absent]
@@ -406,22 +431,23 @@ OBSERVED T13b registry + blob + anchor all gone: no registry, all devices unpair
 
 ### T14. re-pairing from nothing needs the terminal confirmation + presence again (production flags, no tty/no UI)
 REFUSED: no controlling terminal (confirmation must be typed at the terminal; piped stdin is ignored)
-FINGERPRINT 76dd36e9 0414558d 6ba398b8 c61a4a50 873f7203 e2b60df7 d00e291f 38ab53fb
+FINGERPRINT f409f1bd 6d9cb11e 444f645f 06812ede b77a48f5 5a9eead2 d6f1ab72 4733daff
 OBSERVED T14 re-setup without a terminal: rc=9 (expected 9) PASS
 REFUSED: no signature without user presence (domain=com.apple.LocalAuthentication code=-1004 User interaction required.)
-FINGERPRINT 95b02b27 71386ec2 bd622c23 db790206 6ba05995 a6bea0b4 c74220c9 d6f164b1
+FINGERPRINT 5d6b379a be5b22de fe4ff3b5 0e450214 cc2223b1 9556597e c0b1040c b48ba96f
 [test mode: terminal confirmation auto-given]
 OBSERVED T14b re-setup with a presence key and no human: rc=20 (expected 20) PASS
 
 ### cleanup
 [delete-keychain anchor-adhoc.keychain-db exit 0]
 [delete-keychain anchor-ss.keychain-db exit 0]
+scratch dir removed
 search list unchanged
 
 =================== OBSERVED SUMMARY (auto) ===================
 OBSERVED C1[adhoc] host reads silently (interaction disabled): rc=0 (expected 0) PASS
 OBSERVED C1[adhoc] attacker binary (~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/anchor/bin/anchor-imp) reads silently: rc=11 (expected 11) PASS
-OBSERVED C1[adhoc] security find-generic-password -w: exit=124 after 10s dialog-helper='23186 SecurityAgent;' (124 = needs a human, 0 fast = silent read)
+OBSERVED C1[adhoc] security find-generic-password -w: exit=124 after 10s dialog-helper='73184 SecurityAgent;' (124 = needs a human, 0 fast = silent read)
 OBSERVED C1[adhoc] security add-generic-password -U on the host item: exit=0 after 0s dialog-helper=''
 OBSERVED C1[adhoc] attacker kc-put over an existing item: exit=1 (1 = duplicate refused)
 OBSERVED C1[adhoc] security delete-generic-password: exit=0 after 0s dialog-helper=''
@@ -430,7 +456,7 @@ OBSERVED C1[adhoc] host reading an attacker-only-ACL item (11 = denied -> fail c
 OBSERVED C1[adhoc] host reading an item whose ACL names attacker+host: exit=0 (0 = anchor replaced silently, host cannot tell)
 OBSERVED C1[selfsigned] host reads silently (interaction disabled): rc=0 (expected 0) PASS
 OBSERVED C1[selfsigned] attacker binary (~/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/anchor/bin/anchor-ssB) reads silently: rc=11 (expected 11) PASS
-OBSERVED C1[selfsigned] security find-generic-password -w: exit=124 after 10s dialog-helper='25134 SecurityAgent;' (124 = needs a human, 0 fast = silent read)
+OBSERVED C1[selfsigned] security find-generic-password -w: exit=124 after 10s dialog-helper='81423 SecurityAgent;' (124 = needs a human, 0 fast = silent read)
 OBSERVED C1[selfsigned] security add-generic-password -U on the host item: exit=0 after 0s dialog-helper=''
 OBSERVED C1[selfsigned] attacker kc-put over an existing item: exit=1 (1 = duplicate refused)
 OBSERVED C1[selfsigned] security delete-generic-password: exit=0 after 0s dialog-helper=''
@@ -440,7 +466,7 @@ OBSERVED C1[selfsigned] host reading an item whose ACL names attacker+host: exit
 OBSERVED P0 setup (genesis signature) with a userPresence key, no UI: rc=20 (expected 20) PASS
 OBSERVED P0 no registry file written after the refused signature
 OBSERVED P0 no anchor written after the refused signature: rc=10 (expected 10) PASS
-OBSERVED P0b setup with presence prompt allowed: exit=124 after 10s dialog-helper='31416 SecurityAgent;' (124 = waiting for a human, no signature, nothing written)
+OBSERVED P0b setup with presence prompt allowed: exit=124 after 10s dialog-helper='81651 SecurityAgent;' (124 = waiting for a human, no signature, nothing written)
 OBSERVED P0b no registry file written while waiting
 OBSERVED P0b no anchor written: rc=10 (expected 10) PASS
 OBSERVED P0c setup confirmation via pipe, no tty: rc=9 (expected 9) PASS
@@ -449,7 +475,8 @@ OBSERVED T1 setup: rc=0 (expected 0) PASS
 OBSERVED T2 verify with correct pin: rc=0 (expected 0) PASS
 OBSERVED T2b verify: rc=0 (expected 0) PASS
 OBSERVED T3 change: rc=0 (expected 0) PASS
-OBSERVED T3b verify after change: rc=0 (expected 0) PASS
+OBSERVED T3b old pin (head digest of counter 1) after a change: operator re-pins the head: rc=6 (expected 6) PASS
+OBSERVED T3c verify after change with the re-pinned head digest: rc=0 (expected 0) PASS
 OBSERVED T4 tampered device list: rc=7 (expected 7) PASS
 OBSERVED T5 rollback to counter 1: rc=8 (expected 8) PASS
 OBSERVED T5b restored: rc=0 (expected 0) PASS
@@ -457,6 +484,9 @@ OBSERVED T6 attacker's own setup (no prompt, silent): rc=0 (expected 0) PASS
 OBSERVED T6a swap registry + blob only, attacker chain at counter 1 (anchor untouched): refused as rollback: rc=8 (expected 8) PASS
 OBSERVED T6b attacker advances its own chain to counter 2 (silent): rc=0 (expected 0) PASS
 OBSERVED T6c swap registry + blob, attacker chain at counter 2 (anchor untouched): key does not match the anchor: rc=6 (expected 6) PASS
+OBSERVED T6d attacker setup: rc=0 (expected 0) PASS
+OBSERVED T6d splice record appended: rc=0 (expected 0) PASS
+OBSERVED T6d spliced chain ending in the victim pubkey + attacker devices (anchor counter 2, pin = victim head): anchored-record mismatch: rc=6 (expected 6) PASS
 OBSERVED T7 forged registry, anchor deleted (host must fail closed on missing anchor): rc=4 (expected 4) PASS
 OBSERVED T8 attacker-only anchor ACL: rc=5 (expected 5) PASS
 OBSERVED T9 host start-up with attacker anchor (ACL names host) + attacker registry, NO operator pin: exit=0 (0 = ACCEPTED: C1+C2 alone cannot stop a full rogue re-setup)
