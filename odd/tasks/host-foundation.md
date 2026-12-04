@@ -20,6 +20,8 @@ Quoted from docs/IMPLEMENTATION_PLAN.md.
 - T4 S7, S8: `crates/relay` host control path (assign, hello, host proof, active, heartbeat, auth-refresh, rebind, backoff) — writer B — done (b37553d, review-c7134bf09393f9cd approved; 99d220f Cargo.lock not due)
 - T5 S9: relay integration tests (unmodified relay plus our issuer) — writer B, follow-up — pending
 - T6 S1, S5: compatibility test against a real TUI session — follow-up, needs owner — pending
+- T7 S7, S8, S9: second follow-up unit for `crates/relay` and `crates/relay-it` (L10 review notes: outbox bound, rebind counter, give-up window, floor warning, test determinism, relay-it start path) — writer D — in progress
+- T8 (docs): second follow-up unit for the L10 doc notes (anchor acquisition undecided, phone refusal is detection only, pin carries the signing key, since_counter bound, M2/EPIC-3 order, terminology) — writer E — in progress
 
 ## Log
 - L1 (user, 2026-12-03): "go ahead for all 1, 2, 3 points". Point 3 is "start EPIC-1 M1 and EPIC-2".
