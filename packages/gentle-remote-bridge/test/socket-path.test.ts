@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symli
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { BridgeStartError, clearStaleSocket, ensureSocketDir, sessionSocketPath, socketDir, withSocketLock } from "../src/socket-path.ts";
+import { BridgeStartError, clearStaleSocket, ensureSocketDir, sessionSocketPath, socketDir, sweepStaleSockets, withSocketLock } from "../src/socket-path.ts";
 import { scratchDir, until } from "./support.ts";
 
 const SUN_PATH_LIMIT = 104;
@@ -201,4 +201,96 @@ test("the long-path fallback skips an unsafe TMPDIR and falls through to XDG_RUN
 		assert.throws(() => ensureSocketDir(longDir, { TMPDIR: bad, XDG_RUNTIME_DIR: join(good, "missing") }), startError("unsafe_dir"));
 		assert.throws(() => ensureSocketDir(longDir, { TMPDIR: bad }), startError("unsafe_dir"));
 	} finally { rmSync(bad, { recursive: true, force: true }); rmSync(good, { recursive: true, force: true }); }
+});
+
+test("sweepStaleSockets removes dead s-*.sock sockets and keeps live, non-socket, symlink and unrelated entries", async () => {
+	const root = scratchDir();
+	try {
+		const dir = join(root, "d");
+		mkdirSync(dir, { mode: 0o700 });
+		const bind = (path: string) => new Promise<ReturnType<typeof createServer>>((resolve) => { const s = createServer(); s.listen(path, () => resolve(s)); });
+		const stale = join(dir, "s-stale.sock");
+		// Node unlinks on close, so leave the file behind the way kill -9 does: bind in a child and SIGKILL it.
+		const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(stale)}, () => console.log("up"))`], { stdio: ["ignore", "pipe", "inherit"] });
+		await new Promise<void>((resolve) => { child.stdout.once("data", () => resolve()); });
+		const exited = new Promise<void>((resolve) => { child.once("exit", () => resolve()); });
+		child.kill("SIGKILL");
+		await exited;
+		assert.equal(existsSync(stale), true, "the killed process left its socket behind");
+		const live = join(dir, "s-live.sock");
+		const server = await bind(live);
+		writeFileSync(join(dir, "s-file.sock"), "x");
+		symlinkSync(live, join(dir, "s-link.sock"));
+		writeFileSync(join(dir, "other.txt"), "x");
+		try {
+			const removed = await sweepStaleSockets(dir);
+			assert.equal(existsSync(live), true, "a live socket is kept");
+			assert.equal(existsSync(join(dir, "s-file.sock")), true);
+			assert.equal(existsSync(join(dir, "s-link.sock")), true);
+			assert.equal(existsSync(join(dir, "other.txt")), true);
+			assert.equal(existsSync(stale), false, "the stale socket is removed");
+			assert.equal(removed, 1);
+		} finally { server.close(); }
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("sweepStaleSockets never touches the skipped path (the caller's own socket) and caps probes, not names", async () => {
+	const root = scratchDir();
+	try {
+		const dir = join(root, "d");
+		mkdirSync(dir, { mode: 0o700 });
+		const leaveBehind = async (path: string) => {
+			const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(path)}, () => console.log("up"))`], { stdio: ["ignore", "pipe", "inherit"] });
+			const up = new Promise<void>((resolve, reject) => { child.stdout.once("data", () => resolve()); child.once("exit", () => reject(new Error("child exited before binding"))); });
+			await up;
+			const exited = new Promise<void>((resolve) => { child.once("exit", () => resolve()); });
+			child.kill("SIGKILL");
+			await exited;
+		};
+		const own = join(dir, "s-aaa-own.sock");
+		const other = join(dir, "s-zzz-other.sock");
+		await leaveBehind(own);
+		await leaveBehind(other);
+		// Many non-socket entries that sort first must not use up the cap.
+		for (let i = 0; i < 70; i += 1) writeFileSync(join(dir, `s-b${String(i).padStart(3, "0")}.sock`), "x");
+		const removed = await sweepStaleSockets(dir, { skip: own });
+		assert.equal(existsSync(own), true, "the skipped path is left for its owner");
+		assert.equal(existsSync(other), false, "a stale socket after 70 kept non-sockets is still reached");
+		assert.equal(removed, 1);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("withSocketLock waits for a briefly held lock, but an in_use raised inside work is final and never retried", async () => {
+	const root = scratchDir();
+	try {
+		const sock = join(root, "s-w.sock");
+		let runs = 0;
+		const started = performance.now();
+		await assert.rejects(
+			withSocketLock(sock, async () => { runs += 1; throw new BridgeStartError("in_use", "live socket"); }, { waitMs: 1_000 }),
+			(error: unknown) => error instanceof BridgeStartError && error.code === "in_use",
+		);
+		assert.equal(runs, 1, "work ran exactly once");
+		assert.ok(performance.now() - started < 500, "no waiting on an in_use from work");
+		assert.equal(existsSync(`${sock}.lock`), false, "the lock was released");
+		// A short bound on a lock held past it fails in_use after roughly that bound.
+		let release!: () => void;
+		let entered!: () => void;
+		const inside = new Promise<void>((resolve) => { entered = resolve; });
+		const held = withSocketLock(sock, () => new Promise<void>((resolve) => { release = resolve; entered(); }));
+		await inside;
+		try {
+			const t0 = performance.now();
+			await assert.rejects(withSocketLock(sock, async () => "never", { waitMs: 100 }), (error: unknown) => error instanceof BridgeStartError && error.code === "in_use");
+			const waited = performance.now() - t0;
+			assert.ok(waited >= 90 && waited < 1_000, `bounded wait (${Math.round(waited)} ms)`);
+		} finally { release(); await held; }
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("sweepStaleSockets does not throw on a missing directory", async () => {
+	const root = scratchDir();
+	try {
+		assert.equal(await sweepStaleSockets(join(root, "nope")), 0);
+	} finally { rmSync(root, { recursive: true, force: true }); }
 });
