@@ -1,0 +1,565 @@
+//! Host relay client against the UNMODIFIED pinned Orca relay, with our issuer minting every token.
+//! All tests are `#[ignore]`: run them with `cargo test -p gentle-remote-relay-it -- --ignored`
+//! (see README.md for the one-time relay build).
+mod common;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use common::{Fixture, KeyProvider, Proxy, Relay, host_config, spawn_host, unix_now};
+use futures_util::{SinkExt, StreamExt};
+use gentle_remote_issuer::DEFAULT_TTL_SECS;
+use gentle_remote_relay::{
+    BackoffConfig, CloseReason, ControlConfig, ControlEvent, ControlSession, HostEvent,
+    HostIdentity, RelayError, TransportPolicy, assign, connect, http_client,
+};
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
+use tokio_util::sync::CancellationToken;
+
+const MIB: usize = 1024 * 1024;
+
+fn loopback() -> TransportPolicy {
+    TransportPolicy {
+        allow_insecure_loopback: true,
+        ..TransportPolicy::default()
+    }
+}
+
+// ---- register and active ----
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build; see README.md"]
+async fn register_and_active_with_our_issuer() {
+    require_env!();
+    let fx = Fixture::start().await;
+    let provider = fx.provider(DEFAULT_TTL_SECS);
+    let mut host = fx.spawn(&provider);
+    match host.active(60).await {
+        HostEvent::Active {
+            generation,
+            rebound,
+            active_conn_ids,
+            pending_conns,
+        } => {
+            assert!(generation >= 1);
+            assert!(!rebound, "first session is a fresh hello");
+            assert!(active_conn_ids.is_empty() && pending_conns.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    let kid = fx
+        .issuer
+        .store
+        .load()
+        .unwrap()
+        .active_kid(unix_now())
+        .unwrap();
+    assert_eq!(provider.minted()[0], kid, "the relay accepted our key");
+    assert_eq!(
+        common::http_status(fx.relay.port, "/ready").await,
+        Some(200)
+    );
+    host.shutdown().await;
+}
+
+// ---- heartbeat ----
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build; takes ~40 s"]
+async fn heartbeat_pings_keep_the_session_alive() {
+    require_env!();
+    let fx = Fixture::start().await;
+    let provider = fx.provider(DEFAULT_TTL_SECS);
+    let mut cfg = host_config(&fx.relay.origin);
+    // Anything the relay sends resets the silence timer; only its 15 s pings can keep this alive.
+    cfg.control.silence_timeout = Duration::from_secs(20);
+    let mut host = spawn_host(cfg, &fx.identity, &provider);
+    host.active(60).await;
+    tokio::time::sleep(Duration::from_secs(36)).await;
+    while let Ok(ev) = host.rx.try_recv() {
+        assert!(
+            !matches!(ev, HostEvent::Disconnected(_)),
+            "session dropped while pinged: {ev:?}\n{}",
+            fx.relay.log_tail(20)
+        );
+    }
+    host.shutdown().await;
+}
+
+// ---- auth refresh ----
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build; takes ~90 s"]
+async fn auth_refresh_keeps_a_short_lived_token_session_past_its_expiry() {
+    require_env!();
+    let fx = Fixture::start().await;
+    // 10 s tokens refreshed 5 s before exp. Without refresh the relay closes at exp + 60 s.
+    let provider = fx.provider(10);
+    let mut cfg = host_config(&fx.relay.origin);
+    cfg.control.refresh_lead_min = Duration::from_secs(5);
+    cfg.control.refresh_lead_max = Duration::from_secs(5);
+    cfg.control.refresh_min_interval = Duration::from_secs(2);
+    let mut host = spawn_host(cfg, &fx.identity, &provider);
+    host.active(60).await;
+    tokio::time::sleep(Duration::from_secs(85)).await;
+    while let Ok(ev) = host.rx.try_recv() {
+        assert!(
+            !matches!(ev, HostEvent::Disconnected(_)),
+            "session dropped despite refresh: {ev:?}\n{}",
+            fx.relay.log_tail(20)
+        );
+    }
+    let minted = provider.minted().len();
+    assert!(minted >= 10, "token refreshed repeatedly: {minted} tokens");
+    host.shutdown().await;
+}
+
+// ---- reconnect after relay restart: rebind refused -> fresh hello ----
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn relay_restart_refuses_the_rebind_and_the_host_falls_back_to_a_fresh_hello() {
+    require_env!();
+    let mut fx = Fixture::start().await;
+    let provider = fx.provider(DEFAULT_TTL_SECS);
+    let mut host = fx.spawn(&provider);
+    host.active(60).await;
+
+    fx.relay.kill().await;
+    host.until(30, "Disconnected after the relay died", |e| {
+        matches!(e, HostEvent::Disconnected(_))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    fx.relay.restart().await;
+
+    match host.active(90).await {
+        HostEvent::Active { rebound, .. } => assert!(
+            !rebound,
+            "a restarted relay has no session to rebind: plain hello expected"
+        ),
+        other => panic!("{other:?}"),
+    }
+    host.shutdown().await;
+}
+
+// ---- network drop (relay stays up) ----
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn a_network_drop_is_survived_by_reconnecting() {
+    require_env!();
+    let issuer = common::IssuerServer::start().await;
+    let (listener, public_port) = Proxy::bind().await;
+    let relay = Relay::start(&issuer.origin, Some(public_port)).await;
+    let proxy = Proxy::run(listener, relay.port);
+    let identity = Arc::new(HostIdentity::generate());
+    let provider = KeyProvider::new(&issuer.store, &identity, DEFAULT_TTL_SECS);
+    let mut host = spawn_host(host_config(&relay.origin), &identity, &provider);
+    let first = host.active(60).await;
+    let HostEvent::Active { generation: g1, .. } = first else {
+        panic!("{first:?}")
+    };
+
+    proxy.sever();
+    host.until(30, "Disconnected after the drop", |e| {
+        matches!(e, HostEvent::Disconnected(_))
+    })
+    .await;
+    match host.active(90).await {
+        HostEvent::Active {
+            generation,
+            rebound,
+            ..
+        } => {
+            eprintln!(
+                "network drop: first generation {g1}, then generation {generation} rebound={rebound}"
+            );
+            assert!(
+                rebound,
+                "the relay process kept the session, so the rebind must be accepted"
+            );
+            assert!(generation >= g1);
+        }
+        other => panic!("{other:?}"),
+    }
+    host.shutdown().await;
+}
+
+// ---- isolated wrong-purpose token ----
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn a_token_with_only_the_purpose_claim_wrong_is_refused() {
+    require_env!();
+    let fx = Fixture::start().await;
+    let good = fx.provider(DEFAULT_TTL_SECS);
+    let bad = KeyProvider::with_purpose(&fx.issuer.store, &fx.identity, 300, "mobile-sync");
+    let cancel = CancellationToken::new();
+    let origin = fx.relay.origin.clone();
+    let rid = fx.identity.relay_host_id().to_owned();
+
+    // Same key, same claims, same host: only `purpose` differs, so the 401 isolates that check.
+    let ok = assign(
+        &http_client(),
+        &origin,
+        good.as_ref(),
+        &rid,
+        false,
+        &BackoffConfig::default(),
+        &loopback(),
+        &cancel,
+    )
+    .await
+    .expect("the correct purpose is accepted");
+    let kid = fx
+        .issuer
+        .store
+        .load()
+        .unwrap()
+        .active_kid(unix_now())
+        .unwrap();
+    let jwks = fx.issuer.store.load().unwrap().jwks(unix_now());
+    assert!(jwks.to_string().contains(&kid), "signed by a published key");
+
+    // Distinct hosts avoid the per-host assign rate limit between the two calls.
+    let other = Arc::new(HostIdentity::generate());
+    let bad_other = KeyProvider::with_purpose(&fx.issuer.store, &other, 300, "mobile-sync");
+    let err = assign(
+        &http_client(),
+        &origin,
+        bad_other.as_ref(),
+        other.relay_host_id(),
+        false,
+        &BackoffConfig::default(),
+        &loopback(),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, RelayError::AssignStatus(401)), "{err:?}");
+    assert_eq!(bad_other.minted()[0], kid, "wrong purpose, right key");
+
+    // The control upgrade refuses it too (HTTP 401) while the good token connects.
+    let err = connect(
+        &fx.identity,
+        &ok,
+        Arc::clone(&bad),
+        &mut None,
+        &ControlConfig {
+            transport: loopback(),
+            ..ControlConfig::default()
+        },
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, RelayError::Transport(m) if m.contains("401")),
+        "{err:?}"
+    );
+    let s = connect(
+        &fx.identity,
+        &ok,
+        good,
+        &mut None,
+        &ControlConfig {
+            transport: loopback(),
+            ..ControlConfig::default()
+        },
+        &cancel,
+    )
+    .await
+    .expect("the correct purpose connects");
+    s.shutdown().await;
+}
+
+// ---- data path: oversize frame closes the splice with 4408 ----
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn ws_connect(url: &str) -> Ws {
+    let cfg = WebSocketConfig::default()
+        .max_message_size(Some(64 * MIB))
+        .max_frame_size(Some(64 * MIB));
+    connect_async_with_config(url, Some(cfg), true)
+        .await
+        .unwrap_or_else(|e| panic!("ws connect {url}: {e}"))
+        .0
+}
+
+fn ws_url(origin: &str, path: &str) -> String {
+    format!("{}{path}", origin.replacen("http", "ws", 1))
+}
+
+async fn next_message(s: &mut ControlSession<KeyProvider>, want: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match s.next_event().await {
+                ControlEvent::Message(v) if v["type"] == want => return v,
+                ControlEvent::Message(v) if v["type"] == "control-error" => {
+                    panic!("control-error {} while waiting for {want}", v["code"])
+                }
+                ControlEvent::Message(_) => {}
+                ControlEvent::Closed(r) => panic!("control closed while waiting for {want}: {r:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {want}"))
+}
+
+/// invite -> phone connects -> `conn-open` -> host data leg -> spliced pair (phone, host).
+async fn splice(
+    relay: &Relay,
+    host_id: &str,
+    s: &mut ControlSession<KeyProvider>,
+    n: u32,
+) -> (Ws, Ws) {
+    s.send(&json!({ "type": "invite-create", "reqId": format!("r{n}"), "relayDeviceId": format!("dev-it-{n}") }))
+        .await
+        .unwrap();
+    let invite = next_message(s, "invite-created").await;
+    let credential = invite["inviteToken"]
+        .as_str()
+        .expect("inviteToken")
+        .to_owned();
+    let url = ws_url(&relay.origin, &format!("/v1/connect/{host_id}"));
+    let phone = tokio::spawn(async move {
+        let mut ws = ws_connect(&url).await;
+        ws.send(Message::text(
+            json!({ "type": "relay-auth", "v": 1, "mode": "connect", "credential": credential })
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        let hello = ws.next().await.expect("relay-hello").expect("relay-hello");
+        assert!(
+            hello.is_text(),
+            "relay-hello arrives once the host data leg is attached"
+        );
+        ws
+    });
+    let open = next_message(s, "conn-open").await;
+    let conn_id = open["connId"].as_str().expect("connId");
+    let mut data = ws_connect(&ws_url(&relay.origin, &format!("/v1/host/data/{conn_id}"))).await;
+    data.send(Message::text(
+        json!({ "type": "host-data-auth", "v": 1, "connTicket": open["connTicket"], "generation": s.generation() })
+            .to_string(),
+    ))
+    .await
+    .unwrap();
+    (phone.await.expect("phone leg"), data)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn an_oversize_frame_on_the_data_path_closes_the_splice_with_4408() {
+    require_env!();
+    let fx = Fixture::start().await;
+    let provider = fx.provider(DEFAULT_TTL_SECS);
+    let cancel = CancellationToken::new();
+    let a = assign(
+        &http_client(),
+        &fx.relay.origin,
+        provider.as_ref(),
+        fx.identity.relay_host_id(),
+        false,
+        &BackoffConfig::default(),
+        &loopback(),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let mut session = connect(
+        &fx.identity,
+        &a,
+        Arc::clone(&provider),
+        &mut None,
+        &ControlConfig {
+            transport: loopback(),
+            ..ControlConfig::default()
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let rid = fx.identity.relay_host_id().to_owned();
+
+    // At the limit: 8 MiB passes untouched.
+    let (mut phone, mut data) = splice(&fx.relay, &rid, &mut session, 1).await;
+    phone
+        .send(Message::Binary(vec![0x61; 8 * MIB].into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(20), data.next())
+        .await
+        .expect("frame forwarded")
+        .expect("host data open")
+        .expect("no error");
+    assert!(
+        matches!(&got, Message::Binary(b) if b.len() == 8 * MIB),
+        "8 MiB passes"
+    );
+    drop((phone, data));
+
+    // One byte over: the relay kills the whole splice with 4408 (PEER_DROPPED).
+    let (mut phone, mut data) = splice(&fx.relay, &rid, &mut session, 2).await;
+    let _ = phone
+        .send(Message::Binary(vec![0x61; 8 * MIB + 1].into()))
+        .await;
+    let mut closed = None;
+    let phone_side = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(m) = phone.next().await {
+            match m {
+                Ok(Message::Close(f)) => {
+                    closed = f.map(|f| u16::from(f.code));
+                    return;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    })
+    .await;
+    assert!(phone_side.is_ok(), "the relay closed the phone leg");
+    // The sender is closed by the relay's own 8 MiB frame limit (1009); its peer is told 4408.
+    assert!(
+        matches!(closed, Some(1009) | None),
+        "sender leg: {closed:?}"
+    );
+    let host_side = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match data.next().await {
+                Some(Ok(Message::Close(f))) => return f.map(|f| u16::from(f.code)),
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return None,
+            }
+        }
+    })
+    .await
+    .expect("the host data leg is closed too");
+    eprintln!("oversize: phone leg closed {closed:?}, host leg closed {host_side:?}");
+    assert_eq!(
+        host_side,
+        Some(4408),
+        "the peer leg is closed with PEER_DROPPED"
+    );
+    // The control session survives a splice kill.
+    let ping_ok = tokio::time::timeout(Duration::from_millis(500), session.next_event()).await;
+    assert!(
+        !matches!(ping_ok, Ok(ControlEvent::Closed(_))),
+        "control session stays open"
+    );
+    session.shutdown().await;
+}
+
+// ---- issuer key rotation without re-pairing the host ----
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build; takes ~70 s (the relay refetches JWKS at most every 30 s)"]
+async fn issuer_key_rotation_needs_no_host_re_pairing() {
+    require_env!();
+    let fx = Fixture::start().await;
+    let provider = fx.provider(10);
+    let mut cfg = host_config(&fx.relay.origin);
+    cfg.control.refresh_lead_min = Duration::from_secs(5);
+    cfg.control.refresh_lead_max = Duration::from_secs(5);
+    cfg.control.refresh_min_interval = Duration::from_secs(2);
+    let mut host = spawn_host(cfg.clone(), &fx.identity, &provider);
+    host.active(60).await;
+    let kid1 = fx
+        .issuer
+        .store
+        .load()
+        .unwrap()
+        .active_kid(unix_now())
+        .unwrap();
+
+    // Publish a new key now; it signs only after the relay's JWKS refetch cooldown has passed.
+    let rot = fx.issuer.store.rotate(unix_now(), 40).expect("rotate");
+    assert_ne!(rot.kid, kid1);
+    let deadline = Instant::now() + Duration::from_secs(80);
+    while !provider.minted().contains(&rot.kid) {
+        assert!(Instant::now() < deadline, "the new key never signed");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // A refresh signed by the new key must be accepted by the relay on the same session.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    while let Ok(ev) = host.rx.try_recv() {
+        assert!(
+            !matches!(ev, HostEvent::Disconnected(_)),
+            "refresh with the rotated key was refused: {ev:?}\n{}",
+            fx.relay.log_tail(20)
+        );
+    }
+    host.shutdown().await;
+
+    // A brand new session with the same host identity (no re-pairing) authenticates with the new key.
+    let before = provider.minted().len();
+    let mut again = spawn_host(cfg, &fx.identity, &provider);
+    again.active(90).await;
+    assert_eq!(
+        provider.minted()[before],
+        rot.kid,
+        "dialled with the rotated key"
+    );
+    again.shutdown().await;
+}
+
+// ---- clean shutdown ----
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn clean_shutdown_closes_the_control_socket_and_returns_ok() {
+    require_env!();
+    let fx = Fixture::start().await;
+    let provider = fx.provider(DEFAULT_TTL_SECS);
+    let mut host = fx.spawn(&provider);
+    host.active(60).await;
+    let t0 = Instant::now();
+    host.cancel.cancel();
+    let ev = host
+        .until(10, "Disconnected(Cancelled)", |e| {
+            matches!(e, HostEvent::Disconnected(_))
+        })
+        .await;
+    assert!(
+        matches!(ev, HostEvent::Disconnected(CloseReason::Cancelled)),
+        "{ev:?}"
+    );
+    let r = tokio::time::timeout(Duration::from_secs(10), host.task)
+        .await
+        .expect("returns")
+        .expect("task");
+    assert!(r.is_ok(), "{r:?}");
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert_eq!(
+        common::http_status(fx.relay.port, "/ready").await,
+        Some(200)
+    );
+    // The relay itself saw a normal close, not a dropped connection.
+    let seen = async {
+        while !fx
+            .relay
+            .log()
+            .contains("code=1000 reason=\"host shutdown\"")
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), seen)
+            .await
+            .is_ok(),
+        "relay log shows code=1000 host shutdown:\n{}",
+        fx.relay.log_tail(12)
+    );
+}

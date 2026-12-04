@@ -774,6 +774,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-relay-it"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "gentle-remote-issuer",
+ "gentle-remote-relay",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+]
+
+[[package]]
 name = "gentle-remote-shell-client"
 version = "0.1.0"
 dependencies = [
