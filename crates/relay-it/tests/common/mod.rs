@@ -276,7 +276,7 @@ impl Relay {
         retry_start(5, is_port_race, |attempt| {
             let issuer_origin = issuer_origin.to_owned();
             async move {
-                Self::start_once(&issuer_origin, public_port)
+                Self::start_once(&issuer_origin, public_port, |r| Box::pin(r.spawn()))
                     .await
                     .inspect_err(|e| eprintln!("relay start attempt {attempt} failed: {e}"))
             }
@@ -286,7 +286,13 @@ impl Relay {
 
     /// One start attempt on a fresh free port, with its own data directory and log. A failed
     /// attempt's relay is dropped (its process group killed) before the error is returned.
-    async fn start_once(issuer_origin: &str, public_port: Option<u16>) -> Result<Self, String> {
+    /// `spawn` is the step that starts the child on the relay's port (`Relay::spawn` in
+    /// production); a test injects a failing one to prove its error comes back unchanged.
+    pub async fn start_once(
+        issuer_origin: &str,
+        public_port: Option<u16>,
+        spawn: SpawnStep,
+    ) -> Result<Self, String> {
         let data = tempfile::tempdir().expect("tempdir");
         let log = data.path().join("relay.log");
         let port = free_port().await;
@@ -298,7 +304,7 @@ impl Relay {
             data,
             log,
         };
-        r.spawn().await?;
+        spawn(&mut r).await?;
         Ok(r)
     }
 
@@ -596,6 +602,13 @@ fn truthy(v: Option<&str>) -> bool {
 pub fn skip_allowed(allow_skip: Option<&str>, require: Option<&str>) -> bool {
     !truthy(require) && truthy(allow_skip)
 }
+
+/// The injectable spawn step of [`Relay::start_once`].
+pub type SpawnStep = for<'a> fn(
+    &'a mut Relay,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), String>> + 'a>,
+>;
 
 /// Start of the error for a relay child that exited before it was ready.
 const EXITED_EARLY: &str = "relay exited early";

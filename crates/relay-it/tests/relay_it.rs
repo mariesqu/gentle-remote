@@ -616,7 +616,10 @@ fn the_real_early_exit_error_is_classified_through_the_production_builder() {
     assert!(common::is_port_race(&race), "{race}");
     let other = common::exited_early_error("exit status: 1", "Cannot find module 'tsx'");
     assert!(!common::is_port_race(&other), "{other}");
-    // the error reaches the predicate unwrapped: retry_start hands it over as is
+    // the error reaches the predicate unwrapped: retry_start hands it over as is. The predicate
+    // is a fn pointer, so it records what it saw in statics; the assertions run outside it.
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static HANDED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let seen = std::sync::Mutex::new(Vec::new());
     let got = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -624,7 +627,8 @@ fn the_real_early_exit_error_is_classified_through_the_production_builder() {
         .block_on(common::retry_start(
             2,
             |e| {
-                assert!(e.starts_with("relay exited early"), "wrapped: {e}");
+                CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                HANDED.lock().unwrap().push(e.to_owned());
                 true
             },
             |attempt| {
@@ -634,6 +638,26 @@ fn the_real_early_exit_error_is_classified_through_the_production_builder() {
             },
         ));
     assert_eq!(got, 7);
+    assert_eq!(*seen.lock().unwrap(), [0, 1]);
+    assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(*HANDED.lock().unwrap(), std::slice::from_ref(&race));
+}
+
+#[tokio::test]
+async fn start_once_returns_the_spawn_error_unchanged() {
+    let err = common::exited_early_error("exit status: 1", "listen EADDRINUSE");
+    // the injected spawn is a fn pointer, so the error is rebuilt by the same production builder
+    let got = common::Relay::start_once("http://127.0.0.1:1", None, |_| {
+        Box::pin(async {
+            Err(common::exited_early_error(
+                "exit status: 1",
+                "listen EADDRINUSE",
+            ))
+        })
+    })
+    .await;
+    assert_eq!(got.err(), Some(err.clone()));
+    assert!(common::is_port_race(&err));
 }
 
 #[test]
