@@ -337,10 +337,7 @@ impl Relay {
                     kill_group(pid);
                 }
                 self.child = None;
-                return Err(format!(
-                    "{EXITED_EARLY} ({status}); log tail:\n{}",
-                    self.log_tail(20)
-                ));
+                return Err(exited_early_error(status, &self.log_tail(20)));
             }
             // Identity: our own child announced this origin and is still alive, and the port
             // answers /ready. A foreign process on the port would have made our child exit.
@@ -602,6 +599,12 @@ pub fn skip_allowed(allow_skip: Option<&str>, require: Option<&str>) -> bool {
 
 /// Start of the error for a relay child that exited before it was ready.
 const EXITED_EARLY: &str = "relay exited early";
+
+/// The error for a relay child that exited before it was ready. `start_once` and `retry_start`
+/// pass it through unchanged, so [`is_port_race`] sees exactly this text.
+pub fn exited_early_error(status: impl std::fmt::Display, log_tail: &str) -> String {
+    format!("{EXITED_EARLY} ({status}); log tail:\n{log_tail}")
+}
 
 /// The retry decision for a failed relay start: only a lost port race, i.e. the child exited early
 /// and its log tail says it could not bind (EADDRINUSE / "address already in use"). A readiness

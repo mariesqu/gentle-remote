@@ -240,11 +240,20 @@ async fn a_refused_connection_is_a_dial_error_that_never_reached_the_relay() {
 
 #[tokio::test]
 async fn a_stall_before_the_upgrade_is_a_dial_error_and_after_it_a_handshake_timeout() {
-    let cfg = ControlConfig {
+    // A short handshake timeout only where a stall is expected; a generous one for the plain
+    // hello, so a slow machine cannot fail the successful leg. Every connect is also bounded by
+    // an outer timeout: a regression fails with a message instead of hanging.
+    let stall_cfg = ControlConfig {
         transport: loopback(),
         handshake_timeout: Duration::from_millis(300),
         ..ControlConfig::default()
     };
+    let ok_cfg = ControlConfig {
+        transport: loopback(),
+        handshake_timeout: Duration::from_secs(10),
+        ..ControlConfig::default()
+    };
+    let outer = Duration::from_secs(30);
     // Accepts the TCP connection and never answers the WebSocket upgrade.
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = Assignment::new(
@@ -258,15 +267,19 @@ async fn a_stall_before_the_upgrade_is_a_dial_error_and_after_it_a_handshake_tim
             open.push(s);
         }
     });
-    let e = connect(
-        &HostIdentity::from_secret([3u8; 32]),
-        &a,
-        TestProvider::new(300),
-        &mut None,
-        &cfg,
-        &CancellationToken::new(),
+    let e = tokio::time::timeout(
+        outer,
+        connect(
+            &HostIdentity::from_secret([3u8; 32]),
+            &a,
+            TestProvider::new(300),
+            &mut None,
+            &stall_cfg,
+            &CancellationToken::new(),
+        ),
     )
     .await
+    .expect("the stalled upgrade must fail within the handshake timeout, not hang")
     .expect_err("the upgrade never completes");
     held.abort();
     assert!(matches!(e, RelayError::Dial(_)), "{e:?}");
@@ -276,28 +289,36 @@ async fn a_stall_before_the_upgrade_is_a_dial_error_and_after_it_a_handshake_tim
     let f = Fake::start().await;
     let a = Assignment::new(f.cell_url.clone(), 7, "lease-secret-1");
     let host = HostIdentity::from_secret([3u8; 32]);
-    let mut first = connect(
-        &host,
-        &a,
-        TestProvider::new(300),
-        &mut None,
-        &cfg,
-        &CancellationToken::new(),
+    let mut first = tokio::time::timeout(
+        outer,
+        connect(
+            &host,
+            &a,
+            TestProvider::new(300),
+            &mut None,
+            &ok_cfg,
+            &CancellationToken::new(),
+        ),
     )
     .await
+    .expect("the plain hello timed out against the fake relay")
     .expect("plain hello");
     let mut resume = first.take_resume_state();
     assert!(resume.is_some());
     f.state.cfg.lock().unwrap().stall_rebind = true;
-    let e = connect(
-        &host,
-        &a,
-        TestProvider::new(300),
-        &mut resume,
-        &cfg,
-        &CancellationToken::new(),
+    let e = tokio::time::timeout(
+        outer,
+        connect(
+            &host,
+            &a,
+            TestProvider::new(300),
+            &mut resume,
+            &stall_cfg,
+            &CancellationToken::new(),
+        ),
     )
     .await
+    .expect("the stalled hello must fail within the handshake timeout, not hang")
     .expect_err("the hello is never answered");
     assert!(matches!(e, RelayError::HandshakeTimeout), "{e:?}");
     assert!(e.reached_relay());
