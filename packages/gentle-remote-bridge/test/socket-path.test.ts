@@ -260,6 +260,34 @@ test("sweepStaleSockets never touches the skipped path (the caller's own socket)
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("withSocketLock waits for a briefly held lock, but an in_use raised inside work is final and never retried", async () => {
+	const root = scratchDir();
+	try {
+		const sock = join(root, "s-w.sock");
+		let runs = 0;
+		const started = performance.now();
+		await assert.rejects(
+			withSocketLock(sock, async () => { runs += 1; throw new BridgeStartError("in_use", "live socket"); }, { waitMs: 1_000 }),
+			(error: unknown) => error instanceof BridgeStartError && error.code === "in_use",
+		);
+		assert.equal(runs, 1, "work ran exactly once");
+		assert.ok(performance.now() - started < 500, "no waiting on an in_use from work");
+		assert.equal(existsSync(`${sock}.lock`), false, "the lock was released");
+		// A short bound on a lock held past it fails in_use after roughly that bound.
+		let release!: () => void;
+		let entered!: () => void;
+		const inside = new Promise<void>((resolve) => { entered = resolve; });
+		const held = withSocketLock(sock, () => new Promise<void>((resolve) => { release = resolve; entered(); }));
+		await inside;
+		try {
+			const t0 = performance.now();
+			await assert.rejects(withSocketLock(sock, async () => "never", { waitMs: 100 }), (error: unknown) => error instanceof BridgeStartError && error.code === "in_use");
+			const waited = performance.now() - t0;
+			assert.ok(waited >= 90 && waited < 1_000, `bounded wait (${Math.round(waited)} ms)`);
+		} finally { release(); await held; }
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("sweepStaleSockets does not throw on a missing directory", async () => {
 	const root = scratchDir();
 	try {

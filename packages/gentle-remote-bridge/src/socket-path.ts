@@ -196,13 +196,13 @@ function removeLockIf(lockPath: string, expected: string): boolean {
  * Only a lock still carrying our nonce is released when `work` ends.
  */
 export async function withSocketLock<T>(sockPath: string, work: () => Promise<T>, hooks: { afterStaleCheck?: () => void; waitMs?: number } = {}): Promise<T> {
-	const deadline = Date.now() + Math.max(0, hooks.waitMs ?? 0);
+	const deadline = performance.now() + Math.max(0, hooks.waitMs ?? 0); // monotonic: a clock step cannot stretch or cut the wait
 	for (;;) {
 		try {
 			return await lockOnce(sockPath, work, hooks);
 		} catch (error) {
 			// Only contention before `work` ran is retried: lockOnce never throws in_use from inside work.
-			if (!(error instanceof BridgeStartError && error.code === "in_use" && !(error as { workStarted?: boolean }).workStarted) || Date.now() >= deadline) throw error;
+			if (!(error instanceof BridgeStartError && error.code === "in_use" && !(error as { workStarted?: boolean }).workStarted) || performance.now() >= deadline) throw error;
 			await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
 		}
 	}
