@@ -142,3 +142,20 @@ Transcript: `evidence/run-interactive-1-enter-as-allow.txt` (scratch password re
   2. Production must never create the key or the item through the `security` CLI. The ACL must be set by the host binary at creation, and the `security` tool must be excluded.
   3. Whether **Deny** blocks, and whether a single **Allow** or only **Always Allow** persists, are **not yet observed**. Run 2 must click Deny with the mouse.
 - The EPIC-1 M2 gate stays **open**.
+
+## Owner-attended run 3 (2026-12-03): gate answers
+Transcript: `evidence/run-interactive-3-mouse.txt` (scratch password redacted). The owner confirms that dialogs appeared and that each banner's button was clicked with the mouse.
+- **P1 Deny, P2 Allow, P2b, P3 Always Allow, P4:** every `codesign` with cert A's key failed in 0–2 s with `errSecInternalComponent`, **including after Allow and Always Allow**. With the restrictive import (no codesign trust, no `apple-tool:` partition), the partition list blocks `codesign` from using the key at all; user approval does not override it. The impostor was never signed, and it could not read the registry key (exit 124 = killed or timed out).
+  - Good: a same-user process **cannot silently sign an impostor through codesign**, and Always Allow does not open a silent path.
+  - Consequence: our own update signing cannot use this keychain either. Releases must be signed through a separate path.
+- **P5a Deny:** `security find-generic-password -w` on the registry HMAC item was **refused** (exit 128, no secret printed). Deny blocks a foreign reader of the registry key.
+- **P5b (the open hole):** `security export` wrote cert A's **private key** as PKCS12 in 0 s, **with no dialog at all**. Because `security import` puts `/usr/bin/security` on the key's ACL, any same-user process can run `security export` against that keychain, take key A, sign an impostor on its own, and then read the registry key.
+- **Verdict:**
+  - Deny works.
+  - Always Allow does not create a silent signing path.
+  - The design as specified is **not adequate**: the signing key must not be exportable.
+- **Required change, a new gate condition:**
+  - Production must never create or import key A with the `security` CLI.
+  - The host binary generates key A itself through the Security framework, with `kSecAttrIsExtractable = false` and an ACL naming only itself.
+  - Alternatively, the key is discarded after signing and the registry is re-keyed on each update.
+  - A follow-up check must show that `security export` of that key fails. Until then, the **EPIC-1 M2 gate stays open**.
