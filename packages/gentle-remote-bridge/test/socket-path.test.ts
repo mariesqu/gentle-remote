@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symli
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { BridgeStartError, clearStaleSocket, ensureSocketDir, sessionSocketPath, socketDir, withSocketLock } from "../src/socket-path.ts";
+import { BridgeStartError, clearStaleSocket, ensureSocketDir, sessionSocketPath, socketDir, sweepStaleSockets, withSocketLock } from "../src/socket-path.ts";
 import { scratchDir, until } from "./support.ts";
 
 const SUN_PATH_LIMIT = 104;
@@ -201,4 +201,42 @@ test("the long-path fallback skips an unsafe TMPDIR and falls through to XDG_RUN
 		assert.throws(() => ensureSocketDir(longDir, { TMPDIR: bad, XDG_RUNTIME_DIR: join(good, "missing") }), startError("unsafe_dir"));
 		assert.throws(() => ensureSocketDir(longDir, { TMPDIR: bad }), startError("unsafe_dir"));
 	} finally { rmSync(bad, { recursive: true, force: true }); rmSync(good, { recursive: true, force: true }); }
+});
+
+test("sweepStaleSockets removes dead s-*.sock sockets and keeps live, non-socket, symlink and unrelated entries", async () => {
+	const root = scratchDir();
+	try {
+		const dir = join(root, "d");
+		mkdirSync(dir, { mode: 0o700 });
+		const bind = (path: string) => new Promise<ReturnType<typeof createServer>>((resolve) => { const s = createServer(); s.listen(path, () => resolve(s)); });
+		const stale = join(dir, "s-stale.sock");
+		// Node unlinks on close, so leave the file behind the way kill -9 does: bind in a child and SIGKILL it.
+		const child = spawn(process.execPath, ["-e", `require("net").createServer().listen(${JSON.stringify(stale)}, () => console.log("up"))`], { stdio: ["ignore", "pipe", "inherit"] });
+		await new Promise<void>((resolve) => { child.stdout.once("data", () => resolve()); });
+		const exited = new Promise<void>((resolve) => { child.once("exit", () => resolve()); });
+		child.kill("SIGKILL");
+		await exited;
+		assert.equal(existsSync(stale), true, "the killed process left its socket behind");
+		const live = join(dir, "s-live.sock");
+		const server = await bind(live);
+		writeFileSync(join(dir, "s-file.sock"), "x");
+		symlinkSync(live, join(dir, "s-link.sock"));
+		writeFileSync(join(dir, "other.txt"), "x");
+		try {
+			const removed = await sweepStaleSockets(dir);
+			assert.equal(existsSync(live), true, "a live socket is kept");
+			assert.equal(existsSync(join(dir, "s-file.sock")), true);
+			assert.equal(existsSync(join(dir, "s-link.sock")), true);
+			assert.equal(existsSync(join(dir, "other.txt")), true);
+			assert.equal(existsSync(stale), false, "the stale socket is removed");
+			assert.equal(removed, 1);
+		} finally { server.close(); }
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("sweepStaleSockets does not throw on a missing directory", async () => {
+	const root = scratchDir();
+	try {
+		assert.equal(await sweepStaleSockets(join(root, "nope")), 0);
+	} finally { rmSync(root, { recursive: true, force: true }); }
 });
