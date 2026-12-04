@@ -127,8 +127,8 @@ Deliverables: versioned DTOs with generated TypeScript and JSON Schema; the DTO 
 Exit criteria: contract tests for every method, schema drift check in CI, fuzzed decoder, authorization denial tests for every method, rejection tests for missing, invalid, expired and digest-mismatched signatures on every signed method, a `host.info` contract test for the head digest, counter, the records returned for `since_counter` (the per-response bound with pagination) and the `include_pinned` and `include_head` flags, with these cases (rules in the [`since_counter` semantics](PROTOCOL.md#registry-head-and-phone-pin), not restated here):
   - activated, `include_pinned` set, valid `since_counter`: `pinned_record` present;
   - activated, `include_pinned` set, no `since_counter`: no `pinned_record`;
-  - activated, `include_head` set, with or without a valid `since_counter`: `head_record` present;
-  - activated, `include_pinned` or `include_head` unset: that field absent;
+  - activated, `include_head` set, with a valid `since_counter` or with none: `head_record` present;
+  - activated, `include_pinned` or `include_head` unset: the corresponding field absent;
   - activated, unknown `since_counter`: the `invalid` error, nothing returned;
   - pending device, any parameters including an unknown `since_counter`: head only, no error;
 

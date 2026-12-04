@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { BridgeServer, type BridgeServerOptions } from "../src/server.ts";
+import { BridgeServer, type BridgeServerOptions, resolveLockWaitMs, START_LOCK_WAIT_MS } from "../src/server.ts";
 import { BridgeStartError, withSocketLock } from "../src/socket-path.ts";
 import { scratchDir, TestClient, until } from "./support.ts";
 
@@ -290,18 +290,25 @@ async function timeInUse(sockPath: string, lockWaitMs?: number): Promise<number>
 
 test("start still fails in_use when the lock stays held past the bounded wait", async (t) => {
 	const waited = await timeInUse(await heldLock(t), 100);
-	assert.ok(waited >= 50 && waited < 3_000, `the wait is bounded by lockWaitMs (${waited} ms)`);
+	// The upper bound stays well below the default wait, so an ignored lockWaitMs would fail this test.
+	assert.ok(waited >= 50 && waited < START_LOCK_WAIT_MS / 2, `the wait is bounded by lockWaitMs (${waited} ms)`);
 });
 
-test("without lockWaitMs the start waits the default ~2 s before failing in_use", async (t) => {
+test("without lockWaitMs the start waits the default before failing in_use (about 2 s of real time)", async (t) => {
 	const waited = await timeInUse(await heldLock(t));
-	assert.ok(waited >= 1_500 && waited < 5_000, `the default wait applies (${waited} ms)`);
+	assert.ok(waited >= START_LOCK_WAIT_MS * 0.75 && waited < START_LOCK_WAIT_MS * 2.5, `the default wait applies (${waited} ms)`);
 });
 
-test("a negative lockWaitMs means no wait, and NaN falls back to the default wait", async (t) => {
+test("lockWaitMs 0 and negative values fail at once; NaN and Infinity use the default", async (t) => {
 	const sock = await heldLock(t);
-	const negative = await timeInUse(sock, -5_000);
-	assert.ok(negative < 1_000, `negative does not wait (${negative} ms)`);
-	const nan = await timeInUse(sock, Number.NaN);
-	assert.ok(nan >= 1_500 && nan < 5_000, `NaN uses the default (${nan} ms)`);
+	for (const value of [0, -5_000]) {
+		const waited = await timeInUse(sock, value);
+		assert.ok(waited < START_LOCK_WAIT_MS / 2, `lockWaitMs ${value} does not wait (${waited} ms)`);
+	}
+	assert.equal(resolveLockWaitMs(0), 0);
+	assert.equal(resolveLockWaitMs(-5_000), 0);
+	assert.equal(resolveLockWaitMs(250), 250);
+	assert.equal(resolveLockWaitMs(undefined), START_LOCK_WAIT_MS);
+	assert.equal(resolveLockWaitMs(Number.NaN), START_LOCK_WAIT_MS);
+	assert.equal(resolveLockWaitMs(Number.POSITIVE_INFINITY), START_LOCK_WAIT_MS, "Infinity never means an unbounded wait");
 });
