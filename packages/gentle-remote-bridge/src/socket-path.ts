@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, linkSync, readdirSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -87,10 +87,10 @@ export function ensureSocketDir(agentDir: string, env: NodeJS.ProcessEnv = proce
 	return dir;
 }
 
-function probe(path: string): Promise<boolean> {
+function probe(path: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<boolean> {
 	return new Promise((resolve, reject) => {
 		const socket = connect(path);
-		const timer = setTimeout(() => { socket.destroy(); resolve(true); }, PROBE_TIMEOUT_MS); // unresponsive: assume alive, never unlink
+		const timer = setTimeout(() => { socket.destroy(); resolve(true); }, timeoutMs); // unresponsive: assume alive, never unlink
 		socket.once("connect", () => { clearTimeout(timer); socket.destroy(); resolve(true); });
 		socket.once("error", (error: NodeJS.ErrnoException) => {
 			clearTimeout(timer);
@@ -104,7 +104,7 @@ function probe(path: string): Promise<boolean> {
  * Makes `path` free to bind. Only a socket file of ours that nobody listens on is removed;
  * regular files, symlinks, foreign-owned files and sockets a live process serves are refused.
  */
-export async function clearStaleSocket(path: string, hooks: { afterProbe?: () => void } = {}): Promise<void> {
+export async function clearStaleSocket(path: string, hooks: { afterProbe?: () => void; probeTimeoutMs?: number } = {}): Promise<void> {
 	let stat;
 	try { stat = lstatSync(path); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
@@ -112,7 +112,7 @@ export async function clearStaleSocket(path: string, hooks: { afterProbe?: () =>
 	}
 	if (!stat.isSocket()) throw new BridgeStartError("not_a_socket", `${path} exists and is not a unix socket; refusing to replace it`);
 	if (stat.uid !== currentUid()) throw new BridgeStartError("foreign_owner", `${path} is owned by another user; refusing to replace it`);
-	if (await probe(path)) throw new BridgeStartError("in_use", `${path} is served by a live process; refusing to replace it`);
+	if (await probe(path, hooks.probeTimeoutMs)) throw new BridgeStartError("in_use", `${path} is served by a live process; refusing to replace it`);
 	hooks.afterProbe?.();
 	// The probe took time: only unlink the very node that was probed, never one bound meanwhile.
 	let again;
@@ -122,6 +122,36 @@ export async function clearStaleSocket(path: string, hooks: { afterProbe?: () =>
 	}
 	if (again.ino !== stat.ino || again.dev !== stat.dev) throw new BridgeStartError("in_use", `${path} changed while it was being checked; refusing to replace it`);
 	unlinkSync(path);
+}
+
+const SWEEP_PROBE_MS = 200;
+const SWEEP_MAX_ENTRIES = 64;
+
+/**
+ * Removes sockets that a killed (kill -9) session left in `dir`: only `s-*.sock` entries that are sockets
+ * of ours (lstat, so symlinks are skipped) and that refuse a connection. Each removal runs under the same
+ * per-path lock and probe-then-unlink check as a bridge start, so a socket bound meanwhile is kept; a live,
+ * unresponsive or unreadable entry is kept too. Never throws; at most 64 entries per call. Returns how many were removed.
+ */
+export async function sweepStaleSockets(dir: string): Promise<number> {
+	let names: string[];
+	try { names = readdirSync(dir).filter((name) => /^s-.+\.sock$/.test(name)).sort().slice(0, SWEEP_MAX_ENTRIES); } catch { return 0; }
+	let uid: number;
+	try { uid = currentUid(); } catch { return 0; }
+	let removed = 0;
+	for (const name of names) {
+		const path = join(dir, name);
+		try {
+			const stat = lstatSync(path);
+			if (!stat.isSocket() || stat.uid !== uid) continue;
+			const gone = await withSocketLock(path, async () => {
+				await clearStaleSocket(path, { probeTimeoutMs: SWEEP_PROBE_MS }); // throws when live, busy or changed
+				return !existsSync(path);
+			});
+			if (gone) removed += 1;
+		} catch { /* kept: live, locked by a racing bridge, unresponsive or unreadable */ }
+	}
+	return removed;
 }
 
 const LOCK_STALE_MS = 10_000;

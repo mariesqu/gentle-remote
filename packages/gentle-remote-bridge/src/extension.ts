@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BridgeServer, type BridgeServerOptions, type SessionState } from "./server.ts";
 import { clip, safeText } from "./redact.ts";
-import { BridgeStartError, ensureSocketDir, sessionSocketName } from "./socket-path.ts";
+import { BridgeStartError, ensureSocketDir, sessionSocketName, sweepStaleSockets } from "./socket-path.ts";
 
 // gentle-remote-bridge, EPIC-1 M1: a read-only, ordered event stream for one Gentle Shell
 // session. It never accepts a command that changes the session (M2 is gated, see
@@ -65,7 +65,10 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 			openPrompts = 0;
 			try {
 				// Inside the try: a path that cannot be made safely (no per-user temp dir) is a surfaced start failure.
-				const sockPath = join(ensureSocketDir(agentDir, env), sessionSocketName(sessionId));
+				const socketDirPath = ensureSocketDir(agentDir, env);
+				const sockPath = join(socketDirPath, sessionSocketName(sessionId));
+				// Leftovers of killed sessions: best effort in the background, never blocks or fails the start; only a count is logged.
+				void sweepStaleSockets(socketDirPath).then((count) => { if (count > 0) console.error(`gentle-remote-bridge: removed ${count} stale socket(s)`); }, () => undefined);
 				const serverOptions: BridgeServerOptions = {
 					sockPath, sessionId,
 					ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes,
