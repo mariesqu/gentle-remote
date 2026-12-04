@@ -2,11 +2,11 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
-use gentle_remote_protocol::{Command, Event, Frame, Hello, MAX_LINE_BYTES};
+use gentle_remote_protocol::{Command, Event, Frame, Hello, MAX_LINE_BYTES, Replay};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::Error;
 use crate::guard::{check_peer, check_socket_file, current_uid};
@@ -17,9 +17,9 @@ pub struct Config {
     pub expected_uid: u32,
     /// Longest accepted line. A longer one fails the client before it is buffered whole.
     pub max_line_bytes: usize,
-    /// Budget for connecting and for the hello exchange.
+    /// One budget for the whole handshake: connect, the greeting and the explicit hello together.
     pub handshake_timeout: Duration,
-    /// Budget for a replay or resync answer.
+    /// Budget for a replay or resync answer, counted from the moment the request is issued.
     pub request_timeout: Duration,
 }
 
@@ -50,6 +50,8 @@ struct Wire {
     writer: OwnedWriteHalf,
     /// Bytes of a line not yet terminated. Kept across calls so `read_frame` is cancel safe.
     partial: Vec<u8>,
+    /// Bytes of commands queued but not yet written. Kept across calls so `flush` is cancel safe.
+    outbox: Vec<u8>,
     max_line: usize,
     next_id: u64,
 }
@@ -84,6 +86,7 @@ impl Wire {
         }
     }
 
+    /// Cancel safe: a dropped call leaves any partial line in `partial`.
     async fn read_frame(&mut self) -> Result<Option<Frame>, Error> {
         match self.read_line().await? {
             None => Ok(None),
@@ -94,44 +97,50 @@ impl Wire {
         }
     }
 
-    async fn send(&mut self, command: &Command) -> Result<(), Error> {
-        let mut line = serde_json::to_vec(command).map_err(|e| Error::Protocol(e.to_string()))?;
+    /// Queues a command and returns its request id. Nothing is written until `flush`.
+    fn queue(&mut self, build: impl FnOnce(String) -> Command) -> Result<String, Error> {
+        let id = format!("r{}", self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        let mut line =
+            serde_json::to_vec(&build(id.clone())).map_err(|e| Error::Protocol(e.to_string()))?;
         line.push(b'\n');
-        self.writer.write_all(&line).await?;
+        self.outbox.extend_from_slice(&line);
+        Ok(id)
+    }
+
+    /// Writes the queued commands. Cancel safe: every completed partial write is removed from the
+    /// outbox before the next await, so a dropped call never repeats or loses bytes.
+    async fn flush(&mut self) -> Result<(), Error> {
+        while !self.outbox.is_empty() {
+            let written = self.writer.write(&self.outbox).await?;
+            if written == 0 {
+                return Err(Error::Io(std::io::ErrorKind::WriteZero.into()));
+            }
+            self.outbox.drain(..written);
+        }
         Ok(())
     }
 
-    /// Sends a command and waits for its answer. Live frames that arrive meanwhile are checked for
-    /// the epoch and dropped: the answer (a replay or a fresh hello) covers them, because the bridge
-    /// writes in order on this connection.
+    /// Handshake only: sends a command and waits for its answer. Live frames that arrive meanwhile
+    /// are checked for the epoch and dropped: the answer (a fresh hello) covers them, because the
+    /// bridge writes in order on this connection. Not cancel safe; the caller bounds it with one
+    /// timeout and abandons the connection on any failure.
     async fn request(
         &mut self,
         epoch: &str,
         what: &'static str,
-        limit: Duration,
         build: impl FnOnce(String) -> Command,
     ) -> Result<Frame, Error> {
-        let id = format!("r{}", self.next_id);
-        self.next_id += 1;
-        self.send(&build(id.clone())).await?;
-        timeout(limit, self.await_answer(epoch, what, &id))
-            .await
-            .map_err(|_| Error::Timeout(what))?
-    }
-
-    async fn await_answer(
-        &mut self,
-        epoch: &str,
-        what: &'static str,
-        id: &str,
-    ) -> Result<Frame, Error> {
+        let id = self.queue(build)?;
+        self.flush().await?;
         loop {
             match self.read_frame().await?.ok_or(Error::Closed(what))? {
                 Frame::Event(e) => check_epoch(epoch, &e.epoch)?,
                 Frame::Gap(g) => check_epoch(epoch, &g.epoch)?,
-                Frame::Hello(h) if h.id.as_deref() == Some(id) => return Ok(Frame::Hello(h)),
-                Frame::Replay(r) if r.id == id => return Ok(Frame::Replay(r)),
-                Frame::Error(e) if e.id.is_none() || e.id.as_deref() == Some(id) => {
+                Frame::Hello(h) if h.id.as_deref() == Some(id.as_str()) => {
+                    return Ok(Frame::Hello(h));
+                }
+                Frame::Error(e) if e.id.is_none() || e.id.as_deref() == Some(id.as_str()) => {
                     return Err(Error::Server {
                         code: e.code,
                         message: e.message,
@@ -179,6 +188,23 @@ fn validate_hello(h: &Hello) -> Result<(), Error> {
     Ok(())
 }
 
+/// What the client is waiting for after it issued a request.
+enum Wanted {
+    /// `replay{after, epoch}`; the answer must reach `needed_rev`.
+    Replay { after: u64, needed_rev: u64 },
+    /// A fresh hello, after the bridge no longer held the missing range.
+    Resync,
+}
+
+/// A request in flight. It lives in the client, not on the stack of `next()`, so a cancelled
+/// `next()` resumes waiting for the same answer instead of losing it.
+struct Pending {
+    id: String,
+    what: &'static str,
+    deadline: Instant,
+    wanted: Wanted,
+}
+
 /// A validated, ordered follower of one session's event stream.
 pub struct Client {
     wire: Wire,
@@ -186,6 +212,7 @@ pub struct Client {
     hello: Hello,
     last_rev: u64,
     queue: VecDeque<Item>,
+    pending: Option<Pending>,
     failed: bool,
 }
 
@@ -199,28 +226,37 @@ impl std::fmt::Debug for Client {
     }
 }
 
+/// Outcome of one `advance`.
+enum Flow {
+    Progress,
+    Eof,
+}
+
 impl Client {
     /// Checks the socket file, connects, checks the peer uid, and performs the hello exchange.
+    /// `config.handshake_timeout` bounds all of it together.
     pub async fn connect(path: &Path, config: Config) -> Result<Client, Error> {
         check_socket_file(path, config.expected_uid)?;
-        let stream = timeout(config.handshake_timeout, UnixStream::connect(path))
+        timeout(config.handshake_timeout, Self::handshake(path, &config))
             .await
-            .map_err(|_| Error::Timeout("connect"))??;
+            .map_err(|_| Error::Timeout("handshake"))?
+    }
+
+    async fn handshake(path: &Path, config: &Config) -> Result<Client, Error> {
+        let stream = UnixStream::connect(path).await?;
         check_peer(&stream, config.expected_uid)?;
         let (reader, writer) = stream.into_split();
         let mut wire = Wire {
             reader: BufReader::new(reader),
             writer,
             partial: Vec::new(),
+            outbox: Vec::new(),
             max_line: config.max_line_bytes,
             next_id: 1,
         };
 
         // The bridge greets unsolicited; the explicit hello then fixes the baseline revision.
-        let first = match timeout(config.handshake_timeout, wire.read_frame())
-            .await
-            .map_err(|_| Error::Timeout("hello"))??
-        {
+        let first = match wire.read_frame().await? {
             Some(Frame::Hello(h)) if h.id.is_none() => h,
             Some(Frame::Error(e)) => {
                 return Err(Error::Server {
@@ -238,9 +274,7 @@ impl Client {
         };
         validate_hello(&first)?;
         let hello = match wire
-            .request(&first.epoch, "hello", config.handshake_timeout, |id| {
-                Command::Hello { id }
-            })
+            .request(&first.epoch, "hello", |id| Command::Hello { id })
             .await?
         {
             Frame::Hello(h) => h,
@@ -258,6 +292,7 @@ impl Client {
             last_rev: hello.rev,
             hello,
             queue: VecDeque::new(),
+            pending: None,
             failed: false,
         })
     }
@@ -273,7 +308,11 @@ impl Client {
     }
 
     /// The next item of the stream, `Ok(None)` when the bridge closed the connection cleanly.
-    /// Any error ends the stream: later calls return [`Error::Failed`]. Cancel safe.
+    /// Any error ends the stream: later calls return [`Error::Failed`].
+    ///
+    /// Cancel safe, including while a gap is being repaired: the request in flight (and its
+    /// deadline, counted from when it was issued) is kept in the client, so dropping this future and
+    /// calling `next` again resumes waiting for the same answer. Nothing is lost or duplicated.
     pub async fn next(&mut self) -> Result<Option<Item>, Error> {
         loop {
             if self.failed {
@@ -282,13 +321,10 @@ impl Client {
             if let Some(item) = self.queue.pop_front() {
                 return Ok(Some(item));
             }
-            let frame = match self.wire.read_frame().await {
-                Ok(Some(frame)) => frame,
-                Ok(None) => return Ok(None),
+            match self.advance().await {
+                Ok(Flow::Progress) => {}
+                Ok(Flow::Eof) => return Ok(None),
                 Err(e) => return Err(self.fail(e)),
-            };
-            if let Err(e) = self.step(frame).await {
-                return Err(self.fail(e));
             }
         }
     }
@@ -298,24 +334,53 @@ impl Client {
         error
     }
 
-    async fn step(&mut self, frame: Frame) -> Result<(), Error> {
+    /// Reads one frame (and, while a request is in flight, first writes it out) and applies it.
+    async fn advance(&mut self) -> Result<Flow, Error> {
+        let frame = match &self.pending {
+            Some(pending) => {
+                let (deadline, what) = (pending.deadline, pending.what);
+                let wire = &mut self.wire;
+                let io = async {
+                    wire.flush().await?;
+                    wire.read_frame().await
+                };
+                match timeout_at(deadline, io).await {
+                    Err(_) => return Err(Error::Timeout(what)),
+                    Ok(Err(e)) => return Err(e),
+                    Ok(Ok(None)) => return Err(Error::Closed(what)),
+                    Ok(Ok(Some(frame))) => frame,
+                }
+            }
+            None => match self.wire.read_frame().await? {
+                Some(frame) => frame,
+                None => return Ok(Flow::Eof),
+            },
+        };
+        match self.pending.take() {
+            Some(pending) => self.answer(pending, frame)?,
+            None => self.step(frame)?,
+        }
+        Ok(Flow::Progress)
+    }
+
+    fn step(&mut self, frame: Frame) -> Result<(), Error> {
         match frame {
             Frame::Event(event) => {
                 check_epoch(&self.hello.epoch, &event.epoch)?;
                 if event.rev <= self.last_rev {
                     return Ok(()); // duplicate or reordered: already delivered
                 }
-                if event.rev == self.last_rev + 1 {
+                if self.last_rev.checked_add(1) == Some(event.rev) {
                     self.last_rev = event.rev;
                     self.queue.push_back(Item::Event(event));
                     return Ok(());
                 }
-                self.recover(event.rev).await
+                self.request_replay(event.rev)
             }
             Frame::Gap(gap) => {
                 check_epoch(&self.hello.epoch, &gap.epoch)?;
                 if gap.rev > self.last_rev {
-                    self.recover(gap.rev).await
+                    self.request_replay(gap.rev)
                 } else {
                     Ok(())
                 }
@@ -331,27 +396,83 @@ impl Client {
         }
     }
 
-    /// Repairs a gap up to at least `needed_rev` with `replay{after: last_rev}`, or resyncs.
-    async fn recover(&mut self, needed_rev: u64) -> Result<(), Error> {
-        let epoch = self.hello.epoch.clone();
+    fn issue(
+        &mut self,
+        what: &'static str,
+        wanted: Wanted,
+        build: impl FnOnce(String) -> Command,
+    ) -> Result<(), Error> {
+        let id = self.wire.queue(build)?;
+        self.pending = Some(Pending {
+            id,
+            what,
+            deadline: Instant::now() + self.request_timeout,
+            wanted,
+        });
+        Ok(())
+    }
+
+    /// Starts repairing a gap up to at least `needed_rev` with `replay{after: last_rev}`.
+    fn request_replay(&mut self, needed_rev: u64) -> Result<(), Error> {
         let after = self.last_rev;
-        let sent_epoch = epoch.clone();
-        let reply = self
-            .wire
-            .request(&epoch, "replay", self.request_timeout, move |id| {
-                Command::Replay {
-                    id,
-                    after,
-                    epoch: Some(sent_epoch),
+        let epoch = self.hello.epoch.clone();
+        self.issue("replay", Wanted::Replay { after, needed_rev }, move |id| {
+            Command::Replay {
+                id,
+                after,
+                epoch: Some(epoch),
+            }
+        })
+    }
+
+    fn request_resync(&mut self) -> Result<(), Error> {
+        self.issue("hello", Wanted::Resync, |id| Command::Hello { id })
+    }
+
+    /// Applies a frame that arrived while `pending` was in flight.
+    fn answer(&mut self, pending: Pending, frame: Frame) -> Result<(), Error> {
+        let epoch = self.hello.epoch.clone();
+        match frame {
+            // Live frames that arrive meanwhile are covered by the answer: the bridge writes in
+            // order on this connection.
+            Frame::Event(e) => {
+                check_epoch(&epoch, &e.epoch)?;
+                self.pending = Some(pending);
+                Ok(())
+            }
+            Frame::Gap(g) => {
+                check_epoch(&epoch, &g.epoch)?;
+                self.pending = Some(pending);
+                Ok(())
+            }
+            Frame::Replay(r) if r.id == pending.id => match pending.wanted {
+                Wanted::Replay { after, needed_rev } => self.finish_replay(r, after, needed_rev),
+                Wanted::Resync => Err(Error::Protocol("hello answered with replay".into())),
+            },
+            Frame::Hello(h) if h.id.as_deref() == Some(pending.id.as_str()) => {
+                match pending.wanted {
+                    Wanted::Resync => self.finish_resync(h),
+                    Wanted::Replay { .. } => {
+                        Err(Error::Protocol("replay answered with hello".into()))
+                    }
                 }
-            })
-            .await?;
-        let Frame::Replay(replay) = reply else {
-            return Err(Error::Protocol(format!(
-                "replay answered with {}",
-                frame_name(&reply)
-            )));
-        };
+            }
+            Frame::Error(e) if e.id.is_none() || e.id.as_deref() == Some(pending.id.as_str()) => {
+                Err(Error::Server {
+                    code: e.code,
+                    message: e.message,
+                })
+            }
+            other => Err(Error::Protocol(format!(
+                "unexpected {} frame while waiting for {}",
+                frame_name(&other),
+                pending.what
+            ))),
+        }
+    }
+
+    fn finish_replay(&mut self, replay: Replay, after: u64, needed_rev: u64) -> Result<(), Error> {
+        let epoch = self.hello.epoch.clone();
         check_epoch(&epoch, &replay.epoch)?;
         if replay.gap {
             if !replay.frames.is_empty() {
@@ -359,46 +480,35 @@ impl Client {
                     "replay reports a gap but carries frames".into(),
                 ));
             }
-            return self.resync().await;
+            return self.request_resync();
         }
-        let mut expected = after + 1;
+        let mut last = after;
         for frame in &replay.frames {
             check_epoch(&epoch, &frame.epoch)?;
+            let expected = last
+                .checked_add(1)
+                .ok_or_else(|| Error::Protocol("replay runs past the last revision".into()))?;
             if frame.rev != expected {
                 return Err(Error::Protocol(format!(
                     "replay is not contiguous: expected rev {expected}, got {}",
                     frame.rev
                 )));
             }
-            expected += 1;
+            last = expected;
         }
-        if expected - 1 < needed_rev {
+        if last < needed_rev {
             return Err(Error::Protocol(format!(
-                "replay ends at rev {} but rev {needed_rev} was observed",
-                expected - 1
+                "replay ends at rev {last} but rev {needed_rev} was observed"
             )));
         }
-        self.last_rev = expected - 1;
+        self.last_rev = last;
         self.queue
             .extend(replay.frames.into_iter().map(Item::Event));
         Ok(())
     }
 
-    async fn resync(&mut self) -> Result<(), Error> {
-        let epoch = self.hello.epoch.clone();
-        let reply = self
-            .wire
-            .request(&epoch, "hello", self.request_timeout, |id| Command::Hello {
-                id,
-            })
-            .await?;
-        let Frame::Hello(hello) = reply else {
-            return Err(Error::Protocol(format!(
-                "hello answered with {}",
-                frame_name(&reply)
-            )));
-        };
-        check_epoch(&epoch, &hello.epoch)?;
+    fn finish_resync(&mut self, hello: Hello) -> Result<(), Error> {
+        check_epoch(&self.hello.epoch, &hello.epoch)?;
         validate_hello(&hello)?;
         if hello.rev < self.last_rev {
             return Err(Error::Protocol(format!(
