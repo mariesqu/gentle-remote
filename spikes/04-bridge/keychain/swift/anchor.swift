@@ -13,8 +13,10 @@
 //   anchor change <state> <kc> <devices>     new record signed by the CURRENT key (needs presence), anchor update
 //   anchor rotate <state> <kc>               new SE key; the record carrying it is signed by the OLD key
 //   anchor verify <state> <kc> [expect-fp]   what the host does at every start; exit codes below
-//   anchor forge-rotate <state>              TEST ONLY (attacker simulation): append a record signed by whatever
-//                                            key is in <state>/se.blob, with that key as new_pubkey
+//   anchor forge-rotate <state> [pubhex]     TEST ONLY (attacker simulation): append a record signed by whatever
+//                                            key is in <state>/se.blob, with that key (or [pubhex]) as new_pubkey
+// Anchor = (counter, head recordDigest = SHA-256 of the full canonical record incl. prev + sig), NOT a key fingerprint:
+//   a chain is identified by its head digest, so a spliced chain that merely ends in the victim's key cannot match.
 // verify exit codes: 0 ok | 3 no registry (fail closed, all devices unpaired) | 4 registry but no anchor |
 //   5 anchor unreadable (denied / prompt) | 6 fingerprint mismatch (anchor or operator pin) | 7 chain/devices invalid |
 //   8 rollback (registry counter below anchor counter)
@@ -112,7 +114,7 @@ func kcPut(_ k: SecKeychain, _ svc: String, _ acct: String, _ value: Data, repla
 }
 
 // ---------------------------------------------------------------- anchor value
-enum Anchor { case ok(fp: String, counter: Int), missing, denied(Int32), bad(String) }
+enum Anchor { case ok(head: String, counter: Int), missing, denied(Int32), bad(String) }
 func anchorRead(_ k: SecKeychain) -> Anchor {
     switch kcRead(k, SVC, ACCT) {
     case .notFound: return .missing
@@ -121,12 +123,12 @@ func anchorRead(_ k: SecKeychain) -> Anchor {
     case .found(let d):
         let t = String(decoding: d, as: UTF8.self)
         let parts = t.split(separator: " ")
-        guard parts.count == 3, parts[0] == "v1", parts[1].hasPrefix("fp="), parts[2].hasPrefix("counter="), let c = Int(parts[2].dropFirst(8)) else { return .bad("malformed anchor") }
-        return .ok(fp: String(parts[1].dropFirst(3)), counter: c)
+        guard parts.count == 3, parts[0] == "v2", parts[1].hasPrefix("head="), parts[2].hasPrefix("counter="), let c = Int(parts[2].dropFirst(8)) else { return .bad("malformed anchor") }
+        return .ok(head: String(parts[1].dropFirst(5)), counter: c)
     }
 }
-func anchorWrite(_ k: SecKeychain, fp: String, counter: Int) {
-    let st = kcPut(k, SVC, ACCT, Data("v1 fp=\(fp) counter=\(counter)".utf8), replace: true)
+func anchorWrite(_ k: SecKeychain, head: String, counter: Int) {
+    let st = kcPut(k, SVC, ACCT, Data("v2 head=\(head) counter=\(counter)".utf8), replace: true)
     if st != 0 { die(12, "ERROR anchor write failed: OSStatus \(st)") }
 }
 
@@ -227,16 +229,17 @@ func runVerify(_ state: String, _ kcPath: String, _ expect: String?) -> (Int32, 
     if let why = chainCheck(reg) { loud("REGISTRY CHAIN INVALID", [why, "FAIL CLOSED"]); print("REFUSE chain: \(why)"); return (7, nil) }
     let last = reg.recs.last!
     if last.counter < ac { loud("REGISTRY ROLLBACK", ["registry counter \(last.counter) < anchored counter \(ac)", "FAIL CLOSED"]); print("REFUSE rollback"); return (8, nil) }
-    guard let anchored = reg.recs.first(where: { $0.counter == ac }), sha(anchored.pub) == afp else {
-        loud("REGISTRY KEY DOES NOT MATCH THE ANCHOR", ["anchored fingerprint: \(group(afp))", "registry key at counter \(ac): \(reg.recs.first(where: { $0.counter == ac }).map { group(sha($0.pub)) } ?? "(no such record)")", "FAIL CLOSED. Someone replaced the registry key; do not re-anchor unless YOU did a rotation."])
+    // the anchored record must be exactly the anchored digest; prev links + chainCheck then prove genesis..anchor is that chain
+    guard let anchored = reg.recs.first(where: { $0.counter == ac }), sha(anchored.full) == afp else {
+        loud("REGISTRY RECORD DOES NOT MATCH THE ANCHOR", ["anchored record digest: \(group(afp))", "registry record at counter \(ac): \(reg.recs.first(where: { $0.counter == ac }).map { group(sha($0.full)) } ?? "(no such record)")", "FAIL CLOSED. Someone replaced the registry chain; do not re-anchor unless YOU did a rotation."])
         print("REFUSE anchor-mismatch"); return (6, nil)
     }
-    let cur = sha(last.pub)
-    print("FINGERPRINT \(group(cur)) counter=\(last.counter)")
+    let cur = sha(last.full)   // head record digest: what the operator/phone pins (with the counter)
+    print("FINGERPRINT \(group(cur)) counter=\(last.counter) pubkey-fp=\(group(sha(last.pub)))")
     if let e = expect, e.lowercased().replacingOccurrences(of: " ", with: "") != cur {
         loud("FINGERPRINT DIFFERS FROM THE ONE YOU PINNED", ["pinned:  \(group(e.lowercased().replacingOccurrences(of: " ", with: "")))", "current: \(group(cur))", "FAIL CLOSED."]); print("REFUSE pin-mismatch"); return (6, nil)
     }
-    if last.counter > ac { anchorWrite(kc, fp: cur, counter: last.counter); print("anchor advanced \(ac) -> \(last.counter) (chain verified from the anchored key)") }
+    if last.counter > ac { anchorWrite(kc, head: cur, counter: last.counter); print("anchor advanced \(ac) -> \(last.counter) (chain verified from the anchored key)") }
     print("OK devices=\(reg.devices) counter=\(last.counter)")
     return (0, reg)
 }
@@ -271,7 +274,7 @@ case "setup":
     r.sig = sign(key, r.body)   // genesis is signed by the new key: needs presence when the key has userPresence
     FileManager.default.createFile(atPath: blobPath(a[2]), contents: key.dataRepresentation, attributes: [.posixPermissions: 0o600])
     writeFile(regPath(a[2]), Reg(devices: a[4], recs: [r]).text)
-    anchorWrite(kc, fp: fp, counter: 1)
+    anchorWrite(kc, head: sha(r.full), counter: 1)
     print("OK setup counter=1 anchored")
 case "verify":
     guard a.count >= 4 else { die(2, "usage: verify <state> <kc> [expect-fp]") }
@@ -296,12 +299,12 @@ case "change", "rotate":
         print("rotated: new FINGERPRINT \(group(sha(newPub))) (re-pin it)")
     }
     writeFile(regPath(a[2]), reg.text)
-    anchorWrite(kc, fp: sha(newPub), counter: r.counter)
+    anchorWrite(kc, head: sha(r.full), counter: r.counter)
     print("OK \(a[1]) counter=\(r.counter) anchored")
 case "forge-rotate":
     guard var reg = parseReg((try? String(contentsOfFile: regPath(a[2]), encoding: .utf8)) ?? "") else { die(2, "no registry to forge on") }
     let k = loadKey(blobPath(a[2])); let last = reg.recs.last!
-    var r = Rec(counter: last.counter + 1, prev: sha(last.full), dd: sha("devices=\(reg.devices)"), pub: pubHex(k), sig: "")
+    var r = Rec(counter: last.counter + 1, prev: sha(last.full), dd: sha("devices=\(reg.devices)"), pub: a.count > 3 ? a[3] : pubHex(k), sig: "")
     r.sig = sign(k, r.body); reg.recs.append(r); writeFile(regPath(a[2]), reg.text)
     print("forged record appended (signed by the attacker's key, not by the previous key)")
 default: die(2, "unknown command")
