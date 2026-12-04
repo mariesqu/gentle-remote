@@ -69,6 +69,8 @@ pub struct Config {
     pub assign_cell_url: Option<String>,
     /// Close the socket right after `host-hello-ack` (a session that flaps).
     pub drop_after_active: bool,
+    /// With `drop_after_active`: only the first this many sessions are dropped (0 = all).
+    pub drop_limit: u32,
     /// Never answer a hello that asks to rebind (neither refuse nor accept: the dialler times out).
     pub stall_rebind: bool,
 }
@@ -112,6 +114,7 @@ impl Fake {
                 accept_rebind: true,
                 assign_cell_url: None,
                 drop_after_active: false,
+                drop_limit: 0,
                 stall_rebind: false,
             }),
             assign_script: Mutex::default(),
@@ -379,8 +382,12 @@ async fn serve_conn(tcp: tokio::net::TcpStream, st: Arc<State_>) {
         "leaseExpiresAt": now_ms() + 3_600_000, "activeConnIds": [], "pendingConns": [],
     });
     ws.send(Message::text(ack.to_string())).await.unwrap();
-    if st.cfg.lock().unwrap().drop_after_active {
-        return;
+    {
+        let cfg = st.cfg.lock().unwrap();
+        if cfg.drop_after_active && (cfg.drop_limit == 0 || generation <= u64::from(cfg.drop_limit))
+        {
+            return;
+        }
     }
 
     loop {

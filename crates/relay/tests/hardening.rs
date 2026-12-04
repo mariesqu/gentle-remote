@@ -649,8 +649,10 @@ impl TokenProvider for GarbageProvider {
 #[tokio::test]
 async fn a_malformed_token_is_permanent() {
     let f = Fake::start().await;
+    // A zero window leaves the streak length (max_permanent_failures) as the only condition,
+    // so the outcome does not depend on how long the attempts take.
     let cfg = HostConfig {
-        time_based_failure_window: Duration::from_millis(100),
+        time_based_failure_window: Duration::ZERO,
         ..host_cfg(&f)
     };
     let (tx, mut rx) = mpsc::channel(32);

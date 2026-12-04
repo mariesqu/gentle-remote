@@ -1,5 +1,5 @@
 //! Host key identity and the token provider seam.
-use std::{fmt, future::Future};
+use std::{fmt, future::Future, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use crypto_box::{PublicKey, SecretKey};
@@ -70,6 +70,8 @@ pub struct TokenIdentity {
     pub org: Option<String>,
     /// Expiry, Unix seconds.
     pub exp: u64,
+    /// Issued-at, Unix seconds, when the token carries one.
+    pub iat: Option<u64>,
 }
 
 impl TokenIdentity {
@@ -90,7 +92,26 @@ impl TokenIdentity {
                 .get("exp")
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| bad("missing exp"))?,
+            iat: v.get("iat").and_then(serde_json::Value::as_u64),
         })
+    }
+
+    /// The token's full lifetime: `exp - iat` when `iat` is present, otherwise the time left at
+    /// `now_secs` (the moment the token was received, so approximately its lifetime).
+    pub fn lifetime(&self, now_secs: u64) -> Duration {
+        Duration::from_secs(match self.iat {
+            Some(iat) => self.exp.saturating_sub(iat),
+            None => self.exp.saturating_sub(now_secs),
+        })
+    }
+
+    /// Which basis [`Self::lifetime`] uses, for log fields.
+    pub fn lifetime_basis(&self) -> &'static str {
+        if self.iat.is_some() {
+            "exp-minus-iat"
+        } else {
+            "remaining-at-issue"
+        }
     }
 
     /// Same user, profile and organization (everything but `exp`).
@@ -104,5 +125,38 @@ impl fmt::Debug for TokenIdentity {
         f.debug_struct("TokenIdentity")
             .field("exp", &self.exp)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(claims: &serde_json::Value) -> String {
+        let p = URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("h.{p}.s")
+    }
+
+    #[test]
+    fn lifetime_is_exp_minus_iat_when_iat_is_present() {
+        let t = TokenIdentity::parse(&token(
+            &serde_json::json!({"sub":"u","prof":"p","exp":1_000,"iat":400}),
+        ))
+        .unwrap();
+        // the time already elapsed does not matter
+        assert_eq!(t.lifetime(990), Duration::from_secs(600));
+        assert_eq!(t.lifetime_basis(), "exp-minus-iat");
+    }
+
+    #[test]
+    fn lifetime_without_iat_is_the_time_left_at_issue() {
+        let t = TokenIdentity::parse(&token(
+            &serde_json::json!({"sub":"u","prof":"p","exp":1_000}),
+        ))
+        .unwrap();
+        assert_eq!(t.iat, None);
+        assert_eq!(t.lifetime(940), Duration::from_secs(60));
+        assert_eq!(t.lifetime(2_000), Duration::ZERO);
+        assert_eq!(t.lifetime_basis(), "remaining-at-issue");
     }
 }

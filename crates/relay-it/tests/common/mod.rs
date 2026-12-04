@@ -270,30 +270,36 @@ pub async fn free_port() -> u16 {
 
 impl Relay {
     /// Starts the relay trusting `issuer_origin`. `public_port` differs from the listen port when
-    /// a proxy sits in front. A lost port race is retried with a new port.
+    /// a proxy sits in front. Only a lost port race ([`is_port_race`]) is retried, with a new
+    /// port; every other start failure fails the test at once.
     pub async fn start(issuer_origin: &str, public_port: Option<u16>) -> Self {
+        retry_start(5, is_port_race, |attempt| {
+            let issuer_origin = issuer_origin.to_owned();
+            async move {
+                Self::start_once(&issuer_origin, public_port)
+                    .await
+                    .inspect_err(|e| eprintln!("relay start attempt {attempt} failed: {e}"))
+            }
+        })
+        .await
+    }
+
+    /// One start attempt on a fresh free port, with its own data directory and log. A failed
+    /// attempt's relay is dropped (its process group killed) before the error is returned.
+    async fn start_once(issuer_origin: &str, public_port: Option<u16>) -> Result<Self, String> {
         let data = tempfile::tempdir().expect("tempdir");
         let log = data.path().join("relay.log");
+        let port = free_port().await;
         let mut r = Self {
             child: None,
-            port: 0,
-            origin: String::new(),
+            port,
+            origin: format!("http://127.0.0.1:{}", public_port.unwrap_or(port)),
             issuer_origin: issuer_origin.to_owned(),
             data,
             log,
         };
-        for attempt in 0..5 {
-            r.port = free_port().await;
-            r.origin = format!("http://127.0.0.1:{}", public_port.unwrap_or(r.port));
-            match r.spawn().await {
-                Ok(()) => return r,
-                Err(e) => eprintln!("relay start attempt {attempt} failed, retrying: {e}"),
-            }
-        }
-        panic!(
-            "relay did not start in 5 attempts; log tail:\n{}",
-            r.log_tail(40)
-        );
+        r.spawn().await?;
+        Ok(r)
     }
 
     /// Spawns the relay on `self.port` in its own process group and waits until *this* child is
@@ -316,6 +322,7 @@ impl Relay {
             .stdout(Stdio::from(logfile.try_clone().expect("clone log")))
             .stderr(Stdio::from(logfile));
         self.child = Some(spawn_grouped(cmd).expect("spawn run-relay.sh"));
+        let group = self.child.as_ref().and_then(Child::id);
         let deadline = tokio::time::Instant::now() + READY_WINDOW;
         let marker = format!("listening on {}", self.origin);
         loop {
@@ -324,6 +331,11 @@ impl Relay {
                 .as_mut()
                 .and_then(|c| c.try_wait().ok().flatten());
             if let Some(status) = status {
+                // The wrapper is gone, but the node process it started may not be: kill the
+                // whole group before forgetting the child.
+                if let Some(pid) = group {
+                    kill_group(pid);
+                }
                 self.child = None;
                 return Err(format!(
                     "relay exited early ({status}); log tail:\n{}",
@@ -588,9 +600,18 @@ pub fn skip_allowed(allow_skip: Option<&str>, require: Option<&str>) -> bool {
     !truthy(require) && truthy(allow_skip)
 }
 
-/// Runs `f(attempt)` until it succeeds, at most `attempts` times; panics with the last error.
-/// Used to retry a relay start that lost a free-port race.
-pub async fn retry_start<T, F, Fut>(attempts: u32, mut f: F) -> T
+/// The retry decision for a failed relay start: only a lost port race (the child could not bind
+/// because another process took the port: EADDRINUSE / "address already in use" in the error or
+/// the log tail it carries). Any other failure is not fixed by a new port.
+pub fn is_port_race(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("eaddrinuse") || e.contains("address already in use")
+}
+
+/// Runs `f(attempt)` until it succeeds, at most `attempts` times, retrying only errors for which
+/// `retryable` is true. Panics at once with a non-retryable error, or with the last error when
+/// the budget is used up.
+pub async fn retry_start<T, F, Fut>(attempts: u32, retryable: fn(&str) -> bool, mut f: F) -> T
 where
     F: FnMut(u32) -> Fut,
     Fut: std::future::Future<Output = Result<T, String>>,
@@ -599,7 +620,8 @@ where
     for attempt in 0..attempts {
         match f(attempt).await {
             Ok(v) => return v,
-            Err(e) => last = e,
+            Err(e) if retryable(&e) => last = e,
+            Err(e) => panic!("start failed on attempt {attempt}, not a retryable error: {e}"),
         }
     }
     panic!("gave up after {attempts} attempts: {last}");
