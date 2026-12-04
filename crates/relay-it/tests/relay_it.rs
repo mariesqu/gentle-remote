@@ -610,14 +610,19 @@ fn a_skipped_prerequisite_fails_unless_skipping_is_explicitly_allowed() {
 #[test]
 fn only_a_lost_port_race_is_retryable() {
     for race in [
-        "Error: listen EADDRINUSE: address already in use 127.0.0.1:4000",
+        "relay exited early (exit status: 1); log tail:\nError: listen EADDRINUSE: address already in use 127.0.0.1:4000",
         "relay exited early (exit status: 1); log tail:\nlisten eaddrinuse 127.0.0.1:1",
-        "bind: Address already in use",
+        "relay exited early (exit status: 1); log tail:\nbind: Address already in use",
     ] {
         assert!(common::is_port_race(race), "{race}");
     }
     for other in [
         "relay not ready in 120 s; log tail:\n",
+        // a readiness timeout is not a lost race, whatever its log happens to contain
+        "relay not ready in 120 s; log tail:\nlisten EADDRINUSE: address already in use",
+        // the phrase without an early exit (bare text) is not enough either
+        "Error: listen EADDRINUSE: address already in use 127.0.0.1:4000",
+        "bind: Address already in use",
         "relay exited early (exit status: 1); log tail:\nCannot find module 'tsx'",
         "EACCES: permission denied",
         "",
@@ -650,7 +655,9 @@ async fn relay_start_retries_a_lost_port_race_with_a_new_port() {
         tried.push(attempt);
         async move {
             if attempt < 2 {
-                Err(format!("EADDRINUSE on attempt {attempt}"))
+                Err(format!(
+                    "relay exited early (exit status: 1); log tail:\nEADDRINUSE on attempt {attempt}"
+                ))
             } else {
                 Ok(attempt)
             }
@@ -663,7 +670,11 @@ async fn relay_start_retries_a_lost_port_race_with_a_new_port() {
     let r = tokio::spawn(common::retry_start(
         2,
         common::is_port_race,
-        |a| async move { Err::<(), _>(format!("EADDRINUSE still busy {a}")) },
+        |a| async move {
+            Err::<(), _>(format!(
+                "relay exited early (exit status: 1); log tail:\nEADDRINUSE still busy {a}"
+            ))
+        },
     ))
     .await;
     assert!(

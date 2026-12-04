@@ -149,7 +149,10 @@ fn is_state_event(e: &HostEvent) -> bool {
 /// that reports it.
 fn record_loss(q: &mut VecDeque<HostEvent>, at: Option<usize>, message: bool) {
     let (mut messages, mut state_events) = (u64::from(message), u64::from(!message));
-    let Some(m) = q.iter().position(is_marker) else {
+    let marker_index = q.iter().position(is_marker);
+    // `pick_victim` only matches Message, Active, Disconnected and PermanentFailure, never Dropped.
+    debug_assert!(marker_index.is_none() || at != marker_index);
+    let Some(m) = marker_index else {
         let marker = HostEvent::Dropped {
             messages,
             state_events,
@@ -631,6 +634,60 @@ mod tests {
             assert!(!record_permanent(&mut run, "malformed-token", at(t0, i), &c).1);
         }
         assert!(record_permanent(&mut run, "malformed-token", at(t0, 300), &c).1);
+    }
+
+    #[test]
+    fn pick_victim_never_returns_the_marker() {
+        let active = || HostEvent::Active {
+            generation: 1,
+            rebound: false,
+            active_conn_ids: vec![],
+            pending_conns: vec![],
+        };
+        let marker = || HostEvent::Dropped {
+            messages: 1,
+            state_events: 0,
+        };
+        let failure = || HostEvent::PermanentFailure {
+            kind: "clock-skew",
+            error: String::new(),
+            occurrences: 1,
+        };
+        let incoming = [
+            HostEvent::Message(Value::Null),
+            active(),
+            HostEvent::Disconnected(crate::CloseReason::SilenceTimeout),
+            failure(),
+            marker(),
+        ];
+        // queues with the marker at the front, in the middle and at the back, over every kind
+        let others = [
+            HostEvent::Message(Value::Null),
+            active(),
+            HostEvent::Disconnected(crate::CloseReason::SilenceTimeout),
+            failure(),
+        ];
+        let mut queues = vec![VecDeque::from([marker()])];
+        for o in &others {
+            let o = || match o {
+                HostEvent::Message(v) => HostEvent::Message(v.clone()),
+                HostEvent::Active { .. } => active(),
+                HostEvent::Disconnected(_) => {
+                    HostEvent::Disconnected(crate::CloseReason::SilenceTimeout)
+                }
+                _ => failure(),
+            };
+            queues.push(VecDeque::from([marker(), o()]));
+            queues.push(VecDeque::from([o(), marker()]));
+            queues.push(VecDeque::from([o(), marker(), o()]));
+        }
+        for q in &queues {
+            let m = q.iter().position(is_marker);
+            for ev in &incoming {
+                let v = pick_victim(q, ev);
+                assert!(v.is_none() || v != m, "{ev:?} picked the marker in {q:?}");
+            }
+        }
     }
 
     #[test]

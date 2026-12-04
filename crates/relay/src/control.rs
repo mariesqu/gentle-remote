@@ -202,8 +202,14 @@ fn transport(e: impl fmt::Display) -> RelayError {
 /// Whether the refresh floor warrants a warning for a token of this full `lifetime`: only when
 /// the floor exceeds it, and only for a lifetime shorter than the last one warned about (so
 /// refreshed tokens of the same lifetime stay quiet, a genuinely shorter token warns again).
+/// Without `iat` the lifetime is the time left when the token arrived, which jitters by about a
+/// second between refreshes, so "shorter" means shorter by more than max(2 s, 5%).
 fn floor_warning_due(lifetime: Duration, floor: Duration, warned_for: Option<Duration>) -> bool {
-    lifetime < floor && warned_for.is_none_or(|w| lifetime < w)
+    lifetime < floor
+        && warned_for.is_none_or(|w| {
+            let tolerance = Duration::from_secs(2).max(w / 20);
+            lifetime + tolerance < w
+        })
 }
 
 /// `http(s)://host` → `ws(s)://host/v1/host/control`, touching nothing else.
@@ -674,5 +680,24 @@ mod tests {
         assert!(!floor_warning_due(s(20), floor, Some(s(10))));
         // a genuinely shorter token warns again
         assert!(floor_warning_due(s(5), floor, Some(s(10))));
+    }
+
+    #[test]
+    fn the_floor_does_not_warn_again_on_one_second_of_jitter() {
+        let floor = Duration::from_secs(300);
+        let s = Duration::from_secs;
+        // a no-iat lifetime 1 s shorter is the same token class: quiet
+        assert!(!floor_warning_due(s(59), floor, Some(s(60))));
+        // exactly the tolerance (max(2 s, 5% of 60 s) = 3 s) is still quiet; beyond it warns
+        assert!(!floor_warning_due(s(57), floor, Some(s(60))));
+        assert!(floor_warning_due(s(56), floor, Some(s(60))));
+        // the 2 s minimum for short lifetimes
+        assert!(!floor_warning_due(s(8), floor, Some(s(10))));
+        assert!(floor_warning_due(s(7), floor, Some(s(10))));
+        // 5% wins for long lifetimes: 100 s warned, 96 s quiet (4 s < 5 s), 94 s warns
+        assert!(!floor_warning_due(s(96), floor, Some(s(100))));
+        assert!(floor_warning_due(s(94), floor, Some(s(100))));
+        // a much shorter one warns
+        assert!(floor_warning_due(s(10), floor, Some(s(60))));
     }
 }
