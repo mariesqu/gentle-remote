@@ -238,6 +238,71 @@ async fn a_refused_connection_is_a_dial_error_that_never_reached_the_relay() {
     assert!(!e.reached_relay());
 }
 
+#[tokio::test]
+async fn a_stall_before_the_upgrade_is_a_dial_error_and_after_it_a_handshake_timeout() {
+    let cfg = ControlConfig {
+        transport: loopback(),
+        handshake_timeout: Duration::from_millis(300),
+        ..ControlConfig::default()
+    };
+    // Accepts the TCP connection and never answers the WebSocket upgrade.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = Assignment::new(
+        format!("http://{}", l.local_addr().unwrap()),
+        7,
+        "lease-secret-1",
+    );
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            open.push(s);
+        }
+    });
+    let e = connect(
+        &HostIdentity::from_secret([3u8; 32]),
+        &a,
+        TestProvider::new(300),
+        &mut None,
+        &cfg,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("the upgrade never completes");
+    held.abort();
+    assert!(matches!(e, RelayError::Dial(_)), "{e:?}");
+    assert!(!e.reached_relay(), "no relay answered: {e:?}");
+
+    // Sibling: the upgrade completes, then the relay never answers the (rebind) hello.
+    let f = Fake::start().await;
+    let a = Assignment::new(f.cell_url.clone(), 7, "lease-secret-1");
+    let host = HostIdentity::from_secret([3u8; 32]);
+    let mut first = connect(
+        &host,
+        &a,
+        TestProvider::new(300),
+        &mut None,
+        &cfg,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("plain hello");
+    let mut resume = first.take_resume_state();
+    assert!(resume.is_some());
+    f.state.cfg.lock().unwrap().stall_rebind = true;
+    let e = connect(
+        &host,
+        &a,
+        TestProvider::new(300),
+        &mut resume,
+        &cfg,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("the hello is never answered");
+    assert!(matches!(e, RelayError::HandshakeTimeout), "{e:?}");
+    assert!(e.reached_relay());
+}
+
 // ---- (3) clock-dependent failures are time based, not count based ----
 
 struct HealingProvider {
