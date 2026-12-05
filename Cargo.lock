@@ -1000,6 +1000,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-host-trust"
+version = "0.1.0"
+dependencies = [
+ "gentle-remote-host-signer",
+ "gentle-remote-pairing",
+ "gentle-remote-phone-pin",
+ "gentle-remote-registry",
+ "gentle-remote-registry-writer",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "gentle-remote-issuer"
 version = "0.1.0"
 dependencies = [
