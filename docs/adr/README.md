@@ -17,3 +17,4 @@ Target decisions (ADR-0004, 0005 and 0006 are superseded by ADR-0015); implement
 - [Attach to Gentle Shell CLI](0015-attach-to-gentle-shell-cli.md) (supersedes 0004, 0005, 0006)
 - [EPIC-3 registry and attestation decisions](0016-epic-3-registry-and-attestation.md) (Accepted 2026-12-04)
 - [Platform-agnostic host signing key](0017-platform-agnostic-host-signing-key.md) (Accepted 2026-12-05; supersedes the Secure Enclave signer of 0010 design B and 0016 Q2)
+- [Local channel authentication and Windows transport](0018-local-channel-handshake.md) (Proposed 2026-12-05; answers the Windows open items of ADR-0017 for the local channel)
