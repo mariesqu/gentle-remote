@@ -86,6 +86,8 @@ pub enum Reject {
     Authz(#[from] gentle_remote_attestation::AuthzError),
     #[error("verification task failed")]
     Task,
+    /// A panic poisoned the pending-device lock. Registration fails closed until the host
+    /// restarts; this is intended.
     #[error("pending-device state is poisoned")]
     Poisoned,
     #[error("pending state refused the registration: {0}")]

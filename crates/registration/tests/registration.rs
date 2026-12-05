@@ -720,6 +720,51 @@ async fn a_full_challenge_store_is_unauthorized_and_recovers_after_the_ttl() {
     e.challenge(B, "ch-b").await;
 }
 
+/// The capacity check is a misconfiguration guard only: a dropped session's challenge stays in
+/// the shared store until its TTL, so the next pending device can be refused. That fails closed
+/// and recovers after the TTL.
+#[tokio::test]
+async fn a_dropped_sessions_challenge_blocks_the_next_device_until_the_ttl() {
+    let e = env_with(1);
+    e.challenge(A, CH).await;
+    e.pending.lock().unwrap().drop_session(&A);
+    e.pending.lock().unwrap().admit(grant(B)).unwrap();
+    assert_eq!(
+        e.reg.handle(&B, "ch-b", RegistrationCall::Challenge).await,
+        Err(Unauthorized)
+    );
+    assert_eq!(
+        e.call(B, "ch-b", RegistrationCall::Challenge).await,
+        Err(Reject::Challenge(ChallengeError::Full))
+    );
+    e.assert_no_trace(B);
+    *e.clock.0.lock().unwrap() += Duration::from_secs(301);
+    e.challenge(B, "ch-b").await;
+}
+
+#[test]
+fn the_registrar_refuses_a_poisoned_pending_lock_at_construction() {
+    let clock = Arc::new(TestClock(Mutex::new(SystemTime::from(date_time_ymd(
+        2030, 1, 1,
+    )))));
+    let verifier = Verifier::with_roots(
+        Vec::new(),
+        Box::new(Src(Mutex::new(Vec::new()))),
+        clock.clone(),
+    );
+    let store = ChallengeStore::new(clock, Duration::from_secs(300), 4).unwrap();
+    let pending = Arc::new(Mutex::new(PendingDevices::new(4)));
+    poison(&pending);
+    let expected = ExpectedApp {
+        package_name: PKG.into(),
+        cert_digests: vec![DIGEST],
+    };
+    assert_eq!(
+        Registrar::new(Arc::new(verifier), Arc::new(store), expected, pending).err(),
+        Some(RegistrarError::Poisoned)
+    );
+}
+
 /// Each size bound is inclusive: input exactly at the limit passes the size check and is
 /// refused later, for a different reason, without a panic.
 #[tokio::test]

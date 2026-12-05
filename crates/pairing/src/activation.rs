@@ -243,7 +243,7 @@ impl DeviceLabel {
 /// only with the `test-support` feature, and `PendingDevices::confirm` refuses an unverified
 /// request unless that feature is on.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, RegistrationRequest};
 /// let _ = RegistrationRequest {
 ///     approval_key: ApprovalKey::from_sec1(&[4; 65]).unwrap(),
@@ -251,6 +251,20 @@ impl DeviceLabel {
 ///     label: DeviceLabel::new("x").unwrap(),
 ///     attestation_verified: true,
 /// };
+/// ```
+///
+/// Rustdoc on stable does not enforce the pinned error code (a wrong code still passes), so the
+/// snippet above must have privacy as its only possible error. This sibling builds every public
+/// field value the same way and reads them back through the public fields:
+///
+/// ```
+/// use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, RegistrationRequest};
+/// let _ = ApprovalKey::from_sec1(&[4; 65]);
+/// let _ = ClaimedSecurityLevel::StrongBox;
+/// let _ = DeviceLabel::new("x").unwrap();
+/// fn _read(r: &RegistrationRequest) {
+///     let _ = (&r.approval_key, r.claimed_level, &r.label);
+/// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationRequest {
