@@ -48,11 +48,65 @@ pub enum SecurityLevel {
     StrongBox,
 }
 
+/// Proof that an attestation was verified for exactly one key at one security level.
+///
+/// The fields are private and the only constructor is inside this module, so a struct literal
+/// outside the attestation crate does not compile. The guarantee: a `VerifiedKey` exists only
+/// after `Verifier::verify_registration` (chain and challenge) and `verify_key_properties` both
+/// passed, and its point is derived from the registration key that `check_key` proved equal to
+/// the attested one, so it cannot be attached to a different key.
+///
+/// ```compile_fail,E0451
+/// let _ = gentle_remote_attestation::VerifiedKey {
+///     sec1: [4; 65],
+///     level: gentle_remote_attestation::SecurityLevel::StrongBox,
+/// };
+/// ```
+///
+/// Rustdoc on stable does not enforce the pinned error code (a wrong code still passes), so the
+/// snippet above must have privacy as its only possible error. This sibling compiles the same
+/// items (the public type, `SecurityLevel::StrongBox`, a `[u8; 65]` and the accessors):
+///
+/// ```
+/// fn _same_items(k: &gentle_remote_attestation::VerifiedKey)
+///     -> ([u8; 65], gentle_remote_attestation::SecurityLevel)
+/// {
+///     (*k.sec1(), k.security_level())
+/// }
+/// let _ = ([4u8; 65], gentle_remote_attestation::SecurityLevel::StrongBox);
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedKey {
+    sec1: [u8; 65],
+    level: SecurityLevel,
+}
+
+impl VerifiedKey {
+    /// The 65-byte uncompressed SEC1 point of the attested P-256 key.
+    pub fn sec1(&self) -> &[u8; 65] {
+        &self.sec1
+    }
+
+    pub fn security_level(&self) -> SecurityLevel {
+        self.level
+    }
+}
+
+impl std::fmt::Debug for VerifiedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedKey")
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a verified attestation proved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyProperties {
     pub security_level: SecurityLevel,
     pub attestation_version: u32,
+    /// The proof, carrying the exact key and level; it cannot be built outside this crate.
+    pub verified: VerifiedKey,
 }
 
 /// One variant per rule; every one means: register nothing.
@@ -98,7 +152,7 @@ pub fn verify_key_properties(
     expected: &ExpectedApp,
     registration_spki: &[u8],
 ) -> Result<KeyProperties, AuthzError> {
-    let seq = AnyRef::from_der(&attested.extension).map_err(|_| Bad)?;
+    let seq = AnyRef::from_der(attested.extension()).map_err(|_| Bad)?;
     if seq.tag() != Tag::Sequence {
         return Err(Bad);
     }
@@ -169,10 +223,15 @@ pub fn verify_key_properties(
             .ok_or(AuthzError::PackageName)?,
     };
     check_app_id(app_id, expected)?;
-    check_key(&attested.leaf_spki_der, registration_spki)?;
+    let sec1 = check_key(attested.leaf_spki_der(), registration_spki)?;
+    let security_level = att.min(km);
     Ok(KeyProperties {
-        security_level: att.min(km),
+        security_level,
         attestation_version: u32::try_from(version).map_err(|_| Bad)?,
+        verified: VerifiedKey {
+            sec1,
+            level: security_level,
+        },
     })
 }
 
@@ -346,8 +405,8 @@ fn check_app_id(bytes: &[u8], expected: &ExpectedApp) -> Result<(), AuthzError> 
     }
 }
 
-/// Both keys must be P-256 SPKIs and equal as curve points.
-fn check_key(attested: &[u8], registered: &[u8]) -> Result<(), AuthzError> {
+/// Both keys must be P-256 SPKIs and equal as curve points; returns that point, uncompressed.
+fn check_key(attested: &[u8], registered: &[u8]) -> Result<[u8; 65], AuthzError> {
     let point = |der: &[u8]| -> Option<p256::PublicKey> {
         let spki = SubjectPublicKeyInfoOwned::from_der(der).ok()?;
         let curve = spki
@@ -363,7 +422,11 @@ fn check_key(attested: &[u8], registered: &[u8]) -> Result<(), AuthzError> {
         p256::PublicKey::from_sec1_bytes(spki.subject_public_key.as_bytes()?).ok()
     };
     match (point(attested), point(registered)) {
-        (Some(a), Some(b)) if a == b => Ok(()),
+        (Some(a), Some(b)) if a == b => b
+            .to_sec1_bytes()
+            .as_ref()
+            .try_into()
+            .map_err(|_| AuthzError::KeyMismatch),
         _ => Err(AuthzError::KeyMismatch),
     }
 }

@@ -7,6 +7,7 @@
 //!
 //! Method names and the registration request are PROVISIONAL internal types (Q5, L5);
 //! EPIC-5 fixes the wire schema and replaces them. They are defined only here.
+use gentle_remote_attestation::{SecurityLevel, VerifiedKey};
 use sha2::{Digest, Sha256};
 
 use crate::invite::Grant;
@@ -61,8 +62,8 @@ pub enum ApprovalKeyError {
 }
 
 /// P-256 approval public key, SEC1 uncompressed (65 bytes, `0x04 || X || Y`). Only the
-/// length and prefix are validated here; curve membership is checked with the T18
-/// attestation work.
+/// length and prefix are validated here; curve membership is checked by the attestation
+/// checks in the registration exchange.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApprovalKey([u8; 65]);
 
@@ -107,9 +108,9 @@ impl std::fmt::Display for Fingerprint {
     }
 }
 
-/// Security level the device *claims* for its approval key. It is unverified until T18
-/// checks the attestation chain (then `TrustedDevice::attestation_verified` becomes true)
-/// and rejects software keys.
+/// Security level of the approval key. It is the device's claim unless the request was built
+/// with `RegistrationRequest::attested` (then `TrustedDevice::attestation_verified` is true
+/// and the level is the attested one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimedSecurityLevel {
     TrustedEnvironment,
@@ -233,13 +234,119 @@ impl DeviceLabel {
     }
 }
 
-/// PROVISIONAL registration request (Q5). TODO(T18): built from a verified attestation.
+/// PROVISIONAL registration request (Q5).
+///
+/// Whether the attestation was verified is private: a struct literal cannot claim it. Only
+/// [`RegistrationRequest::attested`] sets it, and that needs a [`VerifiedKey`], which exists only
+/// after `Verifier::verify_registration` (chain and challenge) and `verify_key_properties` both
+/// passed. A production build has no other constructor: `RegistrationRequest::unverified` exists
+/// only with the `test-support` feature, and `PendingDevices::confirm` refuses an unverified
+/// request unless that feature is on.
+///
+/// ```compile_fail,E0451
+/// use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, RegistrationRequest};
+/// let _ = RegistrationRequest {
+///     approval_key: ApprovalKey::from_sec1(&[4; 65]).unwrap(),
+///     claimed_level: ClaimedSecurityLevel::StrongBox,
+///     label: DeviceLabel::new("x").unwrap(),
+///     attestation_verified: true,
+/// };
+/// ```
+///
+/// Rustdoc on stable does not enforce the pinned error code (a wrong code still passes), so the
+/// snippet above must have privacy as its only possible error. This sibling builds every public
+/// field value the same way and reads them back through the public accessors:
+///
+/// ```
+/// use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, RegistrationRequest};
+/// let _ = ApprovalKey::from_sec1(&[4; 65]);
+/// let _ = ClaimedSecurityLevel::StrongBox;
+/// let _ = DeviceLabel::new("x").unwrap();
+/// fn _read(r: &RegistrationRequest) {
+///     let _ = (r.approval_key(), r.claimed_level(), r.label());
+/// }
+/// ```
+///
+/// A built request's key and level cannot be replaced, so a verified request cannot be made
+/// to carry another key (E0616, private field):
+///
+/// ```compile_fail,E0616
+/// use gentle_remote_pairing::{ClaimedSecurityLevel, RegistrationRequest};
+/// fn _swap(r: &mut RegistrationRequest) {
+///     r.claimed_level = ClaimedSecurityLevel::StrongBox;
+/// }
+/// ```
+///
+/// Its sibling, writing through a local of the same type, compiles:
+///
+/// ```
+/// use gentle_remote_pairing::ClaimedSecurityLevel;
+/// fn _swap(mut level: ClaimedSecurityLevel) -> ClaimedSecurityLevel {
+///     level = ClaimedSecurityLevel::StrongBox;
+///     level
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationRequest {
-    pub approval_key: ApprovalKey,
-    pub claimed_level: ClaimedSecurityLevel,
+    // Every field is private: a verified request's key and level must stay the ones its
+    // proof carried, so they are readable but never replaceable after construction.
+    approval_key: ApprovalKey,
+    claimed_level: ClaimedSecurityLevel,
     /// The device's own, unverified name; validated by [`DeviceLabel::new`].
-    pub label: DeviceLabel,
+    label: DeviceLabel,
+    attestation_verified: bool,
+}
+
+impl RegistrationRequest {
+    /// A claim only: the level is not backed by a verified attestation (S3 makes attestation
+    /// required, so only tests may create one). Compiled only with the `test-support` feature,
+    /// which only a `[dev-dependencies]` entry may enable.
+    #[cfg(feature = "test-support")]
+    pub fn unverified(
+        approval_key: ApprovalKey,
+        claimed_level: ClaimedSecurityLevel,
+        label: DeviceLabel,
+    ) -> Self {
+        Self {
+            approval_key,
+            claimed_level,
+            label,
+            attestation_verified: false,
+        }
+    }
+
+    /// For the registration exchange only. The key and the level come from the proof itself:
+    /// a [`VerifiedKey`] exists only after the attestation chain, the host challenge and the key
+    /// properties all verified, and it cannot be paired with any other key or level.
+    pub fn attested(proof: VerifiedKey, label: DeviceLabel) -> Self {
+        let claimed_level = match proof.security_level() {
+            SecurityLevel::TrustedEnvironment => ClaimedSecurityLevel::TrustedEnvironment,
+            SecurityLevel::StrongBox => ClaimedSecurityLevel::StrongBox,
+        };
+        Self {
+            // The proof's point is a valid uncompressed P-256 point: 65 bytes, prefix 0x04.
+            approval_key: ApprovalKey(*proof.sec1()),
+            claimed_level,
+            label,
+            attestation_verified: true,
+        }
+    }
+
+    pub fn attestation_verified(&self) -> bool {
+        self.attestation_verified
+    }
+
+    pub fn approval_key(&self) -> &ApprovalKey {
+        &self.approval_key
+    }
+
+    pub fn claimed_level(&self) -> ClaimedSecurityLevel {
+        self.claimed_level
+    }
+
+    pub fn label(&self) -> &DeviceLabel {
+        &self.label
+    }
 }
 
 /// What the trust store persists after a positive confirmation.
@@ -249,7 +356,8 @@ pub struct TrustedDevice {
     pub claimed_level: ClaimedSecurityLevel,
     /// The device's unverified self-chosen name, raw; show it only via `display()`.
     pub label: DeviceLabel,
-    /// False until T18 verifies the attestation; `claimed_level` is then only a claim.
+    /// True only when the registration exchange verified the attestation; otherwise
+    /// `claimed_level` is only a claim.
     pub attestation_verified: bool,
 }
 
@@ -299,6 +407,8 @@ pub enum ActivationError {
     SessionGone,
     #[error("trust store failed")]
     StoreFailed,
+    #[error("the registration is not attestation-verified")]
+    Unverified,
 }
 
 struct Pending {
@@ -310,6 +420,9 @@ struct Pending {
 pub struct PendingDevices {
     capacity: usize,
     entries: Vec<Pending>,
+    /// Test-only switch: let `confirm` accept a request that is not attestation-verified.
+    #[cfg(feature = "test-support")]
+    allow_unverified: bool,
 }
 
 impl PendingDevices {
@@ -317,6 +430,33 @@ impl PendingDevices {
         Self {
             capacity,
             entries: Vec::new(),
+            #[cfg(feature = "test-support")]
+            allow_unverified: false,
+        }
+    }
+
+    /// The most pending devices this set holds at once.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Test-only: let `confirm` accept requests that are not attestation-verified, so tests can
+    /// exercise the prompt and store flows with `RegistrationRequest::unverified`. Without this
+    /// call `confirm` returns [`ActivationError::Unverified`]. Does not exist in a production
+    /// build.
+    #[cfg(feature = "test-support")]
+    pub fn allow_unverified_for_tests(&mut self) {
+        self.allow_unverified = true;
+    }
+
+    fn unverified_allowed(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        {
+            self.allow_unverified
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            false
         }
     }
 
@@ -328,6 +468,17 @@ impl PendingDevices {
 
     pub fn is_pending(&self, session: &[u8; 32]) -> bool {
         self.position(session).is_some()
+    }
+
+    /// The gate state of the session: `Some(Pending)` while it is pending, `None` otherwise.
+    pub fn state(&self, session: &[u8; 32]) -> Option<DeviceState> {
+        self.is_pending(session).then_some(DeviceState::Pending)
+    }
+
+    /// True when the session is pending and has already registered an approval key.
+    pub fn is_registered(&self, session: &[u8; 32]) -> bool {
+        self.position(session)
+            .is_some_and(|i| self.entries[i].request.is_some())
     }
 
     /// Start the pending state for the session that spent an invite.
@@ -378,8 +529,13 @@ impl PendingDevices {
         live: &dyn Fn(&[u8; 32]) -> bool,
     ) -> Result<Fingerprint, ActivationError> {
         let i = self.position(session).ok_or(ActivationError::NotPending)?;
-        if self.entries[i].request.is_none() {
+        let Some(registered) = &self.entries[i].request else {
             return Err(ActivationError::NotRegistered);
+        };
+        // Before the prompt: S3 makes attestation required, so an operator is never asked to
+        // approve a key whose attestation was not verified.
+        if !registered.attestation_verified && !self.unverified_allowed() {
+            return Err(ActivationError::Unverified);
         }
         let entry = self.entries.swap_remove(i);
         let request = entry.request.ok_or(ActivationError::NotRegistered)?;
@@ -387,8 +543,7 @@ impl PendingDevices {
             return Err(ActivationError::SessionGone);
         }
         let fingerprint = request.approval_key.fingerprint();
-        // TODO(T18): set this from the verified attestation chain.
-        let attestation_verified = false;
+        let attestation_verified = request.attestation_verified;
         match prompt.confirm(
             &fingerprint,
             &request.label.display(),

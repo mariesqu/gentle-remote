@@ -937,7 +937,9 @@ name = "gentle-remote-pairing"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "gentle-remote-attestation",
  "gentle-remote-e2ee",
+ "gentle-remote-pairing",
  "getrandom 0.4.3",
  "serde",
  "serde_json",
@@ -962,6 +964,19 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "gentle-remote-registration"
+version = "0.1.0"
+dependencies = [
+ "gentle-remote-attestation",
+ "gentle-remote-e2ee",
+ "gentle-remote-pairing",
+ "p256",
+ "rcgen",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -10,6 +10,14 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Tests only: exposes `Verifier::with_roots` so other crates' tests can trust a synthetic CA.
+# Never enable it from a `[dependencies]` entry; only `[dev-dependencies]` may.
+# Deliberate: lib.rs refuses to compile this feature without debug assertions, so tests that
+# enable it fail by design in the release profile. This repository has no CI or release-profile
+# test job; run those tests in the debug profile.
+test-support = []
+
 [dependencies]
 der = "0.8.3"
 getrandom = "0.4.3"
