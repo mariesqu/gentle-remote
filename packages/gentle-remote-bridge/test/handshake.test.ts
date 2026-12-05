@@ -5,6 +5,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { connect, type Socket } from "node:net";
 import { basename, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { MAC_BYTES, parseAuthProof } from "../src/handshake.ts";
 import { BridgeServer, type BridgeServerOptions } from "../src/server.ts";
 import { BridgeStartError } from "../src/socket-path.ts";
 import { scratchDir, TestClient } from "./support.ts";
@@ -112,6 +113,44 @@ test("a wrong host MAC closes the connection and hello is never sent", async (t)
 	lines.write({ t: "auth.proof", v: 1, mac: b64(mac(secret, "bridge", hostNonce, bridgeNonce, basename(sock))) }); // the wrong role: a reflected proof
 	await lines.waitClosed();
 	assert.equal(lines.lines.length, 0, "hello is never sent after a failed handshake");
+});
+
+test("a MAC whose last character carries non-zero unused bits is refused as non-canonical", async (t) => {
+	const { sock } = await open(t, { authDeadlineMs: 2000 });
+	const secret = readFileSync(secretPathOf(sock));
+	const { lines, hostNonce, bridgeNonce } = await startAuth(t, sock, secret, basename(sock));
+	const hostMac = b64(mac(secret, "host", hostNonce, bridgeNonce, basename(sock)));
+	// 43 base64url characters hold 258 bits for 32 bytes (256): the last character's low two
+	// bits are unused. Setting them yields a different string that Node still decodes to the
+	// very same 32 bytes, so only a canonicality check can refuse it — as the Rust decoder does.
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+	const last = hostMac[hostMac.length - 1];
+	const nonCanonical = `${hostMac.slice(0, -1)}${alphabet[alphabet.indexOf(last) + 1]}`;
+	assert.notEqual(nonCanonical, hostMac);
+	assert.deepEqual(Buffer.from(nonCanonical, "base64url"), Buffer.from(hostMac, "base64url"), "Node decodes both strings to the same bytes");
+	assert.equal(parseAuthProof(JSON.stringify({ t: "auth.proof", v: 1, mac: nonCanonical })), undefined, "the production parser refuses the non-canonical MAC");
+	assert.notEqual(parseAuthProof(JSON.stringify({ t: "auth.proof", v: 1, mac: hostMac })), undefined, "the canonical encoding of the same MAC is accepted");
+	// End to end: the bridge too refuses the proof and hello is never sent.
+	lines.write({ t: "auth.proof", v: 1, mac: nonCanonical });
+	await lines.waitClosed();
+	assert.equal(lines.lines.length, 0, "hello is never sent after a failed handshake");
+});
+
+test("a failed handshake rejects connect exactly once, with no unhandled rejection", async (t) => {
+	const { sock } = await open(t, { authDeadlineMs: 2000 });
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+	process.on("unhandledRejection", onUnhandled);
+	t.after(() => { process.off("unhandledRejection", onUnhandled); });
+	let rejections = 0;
+	await assert.rejects(
+		TestClient.connect(sock, { secret: Buffer.alloc(MAC_BYTES, 0x5a) }), // the wrong secret: the bridge's proof cannot verify
+		() => { rejections += 1; return true; },
+	);
+	assert.equal(rejections, 1, "connect rejects exactly once");
+	// A rejection left floating by the test client would surface during this wait.
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	assert.equal(unhandled.length, 0, "no rejection escaped the test client");
 });
 
 test("a client that never sends auth.init is closed at the deadline without any frame", async (t) => {
