@@ -421,6 +421,28 @@ fn create_refuses_a_bad_lock_path_and_creates_no_registry() {
     assert_eq!(hook.calls.get(), 0);
 }
 
+/// The registry path's parent is a regular file (ENOTDIR). The lock file is opened first and
+/// fails first, so this is `Io` from the lock open; the later non-NotFound branch of the
+/// existence pre-check in `create` is a defensive guard that no public input reaches (the
+/// lock file sits in the same directory, so any directory error stops it earlier).
+#[cfg(unix)]
+#[test]
+fn create_under_a_regular_file_parent_fails_at_the_lock_open_with_io() {
+    let hook = Hook::new();
+    let (_d, file) = paths();
+    std::fs::write(&file, b"x").unwrap();
+    let path = file.join("registry.bin");
+    let err = RegistryWriter::create(&path, &hook, DeviceList::default())
+        .err()
+        .unwrap();
+    match err {
+        WriterError::Io(e) => assert_eq!(e.raw_os_error(), Some(20), "ENOTDIR: {e:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(hook.calls.get(), 0);
+    assert_eq!(std::fs::read(&file).unwrap(), b"x");
+}
+
 #[test]
 fn a_registry_deleted_during_the_signer_call_is_a_conflict() {
     let (d, path) = paths();
