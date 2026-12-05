@@ -1,10 +1,18 @@
 //! E2EE v2 core, wire-compatible with pinned Orca 8e2fc87. v2 only: legacy handshakes are
-//! rejected. Frames and proofs follow in a later batch. No custom crypto: X25519 + HSalsa20,
-//! HKDF-SHA256, SHA-256 from audited RustCrypto/dalek crates.
+//! rejected. Sealed frames, device proofs and the relay host proof sit on top. No custom
+//! crypto: X25519 + HSalsa20, HKDF-SHA256, XSalsa20-Poly1305, HMAC-SHA256 and Ed25519 from
+//! audited RustCrypto/dalek crates.
+mod frames;
 mod keys;
+mod proofs;
 mod wire;
 
+pub use frames::{Direction, Kind, Opener, Sealer, host_channel};
 pub use keys::{HostKeys, SessionKeys, SharedKey, StaticHostKey, derive_session_keys};
+pub use proofs::{
+    Clock, Purpose, RelayChallenge, RelayHostContext, SystemClock, answer_relay_host_challenge,
+    sign_device_proof, verify_device_proof,
+};
 pub use wire::{Hello, Ready, Transport, relay_host_id, transcript};
 pub use zeroize::Zeroizing;
 
@@ -24,6 +32,18 @@ pub enum Error {
     TransportMismatch,
     #[error("non-contributory shared secret")]
     WeakSharedKey,
+    #[error("frame shorter than nonce, mac and header")]
+    FrameTruncated,
+    #[error("frame rejected (counter, direction, kind, header or authentication)")]
+    FrameRejected,
+    #[error("frame counter exhausted; the session must be re-keyed")]
+    CounterExhausted,
+    #[error("device proof does not verify")]
+    BadDeviceProof,
+    #[error("invalid host challenge: {0}")]
+    ChallengeInvalid(&'static str),
+    #[error("invalid host challenge: clock skew")]
+    ClockSkew,
 }
 
 /// A completed host-side handshake.
