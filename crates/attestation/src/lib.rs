@@ -128,7 +128,7 @@ impl std::fmt::Debug for Attested {
                 &format_args!("<{} bytes>", self.extension.len()),
             )
             .field(
-                "leaf_spki",
+                "leaf_spki_der",
                 &format_args!("<{} bytes>", self.leaf_spki_der.len()),
             )
             .finish_non_exhaustive()
