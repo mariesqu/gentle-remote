@@ -89,6 +89,11 @@ fn app_id(pkg: &str) -> Vec<u8> {
 
 /// A KeyDescription a real device would produce, at the given attestation level.
 fn description(challenge: &[u8], att_level: u8, pkg: &str) -> Vec<u8> {
+    description_at(challenge, att_level, 1, pkg)
+}
+
+/// As [`description`], with an explicit keymaster level too.
+fn description_at(challenge: &[u8], att_level: u8, km_level: u8, pkg: &str) -> Vec<u8> {
     let boot = tlv(
         0x30,
         &[tlv(4, &[5; 32]), tlv(1, &[0xFF]), tlv(10, &[0])].concat(),
@@ -107,7 +112,7 @@ fn description(challenge: &[u8], att_level: u8, pkg: &str) -> Vec<u8> {
         int(4),
         tlv(10, &[att_level]),
         int(4),
-        tlv(10, &[1]),
+        tlv(10, &[km_level]),
         tlv(4, challenge),
         tlv(4, b""),
         software,
@@ -294,6 +299,13 @@ impl Env {
     async fn register_ok(&self, key: &KeyPair) -> RegistrationReply {
         let c = self.challenge(A, CH).await;
         let chain = self.pki.chain(key, description(&c, 1, PKG));
+        self.call(A, CH, register_call(key, chain)).await.unwrap()
+    }
+
+    /// A valid registration of `key` whose attestation and keymaster levels are both `level`.
+    async fn register_at(&self, key: &KeyPair, level: u8) -> RegistrationReply {
+        let c = self.challenge(A, CH).await;
+        let chain = self.pki.chain(key, description_at(&c, level, level, PKG));
         self.call(A, CH, register_call(key, chain)).await.unwrap()
     }
 
@@ -579,21 +591,33 @@ async fn a_second_registration_is_unauthorized_and_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_strongbox_attestation_reaches_the_prompt_and_store_as_verified_strongbox() {
+    let e = env();
+    let key = p256_key();
+    e.register_at(&key, 2).await;
+    let mut p = e.pending.lock().unwrap();
+    let (mut prompt, mut store) = (Prompt::default(), Store::default());
+    p.confirm(&A, &mut prompt, &mut store, &|_| true).unwrap();
+    assert_eq!(prompt.0, [(ClaimedSecurityLevel::StrongBox, true)]);
+    assert_eq!(store.0.len(), 1);
+    assert!(store.0[0].attestation_verified);
+    assert_eq!(store.0[0].claimed_level, ClaimedSecurityLevel::StrongBox);
+}
+
+#[tokio::test]
 async fn a_registered_but_unconfirmed_session_is_still_pending_and_gated() {
     let e = env();
     assert!(gate(DeviceState::Pending, METHOD_REGISTER_APPROVAL_KEY).is_ok());
     e.register_ok(&p256_key()).await;
     // Real state: registered, not confirmed, so still pending (never trusted).
-    {
+    let state = {
         let p = e.pending.lock().unwrap();
         assert!(p.is_pending(&A) && p.is_registered(&A));
-    }
-    // A pending session is gated as `DeviceState::Pending`.
-    assert!(gate(DeviceState::Pending, METHOD_HOST_INFO).is_ok());
-    assert_eq!(
-        gate(DeviceState::Pending, "session.list"),
-        Err(Unauthorized)
-    );
+        p.state(&A).expect("session A is pending")
+    };
+    assert_eq!(state, DeviceState::Pending);
+    assert!(gate(state, METHOD_HOST_INFO).is_ok());
+    assert_eq!(gate(state, "session.list"), Err(Unauthorized));
 }
 
 #[tokio::test]
@@ -630,6 +654,11 @@ async fn concurrent_registrations_for_one_session_store_exactly_one_key() {
     let (mut prompt, mut store) = (Prompt::default(), Store::default());
     p.confirm(&A, &mut prompt, &mut store, &|_| true).unwrap();
     assert_eq!(store.0.len(), 1);
+    assert!(store.0[0].attestation_verified);
+    assert_eq!(
+        store.0[0].claimed_level,
+        ClaimedSecurityLevel::TrustedEnvironment
+    );
     assert_eq!(store.0[0].approval_key, expected);
 }
 
