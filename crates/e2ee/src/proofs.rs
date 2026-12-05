@@ -98,10 +98,34 @@ fn take_u32(rest: &mut &[u8]) -> Option<usize> {
     usize::try_from(u32::from_be_bytes(b.try_into().ok()?)).ok()
 }
 
-/// `u32be(len(name)) || name || u32be(len(value)) || value`, no duplicates, no trailing bytes.
+/// The transcript carries exactly these fields, in exactly this order (spike 3 vectors).
+const FIELD_ORDER: [&str; 16] = [
+    "protocol",
+    "version",
+    "relayOrigin",
+    "relayEphemeralPublicKey",
+    "challengeNonce",
+    "challengeId",
+    "issuedAt",
+    "expiresAt",
+    "userId",
+    "profileId",
+    "organizationId",
+    "relayHostId",
+    "hostPublicKey",
+    "assignmentEpoch",
+    "previousGeneration",
+    "resumeRequested",
+];
+
+/// `u32be(len(name)) || name || u32be(len(value)) || value`, no duplicates, no trailing bytes,
+/// at most `FIELD_ORDER.len()` fields (bails out at the first excess one).
 fn parse_fields(mut rest: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     let mut out: Vec<(&[u8], &[u8])> = Vec::new();
     while !rest.is_empty() {
+        if out.len() == FIELD_ORDER.len() {
+            return None;
+        }
         let n = take_u32(&mut rest)?;
         let name = take(&mut rest, n)?;
         let n = take_u32(&mut rest)?;
@@ -151,7 +175,12 @@ pub fn answer_relay_host_challenge(
         return Err(bad("envelope"));
     };
     let fields = parse_fields(transcript)
-        .filter(|f| f.len() == 16)
+        .filter(|f| {
+            f.len() == FIELD_ORDER.len()
+                && f.iter()
+                    .zip(FIELD_ORDER)
+                    .all(|((name, _), want)| *name == want.as_bytes())
+        })
         .ok_or(bad("structure"))?;
     let get = |k: &str| {
         fields

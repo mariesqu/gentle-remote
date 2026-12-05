@@ -8,9 +8,109 @@ use gentle_remote_e2ee::{
 };
 use serde_json::Value;
 
+/// Keys, array lengths and per-element keys each vector file must have; checked on load so a
+/// changed fixture fails with a message naming the file and the key, not an anonymous unwrap.
+type Shape = (
+    &'static [&'static str],
+    &'static [(&'static str, usize, &'static [&'static str])],
+);
+
+fn shape(name: &str) -> Shape {
+    const FR: &[&str] = &[
+        "direction",
+        "counter",
+        "payloadKind",
+        "payloadHex",
+        "frameHex",
+    ];
+    const RJ: &[&str] = &[
+        "name",
+        "direction",
+        "expectedCounter",
+        "payloadKind",
+        "frameHex",
+    ];
+    match name {
+        "e2ee-v2-direct.json" | "e2ee-v2-relay.json" => (
+            &[
+                "inputs.hostSecretKeyHex",
+                "inputs.desktopNonceHex",
+                "inputs.relayHostId",
+                "messages.helloJson",
+            ],
+            &[("frames", 6, FR), ("rejections", 7, RJ)],
+        ),
+        "device-proofs.json" => (
+            &[
+                "inputs.deviceSeedHex",
+                "inputs.devicePublicKeyHex",
+                "inputs.transcriptHashHex",
+            ],
+            &[("proofs", 4, &["signatureHex"])],
+        ),
+        "relay-host-proof.json" => (
+            &[],
+            &[(
+                "cases",
+                2,
+                &[
+                    "inputs",
+                    "transcriptHex",
+                    "proofHex",
+                    "challengeBox.ciphertextHex",
+                ],
+            )],
+        ),
+        "upstream-crosscheck.json" => (
+            &[
+                "upstreamFramingTest.keyHex",
+                "upstreamFramingTest.sessionIdHex",
+                "upstreamFramingTest.frameHex",
+                "upstreamFramingTest.payload",
+            ],
+            &[],
+        ),
+        other => panic!("no expected shape registered for fixture {other}"),
+    }
+}
+
+fn at<'a>(v: &'a Value, file: &str, path: &str) -> &'a Value {
+    path.split('.').fold(v, |c, k| {
+        c.get(k)
+            .unwrap_or_else(|| panic!("{file}: missing key `{path}` (no `{k}`)"))
+    })
+}
+
 fn vector(name: &str) -> Value {
     let p = format!("{}/tests/vectors/{name}", env!("CARGO_MANIFEST_DIR"));
-    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{name}: cannot read {p}: {e}"));
+    let v: Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{name}: not valid JSON: {e}"));
+    let (keys, arrays) = shape(name);
+    for k in keys {
+        at(&v, name, k);
+    }
+    for (path, len, elem) in arrays {
+        let arr = at(&v, name, path)
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: `{path}` is not an array"));
+        assert_eq!(arr.len(), *len, "{name}: `{path}` length");
+        for e in arr {
+            for k in *elem {
+                at(e, name, k);
+            }
+        }
+    }
+    if name.starts_with("e2ee-v2-") {
+        for k in [
+            "sessionIdHex",
+            "mobileToDesktopKeyHex",
+            "desktopToMobileKeyHex",
+        ] {
+            at(&v, name, &format!("keySchedule.{k}"));
+        }
+    }
+    v
 }
 fn hx(v: &Value) -> Vec<u8> {
     hex::decode(v.as_str().unwrap()).unwrap()
@@ -19,16 +119,17 @@ fn h<const N: usize>(v: &Value) -> [u8; N] {
     hx(v).try_into().unwrap()
 }
 fn dir(v: &Value) -> Direction {
-    match v.as_str().unwrap() {
-        "mobile-to-desktop" => Direction::MobileToDesktop,
-        _ => Direction::DesktopToMobile,
+    match v.as_str() {
+        Some("mobile-to-desktop") => Direction::MobileToDesktop,
+        Some("desktop-to-mobile") => Direction::DesktopToMobile,
+        other => panic!("fixture: unknown direction {other:?}"),
     }
 }
 fn kind(v: &Value) -> Kind {
-    if v.as_str() == Some("text") {
-        Kind::Text
-    } else {
-        Kind::Binary
+    match v.as_str() {
+        Some("text") => Kind::Text,
+        Some("binary") => Kind::Binary,
+        other => panic!("fixture: unknown payload kind {other:?}"),
     }
 }
 const FILES: [&str; 2] = ["e2ee-v2-direct.json", "e2ee-v2-relay.json"];
@@ -105,7 +206,6 @@ fn gap_replay_reflection_kind_tamper_and_truncation_are_rejected_without_advanci
         let v = vector(f);
         let sid: [u8; 32] = h(&v["keySchedule"]["sessionIdHex"]);
         let frames = v["frames"].as_array().unwrap();
-        assert_eq!(v["rejections"].as_array().unwrap().len(), 7);
         for r in v["rejections"].as_array().unwrap() {
             let (d, want_ctr) = (dir(&r["direction"]), r["expectedCounter"].as_u64().unwrap());
             let mut rx = Opener::new(&key_for(&v, &r["direction"]), &sid, d);
@@ -232,13 +332,12 @@ fn field(out: &mut Vec<u8>, name: &str, value: &[u8]) {
 }
 
 /// Rebuilds the 16-field transcript (README of spike 3) so windows and times can be varied.
-fn host_transcript(i: &Value, issued: u64, expires: u64) -> Vec<u8> {
+fn host_fields(i: &Value, issued: u64, expires: u64) -> Vec<(&'static str, Vec<u8>)> {
     let s = |k: &str| i[k].as_str().unwrap().as_bytes().to_vec();
     let prev = i["previousGeneration"]
         .as_u64()
         .map_or(vec![], |p| p.to_be_bytes().to_vec());
-    let mut t = vec![];
-    for (k, v) in [
+    vec![
         ("protocol", b"orca-relay-host-proof/v1".to_vec()),
         ("version", vec![1]),
         ("relayOrigin", s("relayOrigin")),
@@ -268,18 +367,40 @@ fn host_transcript(i: &Value, issued: u64, expires: u64) -> Vec<u8> {
             "resumeRequested",
             vec![u8::from(i["resumeRequested"].as_bool().unwrap())],
         ),
-    ] {
-        field(&mut t, k, &v);
+    ]
+}
+
+fn encode(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut t = vec![];
+    for (k, v) in fields {
+        field(&mut t, k, v);
     }
     t
 }
 
+fn host_transcript(i: &Value, issued: u64, expires: u64) -> Vec<u8> {
+    encode(&host_fields(i, issued, expires))
+}
+
+const DOMAIN: &[u8] = b"orca-relay-host-challenge/v1\0";
+
+fn envelope(domain: &[u8], len: u32, transcript: &[u8], secret: &[u8], tail: &[u8]) -> Vec<u8> {
+    [domain, &len.to_be_bytes(), transcript, secret, tail].concat()
+}
+
 /// Seals (transcript, secret) to the host the way the relay does: nacl.box, mac first.
 fn seal_challenge(i: &Value, transcript: &[u8], expires_at: u64) -> RelayChallenge {
-    let mut pt = b"orca-relay-host-challenge/v1\0".to_vec();
-    pt.extend_from_slice(&(transcript.len() as u32).to_be_bytes());
-    pt.extend_from_slice(transcript);
-    pt.extend_from_slice(&hx(&i["challengeSecretHex"]));
+    let secret = hx(&i["challengeSecretHex"]);
+    let len = transcript.len() as u32;
+    seal_plaintext(
+        i,
+        envelope(DOMAIN, len, transcript, &secret, &[]),
+        expires_at,
+    )
+}
+
+/// Seals an arbitrary (possibly malformed) plaintext the way the relay would.
+fn seal_plaintext(i: &Value, mut pt: Vec<u8>, expires_at: u64) -> RelayChallenge {
     let shared = SharedKey::box_before(
         &h(&i["relayEphemeralSecretKeyHex"]),
         &h(&i["hostPublicKeyHex"]),
@@ -404,5 +525,165 @@ fn relay_host_proof_enforces_the_skew_the_window_and_every_context_field() {
     assert_eq!(
         ask(&tampered, &ctx(i), issued),
         Err(Error::ChallengeInvalid("open"))
+    );
+}
+
+const CASE_FILE: &str = "relay-host-proof.json";
+
+#[test]
+fn every_transcript_field_and_the_issued_after_expiry_case_are_enforced() {
+    let cases = vector(CASE_FILE);
+    let i = &cases["cases"][0]["inputs"];
+    let (issued, expires) = (
+        i["issuedAt"].as_u64().unwrap(),
+        i["expiresAt"].as_u64().unwrap(),
+    );
+    let host = host_of(i);
+    let ask = |f: &[(&str, Vec<u8>)]| {
+        let ch = seal_challenge(i, &encode(f), expires);
+        answer_relay_host_challenge(&host, &ch, &ctx(i), &FixedClock(issued))
+    };
+    let base = host_fields(i, issued, expires);
+    assert_eq!(base.len(), 16);
+    assert!(ask(&base).is_ok());
+    for idx in 0..base.len() {
+        let mut f = base.clone();
+        let name = f[idx].0;
+        let v = &mut f[idx].1;
+        // issuedAt needs a value that is wrong in a way the window alone would not catch.
+        let want = match name {
+            "issuedAt" => {
+                *v = (expires + 1).to_be_bytes().to_vec();
+                "issuedAt"
+            }
+            _ => {
+                match v.last_mut() {
+                    Some(b) => *b ^= 1,
+                    None => v.push(1),
+                }
+                if name == "expiresAt" {
+                    "expiry-consistent"
+                } else {
+                    name
+                }
+            }
+        };
+        assert_eq!(ask(&f), Err(Error::ChallengeInvalid(want)), "{name}");
+    }
+}
+
+#[test]
+fn malformed_envelopes_are_rejected() {
+    let cases = vector(CASE_FILE);
+    let i = &cases["cases"][0]["inputs"];
+    let (issued, expires) = (
+        i["issuedAt"].as_u64().unwrap(),
+        i["expiresAt"].as_u64().unwrap(),
+    );
+    let host = host_of(i);
+    let t = host_transcript(i, issued, expires);
+    let (n, secret) = (t.len() as u32, hx(&i["challengeSecretHex"]));
+    let ask = |pt: Vec<u8>| {
+        let ch = seal_plaintext(i, pt, expires);
+        answer_relay_host_challenge(&host, &ch, &ctx(i), &FixedClock(issued))
+    };
+    assert!(ask(envelope(DOMAIN, n, &t, &secret, &[])).is_ok());
+    let envelope_err = Err(Error::ChallengeInvalid("envelope"));
+    let bad = [
+        (
+            "wrong domain",
+            envelope(b"orca-relay-host-challenge/v2\0", n, &t, &secret, &[]),
+        ),
+        (
+            "length short by one",
+            envelope(DOMAIN, n - 1, &t, &secret, &[]),
+        ),
+        (
+            "length long by one",
+            envelope(DOMAIN, n + 1, &t, &secret, &[]),
+        ),
+        (
+            "length beyond the plaintext",
+            envelope(DOMAIN, u32::MAX, &t, &secret, &[]),
+        ),
+        ("short secret", envelope(DOMAIN, n, &t, &secret[..31], &[])),
+        ("trailing byte", envelope(DOMAIN, n, &t, &secret, &[0])),
+        ("empty", vec![]),
+    ];
+    for (what, pt) in bad {
+        assert_eq!(ask(pt), envelope_err, "{what}");
+    }
+}
+
+/// Field order is fixed by the vectors (spike 3 README) and enforced: names must be exactly
+/// the sixteen, in order, with no duplicates, nothing missing and nothing extra.
+#[test]
+fn transcript_structure_is_exact_and_ordered() {
+    let cases = vector(CASE_FILE);
+    let i = &cases["cases"][0]["inputs"];
+    let (issued, expires) = (
+        i["issuedAt"].as_u64().unwrap(),
+        i["expiresAt"].as_u64().unwrap(),
+    );
+    let host = host_of(i);
+    let ask = |f: &[(&str, Vec<u8>)]| {
+        let ch = seal_challenge(i, &encode(f), expires);
+        answer_relay_host_challenge(&host, &ch, &ctx(i), &FixedClock(issued))
+    };
+    let base = host_fields(i, issued, expires);
+    let structure = Err(Error::ChallengeInvalid("structure"));
+    let mut fifteen = base.clone();
+    fifteen.pop();
+    assert_eq!(ask(&fifteen), structure, "15 fields");
+    let mut seventeen = base.clone();
+    seventeen.push(("extra", vec![]));
+    assert_eq!(ask(&seventeen), structure, "17 fields");
+    let mut many = base.clone();
+    many.extend((0..10_000).map(|_| ("extra", vec![])));
+    assert_eq!(ask(&many), structure, "many fields");
+    let mut dup = base.clone();
+    dup[15].0 = "protocol";
+    assert_eq!(ask(&dup), structure, "duplicate name");
+    let mut reordered = base.clone();
+    reordered.swap(0, 1);
+    assert_eq!(ask(&reordered), structure, "reordered");
+}
+
+#[test]
+fn device_proofs_are_verified_strictly() {
+    let v = vector("device-proofs.json");
+    let public: [u8; 32] = h(&v["inputs"]["devicePublicKeyHex"]);
+    let hash: [u8; 32] = h(&v["inputs"]["transcriptHashHex"]);
+    let sig: [u8; 64] = h(&v["proofs"][0]["signatureHex"]);
+    assert_eq!(
+        verify_device_proof(&public, Purpose::Auth, &hash, &sig),
+        Ok(())
+    );
+    // Small-order key (the identity point) with the signature a non-strict verifier accepts
+    // for any message: R = identity, S = 0.
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let mut forged = [0u8; 64];
+    forged[0] = 1;
+    assert_eq!(
+        verify_device_proof(&identity, Purpose::Auth, &hash, &forged),
+        Err(Error::BadDeviceProof)
+    );
+    // Non-canonical S: the genuine signature with S replaced by S + L (same value mod L).
+    const L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ];
+    let mut malleated = sig;
+    let mut carry = 0u16;
+    for (b, l) in malleated[32..].iter_mut().zip(L) {
+        let s = u16::from(*b) + u16::from(l) + carry;
+        (*b, carry) = (s as u8, s >> 8);
+    }
+    assert_eq!(carry, 0);
+    assert_ne!(malleated, sig);
+    assert_eq!(
+        verify_device_proof(&public, Purpose::Auth, &hash, &malleated),
+        Err(Error::BadDeviceProof)
     );
 }
