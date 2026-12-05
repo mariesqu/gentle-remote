@@ -11,6 +11,8 @@ use rcgen::{
 
 use crate::*;
 
+mod policy;
+
 const HOUR: Duration = Duration::from_secs(3600);
 const OID: [u64; 9] = [1, 3, 6, 1, 4, 1, 11129, 2, 1];
 
@@ -432,45 +434,6 @@ fn serial17() -> Vec<u8> {
     let mut s = vec![0xFF];
     s.extend([0u8; 16]);
     s
-}
-
-#[test]
-fn long_serials_match_in_decimal_and_hex() {
-    let (long, max) = (serial17(), [0xFFu8; 20]);
-    let list = |s: &str| RevocationList::from_entries([(s.to_string(), "REVOKED".to_string())]);
-    let signed = |b: &[u8]| [&[0u8][..], b].concat(); // DER sign byte
-    assert!(list(DEC17).is_listed(&long));
-    assert!(list(DEC17).is_listed(&signed(&long)));
-    assert!(list(DEC20).is_listed(&max));
-    assert!(list(DEC20).is_listed(&signed(&max)));
-    assert!(list(&format!("ff{}", "00".repeat(16))).is_listed(&signed(&long)));
-    assert!(list(&"ff".repeat(20)).is_listed(&max));
-    assert!(!list(DEC17).is_listed(&max));
-    assert!(list("0").is_listed(&[0]));
-    assert!(list("255").is_listed(&[0, 0xFF]));
-    assert!(list("256").is_listed(&[1, 0]));
-    assert!(!list("256").is_listed(&[0xFF]));
-}
-
-#[test]
-fn revoked_long_serial_leaf_is_rejected_in_decimal_and_hex() {
-    let hex17 = format!("ff{}", "00".repeat(16));
-    for (listed, serial) in [
-        (DEC17, serial17()),
-        (DEC20, vec![0xFF; 20]),
-        (&hex17, serial17()),
-    ] {
-        let e = env();
-        *e.src.list.lock().unwrap() = Ok(RevocationList::from_entries([(
-            listed.to_string(),
-            "REVOKED".to_string(),
-        )]));
-        let c = e.issue();
-        let chain = e
-            .pki
-            .chain_serial(Some(&c), SerialNumber::from_slice(&serial));
-        assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::Revoked(0)));
-    }
 }
 
 #[test]
