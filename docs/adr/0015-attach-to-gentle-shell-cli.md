@@ -1,6 +1,8 @@
 # ADR-0015: Attach to Gentle Shell CLI sessions
 Status: Accepted 2026-12-03; EPIC-0B spike 4 GO with a Gentle Shell change ([evidence](../../spikes/04-bridge/RESULT.md)). Supersedes ADR-0004, ADR-0005 and ADR-0006.
 
+> Proposed amendment: [ADR-0018](0018-local-channel-handshake.md) (pending owner review) would add a mandatory shared-secret handshake before any other frame on all three systems, and a Windows named-pipe transport; the unix socket, its modes and the peer-uid checks would stay as an extra layer on macOS and Linux.
+
 ## Context
 The owner prefers the Gentle Shell CLI over Gentle Desktop because the CLI is more stable (decided 2026-12-01). Source-read evidence from Gentle Shell [d351ebc](https://github.com/Gentleman-Programming/gentle-shell/tree/d351ebcde747ff4be9ef18a633510f5c7e8b776b) ([audit pass 2](../UPSTREAM_AUDIT.md#audit-pass-2--2026-12-01-gentle-shell-cli-attach-point)), not executed:
 - The `gentle-desktop-feed` extension runs in TUI sessions, writes a bounded snapshot per session and accepts action files (`send_prompt`, `abort_turn`, `answer_question`, `set_permission_mode`, and others) from an owner-checked inbox.
