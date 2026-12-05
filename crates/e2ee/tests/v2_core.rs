@@ -1,7 +1,7 @@
 //! E2EE v2 core against the golden vectors generated from pinned Orca 8e2fc87.
 use gentle_remote_e2ee::{
-    Error, Hello, HostKeys, Ready, SharedKey, StaticHostKey, derive_session_keys, relay_host_id,
-    respond, transcript,
+    Error, Hello, HostKeys, Ready, SharedKey, StaticHostKey, Transport, Zeroizing,
+    derive_session_keys, relay_host_id, respond, transcript,
 };
 use serde_json::Value;
 use std::cell::Cell;
@@ -17,6 +17,17 @@ fn h32(v: &Value) -> [u8; 32] {
         .unwrap()
 }
 const FILES: [&str; 2] = ["e2ee-v2-direct.json", "e2ee-v2-relay.json"];
+
+fn sk(b: [u8; 32]) -> StaticHostKey {
+    StaticHostKey::from_secret(Zeroizing::new(b))
+}
+/// The transport of the channel the vector's hello arrived on.
+fn channel(f: &str) -> Transport {
+    match vector(f)["inputs"]["relayHostId"].as_str() {
+        Some(id) => Transport::Relay(id.to_owned()),
+        None => Transport::Direct,
+    }
+}
 
 #[test]
 fn vectors_reproduced_byte_for_byte() {
@@ -66,10 +77,11 @@ fn respond_builds_the_vector_ready() {
     for f in FILES {
         let v = vector(f);
         let (i, m) = (&v["inputs"], &v["messages"]);
-        let host = StaticHostKey::from_secret(h32(&i["hostSecretKeyHex"]));
+        let host = sk(h32(&i["hostSecretKeyHex"]));
         let nonce = h32(&i["desktopNonceHex"]);
         let hello_json = m["helloJson"].as_str().unwrap().as_bytes();
-        let out = respond(&host, hello_json, nonce).unwrap();
+        let out = respond(&host, hello_json, nonce, &channel(f)).unwrap();
+        assert_eq!(out.transport, channel(f), "{f}");
         assert_eq!(
             serde_json::from_str::<Value>(&out.ready_json).unwrap(),
             m["ready"],
@@ -145,15 +157,15 @@ fn relay_id_must_match_host_key_and_echoes_must_match() {
         relay_host_id(&h32(&i["hostPublicKeyHex"])),
         i["relayHostId"].as_str().unwrap()
     );
-    let other = StaticHostKey::from_secret([7; 32]);
+    let other = sk([7; 32]);
     let j = hello_json(FILES[1], |_| {});
     assert!(matches!(
-        respond(&other, &j, [9; 32]),
+        respond(&other, &j, [9; 32], &channel(FILES[1])),
         Err(Error::RelayHostMismatch)
     ));
-    let host = StaticHostKey::from_secret(h32(&i["hostSecretKeyHex"]));
+    let host = sk(h32(&i["hostSecretKeyHex"]));
     let hello = Hello::parse(&j).unwrap();
-    let out = respond(&host, &j, [9; 32]).unwrap();
+    let out = respond(&host, &j, [9; 32], &channel(FILES[1])).unwrap();
     let mut ready = Ready::parse(out.ready_json.as_bytes()).unwrap();
     ready.check_against(&hello, &host.public_key()).unwrap();
     assert_eq!(
@@ -172,16 +184,16 @@ fn low_order_client_key_is_rejected() {
     let j = hello_json(FILES[0], |h| {
         h["clientPublicKeyB64"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()
     });
-    let host = StaticHostKey::from_secret([7; 32]);
+    let host = sk([7; 32]);
     assert!(matches!(
-        respond(&host, &j, [9; 32]),
+        respond(&host, &j, [9; 32], &Transport::Direct),
         Err(Error::WeakSharedKey)
     ));
 }
 
 #[test]
 fn secrets_are_redacted_in_debug() {
-    let host = StaticHostKey::from_secret([0xAB; 32]);
+    let host = sk([0xAB; 32]);
     let k = SharedKey::box_before(&[1; 32], &host.public_key()).unwrap();
     for s in [format!("{host:?}"), format!("{k:?}")] {
         assert!(s.contains("redacted"), "{s}");
@@ -190,7 +202,13 @@ fn secrets_are_redacted_in_debug() {
             "{s}"
         );
     }
-    let out = respond(&host, &hello_json(FILES[0], |_| {}), [9; 32]).unwrap();
+    let out = respond(
+        &host,
+        &hello_json(FILES[0], |_| {}),
+        [9; 32],
+        &Transport::Direct,
+    )
+    .unwrap();
     assert!(format!("{:?}", out.keys).contains("redacted"));
 }
 
@@ -210,14 +228,12 @@ impl HostKeys for Counting {
 #[test]
 fn handshake_is_generic_over_host_keys() {
     let v = vector(FILES[0]);
-    let host = Counting(
-        StaticHostKey::from_secret(h32(&v["inputs"]["hostSecretKeyHex"])),
-        Cell::new(0),
-    );
+    let host = Counting(sk(h32(&v["inputs"]["hostSecretKeyHex"])), Cell::new(0));
     let out = respond(
         &host,
         &hello_json(FILES[0], |_| {}),
         h32(&v["inputs"]["desktopNonceHex"]),
+        &Transport::Direct,
     )
     .unwrap();
     assert_eq!(host.1.get(), 1);
@@ -225,4 +241,59 @@ fn handshake_is_generic_over_host_keys() {
         out.keys.session_id(),
         &h32(&v["keySchedule"]["sessionIdHex"])
     );
+}
+
+fn ready_json(f: &str, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut r = vector(f)["messages"]["ready"].clone();
+    edit(&mut r);
+    serde_json::to_vec(&r).unwrap()
+}
+
+#[test]
+fn ready_rejection_paths_return_specific_errors() {
+    let m = |why| Err(Error::Malformed(why));
+    assert_eq!(Ready::parse(b"{not json"), m("not a JSON object"));
+    let legacy = ready_json(FILES[1], |r| r["v"] = 1.into());
+    assert_eq!(Ready::parse(&legacy), Err(Error::Legacy));
+    let sel = ready_json(FILES[1], |r| r["selection"]["framing"] = 1.into());
+    assert_eq!(Ready::parse(&sel), m("unsupported selection"));
+    let extra = ready_json(FILES[1], |r| r["extra"] = 1.into());
+    assert_eq!(Ready::parse(&extra), m("unexpected or missing keys"));
+    let b64 = ready_json(FILES[1], |r| {
+        r["desktopNonceB64"] = "cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo9=".into()
+    });
+    assert_eq!(Ready::parse(&b64), m("not canonical base64 of 32 bytes"));
+}
+
+#[test]
+fn check_against_rejects_a_context_that_differs_from_the_hello() {
+    let hello = Hello::parse(&hello_json(FILES[1], |_| {})).unwrap();
+    let ready = Ready::parse(&ready_json(FILES[0], |_| {})).unwrap();
+    // Same host key and nonce echo, only the transport differs.
+    let host_key = ready.desktop_public_key;
+    let mut ready = ready;
+    ready.client_nonce = hello.client_nonce;
+    assert_eq!(
+        ready.check_against(&hello, &host_key),
+        Err(Error::Malformed("context differs from hello"))
+    );
+}
+
+#[test]
+fn respond_rejects_a_hello_claiming_another_transport_than_its_channel() {
+    let v = vector(FILES[0]);
+    let host = sk(h32(&v["inputs"]["hostSecretKeyHex"]));
+    let direct = hello_json(FILES[0], |_| {});
+    let relay = hello_json(FILES[1], |_| {});
+    let relay_id = channel(FILES[1]);
+    // Direct channel, relay claim; relay channel, direct claim.
+    assert!(matches!(
+        respond(&host, &relay, [9; 32], &Transport::Direct),
+        Err(Error::TransportMismatch)
+    ));
+    let host_relay = sk(h32(&vector(FILES[1])["inputs"]["hostSecretKeyHex"]));
+    assert!(matches!(
+        respond(&host_relay, &direct, [9; 32], &relay_id),
+        Err(Error::TransportMismatch)
+    ));
 }
