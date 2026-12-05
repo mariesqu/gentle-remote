@@ -8,7 +8,7 @@ use std::os::unix::net::UnixListener as StdListener;
 
 use common::{Fake, TempDir};
 use gentle_remote_shell_client::{
-    Client, Config, Error, check_peer, check_socket_file, current_uid,
+    Client, Config, Error, check_peer, check_socket_file, current_uid, read_secret,
 };
 use tokio::net::UnixStream;
 
@@ -128,4 +128,23 @@ async fn connect_refuses_when_the_expected_identity_is_not_the_socket_owner() {
     };
     let result = Client::connect(&fake.sock, config).await;
     assert!(matches!(result, Err(Error::Insecure(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn refuses_a_secret_file_whose_full_mode_is_not_exactly_0600() {
+    let dir = TempDir::new();
+    let path = dir.path().join("s-x.secret");
+    std::fs::write(&path, [0u8; 32]).unwrap();
+    // the permission bits are 0600, but the setuid bit makes the full mode 04600: refused
+    chmod(&path, 0o4600);
+    assert!(
+        matches!(
+            read_secret(&dir.path().join("s-x.sock"), current_uid()),
+            Err(Error::Secret(m)) if m.contains("mode")
+        ),
+        "a user-owned 32-byte 04600 secret is refused"
+    );
+    chmod(&path, 0o600);
+    read_secret(&dir.path().join("s-x.sock"), current_uid())
+        .expect("the exactly-0600 32-byte secret is accepted");
 }

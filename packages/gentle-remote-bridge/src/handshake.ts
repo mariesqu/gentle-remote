@@ -56,18 +56,22 @@ const parseLine = (line: string): Record<string, unknown> | undefined => {
 	return value as Record<string, unknown>;
 };
 
-/** `{"t":"auth.init","v":1,"nonce":H}` and nothing else. */
+/** The frame carries exactly these keys — an extra key refuses it. */
+const hasExactKeys = (frame: Record<string, unknown>, keys: readonly string[]): boolean =>
+	Object.keys(frame).length === keys.length && keys.every((key) => Object.hasOwn(frame, key));
+
+/** `"t":"auth.init","v":1,"nonce":H` and nothing else: an extra key refuses the frame. */
 export const parseAuthInit = (line: string): { nonce: Buffer } | undefined => {
 	const frame = parseLine(line);
-	if (frame === undefined || frame["t"] !== "auth.init" || frame["v"] !== 1 || typeof frame["nonce"] !== "string") return undefined;
+	if (frame === undefined || !hasExactKeys(frame, ["t", "v", "nonce"]) || frame["t"] !== "auth.init" || frame["v"] !== 1 || typeof frame["nonce"] !== "string") return undefined;
 	const nonce = unb64(frame["nonce"]);
 	return nonce === undefined ? undefined : { nonce };
 };
 
-/** `{"t":"auth.proof","v":1,"mac":MH}` from the host. */
+/** `{"t":"auth.proof","v":1,"mac":MH}` from the host, and nothing else: an extra key refuses the frame. */
 export const parseAuthProof = (line: string): { mac: Buffer } | undefined => {
 	const frame = parseLine(line);
-	if (frame === undefined || frame["t"] !== "auth.proof" || frame["v"] !== 1 || typeof frame["mac"] !== "string") return undefined;
+	if (frame === undefined || !hasExactKeys(frame, ["t", "v", "mac"]) || frame["t"] !== "auth.proof" || frame["v"] !== 1 || typeof frame["mac"] !== "string") return undefined;
 	const mac = unb64(frame["mac"]);
 	return mac === undefined ? undefined : { mac };
 };
@@ -116,6 +120,12 @@ const removeStaleSecretTemps = (path: string): void => {
 /** Best-effort close of a secret fd: a double close must never mask the real error. */
 const closeSecretFd = (fd: number): void => { try { closeSync(fd); } catch { /* already closed */ } };
 
+/** The errno/code of a failed filesystem call, when it has one: ` (ENOSPC)`, else empty. */
+const errnoSuffix = (error: unknown): string => {
+	const code = (error as NodeJS.ErrnoException).code;
+	return code === undefined ? "" : ` (${code})`;
+};
+
 /**
  * Writes the fresh 32-byte session secret before the listen, atomically: the bytes go to an exclusive
  * temp file in the same directory (mode 0600, fsynced), which is installed at `path` with `link` —
@@ -124,7 +134,8 @@ const closeSecretFd = (fd: number): void => { try { closeSync(fd); } catch { /* 
  * a regular, user-owned, 0600 file of exactly 32 bytes (our own crash leftover: no live bridge can
  * share this socket path's start lock); anything else — a symlink, another user's file, a wrong mode
  * or size — is refused and left untouched. A write that cannot deliver all 32 bytes removes its temp
- * and fails the start. Returns the secret and the identity of the file that holds it — with the
+ * and fails the start; the error keeps the failing operation and its errno/code, never the secret's
+ * bytes. Returns the secret and the identity of the file that holds it — with the
  * file's fd, held open until the cleanup — so a later stop removes only that file.
  */
 export const writeSessionSecret = (path: string, options: WriteSessionSecretOptions = {}): WrittenSessionSecret => {
@@ -141,26 +152,34 @@ export const writeSessionSecret = (path: string, options: WriteSessionSecretOpti
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "EEXIST" && tempCollisions < 16) { tempCollisions += 1; continue; }
-			throw new BridgeStartError("unsafe_secret", `cannot create ${path}${code === undefined ? "" : ` (${code})`}`);
+			throw new BridgeStartError("unsafe_secret", `cannot create ${path}${errnoSuffix(error)}`);
 		}
-		// The final path is still untouched: any failure from here removes only the temp.
-		try {
-			let written = 0;
-			while (written < secret.length) {
-				const count = write(fd, secret.subarray(written));
-				if (count <= 0) throw new Error("the secret was not fully written");
-				written += count;
+		// The final path is still untouched: any failure from here removes only the temp. Each step
+		// keeps its operation and its errno/code in the error — never the secret's bytes.
+		const step = <T>(operation: string, run: () => T): T => {
+			try { return run(); } catch (error) {
+				throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_secret", `cannot create ${path}: the ${operation} failed${errnoSuffix(error)}`);
 			}
-			chmodSync(tmp, 0o600); // umask can only have removed bits; 0600 is forced
-			const tmpStat = lstatSync(tmp);
-			if (!tmpStat.isFile() || tmpStat.uid !== currentUid() || (tmpStat.mode & 0o777) !== 0o600 || tmpStat.size !== MAC_BYTES) {
-					throw new BridgeStartError("unsafe_secret", `${tmp} is not a private file of this user`);
+		};
+		try {
+			step("write", () => {
+				let written = 0;
+				while (written < secret.length) {
+					const count = write(fd, secret.subarray(written));
+					if (count <= 0) throw new Error("the write made no progress");
+					written += count;
 				}
-			fsyncSync(fd); // on disk before the final path exists
+			});
+			step("chmod", () => { chmodSync(tmp, 0o600); }); // umask can only have removed bits; 0600 is forced
+			const tmpStat = step("stat", () => lstatSync(tmp));
+			if (!tmpStat.isFile() || tmpStat.uid !== currentUid() || (tmpStat.mode & 0o777) !== 0o600 || tmpStat.size !== MAC_BYTES) {
+				throw new BridgeStartError("unsafe_secret", `${tmp} is not a private file of this user`);
+			}
+			step("fsync", () => { fsyncSync(fd); }); // on disk before the final path exists
 		} catch (error) {
 			try { unlinkSync(tmp); } catch { /* already gone */ }
 			closeSecretFd(fd); // a failed start never leaves the fd behind
-			throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_secret", `cannot create ${path}: the secret was not fully written`);
+			throw error;
 		}
 		// Atomic install: the final path appears only complete, or not at all.
 		try {
@@ -168,12 +187,13 @@ export const writeSessionSecret = (path: string, options: WriteSessionSecretOpti
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			try { unlinkSync(tmp); } catch { /* already gone */ }
-			if (code !== "EEXIST" || finalCollisions > 0) { closeSecretFd(fd); throw new BridgeStartError("unsafe_secret", `cannot create ${path}${code === undefined ? "" : ` (${code})`}`); }
+			if (code !== "EEXIST" || finalCollisions > 0) { closeSecretFd(fd); throw new BridgeStartError("unsafe_secret", `cannot create ${path}: the link failed${errnoSuffix(error)}`); }
 			finalCollisions += 1;
 			let stat;
 			try { stat = lstatSync(path); } catch { closeSecretFd(fd); continue; } // gone already: link again
-			// Only ever our own crash leftover: a regular, user-owned, 0600 file of exactly 32 bytes.
-			if (!stat.isFile() || stat.uid !== currentUid() || (stat.mode & 0o777) !== 0o600 || stat.size !== MAC_BYTES) { closeSecretFd(fd); throw new BridgeStartError("unsafe_secret", `${path} exists and is not a secret file of this user; refusing to replace it`); }
+			// Only ever our own crash leftover: a regular, user-owned file of exactly 32 bytes whose full
+			// mode is 0600 — a setuid, setgid or sticky bit refuses it.
+			if (!stat.isFile() || stat.uid !== currentUid() || (stat.mode & 0o7777) !== 0o600 || stat.size !== MAC_BYTES) { closeSecretFd(fd); throw new BridgeStartError("unsafe_secret", `${path} exists and is not a secret file of this user; refusing to replace it`); }
 			unlinkSync(path);
 			closeSecretFd(fd); // this attempt's inode is left unnamed: a fresh one is installed next round
 			continue;

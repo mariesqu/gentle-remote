@@ -31,9 +31,10 @@ pub fn secret_and_channel(socket: &Path) -> Result<(PathBuf, String), Error> {
 }
 
 /// Reads the per-session secret, with the same safety as the socket checks (ADR-0018): a
-/// regular file owned by `uid` with mode exactly 0600, opened with no-follow and non-blocking
-/// flags so a symlink or a swap never passes, holding exactly 32 bytes. Anything else fails
-/// closed with a typed error; the secret's value never appears in one.
+/// regular file owned by `uid` whose full permission mode (setuid, setgid and sticky bits
+/// included) is exactly 0600, opened with no-follow and non-blocking flags so a symlink or a
+/// swap never passes, holding exactly 32 bytes. Anything else fails closed with a typed error;
+/// the secret's value never appears in one.
 pub fn read_secret(socket: &Path, uid: u32) -> Result<[u8; 32], Error> {
     let (path, _) = secret_and_channel(socket)?;
     read_secret_file(&path, uid)
@@ -70,11 +71,11 @@ pub fn read_secret_file(path: &Path, uid: u32) -> Result<[u8; 32], Error> {
             meta.uid()
         )));
     }
-    if meta.mode() & 0o777 != 0o600 {
+    if meta.mode() & 0o7777 != 0o600 {
         return Err(Error::Secret(format!(
             "{} mode {:o} is not 600",
             path.display(),
-            meta.mode() & 0o777
+            meta.mode() & 0o7777
         )));
     }
     let mut file = file;
