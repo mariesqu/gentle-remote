@@ -80,6 +80,10 @@ pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
 }
 
 /// Create the temp file: mode 0600 on Unix, `create_new` everywhere.
+///
+/// Known surviving mutant: dropping `create_new` is not caught, because the temp name is
+/// random (64 bits) and a collision cannot be forced; `write_via_temp` is tested for the
+/// collision outcome by pre-creating the file, which `create_new` is what turns into an error.
 fn create_temp(tmp: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -165,17 +169,43 @@ fn write_inner(
     for b in nonce {
         tmp_name.push(format!("{b:02x}"));
     }
-    let tmp = dir.join(tmp_name);
+    write_via_temp(path, bytes, sync, replace, &dir.join(tmp_name))
+}
 
-    let renamed = (|| -> std::io::Result<()> {
-        let mut f = create_temp(&tmp)?;
+/// `write_inner` with the temp path chosen by the caller (a seam so a temp-name collision is
+/// testable; the random name cannot be forced to collide).
+fn write_via_temp(
+    path: &Path,
+    bytes: &[u8],
+    sync: &dyn Fn(&Path) -> std::io::Result<()>,
+    replace: bool,
+    tmp: &Path,
+) -> Result<(), BlobError> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let tmp = tmp.to_path_buf();
+
+    // A file already at the temp name is not ours: leave it alone, and report a collision as
+    // `Io`, never as the target's `AlreadyExists`. From here on the temp file is ours.
+    let mut f = match create_temp(&tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            return Err(std::io::Error::other("temp file name collision").into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let tmp_ref = &tmp;
+    let renamed = (move || -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
+        // Closed before the rename (Windows cannot rename an open file).
         drop(f);
         if replace {
-            fs::rename(&tmp, path)
+            fs::rename(tmp_ref, path)
         } else {
-            fs::hard_link(&tmp, path)
+            fs::hard_link(tmp_ref, path)
         }
     })();
     if let Err(e) = renamed {
@@ -206,6 +236,9 @@ pub fn read_blob(path: &Path) -> Result<Vec<u8>, BlobError> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(BlobError::Missing),
         Err(e) => return Err(e.into()),
     };
+    // Known surviving mutant: on Unix this pre-check is redundant (the `O_NOFOLLOW` open and the
+    // regular-file check in `open_and_read` refuse the same paths), so removing it is not
+    // observable there. It matters on Windows, where the open is the only other guard.
     if !before.file_type().is_file() || is_reparse_point(&before) {
         return Err(BlobError::NotRegular);
     }
@@ -243,9 +276,13 @@ pub(crate) fn open_and_read(path: &Path, before: &fs::Metadata) -> Result<Vec<u8
     // The path may have been swapped between the check and the open: the opened file must be
     // the very file that was checked.
     let meta = file.metadata()?;
+    // Known surviving mutant: the `dev` comparison cannot be exercised without two file
+    // systems on one path; the `ino` comparison is tested by the swapped-file test.
     if !meta.is_file() || meta.dev() != before.dev() || meta.ino() != before.ino() {
         return Err(BlobError::NotRegular);
     }
+    // Known surviving mutant: the owner check is covered only by the root-only ignored test
+    // `blob_owned_by_another_uid_is_refused`; an unprivileged run cannot own a file as another uid.
     if meta.uid() != geteuid().as_raw() {
         return Err(BlobError::NotOwned);
     }
@@ -400,5 +437,38 @@ mod tests {
         };
         write_blob_with(&p, b"x", &record).unwrap();
         assert_eq!(*seen.borrow(), vec![d.path().to_path_buf()]);
+    }
+
+    /// A file already at the temp name is not ours: it must survive, and the collision is an
+    /// `Io` error, never the target's `AlreadyExists`, in both write modes.
+    #[test]
+    fn temp_name_collision_keeps_the_other_file_and_is_io_not_already_exists() {
+        for replace in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("blob");
+            let tmp = d.path().join(".blob.tmp-collide");
+            fs::write(&tmp, b"someone else").unwrap();
+            let r = write_via_temp(&p, b"mine", &sync_dir, replace, &tmp);
+            assert!(
+                matches!(r, Err(BlobError::Io(_))),
+                "replace={replace}: {r:?}"
+            );
+            assert_eq!(fs::read(&tmp).unwrap(), b"someone else");
+            assert!(!p.exists(), "nothing is installed at the target");
+        }
+    }
+
+    /// An existing target in no-replace mode is still `AlreadyExists`, and only our own temp
+    /// file is removed.
+    #[test]
+    fn existing_target_is_already_exists_and_cleans_only_its_own_temp() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("blob");
+        fs::write(&p, b"old").unwrap();
+        let tmp = d.path().join(".blob.tmp-mine");
+        let r = write_via_temp(&p, b"new", &sync_dir, false, &tmp);
+        assert!(matches!(r, Err(BlobError::AlreadyExists)), "{r:?}");
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&p).unwrap(), b"old");
     }
 }
