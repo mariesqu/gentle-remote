@@ -328,6 +328,34 @@ mod tests {
             cursor.check_next_page(below_full),
             Err(Refusal::LowerCounter)
         );
+        // Same on the first page, with and without records.
+        let below_empty = Reply::Page {
+            head: below,
+            records: &[],
+        };
+        let below_full = Reply::Page {
+            head: below,
+            records: &c[2..],
+        };
+        assert_eq!(
+            cursor.check_first_page(Some(&c[1]), below_empty),
+            Err(Refusal::LowerCounter)
+        );
+        assert_eq!(
+            cursor.check_first_page(Some(&c[1]), below_full),
+            Err(Refusal::LowerCounter)
+        );
+        // Precedence: a below-pin head is LowerCounter even when the records are also corrupt.
+        let mut corrupt = c[2..].to_vec();
+        corrupt[0].devices[0] ^= 1;
+        let below_corrupt = Reply::Page {
+            head: below,
+            records: &corrupt,
+        };
+        assert_eq!(
+            cursor.check_next_page(below_corrupt),
+            Err(Refusal::LowerCounter)
+        );
     }
 
     #[test]
