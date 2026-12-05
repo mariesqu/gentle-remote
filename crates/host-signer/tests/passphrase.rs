@@ -251,6 +251,9 @@ fn create_returns_an_existing_file_as_already_exists() {
     );
 }
 
+// Unix only: a path below a regular file fails with ENOTDIR there; Windows reports it as
+// NotFound, so the premise does not hold.
+#[cfg(unix)]
 #[test]
 fn create_returns_a_pre_check_error_other_than_not_found() {
     let d = tempfile::tempdir().unwrap();
