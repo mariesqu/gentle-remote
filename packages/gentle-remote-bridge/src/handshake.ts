@@ -19,9 +19,14 @@ export const AUTH_DEADLINE_MS = 2_000;
 
 export const b64 = (bytes: Buffer): string => bytes.toString("base64url");
 
-/** Exactly 32 bytes of base64url without padding, else undefined (the value is never echoed). */
-export const unb64 = (text: string): Buffer | undefined =>
-	/^[A-Za-z0-9_-]{43}$/.test(text) ? Buffer.from(text, "base64url") : undefined;
+/** Exactly 32 bytes of base64url without padding, else undefined (the value is never echoed).
+ * The encoding must also be canonical: the decoded bytes re-encode to the very input string,
+ * so a last character with non-zero unused bits is refused, exactly like the Rust decoder. */
+export const unb64 = (text: string): Buffer | undefined => {
+	if (!/^[A-Za-z0-9_-]{43}$/.test(text)) return undefined;
+	const bytes = Buffer.from(text, "base64url");
+	return b64(bytes) === text ? bytes : undefined;
+};
 
 /** `HMAC-SHA256(secret, T || role || H || B || C)`, byte-exact per ADR-0018: the domain tag, the
  * role, both nonces (the host's first in both MACs) and the channel name, no separators. */

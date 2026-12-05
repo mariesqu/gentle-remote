@@ -48,6 +48,18 @@ fn expect_handshake_failure(result: Result<Client, Error>) {
     }
 }
 
+/// A rejected proof — a wrong secret, a corrupt MAC — must surface as the very typed auth
+/// failure the handshake closes the connection with, matching the variant, never a success
+/// or a bare timeout.
+fn expect_auth_failure(result: Result<Client, Error>) {
+    match result {
+        Err(Error::Auth(_)) => {}
+        Err(Error::Timeout(stage)) => panic!("only a {stage} timeout: the handshake did not run"),
+        Err(other) => panic!("expected the typed auth failure, got {other:?}"),
+        Ok(_) => panic!("the connect succeeded without the handshake"),
+    }
+}
+
 #[tokio::test]
 async fn the_exchange_completes_and_then_the_normal_hello_flow_runs() {
     let (result, server) = start(Config::default(), |mut c| async move {
@@ -119,7 +131,7 @@ async fn a_bridge_with_a_different_secret_is_refused_and_the_hello_flow_never_ru
         c
     })
     .await;
-    expect_handshake_failure(result);
+    expect_auth_failure(result);
     drop(server.await.unwrap());
 }
 
@@ -138,7 +150,7 @@ async fn a_bridge_with_a_corrupted_mac_is_refused_and_the_hello_flow_never_runs(
         c
     })
     .await;
-    expect_handshake_failure(result);
+    expect_auth_failure(result);
     drop(server.await.unwrap());
 }
 
