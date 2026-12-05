@@ -46,9 +46,11 @@ pub fn compute_mac(
 }
 
 /// The ADR-0018 handshake frames. The `"t"` tag can never collide with a stream frame's
-/// `"type"` or a command's `"cmd"`, so a handshake frame is never mistaken for one.
+/// `"type"` or a command's `"cmd"`, so a handshake frame is never mistaken for one. A frame
+/// carrying any key the exchange does not name is refused, matching the bridge's exact-key
+/// check: a verifying MAC must not be enough.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "t")]
+#[serde(tag = "t", deny_unknown_fields)]
 enum AuthFrame {
     #[serde(rename = "auth.init")]
     Init { v: u32, nonce: String },
