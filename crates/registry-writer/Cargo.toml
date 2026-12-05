@@ -11,6 +11,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+fd-lock = "4.0.4"
 gentle-remote-host-signer = { path = "../host-signer" }
 gentle-remote-pairing = { path = "../pairing" }
 gentle-remote-registry = { path = "../registry" }
@@ -24,3 +25,6 @@ thiserror = "2.0.21"
 gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
 gentle-remote-phone-pin = { path = "../phone-pin" }
 tempfile = { version = "3.27.0", default-features = false }
+
+[target."cfg(unix)".dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
