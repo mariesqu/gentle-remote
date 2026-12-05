@@ -200,7 +200,7 @@ fn valid_key_is_accepted_and_reports_the_lower_level() {
     assert_eq!(p.security_level, SecurityLevel::TrustedEnvironment);
     assert_eq!(ok(2, 2).unwrap().security_level, SecurityLevel::StrongBox);
     assert_eq!(p.attestation_version, 4);
-    // Version 3 (keymaster 4), unknown tags and a password-only auth type are tolerated.
+    // Version 3 (keymaster 4), unknown tags and a fingerprint-only auth type (2; password is 1) are tolerated.
     let hw = good_auth()
         .set(504, Some(int(2)))
         .set(600, Some(int(9)))
@@ -495,6 +495,192 @@ fn duplicate_tags_and_trailing_bytes_are_rejected() {
     let mut d = description(4, 1, 1, &good_sw(), &good_auth());
     d.push(0);
     assert_eq!(run(d, &k, &k), Err(AuthzError::Malformed));
+}
+
+/// A list of `extra` unknown unique tags on top of the good one (7 elements).
+fn padded(extra: u32) -> Auth {
+    let mut hw = good_auth();
+    for i in 0..extra {
+        hw.0.push((1000 + i, int(0)));
+    }
+    hw
+}
+
+#[test]
+fn authorization_list_is_capped_at_128_elements() {
+    assert_eq!(good_auth().0.len(), 7);
+    assert!(with(padded(121)).is_ok()); // exactly 128
+    assert_eq!(with(padded(122)), Err(AuthzError::Malformed)); // 129
+    // The cap also applies to softwareEnforced when its app id is read.
+    let mut sw = good_sw();
+    for i in 0..128 {
+        sw.0.push((1000 + i, int(0)));
+    }
+    assert_eq!(
+        with_sw(sw, good_auth().set(709, None)),
+        Err(AuthzError::Malformed)
+    );
+}
+
+#[test]
+fn missing_curve_is_accepted_only_with_a_256_bit_hardware_key_size() {
+    let no_curve = || good_auth().set(10, None);
+    let size = |bits: &[u8]| Some(tlv(2, bits));
+    // Keymaster 4 omits ecCurve: keySize 256 (01 00) stands in for it.
+    assert!(with(no_curve().set(3, size(&[1, 0]))).is_ok());
+    // No curve and no or another key size.
+    assert_eq!(with(no_curve()), Err(AuthzError::Curve));
+    assert_eq!(
+        with(no_curve().set(3, size(&[0, 0x80]))),
+        Err(AuthzError::Curve)
+    ); // 128
+    assert_eq!(
+        with(no_curve().set(3, size(&[1, 0x80]))),
+        Err(AuthzError::Curve)
+    ); // 384
+    // A key size only in softwareEnforced does not count.
+    let sw = good_sw().set(3, size(&[1, 0]));
+    assert_eq!(with_sw(sw, no_curve()), Err(AuthzError::Curve));
+    // A present curve must still be P-256, whatever the key size says.
+    assert_eq!(
+        with(good_auth().set(10, Some(int(2))).set(3, size(&[1, 0]))),
+        Err(AuthzError::Curve)
+    );
+    assert!(with(good_auth().set(3, size(&[1, 0x80]))).is_ok()); // curve 1 wins
+}
+
+#[test]
+fn attested_debug_prints_lengths_never_the_bytes() {
+    let a = Attested {
+        extension: vec![0xAB; 5],
+        leaf_spki_der: vec![0xCD; 7],
+    };
+    let s = format!("{a:?} {a:#?}");
+    assert!(s.contains("leaf_spki: <7 bytes>"), "{s}");
+    assert!(s.contains("extension: <5 bytes>"), "{s}");
+    for leak in ["171", "205", "AB", "ab", "CD", "cd", "["] {
+        assert!(!s.contains(leak), "{leak} in {s}");
+    }
+}
+
+#[test]
+fn tag_shapes_are_checked() {
+    let k = spki();
+    let bad = Err(AuthzError::Malformed);
+    let d = description(4, 1, 1, &good_sw(), &good_auth());
+    assert_eq!(&d[..3], &[0x30, 0x81, d[2]]);
+    // The outer tag must be SEQUENCE: a SET with the same content.
+    let mut set = d.clone();
+    set[0] = 0x31;
+    assert_eq!(run(set, &k, &k), bad);
+    // Each KeyDescription field has its own tag.
+    let sw_at = 28;
+    let hw_at = sw_at + good_sw().der().len();
+    let fields = [
+        (3, 0x02, 0x04),  // attestationVersion as OCTET STRING
+        (6, 0x0A, 0x02),  // attestationSecurityLevel as INTEGER
+        (9, 0x02, 0x04),  // keyMintVersion as OCTET STRING
+        (12, 0x0A, 0x02), // keyMintSecurityLevel as INTEGER
+        (15, 0x04, 0x0C), // attestationChallenge as UTF8String
+        (26, 0x04, 0x0C), // uniqueId as UTF8String
+        (sw_at, 0x30, 0x31),
+        (hw_at, 0x30, 0x31),
+    ];
+    for (at, was, now) in fields {
+        assert_eq!(d[at], was, "offset {at}");
+        let mut m = d.clone();
+        m[at] = now;
+        assert_eq!(run(m, &k, &k), bad, "offset {at}");
+    }
+    // AuthorizationList elements must be constructed: [2] primitive instead of [2] EXPLICIT.
+    let needle = [0xA2, 3, 2, 1, 3];
+    let at = d.windows(5).position(|w| w == needle).unwrap();
+    let mut prim = d.clone();
+    prim[at] = 0x82;
+    assert_eq!(run(prim, &k, &k), bad);
+    // The 709 value must be an OCTET STRING, in software and in hardware.
+    let utf8 = Auth(vec![(709, tlv(0x0C, &app_id(PKG, DIGEST)))]);
+    assert_eq!(with_sw(utf8, good_auth()), bad);
+    let mut hw = good_auth();
+    hw.0.push((709, tlv(0x0C, &app_id(PKG, DIGEST))));
+    assert_eq!(with_sw(Auth(vec![]), hw), bad);
+    // AttestationApplicationId and its package info must be SEQUENCEs.
+    let info = tlv(0x30, &[tlv(4, PKG.as_bytes()), int(1)].concat());
+    let digests = tlv(0x31, &tlv(4, &DIGEST));
+    let id = |outer: u8, info: Vec<u8>| {
+        with_sw(
+            sw_id(tlv(outer, &[tlv(0x31, &info), digests.clone()].concat())),
+            good_auth(),
+        )
+    };
+    assert!(id(0x30, info.clone()).is_ok());
+    assert_eq!(id(0x31, info.clone()), bad);
+    let mut set_info = info.clone();
+    set_info[0] = 0x31;
+    assert_eq!(id(0x30, set_info), bad);
+}
+
+#[test]
+fn wrong_der_types_and_widths_are_rejected() {
+    let rot = |b: Vec<u8>| with(good_auth().set(704, Some(tlv(0x30, &b))));
+    assert_eq!(
+        rot([tlv(4, &[5; 32]), tlv(2, &[0xFF]), tlv(10, &[0])].concat()),
+        Err(AuthzError::UnverifiedBoot)
+    );
+    assert_eq!(
+        rot([tlv(4, &[5; 32]), tlv(1, &[0xFF]), tlv(2, &[0])].concat()),
+        Err(AuthzError::UnverifiedBoot)
+    );
+    assert_eq!(
+        with(good_auth().set(1, Some(tlv(0x30, &int(2))))),
+        Err(AuthzError::Malformed)
+    );
+    assert_eq!(
+        with(good_auth().set(2, Some(tlv(4, &[3])))),
+        Err(AuthzError::Malformed)
+    );
+    assert_eq!(
+        with(good_auth().set(505, Some(tlv(2, &[1, 0, 0, 0, 0, 0, 0, 0, 0])))),
+        Err(AuthzError::Malformed)
+    );
+    let k = spki();
+    let mut d = description(4, 1, 1, &good_sw(), &good_auth());
+    assert_eq!(&d[3..6], &[2u8, 1, 4]);
+    d[5] = 0x80; // version -128
+    assert_eq!(run(d, &k, &k), Err(AuthzError::UnsupportedVersion));
+    let info = tlv(0x30, &[tlv(4, PKG.as_bytes()), int(1)].concat());
+    let id = tlv(
+        0x30,
+        &[tlv(0x31, &info), tlv(0x31, &tlv(0x0C, &DIGEST))].concat(),
+    );
+    assert_eq!(with_sw(sw_id(id), good_auth()), Err(AuthzError::CertDigest));
+}
+
+#[test]
+fn p256_point_under_a_wrong_oid_never_matches() {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let pt = key.public_key_raw();
+    let good = ec_spki(&tlv(6, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7]), pt);
+    let k1 = ec_spki(&tlv(6, &[0x2B, 0x81, 0x04, 0, 0x0A]), pt);
+    let alg = [
+        tlv(6, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 2, 2]),
+        tlv(6, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7]),
+    ]
+    .concat();
+    let bad_alg = tlv(
+        0x30,
+        &[tlv(0x30, &alg), tlv(3, &[vec![0], pt.to_vec()].concat())].concat(),
+    );
+    let d = description(4, 1, 1, &good_sw(), &good_auth());
+    for (a, b) in [
+        (&good, &k1),
+        (&k1, &good),
+        (&k1, &k1),
+        (&bad_alg, &good),
+        (&good, &bad_alg),
+    ] {
+        assert_eq!(run(d.clone(), a, b), Err(AuthzError::KeyMismatch));
+    }
 }
 
 #[test]

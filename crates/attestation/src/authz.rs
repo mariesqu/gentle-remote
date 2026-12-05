@@ -14,6 +14,8 @@
 //! `RootOfTrust ::= SEQUENCE { verifiedBootKey OCTET STRING, deviceLocked BOOLEAN,
 //! verifiedBootState ENUMERATED, verifiedBootHash OCTET STRING OPTIONAL }`.
 
+use std::collections::BTreeSet;
+
 use der::asn1::AnyRef;
 use der::{Decode, Reader, SliceReader, Tag, TagNumber, Tagged};
 use x509_cert::spki::SubjectPublicKeyInfoOwned;
@@ -23,6 +25,9 @@ use crate::Attested;
 const MIN_VERSION: i64 = 3;
 const EC_ALGORITHM: i64 = 3;
 const P256_CURVE: i64 = 1;
+const P256_KEY_SIZE: i64 = 256;
+/// Real lists hold about ten elements; the cap bounds the work an attacker-chosen one costs.
+const MAX_LIST_ELEMENTS: usize = 128;
 const SIGN: i64 = 2;
 const ORIGIN_GENERATED: i64 = 0;
 const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
@@ -132,7 +137,13 @@ pub fn verify_key_properties(
     if list.algorithm != Some(EC_ALGORITHM) {
         return Err(AuthzError::Algorithm);
     }
-    if list.curve != Some(P256_CURVE) {
+    // Keymaster 4 omits ecCurve: then a 256-bit hardware keySize is accepted, and `check_key`
+    // proves the key is P-256 by comparing it with the registration key.
+    let curve_ok = match list.curve {
+        Some(c) => c == P256_CURVE,
+        None => list.key_size == Some(P256_KEY_SIZE),
+    };
+    if !curve_ok {
         return Err(AuthzError::Curve);
     }
     if list.no_auth_required {
@@ -167,6 +178,7 @@ pub fn verify_key_properties(
 struct AuthList<'a> {
     purpose: Option<Vec<i64>>,
     algorithm: Option<i64>,
+    key_size: Option<i64>,
     curve: Option<i64>,
     no_auth_required: bool,
     user_auth_type: Option<i64>,
@@ -179,7 +191,7 @@ struct AuthList<'a> {
 impl<'a> AuthList<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self, AuthzError> {
         let mut r = SliceReader::new(bytes).map_err(|_| Bad)?;
-        let (mut out, mut seen) = (Self::default(), Vec::new());
+        let (mut out, mut seen) = (Self::default(), BTreeSet::<u32>::new());
         while !r.is_finished() {
             let f = AnyRef::decode(&mut r).map_err(|_| Bad)?;
             let Tag::ContextSpecific {
@@ -189,14 +201,14 @@ impl<'a> AuthList<'a> {
             else {
                 return Err(Bad);
             };
-            if seen.contains(&n) {
-                return Err(Bad); // a duplicated tag is ambiguous
+            if seen.len() >= MAX_LIST_ELEMENTS || !seen.insert(n) {
+                return Err(Bad); // too long, or a duplicated tag (ambiguous)
             }
-            seen.push(n);
             let inner = || AnyRef::from_der(f.value()).map_err(|_| Bad);
             match n {
                 1 => out.purpose = Some(int_set(inner()?)?),
                 2 => out.algorithm = Some(int(inner()?)?),
+                3 => out.key_size = Some(int(inner()?)?),
                 10 => out.curve = Some(int(inner()?)?),
                 503 => {
                     if !inner()?.is_null() {
