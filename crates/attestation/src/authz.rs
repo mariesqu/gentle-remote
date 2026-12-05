@@ -310,6 +310,7 @@ fn check_app_id(bytes: &[u8], expected: &ExpectedApp) -> Result<(), AuthzError> 
     {
         return Err(Bad);
     }
+    int(version)?; // minimal encoding, like every other INTEGER
     if !p.is_finished() || name.value() != expected.package_name.as_bytes() {
         return Err(AuthzError::PackageName);
     }
