@@ -5,7 +5,7 @@
 //! Tokens are 256-bit CSPRNG values, so guessing is infeasible and no attempt limit is
 //! kept. A token presented on the wrong channel returns `WrongChannel` and is not spent.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use gentle_remote_e2ee::Transport;
+use gentle_remote_e2ee::{Transport, Zeroizing};
 use subtle::ConstantTimeEq;
 
 /// Orca's invite lifetime ceiling (`mobile-relay-pairing-offer.ts:15`).
@@ -30,7 +30,7 @@ pub enum InviteError {
 
 /// A freshly issued invite. `token` is a secret: it is shown once in the offer.
 pub struct Issued {
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub expires_at_ms: u64,
 }
 
@@ -58,7 +58,7 @@ impl Grant {
 }
 
 struct Entry {
-    token: [u8; 32],
+    token: Zeroizing<[u8; 32]>,
     transport: Transport,
     expires_at_ms: u64,
 }
@@ -92,16 +92,17 @@ impl<C: Clock> InviteStore<C> {
         if self.entries.len() >= self.capacity {
             return Err(InviteError::Full);
         }
-        let mut token = [0u8; 32];
-        getrandom::fill(&mut token).expect("system randomness");
+        let mut token = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *token).expect("system randomness");
         let expires_at_ms = self.clock.now_ms().saturating_add(ttl_ms);
+        let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(token.as_slice()));
         self.entries.push(Entry {
             token,
             transport,
             expires_at_ms,
         });
         Ok(Issued {
-            token: URL_SAFE_NO_PAD.encode(token),
+            token: encoded,
             expires_at_ms,
         })
     }
@@ -118,15 +119,15 @@ impl<C: Clock> InviteStore<C> {
     ) -> Result<Grant, InviteError> {
         // Expired entries are gone before lookup, so expired reads exactly like unknown.
         self.purge_expired();
-        let decoded: Option<[u8; 32]> = URL_SAFE_NO_PAD
-            .decode(token)
+        let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(token).unwrap_or_default());
+        let decoded: Option<Zeroizing<[u8; 32]>> = <[u8; 32]>::try_from(bytes.as_slice())
             .ok()
-            .and_then(|d| d.try_into().ok());
-        let raw = decoded.unwrap_or_default();
+            .map(Zeroizing::new);
+        let raw: Zeroizing<[u8; 32]> = decoded.clone().unwrap_or_default();
         // Visit every entry so timing does not reveal which prefix matched.
         let mut found = None;
         for (i, e) in self.entries.iter().enumerate() {
-            if decoded.is_some() && bool::from(e.token.ct_eq(&raw)) {
+            if decoded.is_some() && bool::from(e.token.ct_eq(&*raw)) {
                 found = Some(i);
             }
         }

@@ -250,6 +250,8 @@ pub fn answer_relay_host_challenge(
     if issued.saturating_sub(SKEW_MS) > now || now > challenge.expires_at.saturating_add(SKEW_MS) {
         return Err(Error::ClockSkew);
     }
+    // hmac 0.12 has no `zeroize` feature: the HMAC state (keyed with the challenge secret)
+    // cannot be wiped on drop. The secret itself is `Zeroizing`.
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*secret).map_err(|_| bad("secret"))?;
     mac.update(PROOF_DOMAIN);
     mac.update(b"\0ack\0");

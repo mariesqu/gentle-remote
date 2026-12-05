@@ -155,7 +155,7 @@ fn token_is_43_char_base64url_unique_and_redacted() {
     );
     assert_ne!(a.token, b.token);
     assert_eq!(a.expires_at_ms, 61_000);
-    assert!(!format!("{a:?}").contains(&a.token));
+    assert!(!format!("{a:?}").contains(a.token.as_str()));
 }
 
 #[test]
