@@ -147,7 +147,9 @@ fn probe_zero_signature_is_refused() {
     );
 }
 
-/// A symlinked identity file is refused by load, rotate and create; nothing is written through it.
+/// A symlinked identity file is refused by load, rotate and create; nothing is written through
+/// it. The link target is a known-loadable identity, so the refusal cannot come from the
+/// target's own permissions.
 #[cfg(unix)]
 #[test]
 fn probe_symlinked_identity_file_is_refused_and_never_written_through() {
@@ -155,7 +157,10 @@ fn probe_symlinked_identity_file_is_refused_and_never_written_through() {
     let f = fixture();
     let dir = f.dir.path();
     let real = dir.join("real-identity");
-    std::fs::write(&real, b"not an identity").unwrap();
+    let real_store = HostIdentityStore::new(&real);
+    real_store.create().unwrap();
+    real_store.load().unwrap();
+    let real_bytes = std::fs::read(&real).unwrap();
     let link = f.identity_path();
     symlink(&real, &link).unwrap();
     let store = HostIdentityStore::new(&link);
@@ -174,9 +179,8 @@ fn probe_symlinked_identity_file_is_refused_and_never_written_through() {
             .file_type()
             .is_symlink()
     );
-    assert_eq!(
-        std::fs::read(&real).unwrap(),
-        b"not an identity",
+    assert!(
+        std::fs::read(&real).unwrap() == real_bytes,
         "the target was untouched"
     );
 }
@@ -191,8 +195,14 @@ fn probe_file_bytes_invariants_across_refusals_and_rotation() {
     let path = f.identity_path();
     let before = std::fs::read(&path).unwrap();
     let wrong = SoftwareSigner::generate();
-    let _ = store.rotate(&wrong, &f.head());
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(matches!(
+        store.rotate(&wrong, &f.head()),
+        Err(IdentityError::SignerMismatch)
+    ));
+    assert!(
+        std::fs::read(&path).unwrap() == before,
+        "the file changed after the refused rotation"
+    );
     let head = f.head();
     store.rotate(&f.signer, &head).unwrap();
     let after = std::fs::read(&path).unwrap();
