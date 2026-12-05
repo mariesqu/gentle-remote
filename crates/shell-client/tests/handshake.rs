@@ -110,9 +110,10 @@ async fn a_bridge_with_a_different_secret_is_refused_and_the_hello_flow_never_ru
         c.auth_with_secret(&wrong).await;
         c.send(&hello(0, 1, None)).await; // the greeting must be ignored: the client is gone
         assert!(
-            c.recv_line_within(Duration::from_millis(200))
-                .await
-                .is_none(),
+            matches!(
+                c.recv_line_within(Duration::from_millis(200)).await,
+                Ok(None)
+            ),
             "the client closed the connection instead of sending its proof or a hello"
         );
         c
@@ -128,9 +129,10 @@ async fn a_bridge_with_a_corrupted_mac_is_refused_and_the_hello_flow_never_runs(
         c.auth_with_flipped_mac().await;
         c.send(&hello(0, 1, None)).await;
         assert!(
-            c.recv_line_within(Duration::from_millis(200))
-                .await
-                .is_none(),
+            matches!(
+                c.recv_line_within(Duration::from_millis(200)).await,
+                Ok(None)
+            ),
             "the client closed the connection instead of sending its proof or a hello"
         );
         c
@@ -165,7 +167,13 @@ async fn a_bridge_that_greets_before_the_handshake_is_refused() {
         c.send(&hello(0, 1, None)).await; // the old unsolicited greeting
         // The client speaks first regardless; it then reads the greeting, refuses it and hangs up.
         let mut saw_auth_init = false;
-        while let Some(line) = c.recv_line_within(Duration::from_millis(300)).await {
+        loop {
+            // A timeout here is not a hang-up: the loop only ends on the peer actually closing.
+            let line = match c.recv_line_within(Duration::from_millis(300)).await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(_) => panic!("the client stayed silent instead of hanging up"),
+            };
             let frame: serde_json::Value = serde_json::from_str(&line).expect("json");
             assert_ne!(
                 frame["cmd"], "hello",
@@ -189,9 +197,10 @@ async fn a_stream_frame_in_place_of_the_bridge_proof_is_refused() {
         c.expect_auth_init().await;
         c.send(&hello(0, 1, None)).await; // a normal frame before auth.proof
         assert!(
-            c.recv_line_within(Duration::from_millis(200))
-                .await
-                .is_none(),
+            matches!(
+                c.recv_line_within(Duration::from_millis(200)).await,
+                Ok(None)
+            ),
             "the client closed the connection"
         );
         c
@@ -212,7 +221,9 @@ async fn the_hosts_first_frame_is_auth_init() {
     });
     let _ = Client::connect(&sock, Config::default()).await;
     let (first, _) = server.await.unwrap();
-    let line = first.expect("the host speaks first");
+    let line = first
+        .expect("the host spoke first")
+        .expect("the client hung up before speaking");
     let frame: serde_json::Value = serde_json::from_str(&line).expect("json");
     assert_eq!(frame["t"], "auth.init");
     assert_eq!(frame["v"], 1);

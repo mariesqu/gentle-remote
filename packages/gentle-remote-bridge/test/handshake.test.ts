@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { basename, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { BridgeServer, type BridgeServerOptions } from "../src/server.ts";
 import { BridgeStartError } from "../src/socket-path.ts";
-import { scratchDir } from "./support.ts";
+import { scratchDir, TestClient } from "./support.ts";
 
 // The ADR-0018 local-channel handshake on the bridge side. The MAC below is hand-built from
 // the ADR text (T || role || H || B || C), independent of src/handshake.ts, so this suite
@@ -150,4 +150,102 @@ test("a secret path held by a foreign file is refused; our own leftover is repla
 	const fresh = readFileSync(secretPath);
 	assert.notDeepEqual(fresh, Buffer.alloc(32, 1), "every start writes a fresh secret");
 	assert.equal(lstatSync(secretPath).mode & 0o777, 0o600);
+});
+
+test("an existing secret file is replaced only when it is a regular, user-owned, 0600, 32-byte file", async (t) => {
+	const cases = [
+		{ name: "a 0644 file of 32 bytes", bytes: 32, mode: 0o644, replaced: false },
+		{ name: "a 0600 file of 31 bytes", bytes: 31, mode: 0o600, replaced: false },
+		{ name: "a 0600 file of 33 bytes", bytes: 33, mode: 0o600, replaced: false },
+		{ name: "a 0600 file of 32 bytes", bytes: 32, mode: 0o600, replaced: true },
+	];
+	for (const one of cases) {
+		const root = scratchDir();
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const sock = join(root, "remote", "s-coll.sock");
+		const secretPath = secretPathOf(sock);
+		mkdirSync(dirname(sock), { recursive: true, mode: 0o700 });
+		const original = Buffer.alloc(one.bytes, 7);
+		writeFileSync(secretPath, original, { mode: one.mode });
+		chmodSync(secretPath, one.mode); // umask can only have removed bits: force the case's mode exactly
+		if (one.replaced) {
+			const server = await BridgeServer.open({ sockPath: sock, sessionId: "coll" });
+			t.after(() => server.close());
+			assert.notDeepEqual(readFileSync(secretPath), original, `${one.name}: replaced by a fresh secret`);
+		} else {
+			await assert.rejects(
+				BridgeServer.open({ sockPath: sock, sessionId: "coll" }),
+				(error: unknown) => error instanceof BridgeStartError && error.code === "unsafe_secret",
+				`${one.name}: the start is refused`,
+			);
+			assert.deepEqual(readFileSync(secretPath), original, `${one.name}: left untouched`);
+		}
+	}
+});
+
+test("the secret is written in full across short writes, so the file holds the very secret the MACs use", async (t) => {
+	const { sock } = await open(t, { secretWriter: (fd, data) => writeSync(fd, data.subarray(0, 10)) }); // 10 bytes at a time
+	assert.equal(lstatSync(secretPathOf(sock)).size, 32, "all 32 bytes reached the file");
+	const client = await TestClient.connect(sock); // full host role against the file's secret
+	t.after(() => client.close());
+	await client.waitFor((frame) => frame.type === "hello");
+});
+
+test("a writer that cannot finish the secret fails the start and removes the incomplete file", async (t) => {
+	const writers: Array<(fd: number, data: Buffer) => number> = [
+		() => {
+			throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+		},
+		() => 0, // no progress at all
+	];
+	for (const secretWriter of writers) {
+		const root = scratchDir();
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const sock = join(root, "remote", "s-sw.sock");
+		const secretPath = secretPathOf(sock);
+		mkdirSync(dirname(sock), { recursive: true, mode: 0o700 });
+		await assert.rejects(
+			BridgeServer.open({ sockPath: sock, sessionId: "sw", secretWriter }),
+			(error: unknown) => error instanceof BridgeStartError && error.code === "unsafe_secret",
+		);
+		assert.ok(!existsSync(secretPath), "the incomplete secret file was removed");
+	}
+});
+
+test("a socket still pending its proof receives no event; after the proof, hello is its first stream frame", async (t) => {
+	const { server, sock } = await open(t, { authDeadlineMs: 2000 });
+	const secret = readFileSync(secretPathOf(sock));
+	const authed = await TestClient.connect(sock);
+	t.after(() => authed.close());
+	await authed.waitFor((frame) => frame.type === "hello");
+	// a peer that stops after auth.init: it has seen the bridge's proof but has not proven itself
+	const pending = new Lines(connect(sock));
+	t.after(() => pending.socket.destroy());
+	const hostNonce = randomBytes(32);
+	pending.write({ t: "auth.init", v: 1, nonce: b64(hostNonce) });
+	const proof = await pending.next("auth.proof");
+	const bridgeNonce = unb64(proof["nonce"])!;
+	server.emit("agent", { n: 1 }); // a revision lands while the peer is still pending
+	await authed.waitFor((frame) => frame.type === "event" && frame.rev === 1);
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	assert.equal(pending.lines.length, 0, "no event reached the pending socket");
+	pending.write({ t: "auth.proof", v: 1, mac: b64(mac(secret, "host", hostNonce, bridgeNonce, basename(sock))) });
+	const hello = await pending.next("hello");
+	assert.equal(hello["type"], "hello", "hello is the first stream frame after the proof");
+	assert.equal(hello["rev"], 1, "the greeting reflects the revision the peer missed while pending");
+	assert.equal(pending.lines.length, 0, "nothing but hello was sent");
+});
+
+test("a socket that never authenticates receives no event, not even the final one, before the deadline closes it", async (t) => {
+	const { server, sock } = await open(t, { authDeadlineMs: 1000 });
+	const pending = new Lines(connect(sock));
+	t.after(() => pending.socket.destroy());
+	const authed = await TestClient.connect(sock);
+	t.after(() => authed.close());
+	await authed.waitFor((frame) => frame.type === "hello");
+	server.emit("agent", { n: 1 });
+	await authed.waitFor((frame) => frame.type === "event" && frame.rev === 1);
+	server.close({ kind: "session", data: {} }); // the final event must not leak to the pending peer
+	await pending.waitClosed(2000);
+	assert.equal(pending.lines.length, 0, "no frame reached the unauthenticated peer");
 });

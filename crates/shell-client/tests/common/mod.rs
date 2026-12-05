@@ -166,13 +166,21 @@ impl Conn {
         serde_json::from_str(&line).expect("client sent json")
     }
 
-    /// Reads one line, `None` on EOF or when `limit` runs out (the client stayed silent).
-    pub async fn recv_line_within(&mut self, limit: Duration) -> Option<String> {
+    /// Reads one line. `Ok(Some(line))` on a line, `Ok(None)` on EOF — the peer closed the
+    /// connection — and `Err` when `limit` ran out with the peer still connected but silent.
+    /// A read error fails the test: it is neither a close nor a timeout, and must not be
+    /// mistaken for either. A test asserting `Ok(None)` proves the peer actually hung up;
+    /// `Err` only proves it stayed silent.
+    pub async fn recv_line_within(
+        &mut self,
+        limit: Duration,
+    ) -> Result<Option<String>, tokio::time::error::Elapsed> {
         let mut line = String::new();
         match tokio::time::timeout(limit, self.rd.read_line(&mut line)).await {
-            Ok(Ok(0)) => None,
-            Ok(Ok(_)) => Some(line),
-            Ok(Err(_)) | Err(_) => None,
+            Ok(Ok(0)) => Ok(None),
+            Ok(Ok(_)) => Ok(Some(line)),
+            Ok(Err(e)) => panic!("read error that is neither a close nor a timeout: {e}"),
+            Err(elapsed) => Err(elapsed),
         }
     }
 
