@@ -935,6 +935,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-phone-pin"
+version = "0.1.0"
+dependencies = [
+ "gentle-remote-registry",
+ "p256",
+ "sha2 0.11.3",
+ "thiserror",
+]
+
+[[package]]
 name = "gentle-remote-protocol"
 version = "0.1.0"
 dependencies = [
