@@ -1,0 +1,20 @@
+[package]
+name = "gentle-remote-pairing"
+version = "0.1.0"
+description = "Pairing part 1: Orca offer v2 QR payload, single-use invite store, invite-to-channel binding."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+getrandom = "0.4.3"
+gentle-remote-e2ee = { path = "../e2ee" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+subtle = "2.6.1"
+thiserror = "2.0.21"
