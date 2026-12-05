@@ -912,6 +912,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-host-signer"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "gentle-remote-host-signer",
+ "gentle-remote-registry",
+ "getrandom 0.4.3",
+ "p256",
+ "security-framework",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "gentle-remote-issuer"
 version = "0.1.0"
 dependencies = [

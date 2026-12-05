@@ -1,0 +1,38 @@
+[package]
+name = "gentle-remote-host-signer"
+version = "0.1.0"
+description = "Host registry signer: Signer trait, 0600 key blob file, rotation proof of possession (ADR-0016 Q1/Q2, EPIC-3 T13)."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Tests only: exposes `SoftwareSigner`, an in-memory p256 key with no presence check.
+# Never enable it from a `[dependencies]` entry; only `[dev-dependencies]` may.
+# The guarantee that the self dev-dependency below does not leak the feature into normal builds
+# relies on the workspace `resolver = "3"` (root `Cargo.toml`), which keeps dev-dependency
+# features out of normal builds. Do not lower the resolver.
+# Deliberate: lib.rs refuses to compile this feature without debug assertions, so tests that
+# enable it fail by design in the release profile. This repository has no CI or release-profile
+# test job; run those tests in the debug profile.
+test-support = []
+
+[dependencies]
+getrandom = "0.4.3"
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+# Self dev-dependency: this crate's own integration tests and doc tests get `test-support`.
+gentle-remote-host-signer = { path = ".", features = ["test-support"] }
+gentle-remote-registry = { path = "../registry" }
+tempfile = { version = "3.27.0", default-features = false }
+
+# The Secure Enclave probe (examples/se_probe.rs) only; not shipped code.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+core-foundation = "0.10.1"
+security-framework = { version = "3.7.0", features = ["OSX_10_15"] }
