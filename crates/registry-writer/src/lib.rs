@@ -18,7 +18,9 @@ mod devices;
 mod store;
 mod writer;
 
-pub use devices::{Device, DeviceList, LIST_TAG, MAX_ALLOWLIST_ENTRIES, MAX_LABEL_BYTES};
+pub use devices::{
+    Device, DeviceList, LIST_TAG, MAX_ALLOWLIST_ENTRIES, MAX_DEVICES, MAX_LABEL_BYTES,
+};
 pub use store::{HARD_MAX_FILE_LEN, Loaded, MAX_FILE_LEN, load};
 pub use writer::{Applied, Change, RegistryWriter, fingerprint};
 

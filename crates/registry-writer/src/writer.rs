@@ -135,8 +135,11 @@ impl<'s> RegistryWriter<'s> {
     ) -> Result<(Self, Applied), WriterError> {
         let mut lock = open_lock(path)?;
         let _guard = try_lock(&mut lock)?;
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(WriterError::AlreadyExists);
+        // Only a definite "not found" counts as absent; any other error is not an answer.
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Err(WriterError::AlreadyExists),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         let key = VerifyingKey::from_sec1_bytes(&signer.public_key())
             .map_err(|_| WriterError::SignerMismatch)?;
