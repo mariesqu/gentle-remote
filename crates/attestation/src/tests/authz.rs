@@ -284,6 +284,12 @@ fn key_must_be_generated_in_hardware() {
         with(good_auth().set(702, None)),
         Err(AuthzError::NotGenerated)
     );
+    // GENERATED only in softwareEnforced does not count.
+    let sw = good_sw().set(702, Some(int(0)));
+    assert_eq!(
+        with_sw(sw, good_auth().set(702, None)),
+        Err(AuthzError::NotGenerated)
+    );
 }
 
 #[test]
@@ -322,6 +328,71 @@ fn trailing_data_and_non_minimal_integers_are_rejected() {
 }
 
 #[test]
+fn package_version_must_be_a_minimal_integer() {
+    let sw = |version: Vec<u8>| {
+        let info = tlv(0x30, &[tlv(4, PKG.as_bytes()), version].concat());
+        let id = tlv(
+            0x30,
+            &[tlv(0x31, &info), tlv(0x31, &tlv(4, &DIGEST))].concat(),
+        );
+        with_sw(sw_id(id), good_auth())
+    };
+    assert!(sw(int(1)).is_ok());
+    assert_eq!(sw(tlv(2, &[0, 1])), Err(AuthzError::Malformed)); // non-minimal
+    assert_eq!(sw(tlv(2, &[])), Err(AuthzError::Malformed)); // empty
+}
+
+#[test]
+fn trailing_data_is_rejected_at_every_nesting_level() {
+    let bad = Err(AuthzError::Malformed);
+    let junk = int(0);
+    // Each EXPLICIT wrapper holds exactly one element: a second element or a stray byte fails
+    // (the der crate's `from_der` already rejects trailing data; pinned here).
+    let tags: [(u32, Vec<u8>); 4] = [
+        (1, tlv(0x31, &int(2))),
+        (2, int(3)),
+        (503, tlv(5, &[])),
+        (702, int(0)),
+    ];
+    for (n, v) in tags {
+        for tail in [junk.clone(), vec![0]] {
+            let hw = good_auth().set(n, Some([v.clone(), tail].concat()));
+            assert_eq!(with(hw), bad, "hardware tag {n}");
+        }
+    }
+    // The application id wrapper (709), in software and in hardware.
+    let id = tlv(4, &app_id(PKG, DIGEST));
+    let two = [id.clone(), junk.clone()].concat();
+    assert_eq!(with_sw(Auth(vec![(709, two.clone())]), good_auth()), bad);
+    let mut hw = good_auth();
+    hw.0.push((709, two));
+    assert_eq!(with_sw(Auth(vec![]), hw), bad);
+    // Bytes after the RootOfTrust SEQUENCE inside its 704 wrapper.
+    let after = [boot(0, 0xFF), junk.clone()].concat();
+    assert_eq!(
+        with(good_auth().set(704, Some(after))),
+        Err(AuthzError::UnverifiedBoot)
+    );
+    // Digest SET: every element is exactly one OCTET STRING, and no stray bytes follow.
+    let digests = |ds: Vec<u8>| {
+        let info = tlv(0x30, &[tlv(4, PKG.as_bytes()), int(1)].concat());
+        let id = tlv(0x30, &[tlv(0x31, &info), tlv(0x31, &ds)].concat());
+        with_sw(sw_id(id), good_auth())
+    };
+    assert!(digests(tlv(4, &DIGEST)).is_ok());
+    assert_eq!(
+        digests([tlv(4, &DIGEST), junk.clone()].concat()),
+        Err(AuthzError::CertDigest)
+    );
+    assert_eq!(digests([tlv(4, &DIGEST), vec![0]].concat()), bad);
+    // After the outer KeyDescription SEQUENCE.
+    let k = spki();
+    let mut d = description(4, 1, 1, &good_sw(), &good_auth());
+    d.extend(&junk);
+    assert_eq!(run(d, &k, &k), bad);
+}
+
+#[test]
 fn app_id_must_be_one_expected_package_with_only_allowed_digests() {
     let id = |pkgs: &[&str], ds: &[[u8; 32]]| with_sw(sw_id(app_id_of(pkgs, ds, &[])), good_auth());
     assert!(id(&[PKG], &[DIGEST, [1; 32]]).is_ok());
@@ -346,6 +417,8 @@ fn software_app_id_needs_a_verified_locked_boot() {
     assert_eq!(rot(None), bad);
     assert_eq!(rot(Some(tlv(0x30, &[]))), bad);
     assert_eq!(rot(Some(tlv(4, &[0]))), bad);
+    // A single trailing element that is not an OCTET STRING hash.
+    assert_eq!(rot(Some(boot_with(0, 0xFF, &int(0)))), bad);
     // rootOfTrust only in softwareEnforced does not count.
     let sw = good_sw().set(704, Some(boot(0, 0xFF)));
     assert_eq!(with_sw(sw, good_auth().set(704, None)), bad);
