@@ -88,7 +88,11 @@ fn error_variants_render_without_key_material() {
     assert_eq!(SignError::Cancelled.to_string(), "signing cancelled");
     assert_eq!(
         SignError::Unavailable("no enclave".into()).to_string(),
-        "secure enclave unavailable: no enclave"
+        "hardware signer unavailable: no enclave"
+    );
+    assert_eq!(
+        SignError::Internal("key derivation failed").to_string(),
+        "signing key unavailable: key derivation failed"
     );
     let io = SignError::from(std::io::Error::other("disk"));
     assert!(matches!(io, SignError::Io(_)));

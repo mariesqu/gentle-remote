@@ -6,13 +6,23 @@
 //! file owned by the effective user with a mode no wider than 0600, opened with
 //! `O_NOFOLLOW | O_NONBLOCK`, and the directory is fsynced after the rename.
 //!
-//! **Windows:** the temp file is written in the same directory and renamed over the target
-//! (`std::fs::rename` replaces an existing file on Windows). A symlink or any reparse point is
-//! refused. The mode and owner checks and the directory fsync are skipped: Windows has no Unix
-//! mode, the key is passphrase-encrypted (ADR-0017), and the default location is the user's
-//! profile directory whose default ACL is user-only. Checking the ACL would need the security
-//! APIs of the `windows` crate, which this crate does not use because it forbids unsafe code;
-//! that is listed in ADR-0017 as later hardening.
+//! **Windows (compiled and type-checked for `x86_64-pc-windows-msvc`, not run in any test):**
+//! - Writing: the temp file is written in the same directory and renamed over the target
+//!   (`std::fs::rename` replaces an existing file on Windows); `write_blob_new` installs it with
+//!   `std::fs::hard_link` instead, which fails if the target exists (NTFS; a file system without
+//!   hard links makes it fail with `Io`, nothing is created).
+//! - Reading: the path is checked with `symlink_metadata` (a symlink or reparse point is
+//!   refused), then opened with `FILE_FLAG_OPEN_REPARSE_POINT`, so a reparse point swapped in
+//!   afterwards is opened as itself, not followed, and refused from its attributes. The opened
+//!   file must be a regular non-reparse file with the same length and last-write time as the
+//!   file that was checked. That identity comparison is **best effort**: the stable standard
+//!   library does not expose the volume serial number and file index, so a swap by a file with
+//!   the same length and timestamp is not detected. Nothing stronger is guaranteed.
+//! - Not checked: mode, owner and the directory fsync (Windows has no Unix mode; the key is
+//!   passphrase-encrypted, ADR-0017; the default location is the user's profile directory whose
+//!   default ACL is user-only). Checking the ACL would need the security APIs of the `windows`
+//!   crate, which this crate does not use because it forbids unsafe code; that is listed in
+//!   ADR-0017 as later hardening.
 //!
 //! The classification of a symlink swapped in between the check and the open as `NotRegular`
 //! is guaranteed on Linux and macOS (the open fails with `ELOOP`); other BSDs may report `Io`.
@@ -47,6 +57,8 @@ pub enum BlobError {
     TooPermissive { mode: u32 },
     #[error("key blob file is larger than {MAX_BLOB_LEN} bytes")]
     TooLarge,
+    #[error("key blob file already exists")]
+    AlreadyExists,
     #[error("key blob I/O error: {0}")]
     Io(#[from] std::io::Error),
     /// The rename succeeded and the new blob is in place, but the directory fsync failed, so
@@ -58,12 +70,12 @@ pub enum BlobError {
 /// Fsync a directory so a rename in it survives a crash. Unix only; Windows has no equivalent
 /// and the step is a no-op there.
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     File::open(dir).and_then(|d| d.sync_all())
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -98,6 +110,43 @@ pub(crate) fn write_blob_with(
     bytes: &[u8],
     sync: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), BlobError> {
+    write_inner(path, bytes, sync, true)
+}
+
+/// Create `path` with `bytes`, mode 0600 (Unix), and never replace anything.
+///
+/// Same temp file, fsync and directory fsync as [`write_blob`], but the temp file is installed
+/// with `std::fs::hard_link`, which fails if `path` exists (an existing file, directory or
+/// symlink, never followed) on Unix and on Windows NTFS, then the temp name is removed. The
+/// check and the install are one operation, so a file that appears at `path` at any time
+/// before it is not replaced.
+///
+/// Errors: `AlreadyExists` if anything is at `path` (the temp file is removed, the other file
+/// is untouched); `TooLarge`; `Io` (including a file system without hard links, such as FAT:
+/// nothing is created); `DirSync` as for [`write_blob`], with the new blob in place. If only
+/// the removal of the temp name fails after the install, the error is ignored: the blob is in
+/// place and the leftover name is a second link to the same 0600 file.
+pub fn write_blob_new(path: &Path, bytes: &[u8]) -> Result<(), BlobError> {
+    write_blob_new_with(path, bytes, &sync_dir)
+}
+
+/// `write_blob_new` with an injectable directory sync.
+pub(crate) fn write_blob_new_with(
+    path: &Path,
+    bytes: &[u8],
+    sync: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), BlobError> {
+    write_inner(path, bytes, sync, false)
+}
+
+/// The shared writer: `replace` renames over `path`, otherwise the temp file is hard-linked
+/// to `path`, which fails if it exists.
+fn write_inner(
+    path: &Path,
+    bytes: &[u8],
+    sync: &dyn Fn(&Path) -> std::io::Result<()>,
+    replace: bool,
+) -> Result<(), BlobError> {
     if bytes.len() as u64 > MAX_BLOB_LEN {
         return Err(BlobError::TooLarge);
     }
@@ -123,12 +172,23 @@ pub(crate) fn write_blob_with(
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)
+        if replace {
+            fs::rename(&tmp, path)
+        } else {
+            fs::hard_link(&tmp, path)
+        }
     })();
     if let Err(e) = renamed {
         // Best effort: the temp file is still there, the old blob is untouched.
         let _ = fs::remove_file(&tmp);
+        if !replace && e.kind() == ErrorKind::AlreadyExists {
+            return Err(BlobError::AlreadyExists);
+        }
         return Err(e.into());
+    }
+    if !replace {
+        // The blob is installed under its final name; drop the temp name (best effort).
+        let _ = fs::remove_file(&tmp);
     }
     sync(dir).map_err(BlobError::DirSync)
 }
@@ -196,12 +256,25 @@ pub(crate) fn open_and_read(path: &Path, before: &fs::Metadata) -> Result<Vec<u8
     read_bounded(&mut file)
 }
 
-/// Windows: open, re-check that the opened file is a regular non-reparse file, read (bounded).
-#[cfg(not(unix))]
-pub(crate) fn open_and_read(path: &Path, _before: &fs::Metadata) -> Result<Vec<u8>, BlobError> {
-    let mut file = OpenOptions::new().read(true).open(path)?;
+/// Windows: open without following reparse points, re-check that the opened file is a regular
+/// non-reparse file with the identity (length, last-write time; best effort, see the module
+/// documentation) of the file that was checked, read (bounded).
+#[cfg(windows)]
+pub(crate) fn open_and_read(path: &Path, before: &fs::Metadata) -> Result<Vec<u8>, BlobError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h): open a reparse point itself instead of
+    /// following it. Defined here because no safe crate in the lock file exports it.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || is_reparse_point(&meta) {
+    if !meta.is_file()
+        || is_reparse_point(&meta)
+        || meta.len() != before.len()
+        || meta.modified().ok() != before.modified().ok()
+    {
         return Err(BlobError::NotRegular);
     }
     read_bounded(&mut file)
@@ -225,17 +298,31 @@ mod tests {
         write_blob(path, b"x").unwrap();
     }
 
+    /// Make a FIFO with the external `mkfifo` binary (std cannot, and this crate forbids
+    /// unsafe). Returns false, after printing a note, if the binary is not installed, so the
+    /// test is skipped instead of failing.
+    fn mkfifo(p: &Path) -> bool {
+        match std::process::Command::new("mkfifo").arg(p).status() {
+            Ok(s) => {
+                assert!(s.success(), "mkfifo failed");
+                true
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                eprintln!("SKIPPED: the mkfifo binary is not installed");
+                false
+            }
+            Err(e) => panic!("cannot run mkfifo: {e}"),
+        }
+    }
+
+    /// Needs the `mkfifo` binary; skipped with a message if it is missing.
     #[test]
     fn fifo_reaches_the_open_and_is_refused_without_blocking() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("fifo");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&p)
-                .status()
-                .unwrap()
-                .success()
-        );
+        if !mkfifo(&p) {
+            return;
+        }
         // The pre-check is bypassed on purpose: this is the swapped-in FIFO case. A blocking
         // open of a FIFO with no writer would hang here.
         let before = fs::symlink_metadata(&p).unwrap();
@@ -276,13 +363,11 @@ mod tests {
         ));
     }
 
-    /// Root only: a blob owned by another uid is refused. Skipped (returns early) for any
-    /// other user, because only root can chown to a different uid.
+    /// Root only: a blob owned by another uid is refused. Ignored by default, because only
+    /// root can chown to a different uid; run it as root with `cargo test -- --ignored`.
     #[test]
+    #[ignore = "needs root"]
     fn blob_owned_by_another_uid_is_refused() {
-        if !geteuid().is_root() {
-            return;
-        }
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("blob");
         good_file(&p);

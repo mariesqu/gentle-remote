@@ -1,7 +1,7 @@
 //! The key blob file: 0600, atomic replace, symlinks and wide modes refused.
 #![cfg(unix)]
 
-use gentle_remote_host_signer::{BlobError, MAX_BLOB_LEN, read_blob, write_blob};
+use gentle_remote_host_signer::{BlobError, MAX_BLOB_LEN, read_blob, write_blob, write_blob_new};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -61,6 +61,35 @@ fn failed_write_leaves_the_old_blob_and_no_temp_file() {
         .collect();
     names.sort();
     assert_eq!(names, vec!["dir", "se.blob"]);
+}
+
+#[test]
+fn write_blob_new_creates_0600_and_refuses_an_existing_file_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("se.blob");
+    write_blob_new(&p, b"first").unwrap();
+    assert_eq!(mode(&p), 0o600);
+    assert_eq!(read_blob(&p).unwrap(), b"first");
+    let r = write_blob_new(&p, b"second");
+    assert!(matches!(r, Err(BlobError::AlreadyExists)), "{r:?}");
+    assert_eq!(read_blob(&p).unwrap(), b"first");
+    // No temp file is left behind.
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn write_blob_new_refuses_a_symlink_without_following_it() {
+    let d = tempfile::tempdir().unwrap();
+    let target = d.path().join("target");
+    fs::write(&target, b"keep").unwrap();
+    let link = d.path().join("link");
+    symlink(&target, &link).unwrap();
+    assert!(matches!(
+        write_blob_new(&link, b"new"),
+        Err(BlobError::AlreadyExists)
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2);
 }
 
 #[test]
@@ -155,18 +184,24 @@ fn oversized_write_is_refused_and_leaves_the_old_blob_and_directory_untouched() 
 fn fifo_is_refused_without_blocking() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("fifo");
-    let status = std::process::Command::new("mkfifo")
-        .arg(&p)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    // Needs the external `mkfifo` binary (std cannot make a FIFO and this crate forbids
+    // unsafe); skipped with a message if it is not installed.
+    match std::process::Command::new("mkfifo").arg(&p).status() {
+        Ok(s) => assert!(s.success(), "mkfifo failed"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("SKIPPED: the mkfifo binary is not installed");
+            return;
+        }
+        Err(e) => panic!("cannot run mkfifo: {e}"),
+    }
     // The lstat pre-check refuses the FIFO before any open, so this proves only the public
     // result. The open step itself (O_NONBLOCK, no hang) is unit-tested in `src/blob.rs`
     // (`fifo_reaches_the_open_and_is_refused_without_blocking`).
     assert!(matches!(read_blob(&p), Err(BlobError::NotRegular)));
 }
 
-// `NotOwned` (root-gated) and `DirSync` (injected sync) are unit-tested in `src/blob.rs`.
+// `NotOwned` (an `#[ignore = "needs root"]` unit test) and `DirSync` (injected sync) live in
+// `src/blob.rs`; the `NotOwned` test only runs as root with `--ignored`.
 #[test]
 fn own_file_passes_the_owner_check() {
     let d = tempfile::tempdir().unwrap();

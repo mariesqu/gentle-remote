@@ -39,7 +39,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use zeroize::Zeroizing;
 
-use crate::blob::{read_blob, write_blob};
+use crate::blob::{BlobError, read_blob, sync_dir, write_blob_new_with};
 use crate::signer::{MIN_PASSPHRASE_CHARS, SignError, Signer};
 
 const MAGIC: &[u8; 4] = b"GRHK";
@@ -69,18 +69,28 @@ pub trait PassphrasePrompt {
 ///
 /// It reads the controlling terminal, so it cannot be fed from the phone-facing channel, and it
 /// is never constructed by library code: the host binary passes it in.
+///
+/// **Untested:** reading the terminal needs a TTY, which no automated test here has, so
+/// `passphrase` itself is covered only by the attended run (EPIC-3 T24). The error mapping it
+/// uses is unit-tested.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TerminalPrompt;
 
 impl PassphrasePrompt for TerminalPrompt {
     fn passphrase(&mut self, purpose: &str) -> Result<Zeroizing<String>, SignError> {
-        match rpassword::prompt_password(format!("Passphrase to {purpose}: ")) {
-            Ok(s) => Ok(Zeroizing::new(s)),
-            Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::Interrupted) => {
-                Err(SignError::Cancelled)
-            }
-            Err(e) => Err(SignError::Io(e)),
-        }
+        rpassword::prompt_password(format!("Passphrase to {purpose}: "))
+            .map(Zeroizing::new)
+            .map_err(map_prompt_error)
+    }
+}
+
+/// End of input and an interrupt at the prompt are the owner declining; anything else is I/O.
+/// Split out of `TerminalPrompt` so it is unit-tested without a terminal.
+fn map_prompt_error(e: std::io::Error) -> SignError {
+    if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::Interrupted) {
+        SignError::Cancelled
+    } else {
+        SignError::Io(e)
     }
 }
 
@@ -144,7 +154,7 @@ fn derive_key(
     let mut key = Zeroizing::new([0u8; 32]);
     argon
         .hash_password_into(passphrase.as_bytes(), salt, &mut *key)
-        .map_err(|e| SignError::Unavailable(format!("key derivation failed: {e}")))?;
+        .map_err(|_| SignError::Internal("key derivation failed"))?;
     Ok(key)
 }
 
@@ -171,7 +181,7 @@ fn be32(b: &[u8]) -> u32 {
 }
 
 /// Structural checks only; needs no passphrase.
-fn parse(bytes: &[u8]) -> Result<Parsed<'_>, SignError> {
+fn parse(bytes: &[u8], allow_weak: bool) -> Result<Parsed<'_>, SignError> {
     if bytes.len() < 5 || &bytes[..4] != MAGIC {
         return Err(SignError::KeyFileCorrupt);
     }
@@ -186,7 +196,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed<'_>, SignError> {
         t: be32(&bytes[9..13]),
         p: be32(&bytes[13..17]),
     };
-    check_kdf_params(params, ALLOW_WEAK)?;
+    check_kdf_params(params, allow_weak)?;
     let public_key: [u8; PUB_LEN] = bytes[57..57 + PUB_LEN]
         .try_into()
         .map_err(|_| SignError::KeyFileCorrupt)?;
@@ -226,8 +236,14 @@ impl PassphraseSigner {
     /// Create a new key file at `path` with the production KDF parameters.
     ///
     /// Asks for the passphrase twice; refuses a mismatch and anything shorter than
-    /// [`MIN_PASSPHRASE_CHARS`] characters, and refuses to overwrite an existing file. Nothing
-    /// is written on any error.
+    /// [`MIN_PASSPHRASE_CHARS`] characters, and never overwrites: anything already at `path`,
+    /// including a file that appears while the prompts are open, gives
+    /// `KeyFile(BlobError::AlreadyExists)` and is left untouched. Only "not found" counts as
+    /// absent; another `symlink_metadata` error is returned as `Io`.
+    ///
+    /// Nothing is written on any error **except** `KeyFile(BlobError::DirSync)`: then the key
+    /// file is already in place and usable, and the error means only that its directory entry
+    /// may not survive a crash (the signer is not returned; call `open` to use the file).
     pub fn create(
         path: &Path,
         prompt: Box<dyn PassphrasePrompt + Send>,
@@ -247,13 +263,29 @@ impl PassphraseSigner {
 
     fn create_inner(
         path: &Path,
-        mut prompt: Box<dyn PassphrasePrompt + Send>,
+        prompt: Box<dyn PassphrasePrompt + Send>,
         params: KdfParams,
         allow_weak: bool,
     ) -> Result<Self, SignError> {
+        Self::create_inner_with(path, prompt, params, allow_weak, &sync_dir)
+    }
+
+    /// `create_inner` with an injectable directory sync, so the `DirSync` path is testable.
+    pub(crate) fn create_inner_with(
+        path: &Path,
+        mut prompt: Box<dyn PassphrasePrompt + Send>,
+        params: KdfParams,
+        allow_weak: bool,
+        sync: &dyn Fn(&Path) -> std::io::Result<()>,
+    ) -> Result<Self, SignError> {
         check_kdf_params(params, allow_weak)?;
-        if fs::symlink_metadata(path).is_ok() {
-            return Err(SignError::Io(ErrorKind::AlreadyExists.into()));
+        // Only "not found" means absent; any other error (permissions, not a directory) is
+        // returned. This is a courtesy check before the prompts; the no-replace install in
+        // `write_blob_new` is what guarantees an existing file is never overwritten.
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(BlobError::AlreadyExists.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(SignError::Io(e)),
         }
         let first = prompt.passphrase("protect the new host signing key")?;
         let second = prompt.passphrase("confirm the new host signing key")?;
@@ -292,12 +324,15 @@ impl PassphraseSigner {
         // Capacity for the tag up front: the encryption must not reallocate (and so leave a
         // copy of the scalar behind).
         let mut buf = Zeroizing::new(Vec::with_capacity(CT_LEN));
-        buf.extend_from_slice(&key.to_bytes());
+        // Moved straight into a `Zeroizing`: no unzeroized temporary of the scalar is bound.
+        let scalar = Zeroizing::new(key.to_bytes());
+        buf.extend_from_slice(&scalar[..]);
+        drop(scalar);
         cipher(&kdf_key)?
             .encrypt_in_place(&xnonce(&nonce)?, &header, &mut *buf)
             .map_err(|_| SignError::Malformed)?;
         header.extend_from_slice(&buf);
-        write_blob(path, &header)?;
+        write_blob_new_with(path, &header, sync)?;
         Ok(Self {
             path: path.to_path_buf(),
             public_key,
@@ -308,8 +343,16 @@ impl PassphraseSigner {
     /// Open an existing key file. Reads only the header: no passphrase is asked and nothing is
     /// decrypted. `prompt` is used later, by `sign`.
     pub fn open(path: &Path, prompt: Box<dyn PassphrasePrompt + Send>) -> Result<Self, SignError> {
+        Self::open_inner(path, prompt, ALLOW_WEAK)
+    }
+
+    pub(crate) fn open_inner(
+        path: &Path,
+        prompt: Box<dyn PassphrasePrompt + Send>,
+        allow_weak: bool,
+    ) -> Result<Self, SignError> {
         let bytes = read_blob(path)?;
-        let parsed = parse(&bytes)?;
+        let parsed = parse(&bytes, allow_weak)?;
         Ok(Self {
             path: path.to_path_buf(),
             public_key: parsed.public_key,
@@ -331,7 +374,7 @@ impl Signer for PassphraseSigner {
         use p256::ecdsa::signature::Signer as _;
 
         let bytes = read_blob(&self.path)?;
-        let parsed = parse(&bytes)?;
+        let parsed = parse(&bytes, ALLOW_WEAK)?;
         if parsed.public_key != self.public_key {
             return Err(SignError::KeyFileCorrupt);
         }
@@ -339,7 +382,7 @@ impl Signer for PassphraseSigner {
             let mut prompt = self
                 .prompt
                 .lock()
-                .map_err(|_| SignError::Unavailable("passphrase prompt unavailable".into()))?;
+                .map_err(|_| SignError::Internal("passphrase prompt unavailable"))?;
             prompt.passphrase("authorize a registry change")?
         };
         let kdf_key = derive_key(&passphrase, parsed.params, parsed.salt)?;
@@ -355,5 +398,96 @@ impl Signer for PassphraseSigner {
         }
         let sig: Signature = key.sign(msg);
         Ok(sig.normalize_s().to_bytes().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::BlobError;
+
+    const CHEAP: KdfParams = KdfParams {
+        m_kib: 8,
+        t: 1,
+        p: 1,
+    };
+    const PASS: &str = "correct horse battery";
+
+    /// Answers every prompt with a fixed passphrase.
+    struct Fixed(&'static str);
+    impl PassphrasePrompt for Fixed {
+        fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+            Ok(Zeroizing::new(self.0.to_owned()))
+        }
+    }
+
+    /// Panics when asked, to poison the signer's prompt mutex.
+    struct Panics;
+    impl PassphrasePrompt for Panics {
+        fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+            panic!("prompt panicked on purpose");
+        }
+    }
+
+    #[test]
+    fn terminal_prompt_errors_map_eof_and_interrupt_to_cancelled() {
+        for kind in [ErrorKind::UnexpectedEof, ErrorKind::Interrupted] {
+            assert!(matches!(
+                map_prompt_error(kind.into()),
+                SignError::Cancelled
+            ));
+        }
+        assert!(matches!(
+            map_prompt_error(ErrorKind::PermissionDenied.into()),
+            SignError::Io(_)
+        ));
+    }
+
+    #[test]
+    fn create_reports_dir_sync_failure_with_the_key_file_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("host.key");
+        let failing = |_: &Path| Err(std::io::Error::other("injected fsync failure"));
+        let r = PassphraseSigner::create_inner_with(
+            &path,
+            Box::new(Fixed(PASS)),
+            CHEAP,
+            true,
+            &failing,
+        );
+        assert!(
+            matches!(r, Err(SignError::KeyFile(BlobError::DirSync(_)))),
+            "{:?}",
+            r.err()
+        );
+        // The key file is in place and usable.
+        let s = PassphraseSigner::open_inner(&path, Box::new(Fixed(PASS)), true).unwrap();
+        assert!(s.sign(b"m").is_ok());
+    }
+
+    #[test]
+    fn open_refuses_a_weak_parameter_file_unless_weak_is_allowed() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("host.key");
+        PassphraseSigner::create_inner(&path, Box::new(Fixed(PASS)), CHEAP, true).unwrap();
+        let r = PassphraseSigner::open_inner(&path, Box::new(Fixed(PASS)), false);
+        assert!(matches!(r, Err(SignError::WeakKdfParams)), "{:?}", r.err());
+        assert!(PassphraseSigner::open_inner(&path, Box::new(Fixed(PASS)), true).is_ok());
+    }
+
+    #[test]
+    fn poisoned_prompt_lock_is_an_internal_error_not_a_hardware_one() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("host.key");
+        PassphraseSigner::create_inner(&path, Box::new(Fixed(PASS)), CHEAP, true).unwrap();
+        let s = PassphraseSigner::open_inner(&path, Box::new(Panics), true).unwrap();
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.sign(b"m")));
+        assert!(first.is_err(), "the prompt panics inside the lock");
+        let r = s.sign(b"m");
+        assert!(matches!(r, Err(SignError::Internal(_))), "{:?}", r.err());
+        assert_eq!(
+            r.unwrap_err().to_string(),
+            "signing key unavailable: passphrase prompt unavailable"
+        );
     }
 }
