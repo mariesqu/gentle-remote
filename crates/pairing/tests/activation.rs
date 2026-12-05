@@ -44,7 +44,7 @@ impl ConfirmPrompt for FakePrompt {
     fn confirm(
         &mut self,
         fingerprint: &Fingerprint,
-        label: &DeviceLabel,
+        label: &str,
         claimed_level: ClaimedSecurityLevel,
         attestation_verified: bool,
     ) -> Result<bool, PromptFailed> {
@@ -149,51 +149,155 @@ fn device_label_is_bounded_at_64_characters() {
     assert!(DeviceLabel::new(&"é".repeat(64)).is_ok());
     assert_eq!(DeviceLabel::new(&"a".repeat(65)), Err(LabelError::TooLong));
     assert_eq!(DeviceLabel::new(&"é".repeat(65)), Err(LabelError::TooLong));
+    // Length is checked first: a space-only or invisible 65-character label is TooLong.
+    assert_eq!(DeviceLabel::new(&" ".repeat(65)), Err(LabelError::TooLong));
+    assert_eq!(
+        DeviceLabel::new(&"\u{200b}".repeat(65)),
+        Err(LabelError::TooLong)
+    );
     assert_eq!(DeviceLabel::new(""), Err(LabelError::Empty));
     assert_eq!(
         LabelError::TooLong.to_string(),
-        format!("device label is longer than {MAX_LABEL_CHARS} characters")
+        "device label is longer than 64 characters"
+    );
+    // Exactly 64 characters with inner spaces is accepted.
+    let spaced = format!("a b{}", " c".repeat(30)) + "d";
+    assert_eq!(spaced.chars().count(), 64);
+    assert_eq!(DeviceLabel::new(&spaced).unwrap().as_str(), spaced);
+    // An enormous input is rejected without being scanned in full.
+    assert_eq!(
+        DeviceLabel::new(&"a".repeat(10_000_000)),
+        Err(LabelError::TooLong)
     );
 }
 
 #[test]
-fn device_label_is_an_allowlist_of_visible_characters() {
-    let mut bad: Vec<String> = [
-        "a\u{61c}b",
-        "a\u{ad}b",
-        "a\u{180e}b",
-        "a\u{34f}b",
-        "a\u{115f}b",
-        "a\u{1160}b",
-        "a\u{3164}b",
-        "a\u{ffa0}b",
-        "a\u{e0001}b",
-        "\u{a0}",
-        "\u{3000}",
-        "a\u{a0}b",
-        "a\u{3000}b",
-        "a\u{301}b",
+fn empty_means_no_visible_character() {
+    for s in [
         " ",
-        " a",
-        "a ",
-        "a  b",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    for c in ('\u{fff9}'..='\u{fffb}').chain('\u{e0020}'..='\u{e007f}') {
-        bad.push(format!("a{c}b"));
+        "   ",
+        "\u{200b}",
+        "\u{3164}\u{115f}",
+        "\u{301}",
+        "\u{1b}",
+        " \u{200b} ",
+    ] {
+        assert_eq!(DeviceLabel::new(s), Err(LabelError::Empty), "{s:?}");
     }
-    for b in &bad {
-        assert!(DeviceLabel::new(b).is_err(), "{b:?}");
-    }
-    for good in ["Pixel 8", "Teléfono de María", "手机"] {
-        assert_eq!(DeviceLabel::new(good).unwrap().as_str(), good);
+    // Anything with one visible character is accepted, whatever else it holds.
+    assert!(DeviceLabel::new("\u{200b}a").is_ok());
+    // An emoji alone is not on the visible allowlist, so it has no visible character.
+    assert_eq!(DeviceLabel::new("\u{1F4F1}"), Err(LabelError::Empty));
+}
+
+#[test]
+fn accepted_boundaries() {
+    for good in [
+        "!",
+        "~",
+        "a!b~c",
+        "#$%&*+,-./:;<=>?@[]^_`{|}",
+        "٣٤",
+        "١٢٣",
+        "१२",
+    ] {
+        let l = DeviceLabel::new(good).unwrap();
+        assert_eq!(l.as_str(), good);
+        assert_eq!(l.display(), good);
     }
 }
 
 #[test]
-fn device_label_rejects_control_characters_so_it_cannot_inject_escape_sequences() {
+fn realistic_phone_names_are_accepted_and_shown_readably() {
+    let l = DeviceLabel::new("Ana’s iPhone").unwrap();
+    assert_eq!(l.display(), "Ana’s iPhone");
+    assert_eq!(DeviceLabel::new("‘x’").unwrap().display(), "‘x’");
+    assert_eq!(
+        DeviceLabel::new("Ana \u{1F4F1}").unwrap().display(),
+        "Ana \\u{1F4F1}"
+    );
+    assert_eq!(DeviceLabel::new("e\u{301}").unwrap().display(), "e\\u{301}");
+    // The raw label is kept as given.
+    assert_eq!(DeviceLabel::new("e\u{301}").unwrap().as_str(), "e\u{301}");
+}
+
+#[test]
+fn display_collapses_and_trims_spaces() {
+    assert_eq!(DeviceLabel::new("  a   b  ").unwrap().display(), "a b");
+    assert_eq!(
+        DeviceLabel::new(" a\u{200b} b ").unwrap().display(),
+        "a\\u{200B} b"
+    );
+}
+
+#[test]
+fn marks_are_escaped_in_display() {
+    for c in [
+        '\u{345}', '\u{363}', '\u{300}', '\u{36f}', '\u{1ab0}', '\u{1dc0}', '\u{20d0}', '\u{fe20}',
+        '\u{64b}', '\u{93c}', '\u{93e}',
+    ] {
+        let d = DeviceLabel::new(&format!("a{c}b")).unwrap().display();
+        assert!(!d.contains(c), "{c:?} shown raw");
+        assert_eq!(d, format!("a\\u{{{:X}}}b", c as u32));
+    }
+}
+
+#[test]
+fn prompt_receives_the_display_form_and_store_the_raw_label() {
+    let raw = "Ana’s \u{1F4F1}  \u{1b}[2J";
+    let mut p = PendingDevices::new(1);
+    p.admit(grant(1)).unwrap();
+    p.register(
+        &[1; 32],
+        RegistrationRequest {
+            approval_key: key(),
+            claimed_level: ClaimedSecurityLevel::StrongBox,
+            label: DeviceLabel::new(raw).unwrap(),
+        },
+    )
+    .unwrap();
+    let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
+    p.confirm(&[1; 32], &mut prompt, &mut store, &alive)
+        .unwrap();
+    assert_eq!(prompt.shown[0].1, "Ana’s \\u{1F4F1} \\u{1B}[2J");
+    assert_eq!(store.saved[0].label.as_str(), raw);
+}
+
+#[test]
+fn invisible_and_confusable_characters_are_escaped_never_shown_raw() {
+    let mut chars: Vec<char> = [
+        '\u{61c}',
+        '\u{ad}',
+        '\u{180e}',
+        '\u{34f}',
+        '\u{115f}',
+        '\u{1160}',
+        '\u{3164}',
+        '\u{ffa0}',
+        '\u{e0001}',
+        '\u{a0}',
+        '\u{3000}',
+        '\u{202e}',
+        '\u{200b}',
+        '\u{1b}',
+        '\u{9b}',
+    ]
+    .to_vec();
+    chars.extend(('\u{fff9}'..='\u{fffb}').chain('\u{e0020}'..='\u{e007f}'));
+    for c in chars {
+        let l = DeviceLabel::new(&format!("a{c}b")).unwrap();
+        let d = l.display();
+        assert!(!d.contains(c), "{c:?} shown raw");
+        assert_eq!(d, format!("a\\u{{{:X}}}b", c as u32));
+        assert_eq!(l.as_str(), format!("a{c}b"));
+    }
+    for good in ["Pixel 8", "Teléfono de María", "手机"] {
+        assert_eq!(DeviceLabel::new(good).unwrap().display(), good);
+    }
+}
+
+#[test]
+fn control_characters_are_escaped_so_they_cannot_inject_escape_sequences() {
     for bad in [
         "\u{1b}[2J",
         "phone\u{1b}]0;pwned\u{7}",
@@ -212,11 +316,12 @@ fn device_label_rejects_control_characters_so_it_cannot_inject_escape_sequences(
         "a\u{2028}b",
         "a\u{feff}b",
     ] {
-        assert_eq!(DeviceLabel::new(bad), Err(LabelError::Forbidden), "{bad:?}");
+        let d = DeviceLabel::new(bad).unwrap().display();
+        assert!(d.chars().all(|c| c == ' ' || c.is_ascii_graphic()), "{d:?}");
     }
     // Ordinary printable text, spaces, punctuation and non-ASCII letters pass unchanged.
     for good in ["Pixel 9 (Sam)", "Téléphone de Zoé", "電話", "a-b_c.d'e"] {
-        assert_eq!(DeviceLabel::new(good).unwrap().as_str(), good);
+        assert_eq!(DeviceLabel::new(good).unwrap().display(), good);
     }
 }
 
@@ -313,7 +418,7 @@ fn store_is_only_attempted_after_the_prompt_was_shown() {
         fn confirm(
             &mut self,
             _: &Fingerprint,
-            _: &DeviceLabel,
+            _: &str,
             _: ClaimedSecurityLevel,
             _: bool,
         ) -> Result<bool, PromptFailed> {

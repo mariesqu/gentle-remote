@@ -125,61 +125,109 @@ pub enum LabelError {
     Empty,
     #[error("device label is longer than {} characters", MAX_LABEL_CHARS)]
     TooLong,
-    #[error("device label contains a character that is not allowed")]
-    Forbidden,
+}
+
+/// Approximation of the Unicode general categories Mn, Mc and Me: the combining blocks
+/// U+0300..=U+036F, U+1AB0..=U+1AFF, U+1DC0..=U+1DFF, U+20D0..=U+20FF and U+FE20..=U+FE2F,
+/// plus an explicit, NOT exhaustive list of Hebrew, Arabic, Indic and Thai mark ranges. A mark
+/// of another script that is not listed here and is alphanumeric is displayed unescaped.
+fn is_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE20}'..='\u{FE2F}'
+        // Hebrew points
+        | '\u{0591}'..='\u{05BD}' | '\u{05BF}' | '\u{05C1}'..='\u{05C2}'
+        | '\u{05C4}'..='\u{05C5}' | '\u{05C7}'
+        // Arabic marks
+        | '\u{0610}'..='\u{061A}' | '\u{064B}'..='\u{065F}' | '\u{0670}'
+        | '\u{06D6}'..='\u{06DC}' | '\u{06DF}'..='\u{06E4}' | '\u{06E7}'..='\u{06E8}'
+        | '\u{06EA}'..='\u{06ED}'
+        // Indic signs and vowel signs (Devanagari, Bengali, Gurmukhi, Gujarati, Oriya,
+        // Tamil, Telugu, Kannada, Malayalam, Sinhala)
+        | '\u{0900}'..='\u{0903}' | '\u{093A}'..='\u{093C}' | '\u{093E}'..='\u{094F}'
+        | '\u{0951}'..='\u{0957}' | '\u{0962}'..='\u{0963}'
+        | '\u{0981}'..='\u{0983}' | '\u{09BC}' | '\u{09BE}'..='\u{09CD}' | '\u{09D7}'
+        | '\u{0A01}'..='\u{0A03}' | '\u{0A3C}'..='\u{0A51}'
+        | '\u{0A81}'..='\u{0A83}' | '\u{0ABC}' | '\u{0ABE}'..='\u{0ACD}'
+        | '\u{0B01}'..='\u{0B03}' | '\u{0B3C}' | '\u{0B3E}'..='\u{0B57}'
+        | '\u{0B82}' | '\u{0BBE}'..='\u{0BCD}' | '\u{0BD7}'
+        | '\u{0C00}'..='\u{0C04}' | '\u{0C3E}'..='\u{0C56}'
+        | '\u{0C81}'..='\u{0C83}' | '\u{0CBC}' | '\u{0CBE}'..='\u{0CD6}'
+        | '\u{0D00}'..='\u{0D03}' | '\u{0D3B}'..='\u{0D3C}' | '\u{0D3E}'..='\u{0D4D}'
+        | '\u{0D57}'
+        | '\u{0D81}'..='\u{0D83}' | '\u{0DCA}'..='\u{0DDF}'
+        // Thai
+        | '\u{0E31}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+    )
+}
+
+/// Shown unescaped: printable ASCII U+0020..=U+007E; non-ASCII characters that are
+/// `is_alphanumeric()` and not a Hangul filler (U+115F, U+1160, U+3164, U+FFA0) or a mark
+/// per [`is_mark`]; and the typographic apostrophes U+2018 and U+2019.
+fn is_shown_raw(c: char) -> bool {
+    match c {
+        '\u{20}'..='\u{7E}' | '\u{2018}' | '\u{2019}' => true,
+        '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' => false,
+        c => !c.is_ascii() && c.is_alphanumeric() && !is_mark(c),
+    }
 }
 
 /// The name a device gives itself: PROVISIONAL and UNVERIFIED (it is the phone's claim, shown
-/// to the operator next to the fingerprint, never an identity). It is bounded to
-/// [`MAX_LABEL_CHARS`] characters and is an ALLOWLIST: a label may contain only
+/// to the operator next to the fingerprint, never an identity).
 ///
-/// - printable ASCII U+0021..=U+007E;
-/// - the ASCII space U+0020, but never leading, trailing or twice in a row;
-/// - non-ASCII characters for which `char::is_alphanumeric()` is true, except the Hangul
-///   fillers U+115F, U+1160, U+3164 and U+FFA0.
+/// [`DeviceLabel::new`] accepts any string with at most [`MAX_LABEL_CHARS`] characters (counted
+/// first, without scanning past the limit, so an enormous input is not scanned in full) that
+/// has at least one visible character: one that is shown unescaped by [`DeviceLabel::display`]
+/// and is not a space. Otherwise it fails with [`LabelError::TooLong`] or [`LabelError::Empty`];
+/// nothing else is rejected. The raw label is stored in [`TrustedDevice`].
 ///
-/// Everything else is rejected: every other whitespace character, every control, format,
-/// bidi, tag, annotation, soft-hyphen and combining character. An empty or space-only label
-/// has no visible character and is rejected as [`LabelError::Empty`].
+/// [`DeviceLabel::display`] is the only form given to the terminal prompt. It keeps printable
+/// ASCII, non-ASCII alphanumeric characters (except the Hangul fillers U+115F, U+1160, U+3164
+/// and U+FFA0, and except marks) and U+2018/U+2019; every other character (controls, format,
+/// bidi, tag, emoji, marks) becomes `\u{XXXX}` in uppercase hex. Runs of spaces collapse to
+/// one and leading and trailing spaces are dropped. Marks are detected by an approximation of
+/// the Unicode categories Mn, Mc and Me (combining blocks plus a partial list of Hebrew,
+/// Arabic, Indic and Thai ranges, see `is_mark`), so a mark outside those ranges that is
+/// alphanumeric is shown as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceLabel(String);
 
 impl DeviceLabel {
     pub fn new(label: &str) -> Result<Self, LabelError> {
-        if label.trim_matches(' ').is_empty() {
-            return Err(LabelError::Empty);
-        }
-        // Count first, bounded, so an enormous input is not scanned in full.
+        // Length first, bounded: never scan past the limit.
         if label.chars().nth(MAX_LABEL_CHARS).is_some() {
             return Err(LabelError::TooLong);
         }
-        let mut prev_space = true; // a leading space is rejected like a double one
-        for c in label.chars() {
-            let allowed = match c {
-                ' ' => !prev_space,
-                '\u{21}'..='\u{7E}' => true,
-                '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' => false,
-                c => !c.is_ascii() && c.is_alphanumeric(),
-            };
-            if !allowed {
-                return Err(LabelError::Forbidden);
-            }
-            prev_space = c == ' ';
-        }
-        if prev_space {
-            return Err(LabelError::Forbidden); // trailing space
+        if !label.chars().any(|c| c != ' ' && is_shown_raw(c)) {
+            return Err(LabelError::Empty);
         }
         Ok(Self(label.to_owned()))
     }
 
+    /// The raw label as the device sent it. Never print this to a terminal.
     pub fn as_str(&self) -> &str {
         &self.0
     }
-}
 
-impl std::fmt::Display for DeviceLabel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+    /// Terminal-safe rendering; see the type documentation.
+    pub fn display(&self) -> String {
+        let mut out = String::new();
+        for c in self.0.chars() {
+            if c == ' ' {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            } else if is_shown_raw(c) {
+                out.push(c);
+            } else {
+                out.push_str(&format!("\\u{{{:X}}}", c as u32));
+            }
+        }
+        out.truncate(out.trim_end_matches(' ').len());
+        out
     }
 }
 
@@ -197,7 +245,7 @@ pub struct RegistrationRequest {
 pub struct TrustedDevice {
     pub approval_key: ApprovalKey,
     pub claimed_level: ClaimedSecurityLevel,
-    /// The device's unverified, sanitized self-chosen name.
+    /// The device's unverified self-chosen name, raw; show it only via `display()`.
     pub label: DeviceLabel,
     /// False until T18 verifies the attestation; `claimed_level` is then only a claim.
     pub attestation_verified: bool,
@@ -212,12 +260,12 @@ pub struct StoreFailed;
 /// The host-local terminal prompt. It is never reachable from the phone-facing channel.
 /// `Ok(true)` is the only positive answer. The level and the label are the device's claims;
 /// when `attestation_verified` is false the terminal must show the level as unverified, and
-/// the label is always unverified (it is already free of control characters).
+/// the label is always unverified. `label` is [`DeviceLabel::display`], never the raw label.
 pub trait ConfirmPrompt {
     fn confirm(
         &mut self,
         fingerprint: &Fingerprint,
-        label: &DeviceLabel,
+        label: &str,
         claimed_level: ClaimedSecurityLevel,
         attestation_verified: bool,
     ) -> Result<bool, PromptFailed>;
@@ -341,7 +389,7 @@ impl PendingDevices {
         let attestation_verified = false;
         match prompt.confirm(
             &fingerprint,
-            &request.label,
+            &request.label.display(),
             request.claimed_level,
             attestation_verified,
         ) {
