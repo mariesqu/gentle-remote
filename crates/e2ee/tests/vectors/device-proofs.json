@@ -1,0 +1,40 @@
+{
+  "description": "orca-device-proof/v1 Ed25519 detached signatures over domain||0||purpose||0||transcriptHash(32). transcriptHash = relay case v2 transcript SHA-256.",
+  "inputs": {
+    "deviceSeedHex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "devicePublicKeyHex": "4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4",
+    "deviceSecretKey64Hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4",
+    "transcriptHashHex": "8ea0c21c8f83c520112d378f26a0bd8d558d95d0e38ac399ef085ee0a04de110",
+    "transcriptHashBase64": "jqDCHI+DxSARLTePJqC9jVWNldDjisOZ7whe4KBN4RA="
+  },
+  "proofs": [
+    {
+      "purpose": "auth",
+      "messageHex": "6f7263612d6465766963652d70726f6f662f76310061757468008ea0c21c8f83c520112d378f26a0bd8d558d95d0e38ac399ef085ee0a04de110",
+      "messageUtf8Prefix": "orca-device-proof/v1\\0auth\\0",
+      "signatureHex": "46245dac958073049cd20140abb8d2d34b06a8a90150a6514dffd5d5a733c8f58949e1a6dcfe6dc7d2bedebacc464ca43877b55cafed80da00aa386ba9a8f60e",
+      "signatureBase64": "RiRdrJWAcwSc0gFAq7jS00sGqKkBUKZRTf/V1aczyPWJSeGm3P5tx9K+3rrMRkykOHe1XK/tgNoAqjhrqaj2Dg=="
+    },
+    {
+      "purpose": "redeem",
+      "messageHex": "6f7263612d6465766963652d70726f6f662f76310072656465656d008ea0c21c8f83c520112d378f26a0bd8d558d95d0e38ac399ef085ee0a04de110",
+      "messageUtf8Prefix": "orca-device-proof/v1\\0redeem\\0",
+      "signatureHex": "a5223b1b160e12607abe5ea92f786c4179f6969a1681e89ffa7cdf54d35aa7c262bf107ba4484339d3d21b418fb2923fcca8a9467e243848c3e8f53e5c3b6504",
+      "signatureBase64": "pSI7GxYOEmB6vl6pL3hsQXn2lpoWgeif+nzfVNNap8JivxB7pEhDOdPSG0GPspI/zKipRn4kOEjD6PU+XDtlBA=="
+    },
+    {
+      "purpose": "register",
+      "messageHex": "6f7263612d6465766963652d70726f6f662f7631007265676973746572008ea0c21c8f83c520112d378f26a0bd8d558d95d0e38ac399ef085ee0a04de110",
+      "messageUtf8Prefix": "orca-device-proof/v1\\0register\\0",
+      "signatureHex": "209ca26c58315eee0f59d764809a37df15e39ca2497135ff596c667664594dcf37c83e1e29ce97612895f3d0173288cea9d2cb001d83d370b269c80f82f21702",
+      "signatureBase64": "IJyibFgxXu4PWddkgJo33xXjnKJJcTX/WWxmdmRZTc83yD4eKc6XYSiV89AXMojOqdLLAB2D03CyacgPgvIXAg=="
+    },
+    {
+      "purpose": "share-send",
+      "messageHex": "6f7263612d6465766963652d70726f6f662f76310073686172652d73656e64008ea0c21c8f83c520112d378f26a0bd8d558d95d0e38ac399ef085ee0a04de110",
+      "messageUtf8Prefix": "orca-device-proof/v1\\0share-send\\0",
+      "signatureHex": "8bfdbc0bc4b5153e8f6b9f6acf39f183a99072f4619ca3c7d183fa39b36043e580e46f192b9031170e3cb7b9e822547eb426c353fda95c980f038dad55c0650a",
+      "signatureBase64": "i/28C8S1FT6Pa59qzznxg6mQcvRhnKPH0YP6ObNgQ+WA5G8ZK5AxFw48t7noIlR+tCbDU/2pXJgPA42tVcBlCg=="
+    }
+  ]
+}
