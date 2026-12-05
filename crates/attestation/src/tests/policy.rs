@@ -198,9 +198,10 @@ fn google_example_keys_match_certificates_with_those_hex_serials() {
     assert!(e.run(&chain, "dev", "ch").is_ok());
 }
 
-/// Deliberate exemption: the leaf (the attested key's certificate) is NOT checked for unknown
-/// critical extensions, so real device certificates that carry vendor critical extensions are
-/// accepted. Only the CAs above it are (RFC 5280 section 6.1.4 applies to the CA path).
+/// Deliberate deviation from RFC 5280 (which rejects an unrecognised critical extension on any
+/// certificate): the leaf is NOT checked. Device leaf certificates may carry vendor critical
+/// extensions and Google's guidance does not require rejecting them; trust rests on the chain
+/// and the attestation extension. Only the CAs above the leaf are checked.
 #[test]
 fn leaf_with_an_unknown_critical_extension_is_accepted() {
     let e = env();

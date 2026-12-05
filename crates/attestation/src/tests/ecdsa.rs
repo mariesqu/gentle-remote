@@ -68,10 +68,11 @@ fn issuer(curve: Curve) -> (Key, Vec<u8>, SubjectPublicKeyInfoOwned) {
     (key, der, spki)
 }
 
-/// `base` with its signature algorithm replaced by ecdsa-with-`hash`, re-signed with `key`.
-fn resign(base: &[u8], key: &Key, hash: Hash) -> Vec<u8> {
+/// `base` with its signature algorithm replaced by ecdsa-with-`named`, re-signed with `key`
+/// over the digest of `signed_with`.
+fn resign(base: &[u8], key: &Key, named: Hash, signed_with: Hash) -> Vec<u8> {
     use p256::ecdsa::signature::hazmat::PrehashSigner;
-    let last = match hash {
+    let last = match named {
         Hash::Sha256 => 2,
         Hash::Sha384 => 3,
     };
@@ -88,7 +89,7 @@ fn resign(base: &[u8], key: &Key, hash: Hash) -> Vec<u8> {
         "the OID appears in the TBS and the outer structure"
     );
     let tbs = chain::raw_tbs(&d).unwrap().to_vec();
-    let digest: Vec<u8> = match hash {
+    let digest: Vec<u8> = match signed_with {
         Hash::Sha256 => Sha256::digest(&tbs).to_vec(),
         Hash::Sha384 => Sha384::digest(&tbs).to_vec(),
     };
@@ -123,7 +124,7 @@ const COMBINATIONS: [(Curve, Hash); 4] = [
 fn both_ecdsa_hashes_verify_over_both_curves() {
     for (curve, hash) in COMBINATIONS {
         let (key, base, spki) = issuer(curve);
-        let der = resign(&base, &key, hash);
+        let der = resign(&base, &key, hash, hash);
         assert!(verifies(&der, &spki), "{curve:?} with {hash:?}");
     }
 }
@@ -133,7 +134,7 @@ fn a_signature_by_another_key_or_over_another_hash_is_rejected() {
     for (curve, hash) in COMBINATIONS {
         let (key, base, spki) = issuer(curve);
         let (_, _, other_spki) = issuer(curve);
-        let der = resign(&base, &key, hash);
+        let der = resign(&base, &key, hash, hash);
         assert!(
             !verifies(&der, &other_spki),
             "{curve:?} with {hash:?}: other key"
@@ -143,10 +144,31 @@ fn a_signature_by_another_key_or_over_another_hash_is_rejected() {
             Hash::Sha256 => Hash::Sha384,
             Hash::Sha384 => Hash::Sha256,
         };
-        let mut swapped = resign(&base, &key, other);
+        let mut swapped = resign(&base, &key, other, other);
         let sig_at = swapped.len() - 1;
         swapped[sig_at] ^= 1;
         assert!(!verifies(&swapped, &spki), "{curve:?}: corrupted signature");
+    }
+}
+
+/// The algorithm OID names one hash but the signature was made over the other hash of the TBS:
+/// rejected (`signed_by` false is `Error::BadSignature` in the chain walk), for both issuer
+/// curves and both directions. The matching control verifies.
+#[test]
+fn a_signature_over_the_other_hash_than_the_named_one_is_rejected() {
+    for (curve, named) in COMBINATIONS {
+        let (key, base, spki) = issuer(curve);
+        let actual = match named {
+            Hash::Sha256 => Hash::Sha384,
+            Hash::Sha384 => Hash::Sha256,
+        };
+        let bad = resign(&base, &key, named, actual);
+        assert!(
+            !verifies(&bad, &spki),
+            "{curve:?} names {named:?}, signed over {actual:?}"
+        );
+        let good = resign(&base, &key, named, named);
+        assert!(verifies(&good, &spki), "{curve:?} control {named:?}");
     }
 }
 
@@ -155,7 +177,7 @@ fn unknown_curves_and_non_ec_keys_are_still_rejected() {
     use der::Any;
     for (curve, hash) in COMBINATIONS {
         let (key, base, spki) = issuer(curve);
-        let der = resign(&base, &key, hash);
+        let der = resign(&base, &key, hash, hash);
         let secp256k1 = der::oid::ObjectIdentifier::new_unwrap("1.3.132.0.10");
         let mut unknown = spki.clone();
         unknown.algorithm.parameters = Some(Any::encode_from(&secp256k1).unwrap());

@@ -9,6 +9,9 @@
 //!   extra fetch before the 5 s backoff re-arms.
 //! - Callers MUST log [`Error::detail`] server-side: `Display` of
 //!   [`Error::NoFreshRevocationList`] is static by design and carries no detail.
+//! - The detail text of a failed HTTP fetch starts with one of the stable prefixes
+//!   `transport:`, `http-status:`, `too-large:`, `deadline:`, `parse:`; they are the contract.
+//!   (The cache itself adds `revocation fetch aborted` and `timed out waiting ...`.)
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -97,18 +100,24 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const CHUNK: usize = 16 * 1024;
 
 /// The production [`RevocationSource`]: an HTTPS GET of [`REVOCATION_URL`] (rustls; no redirects,
-/// plain HTTP refused), a 10 s connect timeout and 10 s TOTAL (request start to last body byte,
-/// enforced by the client and again between body chunks by [`read_status_body`]), body capped
-/// at 16 MiB, parsed with [`RevocationList::parse`]. Any failure is an `Err` whose text starts
-/// with a stable class prefix (`transport:`, `http-status:`, `too-large:`, `deadline:` or
-/// `parse:`) for server-side logs; the cache turns it into a fail-closed rejection.
+/// plain HTTP refused), a 10 s connect timeout and a 10 s TOTAL budget, body capped at 16 MiB,
+/// parsed with [`RevocationList::parse`]. Any failure is an `Err` whose text starts with a
+/// stable class prefix (`transport:`, `http-status:`, `too-large:`, `deadline:` or `parse:`)
+/// for server-side logs; the cache turns it into a fail-closed rejection.
 ///
-/// Safe to call from any context, including async code and a tokio runtime thread: `fetch`
-/// runs the whole blocking exchange on a dedicated `std::thread` that it spawns and joins (it
-/// blocks its caller for at most about 10 s). The reqwest blocking client, which owns an
-/// internal runtime and must not be created or dropped inside an async context, is built and
-/// dropped on that thread for every fetch (one per 24 h, so the cost is irrelevant).
-/// `new` therefore does no I/O and holds no client.
+/// The total bound is enforced by the caller's wait: `fetch` runs the blocking exchange on a
+/// dedicated `std::thread` and waits for its result on a channel with `recv_timeout`, using the
+/// time left of the 10 s budget measured from the start of `fetch`. On expiry it returns
+/// `deadline:` and the worker is detached: it ends and drops its client on its own (the client
+/// and [`read_status_body`] carry the same budget, so it does not linger long). The caller
+/// is therefore bounded by about 10 s whatever the client does. The call still BLOCKS the
+/// calling thread for up to that budget: from async code call it through `spawn_blocking`.
+/// The reqwest blocking client owns an internal runtime and must not be created or dropped
+/// inside an async context; building and dropping it on the worker thread keeps that rule.
+/// `new` does no I/O and holds no client.
+///
+/// A reqwest error for which `is_timeout()` is true (from `send` or from a body read) is
+/// classed `deadline:`, not `transport:`.
 ///
 /// Tests cover the request against a local plain-HTTP server. There is no test from inside a
 /// tokio runtime: `tokio` is in `Cargo.lock`
@@ -117,6 +126,8 @@ const CHUNK: usize = 16 * 1024;
 pub struct HttpRevocationSource {
     url: String,
     https_only: bool,
+    /// Total time budget of one `fetch` (production: [`HTTP_TIMEOUT`]).
+    budget: Duration,
 }
 
 impl HttpRevocationSource {
@@ -126,44 +137,88 @@ impl HttpRevocationSource {
         Ok(Self {
             url: REVOCATION_URL.into(),
             https_only: true,
+            budget: HTTP_TIMEOUT,
         })
     }
 
     /// Test only: a plain-HTTP source for a local server.
     #[cfg(test)]
     pub(crate) fn for_test(url: String, https_only: bool) -> Self {
-        Self { url, https_only }
+        Self::for_test_with_budget(url, https_only, HTTP_TIMEOUT)
+    }
+
+    /// Test only: like [`Self::for_test`] with a short total budget.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_budget(url: String, https_only: bool, budget: Duration) -> Self {
+        Self {
+            url,
+            https_only,
+            budget,
+        }
+    }
+
+    /// Test only: the configured URL.
+    #[cfg(test)]
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Test only: whether plain HTTP is refused.
+    #[cfg(test)]
+    pub(crate) fn https_only(&self) -> bool {
+        self.https_only
     }
 }
 
 /// The blocking exchange; runs on its own thread (see [`HttpRevocationSource`]).
-fn http_fetch(url: &str, https_only: bool, start: Instant) -> Result<RevocationList, String> {
+fn http_fetch(
+    url: &str,
+    https_only: bool,
+    start: Instant,
+    budget: Duration,
+) -> Result<RevocationList, String> {
     let client = reqwest::blocking::Client::builder()
-        .connect_timeout(HTTP_TIMEOUT)
-        .timeout(HTTP_TIMEOUT)
+        .connect_timeout(budget)
+        .timeout(budget)
         .redirect(reqwest::redirect::Policy::none())
         .https_only(https_only)
         .build()
         .map_err(|e| format!("transport: cannot build the HTTP client: {e}"))?;
-    let resp = client
-        .get(url)
-        .send()
-        .map_err(|e| format!("transport: request failed: {e}"))?;
+    let resp = client.get(url).send().map_err(|e| {
+        if e.is_timeout() {
+            format!("deadline: request timed out: {e}")
+        } else {
+            format!("transport: request failed: {e}")
+        }
+    })?;
     let status = resp.status().as_u16();
-    read_status_body(status, resp, || start.elapsed() >= HTTP_TIMEOUT)
+    read_status_body(status, resp, || start.elapsed() >= budget)
 }
 
 impl RevocationSource for HttpRevocationSource {
     fn fetch(&self) -> Result<RevocationList, String> {
         let start = Instant::now();
+        let budget = self.budget;
         let url = self.url.clone();
         let https_only = self.https_only;
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Detached on purpose: on a deadline the worker finishes and drops on its own.
         std::thread::Builder::new()
             .name("revocation-fetch".into())
-            .spawn(move || http_fetch(&url, https_only, start))
-            .map_err(|e| format!("transport: cannot start the fetch thread: {e}"))?
-            .join()
-            .unwrap_or_else(|_| Err("transport: the fetch thread panicked".into()))
+            .spawn(move || {
+                let _ = tx.send(http_fetch(&url, https_only, start, budget));
+            })
+            .map_err(|e| format!("transport: cannot start the fetch thread: {e}"))?;
+        match rx.recv_timeout(budget.saturating_sub(start.elapsed())) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err("deadline: revocation list not received in time".into())
+            }
+            // The worker dropped the sender without a result: it panicked.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("transport: the fetch thread panicked".into())
+            }
+        }
     }
 }
 
@@ -195,6 +250,9 @@ pub(crate) fn read_status_body(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if is_timeout_io(&e) => {
+                return Err(format!("deadline: reading the body timed out: {e}"));
+            }
             Err(e) => return Err(format!("transport: reading the body failed: {e}")),
         };
         if buf.len() as u64 + n as u64 > MAX_BODY {
@@ -203,6 +261,14 @@ pub(crate) fn read_status_body(
         buf.extend_from_slice(&chunk[..n]);
     }
     RevocationList::parse(&buf).map_err(|e| format!("parse: {e}"))
+}
+
+/// True for a body read error that is a timeout: `TimedOut`, or a wrapped reqwest timeout.
+fn is_timeout_io(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::TimedOut
+        || e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
 }
 
 fn normalise(serial: &str) -> String {
