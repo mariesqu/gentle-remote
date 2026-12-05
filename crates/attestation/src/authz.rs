@@ -6,7 +6,11 @@
 //! uniqueId OCTET STRING, softwareEnforced AuthorizationList, hardwareEnforced AuthorizationList }`.
 //! Every AuthorizationList field is `[tag] EXPLICIT`; tags are stable across versions, so unknown
 //! ones are skipped. attestationVersion 3 (keymaster 4) and later are accepted: 3, 4 (KeyMint 1),
-//! 100, 200, 300, 400. Only `hardwareEnforced` is read; `softwareEnforced` is never trusted.
+//! 100, 200, 300, 400. Only `hardwareEnforced` is read, except `attestationApplicationId` (709): the
+//! keystore service inserts it into `softwareEnforced`, so it is taken from there only when the
+//! hardware `rootOfTrust` (704) shows a Verified, locked boot. A hardware 709 needs no such gate.
+//! `RootOfTrust ::= SEQUENCE { verifiedBootKey OCTET STRING, deviceLocked BOOLEAN,
+//! verifiedBootState ENUMERATED, verifiedBootHash OCTET STRING OPTIONAL }`.
 
 use der::asn1::AnyRef;
 use der::{Decode, Reader, SliceReader, Tag, TagNumber, Tagged};
@@ -68,6 +72,8 @@ pub enum AuthzError {
     AuthTimeout,
     #[error("attested package name is not the expected one")]
     PackageName,
+    #[error("software-sourced app id without a verified, locked boot")]
+    UnverifiedBoot,
     #[error("attested signing certificate digest is not an allowed one")]
     CertDigest,
     #[error("attested key is not the registration key")]
@@ -97,7 +103,7 @@ pub fn verify_key_properties(
     let km_level = int(next(Tag::Enumerated)?)?;
     next(Tag::OctetString)?;
     next(Tag::OctetString)?;
-    next(Tag::Sequence)?; // softwareEnforced: never trusted
+    let software = next(Tag::Sequence)?; // only tag 709 is ever read from it
     let hardware = next(Tag::Sequence)?;
 
     if version < MIN_VERSION {
@@ -130,7 +136,16 @@ pub fn verify_key_properties(
     if !matches!(list.auth_timeout, None | Some(0)) {
         return Err(AuthzError::AuthTimeout);
     }
-    check_app_id(list.app_id.ok_or(AuthzError::PackageName)?, expected)?;
+    let app_id = match list.app_id {
+        Some(a) => a,
+        None => {
+            let a = AuthList::parse(software.value())?.app_id;
+            let a = a.ok_or(AuthzError::PackageName)?;
+            check_boot(list.root_of_trust)?;
+            a
+        }
+    };
+    check_app_id(app_id, expected)?;
     check_key(&attested.leaf_spki_der, registration_spki)?;
     Ok(KeyProperties {
         security_level: att.min(km),
@@ -148,6 +163,7 @@ struct AuthList<'a> {
     user_auth_type: Option<i64>,
     auth_timeout: Option<i64>,
     app_id: Option<&'a [u8]>,
+    root_of_trust: Option<&'a [u8]>,
 }
 
 impl<'a> AuthList<'a> {
@@ -180,6 +196,7 @@ impl<'a> AuthList<'a> {
                 }
                 504 => out.user_auth_type = Some(int(inner()?)?),
                 505 => out.auth_timeout = Some(int(inner()?)?),
+                704 => out.root_of_trust = Some(f.value()),
                 709 => {
                     let o = inner()?;
                     if o.tag() != Tag::OctetString {
@@ -192,6 +209,29 @@ impl<'a> AuthList<'a> {
         }
         Ok(out)
     }
+}
+
+/// The hardware rootOfTrust must say: boot Verified (0) and device locked.
+fn check_boot(root: Option<&[u8]>) -> Result<(), AuthzError> {
+    use AuthzError::UnverifiedBoot as Unv;
+    let seq = AnyRef::from_der(root.ok_or(Unv)?).map_err(|_| Unv)?;
+    let mut r = SliceReader::new(seq.value()).map_err(|_| Unv)?;
+    let key = AnyRef::decode(&mut r).map_err(|_| Unv)?;
+    let locked = AnyRef::decode(&mut r).map_err(|_| Unv)?;
+    let state = AnyRef::decode(&mut r).map_err(|_| Unv)?;
+    let shape = [
+        Tag::Sequence,
+        Tag::OctetString,
+        Tag::Boolean,
+        Tag::Enumerated,
+    ];
+    if [seq.tag(), key.tag(), locked.tag(), state.tag()] != shape {
+        return Err(Unv);
+    }
+    if locked.value() != [0xFF] || int(state).map_err(|_| Unv)? != 0 {
+        return Err(Unv);
+    }
+    Ok(())
 }
 
 fn int(a: AnyRef<'_>) -> Result<i64, AuthzError> {
