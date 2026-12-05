@@ -788,6 +788,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-registry"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "p256",
+ "sha2 0.11.3",
+ "thiserror",
+]
+
+[[package]]
 name = "gentle-remote-relay"
 version = "0.1.0"
 dependencies = [
