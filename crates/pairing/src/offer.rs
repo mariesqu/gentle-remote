@@ -16,7 +16,11 @@ use base64::{
         general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD},
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+};
+use std::collections::HashSet;
 
 const OFFER_VERSION: u8 = 2; // mobile-relay-pairing-offer.ts:11
 const RELAY_VERSION: u8 = 1; // :48
@@ -70,12 +74,81 @@ pub struct PairingOffer {
     pub endpoint: String,
     pub device_token: String,
     pub public_key_b64: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub paired_device_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub scope: Option<Scope>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub relay: Option<RelayOffer>,
+}
+
+/// zod `.optional()` accepts a missing key, never an explicit `null`.
+fn present<'de, D: de::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// Walks the whole JSON text and fails on a repeated key in any object, including ones
+/// the schema ignores (`JSON.parse` would silently keep the last).
+struct NoDuplicateKeys;
+
+impl<'de> DeserializeSeed<'de> for NoDuplicateKeys {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NoDuplicateKeys {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
+        while a.next_element_seed(NoDuplicateKeys)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(k) = a.next_key::<String>()? {
+            if !seen.insert(k) {
+                return Err(de::Error::custom("duplicate key"));
+            }
+            a.next_value_seed(NoDuplicateKeys)?;
+        }
+        Ok(())
+    }
 }
 
 // The device token and invite token are credentials: never print them.
@@ -158,7 +231,7 @@ impl PairingOffer {
         if self.v != OFFER_VERSION {
             return bad("unsupported offer version");
         }
-        let len_ok = |s: &str, max: usize| !s.is_empty() && s.chars().count() <= max;
+        let len_ok = |s: &str, max: usize| !s.is_empty() && s.encode_utf16().count() <= max; // JS `.length`
         if !len_ok(&self.endpoint, ENDPOINT_MAX)
             || !len_ok(&self.device_token, DEVICE_TOKEN_MAX)
             || !len_ok(&self.public_key_b64, PUBLIC_KEY_MAX)
@@ -194,14 +267,14 @@ impl RelayOffer {
         }
         if self.assignment_epoch > MAX_SAFE_INTEGER
             || self.invite_expires_at > MAX_SAFE_INTEGER
-            || !is_b64url(&self.relay_host_id, 16)
             || !is_b64url(&self.invite_token, 43)
+            || !is_b64url(&self.relay_host_id, 16)
         {
             return bad("relay field format");
         }
         if let Some(now) = now_ms {
             let e = self.invite_expires_at;
-            if e <= now || e > now + MAX_INVITE_TTL_MS + EXPIRY_SKEW_MS {
+            if e <= now || e > now.saturating_add(MAX_INVITE_TTL_MS + EXPIRY_SKEW_MS) {
                 return bad("invite expiry outside the allowed window"); // :64-73
             }
         }
@@ -228,9 +301,20 @@ fn is_canonical_key(s: &str) -> bool {
             .is_ok_and(|d| d.len() == 32)
 }
 
+/// WHATWG "ends in a number": a last label of all digits or `0x` + hex is parsed as IPv4.
+fn ends_in_number(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let digits = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+    (!last.is_empty() && digits(last))
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// `https:` origin that equals `new URL(v).origin` (`:19-32`). Deliberately narrower than
 /// a URL parser: lowercase ASCII host (no IPv6 literals), optional non-default port, and
-/// nothing after the authority. Anything WHATWG would rewrite is rejected.
+/// nothing after the authority. Anything WHATWG would rewrite is rejected, including every
+/// host whose last label is numeric (`1`, `127.0.0.1`, `example.1`, `0x7f`).
 fn is_canonical_https_origin(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("https://") else {
         return false;
@@ -246,6 +330,7 @@ fn is_canonical_https_origin(s: &str) -> bool {
         && !host.starts_with(['.', '-'])
         && !host.ends_with(['.', '-'])
         && !host.contains("..")
+        && !ends_in_number(host)
         && host
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-');
@@ -330,8 +415,11 @@ fn decode_code(code: &str, now_ms: u64) -> Result<PairingOffer, OfferError> {
     let json = engine
         .decode(std_body)
         .map_err(|_| OfferError::Invalid("invalid pairing code"))?;
-    let offer: PairingOffer =
-        serde_json::from_slice(&json).map_err(|_| OfferError::Invalid("offer schema"))?;
+    let schema = |_| OfferError::Invalid("offer schema");
+    let mut scan = serde_json::Deserializer::from_slice(&json);
+    NoDuplicateKeys.deserialize(&mut scan).map_err(schema)?;
+    scan.end().map_err(schema)?;
+    let offer: PairingOffer = serde_json::from_slice(&json).map_err(schema)?;
     offer.validate(Some(now_ms))?;
     Ok(offer)
 }
