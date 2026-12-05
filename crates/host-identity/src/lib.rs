@@ -41,7 +41,8 @@ pub const SIGNATURE_LEN: usize = 64;
 /// One stored handover entry: statement (138) + signature (64).
 pub const HANDOVER_ENTRY_LEN: usize = HANDOVER_LEN + SIGNATURE_LEN;
 /// How many handover entries the identity file keeps (the most recent); a phone behind more
-/// rotations than this must re-pair (ADR-0019).
+/// rotations than this must re-pair (ADR-0019). An identity file that declares a count above
+/// this cap is refused at load, whatever its length.
 pub const MAX_HANDOVERS: usize = 16;
 
 const MAGIC: &[u8; 4] = b"GRID";
@@ -77,6 +78,8 @@ pub enum IdentityError {
     Corrupt,
     #[error("unsupported host identity file version {0}")]
     UnsupportedVersion(u8),
+    #[error("host identity file declares {0} handover entries, more than the {MAX_HANDOVERS} kept")]
+    TooManyHandovers(u32),
     #[error("a stored handover entry is invalid: {0}")]
     Handover(#[from] HandoverError),
     #[error("the signer's key is not the registry's current key")]
@@ -263,9 +266,11 @@ impl PinnedHostKey {
     /// - `registry_key` is the registry key current at the head the statement names — the key
     ///   of the registry record at the statement's counter, on the chain the phone verified
     ///   through its registry pin;
-    /// - `verified_head_digest` is that record's head digest (SHA-256 of its canonical 233
-    ///   bytes). A statement bound to another head is refused: this is what ties the handover
-    ///   into the chain the pin already proves;
+    /// - `verified_head_counter` and `verified_head_digest` are that record's counter and head
+    ///   digest (SHA-256 of its canonical 233 bytes), and BOTH must match the statement: a
+    ///   statement bound to another head is refused — including one that pairs one record's
+    ///   digest with another record's counter, which names a head that is not on the chain.
+    ///   This is what ties the handover into the chain the pin already proves;
     /// - the statement must move exactly from the pinned key; then the pin moves to the new
     ///   key and the old one is refused from then on.
     ///
@@ -277,10 +282,13 @@ impl PinnedHostKey {
         registry_key: &VerifyingKey,
         statement: &[u8; HANDOVER_LEN],
         signature: &[u8; 64],
+        verified_head_counter: u64,
         verified_head_digest: &[u8; 32],
     ) -> Result<(), HandoverError> {
         let handover = verify_handover(registry_key, statement, signature)?;
-        if &handover.head_digest != verified_head_digest {
+        if handover.head_counter != verified_head_counter
+            || &handover.head_digest != verified_head_digest
+        {
             return Err(HandoverError::BoundHeadMismatch);
         }
         if handover.old_public != self.public {
@@ -453,9 +461,13 @@ fn generate() -> Result<(Zeroizing<[u8; 32]>, StaticHostKey), IdentityError> {
     Ok((seed, keys))
 }
 
-/// The file bytes for `public`, `secret` and `handover` entries.
-fn encode_file(public: &[u8; 32], secret: &[u8; 32], handovers: &[Handover]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FILE_FIXED + handovers.len() * HANDOVER_ENTRY_LEN);
+/// The file bytes for `public`, `secret` and `handover` entries. The serialised copy carries
+/// the secret, so it is returned [`Zeroizing`]: both a successful and a failed write wipe
+/// it when it drops.
+fn encode_file(public: &[u8; 32], secret: &[u8; 32], handovers: &[Handover]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        FILE_FIXED + handovers.len() * HANDOVER_ENTRY_LEN,
+    ));
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
     out.extend_from_slice(public);
@@ -485,8 +497,18 @@ fn parse_file(bytes: &[u8]) -> Result<Parsed, IdentityError> {
     if bytes[4] != VERSION {
         return Err(IdentityError::UnsupportedVersion(bytes[4]));
     }
-    let count = u32::from_be_bytes(bytes[69..73].try_into().expect("4 bytes")) as usize;
-    if bytes.len() != FILE_FIXED + count * HANDOVER_ENTRY_LEN {
+    let count = u32::from_be_bytes(bytes[69..73].try_into().expect("4 bytes"));
+    // The declared count is refused BEFORE any size arithmetic: a count above the cap is
+    // refused whatever the file length, and the multiplication below is checked, so no
+    // overflow is possible on 32-bit targets either.
+    if count as usize > MAX_HANDOVERS {
+        return Err(IdentityError::TooManyHandovers(count));
+    }
+    let want = (count as usize)
+        .checked_mul(HANDOVER_ENTRY_LEN)
+        .and_then(|entries| entries.checked_add(FILE_FIXED))
+        .ok_or(IdentityError::Corrupt)?;
+    if bytes.len() != want {
         return Err(IdentityError::Corrupt);
     }
     let handovers = bytes[FILE_FIXED..]

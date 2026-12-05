@@ -375,6 +375,7 @@ fn the_old_key_is_refused_after_the_handover() {
         head.key(),
         &handover.statement(),
         handover.signature(),
+        head.counter(),
         head.digest(),
     )
     .unwrap();
@@ -388,6 +389,7 @@ fn the_old_key_is_refused_after_the_handover() {
             head.key(),
             &handover.statement(),
             handover.signature(),
+            head.counter(),
             head.digest()
         ),
         Err(HandoverError::OldKeyMismatch)
@@ -437,6 +439,7 @@ fn a_statement_bound_to_another_registry_head_is_refused() {
             head2.key(),
             &handover.statement(),
             handover.signature(),
+            head2.counter(),
             head2.digest(),
         ),
         Err(HandoverError::BoundHeadMismatch)
@@ -447,6 +450,7 @@ fn a_statement_bound_to_another_registry_head_is_refused() {
         head1.key(),
         &handover.statement(),
         handover.signature(),
+        head1.counter(),
         head1.digest(),
     )
     .unwrap();
@@ -476,6 +480,7 @@ fn a_phone_behind_two_rotations_catches_up_in_order() {
             head.key(),
             &handover.statement(),
             handover.signature(),
+            head.counter(),
             head.digest(),
         )
         .unwrap();
@@ -484,6 +489,25 @@ fn a_phone_behind_two_rotations_catches_up_in_order() {
     assert!(!pin.accepts(old.public_key()));
     assert!(!pin.accepts(first.new_public()));
     assert!(pin.accepts(loaded.public_key()));
+}
+
+/// A signer that lands a replacement identity file during `sign` (a concurrent rotation
+/// that finished while the owner answered this prompt) and returns a valid signature over
+/// whatever it is asked to sign.
+struct RacingSigner<'a> {
+    inner: &'a SoftwareSigner,
+    path: PathBuf,
+    replacement: Vec<u8>,
+}
+
+impl Signer for RacingSigner<'_> {
+    fn public_key(&self) -> [u8; 65] {
+        self.inner.public_key()
+    }
+    fn sign(&self, message: &[u8]) -> Result<[u8; 64], SignError> {
+        write_private(&self.path, &self.replacement);
+        self.inner.sign(message)
+    }
 }
 
 #[test]
@@ -502,4 +526,126 @@ fn only_the_latest_max_handovers_are_kept() {
     // The oldest kept entry is the rotation after the fourth dropped one.
     assert_eq!(loaded.handovers()[0].old_public(), &keys[4]);
     assert_eq!(loaded.handovers()[0].new_public(), &keys[5]);
+}
+
+/// R1-003 / R3-002: the identity file keeps at most `MAX_HANDOVERS` entries, so a correctly
+/// sized file that declares one more (all entries structurally valid) is refused at load —
+/// the count is checked against the cap before any length arithmetic.
+#[test]
+fn a_file_with_more_than_max_handovers_entries_is_refused() {
+    let f = fixture();
+    let store = HostIdentityStore::new(&f.identity_path());
+    store.create().unwrap();
+    let head = f.head();
+    let mut entries: Vec<[u8; HANDOVER_ENTRY_LEN]> = Vec::new();
+    for _ in 0..(MAX_HANDOVERS + 1) {
+        entries.push(store.rotate(&f.signer, &head).unwrap().encode_entry());
+    }
+    // Rebuild the file with the current key's halves and ALL the rotation entries (one more
+    // than the cap), correctly sized for the declared count.
+    let current = std::fs::read(f.identity_path()).unwrap();
+    let mut file = current[..69].to_vec();
+    file.extend_from_slice(&u32::try_from(entries.len()).unwrap().to_be_bytes());
+    for entry in &entries {
+        file.extend_from_slice(entry);
+    }
+    write_private(&f.identity_path(), &file);
+
+    let err = store.load().unwrap_err();
+    assert!(
+        matches!(err, IdentityError::TooManyHandovers(n) if n == entries.len() as u32),
+        "{err:?}"
+    );
+}
+
+/// R1-003: a hostile declared count (u32::MAX) in a short file is refused by the count check
+/// before any size arithmetic, so the entry-count multiplication cannot overflow `usize` on
+/// a 32-bit target (where the pre-fix arithmetic panicked before refusing).
+#[test]
+fn a_maximal_handover_count_in_a_short_file_is_refused() {
+    let f = fixture();
+    let store = HostIdentityStore::new(&f.identity_path());
+    store.create().unwrap();
+    let created = std::fs::read(f.identity_path()).unwrap();
+    // The fixed part with a maximal count and no entries at all.
+    let mut short = created[..69].to_vec();
+    short.extend_from_slice(&u32::MAX.to_be_bytes());
+    write_private(&f.identity_path(), &short);
+
+    let err = store.load().unwrap_err();
+    assert!(
+        matches!(err, IdentityError::TooManyHandovers(u32::MAX)),
+        "{err:?}"
+    );
+}
+
+/// R3-003: phone acceptance requires the statement's bound counter AND digest to match the
+/// verified head. A correctly signed statement that pairs one record's digest with another
+/// record's counter names a head that is not on the phone's chain, so it is refused and the
+/// pin stays unchanged. The inconsistent statement is signed by the real signer, never
+/// edited after signing.
+#[test]
+fn a_statement_pairing_a_records_digest_with_another_counter_is_refused() {
+    let f = fixture();
+    let store = HostIdentityStore::new(&f.identity_path());
+    let old = store.create().unwrap();
+    let head1 = f.head();
+    let handover = store.rotate(&f.signer, &head1).unwrap();
+    // The registry moves on: another, equally valid head at another counter.
+    f.pair();
+    let head2 = f.head();
+    assert_ne!(head1.counter(), head2.counter());
+    assert_ne!(head1.digest(), head2.digest());
+
+    // head2's digest with head1's counter — signed by the real registry key.
+    let inconsistent = handover_statement(
+        old.public_key(),
+        handover.new_public(),
+        head1.counter(),
+        head2.digest(),
+    );
+    let signature = f.signer.sign(&inconsistent).unwrap();
+
+    let mut pin = PinnedHostKey::new(*old.public_key());
+    assert_eq!(
+        pin.accept_handover(
+            head2.key(),
+            &inconsistent,
+            &signature,
+            head2.counter(),
+            head2.digest(),
+        ),
+        Err(HandoverError::BoundHeadMismatch)
+    );
+    assert_eq!(pin.public(), old.public_key(), "the pin did not move");
+}
+
+/// R3-004: the identity file changing while the owner answers the prompt (a concurrent
+/// rotation lands during `sign`, which still returns a valid signature) is refused as
+/// `Conflict`, and the refused rotation writes nothing over the replacement bytes.
+#[test]
+fn a_file_changed_during_signing_is_a_conflict_and_keeps_the_replacement() {
+    let f = fixture();
+    let store = HostIdentityStore::new(&f.identity_path());
+    store.create().unwrap();
+    let head = f.head();
+    let before = std::fs::read(f.identity_path()).unwrap();
+    // A real concurrent rotation's file: run one, keep its bytes, then put the pre-rotation
+    // file back so `rotate` starts from `before`.
+    store.rotate(&f.signer, &head).unwrap();
+    let replacement = std::fs::read(f.identity_path()).unwrap();
+    write_private(&f.identity_path(), &before);
+
+    let racing = RacingSigner {
+        inner: &f.signer,
+        path: f.identity_path(),
+        replacement: replacement.clone(),
+    };
+    let err = store.rotate(&racing, &head).unwrap_err();
+    assert!(matches!(err, IdentityError::Conflict), "{err:?}");
+    assert_eq!(
+        std::fs::read(f.identity_path()).unwrap(),
+        replacement,
+        "the replacement bytes are preserved"
+    );
 }
