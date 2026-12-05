@@ -74,32 +74,56 @@ export const sessionSecretPath = (sockPath: string): string => {
 	return join(dirname(sockPath), `${name.slice(0, -".sock".length)}.secret`);
 };
 
+export interface WriteSessionSecretOptions {
+	/** Seam (for tests) for the write itself, returning the byte count like `fs.writeSync`. */
+	write?: (fd: number, data: Buffer) => number;
+}
+
 /**
  * Writes the fresh 32-byte session secret before the listen: created exclusively, mode forced
- * to 0600, then verified. An existing file is replaced only when it is a plain file of this
- * user (a crash leftover: no live bridge can share this socket path's start lock); anything
- * else — a symlink, another user's file — is refused.
+ * to 0600, then verified. An existing file is replaced only when it is a regular, user-owned,
+ * 0600 file of exactly 32 bytes (our own crash leftover: no live bridge can share this socket
+ * path's start lock); anything else — a symlink, another user's file, a wrong mode or size —
+ * is refused. A write that cannot deliver all 32 bytes removes the file it created and fails
+ * the start.
  */
-export const writeSessionSecret = (path: string): Buffer => {
+export const writeSessionSecret = (path: string, options: WriteSessionSecretOptions = {}): Buffer => {
+	const write = options.write ?? writeSync;
 	const secret = randomBytes(MAC_BYTES);
 	for (let attempt = 0; ; attempt++) {
+		let fd: number;
 		try {
-			const fd = openSync(path, "wx", 0o600);
-			try { writeSync(fd, secret); } finally { closeSync(fd); }
-			chmodSync(path, 0o600); // umask can only have removed bits; 0600 is forced
-			const stat = lstatSync(path);
-			if (!stat.isFile() || stat.uid !== currentUid() || (stat.mode & 0o777) !== 0o600) {
-				throw new BridgeStartError("unsafe_secret", `${path} is not a private file of this user`);
-			}
-			return secret;
+			fd = openSync(path, "wx", 0o600);
 		} catch (error) {
-			if (error instanceof BridgeStartError) throw error;
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code !== "EEXIST" || attempt > 0) throw new BridgeStartError("unsafe_secret", `cannot create ${path}${code === undefined ? "" : ` (${code})`}`);
 			let stat;
 			try { stat = lstatSync(path); } catch { continue; } // gone already: create again
-			if (!stat.isFile() || stat.uid !== currentUid()) throw new BridgeStartError("unsafe_secret", `${path} exists and is not a secret file of this user; refusing to replace it`);
+			// Only ever our own crash leftover: a regular, user-owned, 0600 file of exactly 32 bytes.
+			if (!stat.isFile() || stat.uid !== currentUid() || (stat.mode & 0o777) !== 0o600 || stat.size !== MAC_BYTES) throw new BridgeStartError("unsafe_secret", `${path} exists and is not a secret file of this user; refusing to replace it`);
 			unlinkSync(path);
+			continue;
+		}
+		// From here the file at `path` is ours (the exclusive create above made it): any failure
+		// removes it, so no incomplete secret is ever left behind a failed start.
+		try {
+			let written = 0;
+			while (written < secret.length) {
+				const count = write(fd, secret.subarray(written));
+				if (count <= 0) throw new Error("the secret was not fully written");
+				written += count;
+			}
+			chmodSync(path, 0o600); // umask can only have removed bits; 0600 is forced
+			const stat = lstatSync(path);
+			if (!stat.isFile() || stat.uid !== currentUid() || (stat.mode & 0o777) !== 0o600 || stat.size !== MAC_BYTES) {
+				throw new BridgeStartError("unsafe_secret", `${path} is not a private file of this user`);
+			}
+			return secret;
+		} catch (error) {
+			try { unlinkSync(path); } catch { /* already gone */ }
+			throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_secret", `cannot create ${path}: the secret was not fully written`);
+		} finally {
+			closeSync(fd);
 		}
 	}
 };

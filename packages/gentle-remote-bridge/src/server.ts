@@ -54,6 +54,8 @@ export interface BridgeServerOptions {
 	lockWaitMs?: number;
 	/** The ADR-0018 auth deadline counted from the accept (default 2000 ms); tests shorten it. */
 	authDeadlineMs?: number;
+	/** Test seam for the secret write, returning the byte count like `fs.writeSync` (default: `fs.writeSync`). */
+	secretWriter?: (fd: number, data: Buffer) => number;
 	/** Runtime errors after startup (startup errors are thrown by `open`). */
 	onError?: (error: Error) => void;
 }
@@ -108,7 +110,7 @@ export class BridgeServer {
 			await clearStaleSocket(options.sockPath);
 			// ADR-0018: the fresh per-session secret is written before the listen, next to the socket.
 			const secretPath = sessionSecretPath(options.sockPath);
-			const secret = writeSessionSecret(secretPath);
+			const secret = writeSessionSecret(secretPath, options.secretWriter === undefined ? {} : { write: options.secretWriter });
 			const server = createServer();
 			const bridge = new BridgeServer(server, options, secret, secretPath);
 			server.on("connection", (socket) => bridge.accept(socket));
@@ -163,7 +165,11 @@ export class BridgeServer {
 		this.ring.push({ body, bytes });
 		this.ringBytes += bytes;
 		while (this.ringBytes > this.options.ringMaxBytes && this.ring.length > 0) this.ringBytes -= this.ring.shift()!.bytes;
-		for (const client of this.clients) this.sendLive(client, line, bytes);
+		// ADR-0018: a socket still awaiting its proof never receives a broadcast — not even the
+		// final one — so session events can neither leak to an unauthenticated peer nor displace
+		// the bridge proof an honest host is waiting for. Pending sockets still count toward
+		// the connection limit, and hello stays the first stream frame after authentication.
+		for (const client of this.clients) if (client.authed) this.sendLive(client, line, bytes);
 		return this.revision;
 	}
 
