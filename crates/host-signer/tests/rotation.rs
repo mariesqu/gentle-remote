@@ -125,6 +125,17 @@ fn high_s_and_garbage_proofs_are_refused() {
 }
 
 #[test]
+fn invalid_old_key_point_with_a_valid_new_key_is_refused() {
+    let (_, new) = keys();
+    let mut bad = [0u8; 65];
+    bad[0] = 0x04;
+    assert_eq!(
+        verify_rotation_pop(&bad, &new.public_key(), 5, &[1; 64]),
+        Err(RotationError::BadKey)
+    );
+}
+
+#[test]
 fn invalid_new_key_point_is_refused() {
     let (old, _) = keys();
     let mut bad = [0u8; 65];
