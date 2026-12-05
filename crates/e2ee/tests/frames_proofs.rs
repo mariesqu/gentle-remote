@@ -687,3 +687,53 @@ fn device_proofs_are_verified_strictly() {
         Err(Error::BadDeviceProof)
     );
 }
+
+/// Seals `header || payload` under the real key and the real nonce for (sid, mobile-to-desktop,
+/// text, counter 0) but lets the caller choose the inner header, so only the decrypted-header
+/// check can reject it.
+fn seal_with_inner_header(
+    key: &[u8; 32],
+    sid: &[u8; 32],
+    inner: &[u8; 42],
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut nonce = [0u8; 24];
+    nonce[..12].copy_from_slice(&sid[..12]);
+    nonce[12..16].copy_from_slice(&[2, 0, 0, 0]);
+    let mut buf = [inner.as_slice(), payload].concat();
+    let tag = XSalsa20Poly1305::new(key.into())
+        .encrypt_in_place_detached((&nonce).into(), b"", &mut buf)
+        .unwrap();
+    [&nonce[..], tag.as_slice(), &buf].concat()
+}
+
+#[test]
+fn a_frame_whose_decrypted_header_differs_is_rejected_even_with_the_right_key_and_nonce() {
+    let (key, sid) = ([5u8; 32], [6u8; 32]);
+    let mut good = [0u8; 42];
+    good[..32].copy_from_slice(&sid);
+    // good[32] = direction 0, good[33] = kind 0, good[34..] = counter 0 (all zero already).
+    // Control: the untampered header opens, so the failures below come from the header alone.
+    let mut rx = Opener::new(&key, &sid, Direction::MobileToDesktop);
+    let frame = seal_with_inner_header(&key, &sid, &good, b"hi");
+    assert_eq!(rx.open(Kind::Text, &frame).unwrap(), b"hi");
+    for (name, at) in [
+        ("session id", 0),
+        ("direction", 32),
+        ("kind", 33),
+        ("counter", 41),
+    ] {
+        let mut bad = good;
+        bad[at] ^= 1;
+        let frame = seal_with_inner_header(&key, &sid, &bad, b"hi");
+        let mut rx = Opener::new(&key, &sid, Direction::MobileToDesktop);
+        assert_eq!(
+            rx.open(Kind::Text, &frame),
+            Err(Error::FrameRejected),
+            "{name}"
+        );
+        // The rejection did not advance the counter: the genuine frame 0 still opens.
+        let ok = seal_with_inner_header(&key, &sid, &good, b"ok");
+        assert_eq!(rx.open(Kind::Text, &ok).unwrap(), b"ok", "{name}");
+    }
+}

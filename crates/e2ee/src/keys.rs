@@ -15,8 +15,17 @@ use zeroize::{Zeroize, Zeroizing};
 pub struct SharedKey(Zeroizing<[u8; 32]>);
 
 impl SharedKey {
+    /// Convenience over raw bytes. x25519-dalek builds a `StaticSecret` only from a by-value
+    /// array, so one transient stack copy of the caller's bytes is unavoidable here (no
+    /// `unsafe`); the `StaticSecret` itself is wiped on drop. Hold a `StaticSecret` and use
+    /// [`SharedKey::box_before_static`] to avoid even that.
     pub fn box_before(secret: &[u8; 32], peer_public: &[u8; 32]) -> Result<Self, Error> {
-        let raw = StaticSecret::from(*secret).diffie_hellman(&PublicKey::from(*peer_public));
+        Self::box_before_static(&StaticSecret::from(*secret), peer_public)
+    }
+
+    /// `nacl.box.before` from an already-wrapped secret: no copy of the secret bytes is made.
+    pub fn box_before_static(secret: &StaticSecret, peer_public: &[u8; 32]) -> Result<Self, Error> {
+        let raw = secret.diffie_hellman(&PublicKey::from(*peer_public));
         if !raw.was_contributory() {
             return Err(Error::WeakSharedKey);
         }
@@ -82,6 +91,8 @@ pub fn derive_session_keys(
     let mut info = b"orca-mobile-e2ee/v2/session\0".to_vec();
     info.extend_from_slice(&hash);
     let mut okm = Zeroizing::new([0u8; 96]);
+    // hkdf 0.12 / hmac 0.12 (and the sha2 core under them) expose no `zeroize` feature, so the
+    // HMAC state inside this call cannot be wiped; only the input and output keys are.
     Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
         .expand(&info, &mut *okm)
         .expect("96 <= 255*32");
@@ -105,13 +116,17 @@ pub trait HostKeys {
 }
 
 pub struct StaticHostKey {
-    secret: Zeroizing<[u8; 32]>,
+    /// Zeroized on drop (x25519-dalek `zeroize`).
+    secret: StaticSecret,
     public: [u8; 32],
 }
 
 impl StaticHostKey {
+    /// The caller's wrapper is wiped when it drops at the end of this call; x25519-dalek's
+    /// by-value constructor forces one transient copy of the bytes into the `StaticSecret`.
     pub fn from_secret(secret: Zeroizing<[u8; 32]>) -> Self {
-        let public = PublicKey::from(&StaticSecret::from(*secret)).to_bytes();
+        let secret = StaticSecret::from(*secret);
+        let public = PublicKey::from(&secret).to_bytes();
         Self { secret, public }
     }
 }
@@ -121,7 +136,7 @@ impl HostKeys for StaticHostKey {
         self.public
     }
     fn shared_key(&self, client_public_key: &[u8; 32]) -> Result<SharedKey, Error> {
-        SharedKey::box_before(&self.secret, client_public_key)
+        SharedKey::box_before_static(&self.secret, client_public_key)
     }
 }
 
