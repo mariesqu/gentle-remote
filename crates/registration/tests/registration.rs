@@ -1,0 +1,611 @@
+//! T20 (S3, S11, S22, S23): the registration exchange against a synthetic attestation CA.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use gentle_remote_attestation::{
+    ChallengeError, ChallengeStore, Clock, Error as AttError, ExpectedApp, RevocationList,
+    RevocationSource, Verifier,
+};
+use gentle_remote_e2ee::Transport;
+use gentle_remote_pairing::{
+    ActivationError, ApprovalKey, ClaimedSecurityLevel, ConfirmPrompt, DeviceState, Fingerprint,
+    Grant, METHOD_REGISTER_APPROVAL_KEY, PendingDevices, PromptFailed, StoreFailed, TrustStore,
+    TrustedDevice, gate,
+};
+use gentle_remote_registration::provisional::{
+    RegistrationCall, RegistrationReply, Reject, Unauthorized,
+};
+use gentle_remote_registration::{
+    ALGORITHM, CAPABILITY, MAX_CERT_BYTES, MAX_CHAIN_CERTS, MAX_SPKI_BYTES, Registrar, capabilities,
+};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, CustomExtension, DistinguishedName,
+    DnType, IsCa, KeyPair, KeyUsagePurpose, PublicKeyData, SerialNumber, date_time_ymd,
+};
+
+type Issuer = CertifiedIssuer<'static, KeyPair>;
+
+const PKG: &str = "app.gentle.mobile";
+const DIGEST: [u8; 32] = [7; 32];
+const OID: [u64; 9] = [1, 3, 6, 1, 4, 1, 11129, 2, 1];
+const A: [u8; 32] = [1; 32];
+const B: [u8; 32] = [2; 32];
+const CH: &str = "ch-a";
+
+struct TestClock(Mutex<SystemTime>);
+impl Clock for TestClock {
+    fn now(&self) -> SystemTime {
+        *self.0.lock().unwrap()
+    }
+}
+
+struct Src(Mutex<Vec<(String, String)>>);
+impl RevocationSource for Src {
+    fn fetch(&self) -> Result<RevocationList, String> {
+        Ok(RevocationList::from_entries(self.0.lock().unwrap().clone()))
+    }
+}
+
+// ---- synthetic DER ----
+
+fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let n = body.len();
+    let mut out = vec![tag];
+    match n {
+        0..=127 => out.push(n as u8),
+        128..=255 => out.extend([0x81, n as u8]),
+        _ => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    [out, body.to_vec()].concat()
+}
+
+fn int(v: u8) -> Vec<u8> {
+    tlv(2, &[v])
+}
+
+/// `[n] EXPLICIT inner`, with the high-tag-number form for n >= 31.
+fn explicit(n: u32, inner: &[u8]) -> Vec<u8> {
+    let tag = if n < 31 {
+        vec![0xA0 | n as u8]
+    } else {
+        vec![0xBF, 0x80 | (n >> 7) as u8, (n & 0x7F) as u8]
+    };
+    [tag, tlv(0, inner)[1..].to_vec()].concat()
+}
+
+fn list(items: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let body: Vec<u8> = items.iter().flat_map(|(n, v)| explicit(*n, v)).collect();
+    tlv(0x30, &body)
+}
+
+fn app_id(pkg: &str) -> Vec<u8> {
+    let info = tlv(0x30, &[tlv(4, pkg.as_bytes()), int(1)].concat());
+    tlv(
+        0x30,
+        &[tlv(0x31, &info), tlv(0x31, &tlv(4, &DIGEST))].concat(),
+    )
+}
+
+/// A KeyDescription a real device would produce, at the given attestation level.
+fn description(challenge: &[u8], att_level: u8, pkg: &str) -> Vec<u8> {
+    let boot = tlv(
+        0x30,
+        &[tlv(4, &[5; 32]), tlv(1, &[0xFF]), tlv(10, &[0])].concat(),
+    );
+    let hardware = list(&[
+        (1, tlv(0x31, &int(2))),
+        (2, int(3)),
+        (10, int(1)),
+        (702, int(0)),
+        (504, int(1)),
+        (505, int(0)),
+        (704, boot),
+    ]);
+    let software = list(&[(709, tlv(4, &app_id(pkg)))]);
+    let body = [
+        int(4),
+        tlv(10, &[att_level]),
+        int(4),
+        tlv(10, &[1]),
+        tlv(4, challenge),
+        tlv(4, b""),
+        software,
+        hardware,
+    ]
+    .concat();
+    tlv(0x30, &body)
+}
+
+fn ca(cn: &str, serial: u64, is_ca: IsCa, usage: KeyUsagePurpose) -> CertificateParams {
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.distinguished_name = DistinguishedName::new();
+    p.distinguished_name.push(DnType::CommonName, cn);
+    p.is_ca = is_ca;
+    p.key_usages = vec![usage];
+    p.not_before = date_time_ymd(2024, 1, 1);
+    p.not_after = date_time_ymd(2044, 1, 1);
+    p.serial_number = Some(SerialNumber::from(serial));
+    p
+}
+
+struct Pki {
+    root: Issuer,
+    int: Issuer,
+}
+
+impl Pki {
+    fn new() -> Self {
+        let unconstrained = || IsCa::Ca(BasicConstraints::Unconstrained);
+        let root = Issuer::self_signed(
+            ca("root", 1, unconstrained(), KeyUsagePurpose::KeyCertSign),
+            KeyPair::generate().unwrap(),
+        )
+        .unwrap();
+        let int = Issuer::signed_by(
+            ca("int", 2, unconstrained(), KeyUsagePurpose::KeyCertSign),
+            KeyPair::generate().unwrap(),
+            &root,
+        )
+        .unwrap();
+        Self { root, int }
+    }
+
+    /// Chain, leaf first, attesting `key` with the given KeyDescription.
+    fn chain(&self, key: &KeyPair, description: Vec<u8>) -> Vec<Vec<u8>> {
+        let mut p = ca(
+            "leaf",
+            3,
+            IsCa::ExplicitNoCa,
+            KeyUsagePurpose::DigitalSignature,
+        );
+        p.custom_extensions.push(CustomExtension::from_oid_content(
+            &[OID.as_slice(), &[17]].concat(),
+            description,
+        ));
+        let leaf = p.signed_by(key, &self.int).unwrap();
+        vec![
+            leaf.der().to_vec(),
+            self.int.der().to_vec(),
+            self.root.der().to_vec(),
+        ]
+    }
+}
+
+// ---- host fakes ----
+
+#[derive(Default)]
+struct Prompt(Vec<(ClaimedSecurityLevel, bool)>);
+impl ConfirmPrompt for Prompt {
+    fn confirm(
+        &mut self,
+        _: &Fingerprint,
+        _: &str,
+        level: ClaimedSecurityLevel,
+        verified: bool,
+    ) -> Result<bool, PromptFailed> {
+        self.0.push((level, verified));
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct Store(Vec<TrustedDevice>);
+impl TrustStore for Store {
+    fn persist(&mut self, d: TrustedDevice) -> Result<(), StoreFailed> {
+        self.0.push(d);
+        Ok(())
+    }
+}
+
+struct Env {
+    reg: Registrar,
+    pending: Arc<Mutex<PendingDevices>>,
+    clock: Arc<TestClock>,
+    revoked: Arc<Src>,
+    pki: Pki,
+}
+
+fn env_with(max_challenges: usize) -> Env {
+    let clock = Arc::new(TestClock(Mutex::new(SystemTime::from(date_time_ymd(
+        2030, 1, 1,
+    )))));
+    let src = Arc::new(Src(Mutex::new(Vec::new())));
+    struct Shared(Arc<Src>);
+    impl RevocationSource for Shared {
+        fn fetch(&self) -> Result<RevocationList, String> {
+            self.0.fetch()
+        }
+    }
+    let pki = Pki::new();
+    let verifier = Verifier::with_roots(
+        vec![pki.root.der().to_vec()],
+        Box::new(Shared(src.clone())),
+        clock.clone(),
+    );
+    let challenges =
+        ChallengeStore::new(clock.clone(), Duration::from_secs(300), max_challenges).unwrap();
+    let pending = Arc::new(Mutex::new(PendingDevices::new(4)));
+    pending.lock().unwrap().admit(grant(A)).unwrap();
+    let expected = ExpectedApp {
+        package_name: PKG.into(),
+        cert_digests: vec![DIGEST],
+    };
+    Env {
+        reg: Registrar::new(
+            Arc::new(verifier),
+            Arc::new(challenges),
+            expected,
+            pending.clone(),
+        ),
+        pending,
+        clock,
+        revoked: src,
+        pki,
+    }
+}
+
+fn env() -> Env {
+    env_with(4)
+}
+
+fn grant(session: [u8; 32]) -> Grant {
+    Grant {
+        transport: Transport::Direct,
+        transcript_hash: session,
+    }
+}
+
+/// rcgen's default key type is P-384; the approval key is P-256.
+fn p256_key() -> KeyPair {
+    KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap()
+}
+
+fn register_call(key: &KeyPair, chain: Vec<Vec<u8>>) -> RegistrationCall {
+    RegistrationCall::Register {
+        algorithm: ALGORITHM.into(),
+        spki_der: key.subject_public_key_info(),
+        chain_der: chain,
+        label: "Pixel 9 (Sam)".into(),
+    }
+}
+
+impl Env {
+    async fn call(
+        &self,
+        session: [u8; 32],
+        channel: &str,
+        call: RegistrationCall,
+    ) -> Result<RegistrationReply, Reject> {
+        self.reg.handle_detailed(&session, channel, call).await
+    }
+
+    async fn challenge(&self, session: [u8; 32], channel: &str) -> [u8; 32] {
+        match self
+            .call(session, channel, RegistrationCall::Challenge)
+            .await
+        {
+            Ok(RegistrationReply::Challenge(c)) => c,
+            other => panic!("expected a challenge, got {other:?}"),
+        }
+    }
+
+    /// A valid registration of `key` for session A on channel CH.
+    async fn register_ok(&self, key: &KeyPair) -> RegistrationReply {
+        let c = self.challenge(A, CH).await;
+        let chain = self.pki.chain(key, description(&c, 1, PKG));
+        self.call(A, CH, register_call(key, chain)).await.unwrap()
+    }
+
+    /// The registration was refused and left no trace: the session is still pending with no key
+    /// and `confirm` finds nothing to confirm.
+    fn assert_no_trace(&self, session: [u8; 32]) {
+        let mut p = self.pending.lock().unwrap();
+        assert!(p.is_pending(&session));
+        assert!(!p.is_registered(&session));
+        let (mut prompt, mut store) = (Prompt::default(), Store::default());
+        assert_eq!(
+            p.confirm(&session, &mut prompt, &mut store, &|_| true),
+            Err(ActivationError::NotRegistered)
+        );
+        assert!(prompt.0.is_empty() && store.0.is_empty());
+        assert!(p.is_pending(&session));
+    }
+
+    async fn refused(&self, session: [u8; 32], channel: &str, call: RegistrationCall) -> Reject {
+        let reason = self.call(session, channel, call).await.unwrap_err();
+        self.assert_no_trace(A);
+        reason
+    }
+}
+
+// ---- tests ----
+
+#[tokio::test]
+async fn challenge_then_register_leaves_a_verified_pending_device() {
+    let e = env();
+    let key = p256_key();
+    let RegistrationReply::Pending { fingerprint } = e.register_ok(&key).await else {
+        panic!("expected pending");
+    };
+    let expected = ApprovalKey::from_sec1(key.public_key_raw()).unwrap();
+    assert_eq!(fingerprint, expected.fingerprint());
+
+    let mut p = e.pending.lock().unwrap();
+    assert!(p.is_pending(&A) && p.is_registered(&A));
+    let (mut prompt, mut store) = (Prompt::default(), Store::default());
+    let confirmed = p.confirm(&A, &mut prompt, &mut store, &|_| true).unwrap();
+    assert_eq!(confirmed, fingerprint);
+    assert_eq!(prompt.0, [(ClaimedSecurityLevel::TrustedEnvironment, true)]);
+    assert_eq!(store.0.len(), 1);
+    assert!(store.0[0].attestation_verified);
+    assert_eq!(store.0[0].approval_key, expected);
+    assert_eq!(store.0[0].label.as_str(), "Pixel 9 (Sam)");
+}
+
+#[tokio::test]
+async fn an_unknown_session_gets_unauthorized_and_no_challenge_is_issued() {
+    // One challenge slot: an issued challenge for the unknown session would make B's `Full`.
+    let e = env_with(1);
+    let key = p256_key();
+    let unknown = [9; 32];
+    let chain = e.pki.chain(&key, description(&[1; 32], 1, PKG));
+    for call in [RegistrationCall::Challenge, register_call(&key, chain)] {
+        assert_eq!(
+            e.reg.handle(&unknown, CH, call.clone()).await,
+            Err(Unauthorized)
+        );
+        assert_eq!(e.call(unknown, CH, call).await, Err(Reject::NotPending));
+    }
+    e.pending.lock().unwrap().admit(grant(B)).unwrap();
+    e.challenge(B, "ch-b").await;
+    assert!(!e.pending.lock().unwrap().is_pending(&unknown));
+}
+
+#[tokio::test]
+async fn bad_inputs_are_refused_before_any_work_and_keep_the_challenge() {
+    let e = env();
+    let key = p256_key();
+    let c = e.challenge(A, CH).await;
+    let good_chain = e.pki.chain(&key, description(&c, 1, PKG));
+    let call = |algorithm: &str, spki: Vec<u8>, chain: Vec<Vec<u8>>| RegistrationCall::Register {
+        algorithm: algorithm.into(),
+        spki_der: spki,
+        chain_der: chain,
+        label: "Pixel".into(),
+    };
+    let spki = key.subject_public_key_info();
+    let p384 = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+
+    let cases = [
+        (
+            call("ed25519", spki.clone(), good_chain.clone()),
+            "algorithm",
+        ),
+        (
+            call(
+                ALGORITHM,
+                spki.clone(),
+                vec![vec![0; 8]; MAX_CHAIN_CERTS + 1],
+            ),
+            "chain",
+        ),
+        (
+            call(ALGORITHM, spki.clone(), vec![vec![0; MAX_CERT_BYTES + 1]]),
+            "cert",
+        ),
+        (
+            call(
+                ALGORITHM,
+                vec![0x30; MAX_SPKI_BYTES + 1],
+                good_chain.clone(),
+            ),
+            "spki size",
+        ),
+        (
+            call(ALGORITHM, vec![1, 2, 3], good_chain.clone()),
+            "malformed spki",
+        ),
+        (
+            call(
+                ALGORITHM,
+                p384.subject_public_key_info(),
+                good_chain.clone(),
+            ),
+            "p384 spki",
+        ),
+        (
+            RegistrationCall::Register {
+                algorithm: ALGORITHM.into(),
+                spki_der: spki.clone(),
+                chain_der: good_chain.clone(),
+                label: String::new(),
+            },
+            "label",
+        ),
+    ];
+    let expected = [
+        Reject::Algorithm,
+        Reject::TooLarge,
+        Reject::TooLarge,
+        Reject::TooLarge,
+        Reject::BadKey,
+        Reject::BadKey,
+        Reject::BadLabel,
+    ];
+    for ((bad, name), want) in cases.into_iter().zip(expected) {
+        assert_eq!(e.refused(A, CH, bad).await, want, "{name}");
+    }
+    // None of that consumed the challenge: the valid call still succeeds.
+    e.call(A, CH, register_call(&key, good_chain))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn challenge_misuse_is_refused() {
+    let e = env();
+    let key = p256_key();
+    let not_issued = |r: Reject| {
+        matches!(
+            r,
+            Reject::Attestation(AttError::Challenge(ChallengeError::NotIssued))
+        )
+    };
+
+    // No challenge was issued.
+    let chain = e.pki.chain(&key, description(&[3; 32], 1, PKG));
+    assert!(not_issued(
+        e.refused(A, CH, register_call(&key, chain)).await
+    ));
+
+    // A challenge from another channel.
+    let c = e.challenge(A, "other").await;
+    let chain = e.pki.chain(&key, description(&c, 1, PKG));
+    assert!(not_issued(
+        e.refused(A, CH, register_call(&key, chain)).await
+    ));
+
+    // A wrong challenge value.
+    let c = e.challenge(A, CH).await;
+    let chain = e.pki.chain(&key, description(&[0xEE; 32], 1, PKG));
+    let r = e.refused(A, CH, register_call(&key, chain)).await;
+    assert!(matches!(
+        r,
+        Reject::Attestation(AttError::Challenge(ChallengeError::Mismatch))
+    ));
+
+    // A replay: the challenge is spent by a failed attempt (software level), then reused.
+    let soft = e.pki.chain(&key, description(&c, 0, PKG));
+    assert!(matches!(
+        e.refused(A, CH, register_call(&key, soft)).await,
+        Reject::Authz(_)
+    ));
+    let chain = e.pki.chain(&key, description(&c, 1, PKG));
+    assert!(not_issued(
+        e.refused(A, CH, register_call(&key, chain)).await
+    ));
+
+    // An expired challenge.
+    let c = e.challenge(A, CH).await;
+    *e.clock.0.lock().unwrap() += Duration::from_secs(301);
+    let chain = e.pki.chain(&key, description(&c, 1, PKG));
+    let r = e.refused(A, CH, register_call(&key, chain)).await;
+    assert!(matches!(
+        r,
+        Reject::Attestation(AttError::Challenge(ChallengeError::Expired))
+    ));
+
+    // Another session cannot use A's challenge.
+    e.pending.lock().unwrap().admit(grant(B)).unwrap();
+    let c = e.challenge(A, CH).await;
+    let chain = e.pki.chain(&key, description(&c, 1, PKG));
+    let r = e.call(B, CH, register_call(&key, chain)).await.unwrap_err();
+    assert!(not_issued(r));
+    e.assert_no_trace(B);
+}
+
+#[tokio::test]
+async fn attestation_failures_store_nothing_and_leave_the_session_pending() {
+    let e = env();
+    let key = p256_key();
+
+    // Software attestation level; wrong app.
+    for (level, pkg) in [(0, PKG), (1, "evil.app")] {
+        let c = e.challenge(A, CH).await;
+        let chain = e.pki.chain(&key, description(&c, level, pkg));
+        let r = e.refused(A, CH, register_call(&key, chain)).await;
+        assert!(matches!(r, Reject::Authz(_)), "{r:?}");
+    }
+
+    // The registered key is not the attested one.
+    let c = e.challenge(A, CH).await;
+    let chain = e.pki.chain(&key, description(&c, 1, PKG));
+    let other = p256_key();
+    let r = e.refused(A, CH, register_call(&other, chain)).await;
+    assert!(matches!(r, Reject::Authz(_)), "{r:?}");
+
+    // A chain from an untrusted CA.
+    let c = e.challenge(A, CH).await;
+    let chain = Pki::new().chain(&key, description(&c, 1, PKG));
+    let r = e.refused(A, CH, register_call(&key, chain)).await;
+    assert!(matches!(r, Reject::Attestation(_)), "{r:?}");
+
+    // A revoked leaf (serial 3); a fresh host, since the verifier caches the list for 24 h.
+    let e = env();
+    e.revoked
+        .0
+        .lock()
+        .unwrap()
+        .push(("3".into(), "REVOKED".into()));
+    let c = e.challenge(A, CH).await;
+    let chain = e.pki.chain(&key, description(&c, 1, PKG));
+    let r = e.refused(A, CH, register_call(&key, chain)).await;
+    assert!(
+        matches!(r, Reject::Attestation(AttError::Revoked(_))),
+        "{r:?}"
+    );
+    assert_eq!(
+        e.reg
+            .handle(&A, CH, RegistrationCall::Challenge)
+            .await
+            .map(|_| ()),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn a_second_registration_is_unauthorized_and_changes_nothing() {
+    let e = env();
+    let key = p256_key();
+    let RegistrationReply::Pending { fingerprint } = e.register_ok(&key).await else {
+        panic!("expected pending");
+    };
+    let second = p256_key();
+    let chain = e.pki.chain(&second, description(&[4; 32], 1, PKG));
+    for call in [RegistrationCall::Challenge, register_call(&second, chain)] {
+        assert_eq!(
+            e.call(A, CH, call.clone()).await,
+            Err(Reject::AlreadyRegistered)
+        );
+        assert_eq!(e.reg.handle(&A, CH, call).await, Err(Unauthorized));
+    }
+    let mut p = e.pending.lock().unwrap();
+    let (mut prompt, mut store) = (Prompt::default(), Store::default());
+    assert_eq!(
+        p.confirm(&A, &mut prompt, &mut store, &|_| true),
+        Ok(fingerprint)
+    );
+}
+
+#[tokio::test]
+async fn a_pending_device_keeps_only_host_info_and_registration() {
+    let e = env();
+    assert!(gate(DeviceState::Pending, METHOD_REGISTER_APPROVAL_KEY).is_ok());
+    assert_eq!(
+        gate(DeviceState::Pending, "session.list"),
+        Err(Unauthorized)
+    );
+    e.register_ok(&p256_key()).await;
+    // Registered but not confirmed: still pending, still refused.
+    assert!(e.pending.lock().unwrap().is_pending(&A));
+    assert_eq!(
+        gate(DeviceState::Pending, "session.list"),
+        Err(Unauthorized)
+    );
+}
+
+#[test]
+fn capability_and_debug_output_carry_no_secrets() {
+    assert_eq!(capabilities(), [CAPABILITY]);
+    assert_eq!(CAPABILITY, "approval-key-registration/provisional-1");
+    let call = RegistrationCall::Register {
+        algorithm: ALGORITHM.into(),
+        spki_der: vec![0xAB; 4],
+        chain_der: vec![vec![0xCD; 4]],
+        label: "x".into(),
+    };
+    let shown = format!("{call:?}");
+    assert!(shown.contains("4 bytes") && !shown.contains("171") && !shown.contains("205"));
+    assert_eq!(Unauthorized.to_string(), "unauthorized");
+}

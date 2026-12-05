@@ -965,6 +965,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-registration"
+version = "0.1.0"
+dependencies = [
+ "gentle-remote-attestation",
+ "gentle-remote-e2ee",
+ "gentle-remote-pairing",
+ "p256",
+ "rcgen",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "gentle-remote-registry"
 version = "0.1.0"
 dependencies = [

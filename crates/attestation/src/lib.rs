@@ -169,9 +169,11 @@ impl Verifier {
             .collect()
     }
 
-    /// Test-only: trust arbitrary DER roots. Never compiled into production builds.
-    #[cfg(test)]
-    pub(crate) fn with_roots(
+    /// Test-only: trust arbitrary DER roots. Compiled only for this crate's tests or with the
+    /// `test-support` feature, which only a `[dev-dependencies]` entry may enable; never part of a
+    /// production build.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_roots(
         roots: Vec<Vec<u8>>,
         source: Box<dyn RevocationSource>,
         clock: Arc<dyn Clock>,

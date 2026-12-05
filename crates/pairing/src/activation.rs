@@ -61,8 +61,8 @@ pub enum ApprovalKeyError {
 }
 
 /// P-256 approval public key, SEC1 uncompressed (65 bytes, `0x04 || X || Y`). Only the
-/// length and prefix are validated here; curve membership is checked with the T18
-/// attestation work.
+/// length and prefix are validated here; curve membership is checked by the attestation
+/// checks in the registration exchange.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApprovalKey([u8; 65]);
 
@@ -107,9 +107,9 @@ impl std::fmt::Display for Fingerprint {
     }
 }
 
-/// Security level the device *claims* for its approval key. It is unverified until T18
-/// checks the attestation chain (then `TrustedDevice::attestation_verified` becomes true)
-/// and rejects software keys.
+/// Security level of the approval key. It is the device's claim unless the request was built
+/// with `RegistrationRequest::attested` (then `TrustedDevice::attestation_verified` is true
+/// and the level is the attested one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimedSecurityLevel {
     TrustedEnvironment,
@@ -233,13 +233,52 @@ impl DeviceLabel {
     }
 }
 
-/// PROVISIONAL registration request (Q5). TODO(T18): built from a verified attestation.
+/// PROVISIONAL registration request (Q5).
+///
+/// Whether the attestation was verified is private: a struct literal cannot claim it. Only
+/// [`RegistrationRequest::attested`] sets it, and the registration crate calls that only after
+/// the chain, the challenge and the key properties all verified; [`RegistrationRequest::unverified`]
+/// is the default for every other caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationRequest {
     pub approval_key: ApprovalKey,
     pub claimed_level: ClaimedSecurityLevel,
     /// The device's own, unverified name; validated by [`DeviceLabel::new`].
     pub label: DeviceLabel,
+    attestation_verified: bool,
+}
+
+impl RegistrationRequest {
+    /// A claim only: the level is not backed by a verified attestation.
+    pub fn unverified(
+        approval_key: ApprovalKey,
+        claimed_level: ClaimedSecurityLevel,
+        label: DeviceLabel,
+    ) -> Self {
+        Self {
+            approval_key,
+            claimed_level,
+            label,
+            attestation_verified: false,
+        }
+    }
+
+    /// For the registration exchange only, after the attestation chain, the host challenge and
+    /// the key properties all verified; the level is then the attested one.
+    pub fn attested(
+        approval_key: ApprovalKey,
+        claimed_level: ClaimedSecurityLevel,
+        label: DeviceLabel,
+    ) -> Self {
+        Self {
+            attestation_verified: true,
+            ..Self::unverified(approval_key, claimed_level, label)
+        }
+    }
+
+    pub fn attestation_verified(&self) -> bool {
+        self.attestation_verified
+    }
 }
 
 /// What the trust store persists after a positive confirmation.
@@ -249,7 +288,8 @@ pub struct TrustedDevice {
     pub claimed_level: ClaimedSecurityLevel,
     /// The device's unverified self-chosen name, raw; show it only via `display()`.
     pub label: DeviceLabel,
-    /// False until T18 verifies the attestation; `claimed_level` is then only a claim.
+    /// True only when the registration exchange verified the attestation; otherwise
+    /// `claimed_level` is only a claim.
     pub attestation_verified: bool,
 }
 
@@ -330,6 +370,12 @@ impl PendingDevices {
         self.position(session).is_some()
     }
 
+    /// True when the session is pending and has already registered an approval key.
+    pub fn is_registered(&self, session: &[u8; 32]) -> bool {
+        self.position(session)
+            .is_some_and(|i| self.entries[i].request.is_some())
+    }
+
     /// Start the pending state for the session that spent an invite.
     pub fn admit(&mut self, grant: Grant) -> Result<(), ActivationError> {
         if self.is_pending(&grant.transcript_hash) {
@@ -387,8 +433,7 @@ impl PendingDevices {
             return Err(ActivationError::SessionGone);
         }
         let fingerprint = request.approval_key.fingerprint();
-        // TODO(T18): set this from the verified attestation chain.
-        let attestation_verified = false;
+        let attestation_verified = request.attestation_verified;
         match prompt.confirm(
             &fingerprint,
             &request.label.display(),
