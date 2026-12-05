@@ -71,16 +71,23 @@ fn issuer(curve: Curve) -> (Key, Vec<u8>, SubjectPublicKeyInfoOwned) {
 /// `base` with its signature algorithm replaced by ecdsa-with-`named`, re-signed with `key`
 /// over the digest of `signed_with`.
 fn resign(base: &[u8], key: &Key, named: Hash, signed_with: Hash) -> Vec<u8> {
+    resign_split(base, key, named, named, signed_with)
+}
+
+/// Like [`resign`], but the TBS (inner) names `inner` and the outer structure names `outer`.
+fn resign_split(base: &[u8], key: &Key, inner: Hash, outer: Hash, signed_with: Hash) -> Vec<u8> {
     use p256::ecdsa::signature::hazmat::PrehashSigner;
-    let last = match named {
+    let arc = |h: Hash| match h {
         Hash::Sha256 => 2,
         Hash::Sha384 => 3,
     };
+    let last = arc(outer);
     let mut d = base.to_vec();
     let mut patched = 0;
     for i in 0..d.len() - ECDSA_OID_PREFIX.len() {
         if d[i..i + ECDSA_OID_PREFIX.len()] == ECDSA_OID_PREFIX {
-            d[i + ECDSA_OID_PREFIX.len()] = last;
+            // The first occurrence is in the TBS, the second in the outer structure.
+            d[i + ECDSA_OID_PREFIX.len()] = if patched == 0 { arc(inner) } else { last };
             patched += 1;
         }
     }
@@ -169,6 +176,27 @@ fn a_signature_over_the_other_hash_than_the_named_one_is_rejected() {
         );
         let good = resign(&base, &key, named, named);
         assert!(verifies(&good, &spki), "{curve:?} control {named:?}");
+    }
+}
+
+/// The algorithm in the TBS and the one in the outer structure must be the same (RFC 5280
+/// 4.1.1.2). The signature is valid over the hash the OUTER names, so only the match check
+/// can reject it.
+#[test]
+fn outer_and_inner_signature_algorithms_must_match() {
+    for (curve, inner) in COMBINATIONS {
+        let (key, base, spki) = issuer(curve);
+        let outer = match inner {
+            Hash::Sha256 => Hash::Sha384,
+            Hash::Sha384 => Hash::Sha256,
+        };
+        let bad = resign_split(&base, &key, inner, outer, outer);
+        assert!(
+            !verifies(&bad, &spki),
+            "{curve:?}: inner {inner:?}, outer {outer:?}"
+        );
+        let good = resign_split(&base, &key, inner, inner, inner);
+        assert!(verifies(&good, &spki), "{curve:?} control {inner:?}");
     }
 }
 

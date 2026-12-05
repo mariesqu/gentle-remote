@@ -128,7 +128,15 @@ pub struct HttpRevocationSource {
     https_only: bool,
     /// Total time budget of one `fetch` (production: [`HTTP_TIMEOUT`]).
     budget: Duration,
+    /// Test only: stands in for the HTTP exchange run on the worker thread.
+    #[cfg(test)]
+    exchange: Option<Arc<TestExchange>>,
 }
+
+/// Test only: the stand-in for the exchange, given the start instant and the budget.
+#[cfg(test)]
+pub(crate) type TestExchange =
+    dyn Fn(Instant, Duration) -> Result<RevocationList, String> + Send + Sync;
 
 impl HttpRevocationSource {
     /// Does no network I/O and builds no client (see the type documentation).
@@ -138,6 +146,8 @@ impl HttpRevocationSource {
             url: REVOCATION_URL.into(),
             https_only: true,
             budget: HTTP_TIMEOUT,
+            #[cfg(test)]
+            exchange: None,
         })
     }
 
@@ -154,6 +164,18 @@ impl HttpRevocationSource {
             url,
             https_only,
             budget,
+            exchange: None,
+        }
+    }
+
+    /// Test only: a source whose worker thread runs `exchange` instead of the HTTP request.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_exchange(budget: Duration, exchange: Arc<TestExchange>) -> Self {
+        Self {
+            url: String::new(),
+            https_only: false,
+            budget,
+            exchange: Some(exchange),
         }
     }
 
@@ -171,7 +193,7 @@ impl HttpRevocationSource {
 }
 
 /// The blocking exchange; runs on its own thread (see [`HttpRevocationSource`]).
-fn http_fetch(
+pub(crate) fn http_fetch(
     url: &str,
     https_only: bool,
     start: Instant,
@@ -192,7 +214,17 @@ fn http_fetch(
         }
     })?;
     let status = resp.status().as_u16();
-    read_status_body(status, resp, || start.elapsed() >= budget)
+    read_status_body(status, resp, body_deadline(start, budget))
+}
+
+/// True once `elapsed` has used up `budget`.
+pub(crate) fn budget_spent(elapsed: Duration, budget: Duration) -> bool {
+    elapsed >= budget
+}
+
+/// The body deadline: true once `budget` has passed since `start`.
+pub(crate) fn body_deadline(start: Instant, budget: Duration) -> impl Fn() -> bool {
+    move || budget_spent(start.elapsed(), budget)
 }
 
 impl RevocationSource for HttpRevocationSource {
@@ -201,11 +233,18 @@ impl RevocationSource for HttpRevocationSource {
         let budget = self.budget;
         let url = self.url.clone();
         let https_only = self.https_only;
+        #[cfg(test)]
+        let exchange = self.exchange.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         // Detached on purpose: on a deadline the worker finishes and drops on its own.
         std::thread::Builder::new()
             .name("revocation-fetch".into())
             .spawn(move || {
+                #[cfg(test)]
+                if let Some(exchange) = exchange {
+                    let _ = tx.send(exchange(start, budget));
+                    return;
+                }
                 let _ = tx.send(http_fetch(&url, https_only, start, budget));
             })
             .map_err(|e| format!("transport: cannot start the fetch thread: {e}"))?;
@@ -264,7 +303,7 @@ pub(crate) fn read_status_body(
 }
 
 /// True for a body read error that is a timeout: `TimedOut`, or a wrapped reqwest timeout.
-fn is_timeout_io(e: &std::io::Error) -> bool {
+pub(crate) fn is_timeout_io(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::TimedOut
         || e.get_ref()
             .and_then(|inner| inner.downcast_ref::<reqwest::Error>())

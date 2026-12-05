@@ -269,3 +269,179 @@ fn reqwest_timeouts_are_deadline_errors_not_transport() {
     stop.send(()).unwrap();
     server.join().unwrap();
 }
+
+/// Run `f` on a thread and give it `limit` to finish, so a hang fails the test instead of
+/// hanging the suite. A thread that never finishes is left behind (the test has failed then).
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit)
+        .unwrap_or_else(|_| panic!("still running after {limit:?}"))
+}
+
+#[test]
+fn the_caller_returns_at_the_budget_when_the_worker_never_finishes() {
+    use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
+    let budget = Duration::from_millis(200);
+    // A worker blocked on a channel nobody sends to (the sender is kept alive by the test).
+    let (keep_open, never_sent) = channel::<()>();
+    let never_sent = Arc::new(Mutex::new(never_sent));
+    let src = HttpRevocationSource::for_test_with_exchange(
+        budget,
+        Arc::new(move |_, _| {
+            let _ = never_sent.lock().unwrap().recv();
+            Err("transport: unblocked".into())
+        }),
+    );
+    let t = Instant::now();
+    let result = within(Duration::from_secs(5), move || src.fetch());
+    let took = t.elapsed();
+    let err = class(result);
+    assert!(err.starts_with("deadline:"), "{err}");
+    assert!(took >= budget, "returned early: {took:?}");
+    assert!(took < budget + Duration::from_millis(500), "{took:?}");
+    drop(keep_open);
+}
+
+#[test]
+fn the_exchange_result_and_a_worker_panic_are_passed_through() {
+    let ok = HttpRevocationSource::for_test_with_exchange(
+        Duration::from_secs(5),
+        Arc::new(|_, _| RevocationList::parse(DOC.as_bytes())),
+    );
+    assert!(ok.fetch().unwrap().is_listed(&[0xab]));
+    let bad = HttpRevocationSource::for_test_with_exchange(
+        Duration::from_secs(5),
+        Arc::new(|_, _| Err("parse: x".into())),
+    );
+    assert_eq!(class(bad.fetch()), "parse: x");
+    let panics = HttpRevocationSource::for_test_with_exchange(
+        Duration::from_secs(5),
+        Arc::new(|_, _| panic!("worker")),
+    );
+    assert!(class(panics.fetch()).starts_with("transport:"));
+}
+
+/// `http_fetch` called directly has no caller-side wait, so only the client's own timeout
+/// can end it against a server that never answers: a client built without the budget as its
+/// total timeout hangs here. The send path classes the timeout `deadline:`.
+#[test]
+fn the_client_timeout_is_the_budget_and_a_send_timeout_is_a_deadline() {
+    let budget = Duration::from_millis(200);
+    let (url, server, stop) = stalled();
+    let t = Instant::now();
+    let r = within(Duration::from_secs(5), move || {
+        crate::revocation::http_fetch(&url, false, Instant::now(), budget)
+    });
+    let took = t.elapsed();
+    let err = class(r);
+    assert!(err.starts_with("deadline:"), "{err}");
+    assert!(err.contains("request timed out"), "{err}");
+    assert!(took >= budget, "{took:?}");
+    assert!(took < budget + Duration::from_millis(1500), "{took:?}");
+    stop.send(()).unwrap();
+    server.join().unwrap();
+}
+
+/// A response that promises a body, sends part of it and stalls: the body-read path.
+#[test]
+fn a_body_that_stalls_midway_is_a_deadline_not_transport() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{\"entr");
+            let _ = stopped.recv();
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    let budget = Duration::from_millis(200);
+    let r = within(Duration::from_secs(5), move || {
+        crate::revocation::http_fetch(&url, false, Instant::now(), budget)
+    });
+    let err = class(r);
+    assert!(err.starts_with("deadline:"), "{err}");
+    stop.send(()).unwrap();
+    server.join().unwrap();
+}
+
+/// A real reqwest timeout error, obtained from a client that times out on a stalled server.
+fn reqwest_timeout() -> reqwest::Error {
+    let (url, server, stop) = stalled();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let e = client.get(url).send().expect_err("must time out");
+    stop.send(()).unwrap();
+    server.join().unwrap();
+    e
+}
+
+#[test]
+fn only_timeouts_are_classed_as_body_timeouts() {
+    use crate::revocation::is_timeout_io;
+    use std::io::{Error, ErrorKind};
+    let e = reqwest_timeout();
+    assert!(e.is_timeout());
+    // The kind is not TimedOut: only the wrapped reqwest timeout can make this a timeout.
+    assert!(is_timeout_io(&Error::other(e)));
+    assert!(is_timeout_io(&Error::from(ErrorKind::TimedOut)));
+    assert!(!is_timeout_io(&Error::other("connection reset")));
+    assert!(!is_timeout_io(&Error::from(ErrorKind::ConnectionReset)));
+    // The body reader turns them into the two classes.
+    struct Fails(Option<Error>);
+    impl Read for Fails {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(self.0.take().unwrap())
+        }
+    }
+    let err = class(read_status_body(
+        200,
+        Fails(Some(Error::from(ErrorKind::TimedOut))),
+        never,
+    ));
+    assert!(err.starts_with("deadline:"), "{err}");
+    let err = class(read_status_body(
+        200,
+        Fails(Some(Error::from(ErrorKind::ConnectionReset))),
+        never,
+    ));
+    assert!(err.starts_with("transport:"), "{err}");
+}
+
+#[test]
+fn the_body_deadline_is_the_budget_measured_from_the_start() {
+    use crate::revocation::{body_deadline, budget_spent};
+    let b = Duration::from_secs(10);
+    assert!(!budget_spent(Duration::ZERO, b));
+    assert!(!budget_spent(b - Duration::from_nanos(1), b));
+    assert!(budget_spent(b, b));
+    assert!(budget_spent(b + Duration::from_nanos(1), b));
+    let now = Instant::now();
+    assert!(!body_deadline(now, b)());
+    let past = now.checked_sub(Duration::from_secs(60)).unwrap();
+    assert!(body_deadline(past, b)());
+    // Wired into the reader: a start already past the budget stops before the first read.
+    let err = class(read_status_body(200, Unread, body_deadline(past, b)));
+    assert!(err.starts_with("deadline:"), "{err}");
+}
+
+/// `https_only` reaches the client: a live plain-HTTP server is refused when it is set and
+/// served when it is not.
+#[test]
+fn https_only_refuses_a_live_plain_http_server() {
+    let url = serve(http("200 OK", "", DOC));
+    let strict = HttpRevocationSource::for_test(url, true);
+    let err = class(strict.fetch());
+    assert!(err.starts_with("transport:"), "{err}");
+    let url = serve(http("200 OK", "", DOC));
+    let lax = HttpRevocationSource::for_test(url, false);
+    assert!(lax.fetch().unwrap().is_listed(&[0xab]));
+}
