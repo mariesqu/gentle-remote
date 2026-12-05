@@ -29,8 +29,9 @@
 //! wraps and wipes the final allocation. Not wiped, and not under our control: the intermediate
 //! buffers left behind when the string grows while the owner types (rtoolbox `SafeString`), and
 //! the copy made by a Ctrl-W (delete word). An end of input while reading returns `Ok` with the
-//! partial passphrase typed so far, which is harmless: it is too short at creation and fails
-//! authentication at signing.
+//! partial passphrase typed so far. At signing it fails authentication. At creation it is
+//! refused as too short, or, if it already meets the minimum length, by the confirmation prompt,
+//! which must match it exactly.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -488,9 +489,10 @@ mod tests {
         assert!(s.sign(b"m").is_ok());
     }
 
-    /// The production rule, structurally: weak files are accepted exactly when `test-support`
-    /// is on, so the constant cannot become an unconditional `true` unnoticed. In a build
-    /// without `test-support` this runs against the production value itself.
+    /// Pins the constant to the feature. Limit: test builds always enable `test-support` (self
+    /// dev-dependency), where this assertion is true for both the real constant and a mutant
+    /// `true`; it only bites in a build without the feature. The production refusal itself is
+    /// covered through `check_kdf_params(.., false)` and `open_inner(.., false)`.
     #[test]
     fn allow_weak_is_exactly_the_test_support_feature() {
         assert_eq!(ALLOW_WEAK, cfg!(feature = "test-support"));
