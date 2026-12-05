@@ -166,6 +166,26 @@ impl Wire {
     }
 }
 
+/// Test-only seam for the ADR-0018 auth budget's origin (review R3-001): a delay injected
+/// between the budget's start and the connect, standing in for time the real connect
+/// consumes. Production never sets it; only the unit test in [`mod auth_budget`] does.
+#[cfg(test)]
+mod test_seam {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    /// The delay before the connect, in milliseconds; 0 means none.
+    pub(super) static CONNECT_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+    /// Sleeps the injected delay, if any.
+    pub(super) async fn delay_before_connect() {
+        let ms = CONNECT_DELAY_MS.load(Ordering::Relaxed);
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+}
+
 /// `now + after`, or a point about 30 years away when the sum would overflow (a huge configured timeout means "no practical limit", never a panic).
 fn deadline_after(after: Duration) -> Instant {
     let now = Instant::now();
@@ -280,6 +300,10 @@ impl Client {
         // ADR-0018: the auth budget runs from the instant just before the connect, so the
         // connect time counts against it; `handshake_timeout` stays the connect bound.
         let auth_deadline = deadline_after(config.auth_timeout);
+        // R3-001: only the unit test sets this; the delay stands in for time the connect
+        // itself consumes, after the budget has already started.
+        #[cfg(test)]
+        test_seam::delay_before_connect().await;
         let stream = UnixStream::connect(path).await?;
         check_peer(&stream, config.expected_uid)?;
         connected.store(true, Ordering::Relaxed);
@@ -591,4 +615,137 @@ fn check_hello_agrees(first: &Hello, second: &Hello) -> Result<(), Error> {
         ));
     }
     validate_hello(second)
+}
+
+#[cfg(test)]
+mod auth_budget {
+    use std::fs::{DirBuilder, Permissions, remove_dir_all, set_permissions};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    use super::test_seam::CONNECT_DELAY_MS;
+    use super::{Client, Config, Error};
+    use crate::auth::compute_mac;
+
+    /// Review R3-001, pinned. The ADR-0018 auth budget starts the instant just before the
+    /// connect, so time the connect consumes eats into it. The seam delays 600 ms between
+    /// the start and the connect; the honest bridge proof then arrives about 600 ms in —
+    /// past the 250 ms deadline, but inside what a fresh post-connect budget (600 + 250 ms)
+    /// would allow. Authentication must fail and the bridge must see no host proof; a
+    /// budget started after the connect accepts that proof and fails this test.
+    #[tokio::test]
+    async fn the_connect_time_consumes_the_auth_budget() {
+        // The socket and its secret, built to pass the client's pre-connect checks.
+        let dir = Scratch(scratch_dir());
+        let sock = dir.0.join("s-budget.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+        set_permissions(&sock, Permissions::from_mode(0o600)).expect("chmod the socket");
+        let secret = [0xa5u8; 32];
+        let secret_path = dir.0.join("s-budget.secret");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&secret_path)
+            .expect("create the secret");
+        file.write_all(&secret).expect("write the secret");
+        drop(file);
+
+        // The honest bridge: a valid proof, sent the moment `auth.init` arrives.
+        let bridge = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (rd, mut wr) = stream.into_split();
+            let mut rd = BufReader::new(rd);
+            let mut line = String::new();
+            rd.read_line(&mut line).await.expect("read auth.init");
+            let init: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("auth.init as json");
+            assert_eq!(init["t"], "auth.init");
+            let host_nonce = URL_SAFE_NO_PAD
+                .decode(init["nonce"].as_str().expect("nonce"))
+                .expect("32 bytes of base64url");
+            let bridge_nonce = [2u8; 32];
+            let mac = compute_mac(
+                &secret,
+                b"bridge",
+                &host_nonce,
+                &bridge_nonce,
+                "s-budget.sock",
+            );
+            let proof = json!({
+                "t": "auth.proof",
+                "v": 1,
+                "nonce": URL_SAFE_NO_PAD.encode(bridge_nonce),
+                "mac": URL_SAFE_NO_PAD.encode(mac),
+            });
+            // The client may already have hung up on its (correctly) expired budget by the
+            // time the proof goes out: a broken pipe here is the refusal itself, not a test
+            // failure. Anything else is.
+            if let Err(e) = wr.write_all(format!("{proof}\n").as_bytes()).await {
+                assert!(
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ),
+                    "write the bridge proof: {e}"
+                );
+            }
+            // No host proof: the only honest next line is the client hanging up.
+            let mut line = String::new();
+            let read = rd.read_line(&mut line).await.expect("read after the proof");
+            assert_eq!(
+                read, 0,
+                "the host proved itself past its deadline: {line:?}"
+            );
+        });
+
+        CONNECT_DELAY_MS.store(600, Ordering::Relaxed);
+        let config = Config {
+            auth_timeout: Duration::from_millis(250),
+            ..Config::default()
+        };
+        let result = Client::connect(&sock, config).await;
+        CONNECT_DELAY_MS.store(0, Ordering::Relaxed);
+        match result {
+            Err(Error::Timeout("auth")) => {}
+            other => panic!(
+                "the proof arrives past the deadline counted from before the connect, but inside \
+                 a fresh post-connect budget; it must be refused: {other:?}"
+            ),
+        }
+        bridge.await.expect("the fake bridge");
+    }
+
+    /// The scratch directory, removed even when an assertion fails.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = remove_dir_all(&self.0);
+        }
+    }
+
+    /// A fresh 0700 scratch directory under /tmp, named unpredictably: a predictable name
+    /// under shared /tmp could be pre-created by someone else. Kept short like the
+    /// integration tests' dirs, because unix socket paths are capped at 104 bytes on macOS.
+    fn scratch_dir() -> PathBuf {
+        let mut tag = [0u8; 4];
+        getrandom::fill(&mut tag).expect("os rng");
+        let name: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        let path = PathBuf::from(format!("/tmp/grc-budget-{name}"));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("create the scratch dir");
+        path
+    }
 }
