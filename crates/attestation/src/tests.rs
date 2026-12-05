@@ -29,6 +29,12 @@ impl TestClock {
     }
 }
 
+fn no_fresh(detail: &str) -> Error {
+    Error::NoFreshRevocationList {
+        detail: detail.into(),
+    }
+}
+
 struct Src {
     list: Mutex<Result<RevocationList, String>>,
     calls: AtomicUsize,
@@ -286,7 +292,7 @@ fn no_fresh_list_fails_closed_and_stale_cache_is_not_used() {
     let c = e.issue();
     assert_eq!(
         e.run(&e.pki.chain(Some(&c)), "dev", "ch"),
-        Err(Error::NoFreshRevocationList("offline".into()))
+        Err(no_fresh("offline"))
     );
     *e.src.list.lock().unwrap() = Ok(RevocationList::default());
     e.clock.advance(Duration::from_secs(6)); // past the failure backoff
@@ -302,7 +308,7 @@ fn no_fresh_list_fails_closed_and_stale_cache_is_not_used() {
     let c = e.issue();
     assert_eq!(
         e.run(&e.pki.chain(Some(&c)), "dev", "ch"),
-        Err(Error::NoFreshRevocationList("offline".into()))
+        Err(no_fresh("offline"))
     );
 }
 
@@ -678,7 +684,7 @@ fn failed_fetch_is_backed_off_then_retried() {
     *e.src.list.lock().unwrap() = Err("offline".into());
     let c = e.issue();
     let chain = e.pki.chain(Some(&c));
-    let fail = Err(Error::NoFreshRevocationList("offline".into()));
+    let fail = Err(no_fresh("offline"));
     let backoff = Err(Error::RevocationBackoff);
     assert_eq!(e.run(&chain, "dev", "ch"), fail);
     for _ in 0..3 {
@@ -708,10 +714,7 @@ fn backoff_is_stamped_after_the_fetch_returns() {
     *e.src.during.lock().unwrap() = Some(Box::new(move || clock.advance(Duration::from_secs(4))));
     let c = e.issue();
     let chain = e.pki.chain(Some(&c));
-    assert_eq!(
-        e.run(&chain, "dev", "ch"),
-        Err(Error::NoFreshRevocationList("slow failure".into()))
-    );
+    assert_eq!(e.run(&chain, "dev", "ch"), Err(no_fresh("slow failure")));
     // 4 s after the fetch started but 0 s after it failed: still backing off.
     assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::RevocationBackoff));
     *e.src.during.lock().unwrap() = None;
@@ -721,28 +724,183 @@ fn backoff_is_stamped_after_the_fetch_returns() {
     e.clock.advance(Duration::from_secs(2));
     assert!(matches!(
         e.run(&chain, "dev", "ch"),
-        Err(Error::NoFreshRevocationList(_))
+        Err(Error::NoFreshRevocationList { .. })
     ));
     assert_eq!(e.src.calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
-fn failure_stamp_never_moves_backwards() {
+fn backoff_re_arms_after_a_backward_clock_step() {
     let e = env();
     *e.src.list.lock().unwrap() = Err("offline".into());
     let c = e.issue();
     let chain = e.pki.chain(Some(&c));
     let t0 = e.clock.now();
-    assert!(e.run(&chain, "dev", "ch").is_err()); // failed_at = t0
-    e.clock.advance(Duration::from_secs(6));
-    // The retry fails while the clock jumps far back: failed_at must stay t0, not move before it.
-    let clock = e.clock.clone();
-    *e.src.during.lock().unwrap() = Some(Box::new(move || clock.set(t0 - 100 * HOUR)));
-    assert!(e.run(&chain, "dev", "ch").is_err());
-    *e.src.during.lock().unwrap() = None;
-    e.clock.set(t0 + Duration::from_secs(4));
-    assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::RevocationBackoff));
+    assert_eq!(e.run(&chain, "dev", "ch"), Err(no_fresh("offline")));
+    e.clock.set(t0 - 100 * HOUR);
+    // failed_at is in the future now: no backoff, one fetch, which re-stamps the failure.
+    assert_eq!(e.run(&chain, "dev", "ch"), Err(no_fresh("offline")));
     assert_eq!(e.src.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::RevocationBackoff));
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 2, "backed off again");
+}
+
+#[test]
+fn stale_list_is_not_served_after_a_backward_clock_step() {
+    let e = env();
+    let cache = RevocationCache::new(Box::new(e.src.clone()), e.clock.clone());
+    let t0 = e.clock.now();
+    assert!(cache.current().is_ok()); // list stored at t0
+    // Step back with a failing source: the old list must not be served, and it is dropped.
+    *e.src.list.lock().unwrap() = Err("offline".into());
+    e.clock.set(t0 - HOUR);
+    assert_eq!(cache.current().map(|_| ()), Err(no_fresh("offline")));
+    // Back at t0 + 1 h (past the backoff) the dropped list would have been fresh again.
+    e.clock.set(t0 + HOUR);
+    assert_eq!(cache.current().map(|_| ()), Err(no_fresh("offline")));
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn backward_clock_step_with_a_working_source_refetches() {
+    let e = env();
+    let cache = RevocationCache::new(Box::new(e.src.clone()), e.clock.clone());
+    let t0 = e.clock.now();
+    assert!(cache.current().is_ok());
+    e.clock.set(t0 - HOUR);
+    assert!(cache.current().is_ok());
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 2);
+    // The new list is stamped with the stepped-back clock and is fresh there.
+    assert!(cache.current().is_ok());
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn no_fresh_display_is_static_and_detail_is_separate() {
+    let err = no_fresh("token=abc123");
+    assert_eq!(err.to_string(), "no fresh revocation list");
+    assert_eq!(err.detail(), Some("token=abc123"));
+    assert_eq!(Error::RevocationBackoff.detail(), None);
+}
+
+#[test]
+fn unparsable_pinned_roots_are_dropped() {
+    let e = env();
+    let v = Verifier::with_roots(
+        vec![vec![0xde, 0xad, 0xbe, 0xef], Vec::new()],
+        Box::new(e.src.clone()),
+        e.clock.clone(),
+    );
+    let c = e.issue();
+    let chain = e.pki.chain(Some(&c));
+    assert_eq!(
+        v.verify_registration(&chain, "dev", "ch", &e.store),
+        Err(Error::UntrustedRoot)
+    );
+}
+
+/// A source whose fetch can be slow, fail, or panic (once), and which may call back into the cache.
+struct Gated {
+    calls: AtomicUsize,
+    delay: Duration,
+    result: Result<RevocationList, String>,
+    panic_first: bool,
+    cache: std::sync::OnceLock<Arc<RevocationCache>>,
+    inner: Mutex<Option<Result<Arc<RevocationList>, Error>>>,
+}
+impl Gated {
+    fn new(delay_ms: u64, result: Result<RevocationList, String>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            delay: Duration::from_millis(delay_ms),
+            result,
+            panic_first: false,
+            cache: std::sync::OnceLock::new(),
+            inner: Mutex::new(None),
+        })
+    }
+}
+impl RevocationSource for Arc<Gated> {
+    fn fetch(&self) -> Result<RevocationList, String> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(cache) = self.cache.get() {
+            *self.inner.lock().unwrap() = Some(cache.current());
+        }
+        std::thread::sleep(self.delay);
+        assert!(!(self.panic_first && n == 0), "fetch panicked");
+        self.result.clone()
+    }
+}
+
+fn test_clock() -> Arc<TestClock> {
+    Arc::new(TestClock(Mutex::new(SystemTime::from(date_time_ymd(
+        2030, 1, 1,
+    )))))
+}
+
+#[test]
+fn reentrant_source_gets_an_error_and_does_not_hang() {
+    let src = Gated::new(0, Ok(RevocationList::default()));
+    let cache = Arc::new(RevocationCache::new(Box::new(src.clone()), test_clock()));
+    src.cache.set(cache.clone()).ok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = cache.clone();
+    std::thread::spawn(move || tx.send(c.current().map(|_| ())).ok());
+    let outer = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the outer call must not hang");
+    assert_eq!(outer, Ok(()));
+    assert_eq!(
+        src.inner.lock().unwrap().clone().unwrap().map(|_| ()),
+        Err(Error::RevocationReentrant)
+    );
+}
+
+#[test]
+fn panicking_fetch_clears_in_flight_and_wakes_waiters_with_an_error() {
+    let src = Arc::new(Gated {
+        panic_first: true,
+        ..Arc::try_unwrap(Gated::new(200, Ok(RevocationList::default())))
+            .ok()
+            .unwrap()
+    });
+    let cache = Arc::new(RevocationCache::new(Box::new(src.clone()), test_clock()));
+    let c = cache.clone();
+    let fetcher = std::thread::spawn(move || c.current().map(|_| ()));
+    std::thread::sleep(Duration::from_millis(50));
+    let c = cache.clone();
+    let waiter = std::thread::spawn(move || c.current().map(|_| ()));
+    assert!(fetcher.join().is_err(), "the fetch panicked");
+    assert!(matches!(
+        waiter.join().unwrap(),
+        Err(Error::NoFreshRevocationList { .. })
+    ));
+    // In-flight was cleared: the next call fetches again (no failure was recorded for a panic).
+    assert!(cache.current().is_ok());
+    assert_eq!(src.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn waiter_gives_up_after_the_wait_cap() {
+    let src = Gated::new(1500, Ok(RevocationList::default()));
+    let cache = Arc::new(RevocationCache::with_wait_cap(
+        Box::new(src.clone()),
+        test_clock(),
+        Duration::from_millis(200),
+    ));
+    let c = cache.clone();
+    let fetcher = std::thread::spawn(move || c.current().map(|_| ()));
+    std::thread::sleep(Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let out = cache.current().map(|_| ());
+    let waited = started.elapsed();
+    assert!(
+        matches!(out, Err(Error::NoFreshRevocationList { .. })),
+        "{out:?}"
+    );
+    assert!(waited < Duration::from_millis(1000), "waited {waited:?}");
+    assert_eq!(fetcher.join().unwrap(), Ok(()));
+    assert_eq!(src.calls.load(Ordering::SeqCst), 1);
 }
 
 /// A source that takes a while, so concurrent callers overlap the fetch.
@@ -792,5 +950,10 @@ fn concurrent_callers_on_a_stale_cache_cause_one_fetch() {
 fn concurrent_callers_all_fail_closed_after_one_failed_fetch() {
     let (out, calls) = stampede(Err("offline".into()));
     assert_eq!(calls, 1, "single flight");
-    assert!(out.iter().all(Result::is_err), "{out:?}");
+    // Every waiter gets the propagated fetch error, not a backoff.
+    assert!(
+        out.iter()
+            .all(|r| matches!(r, Err(Error::NoFreshRevocationList { .. }))),
+        "{out:?}"
+    );
 }

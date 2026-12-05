@@ -52,14 +52,27 @@ pub enum Error {
     UntrustedRoot,
     #[error("certificate {0} is listed in the revocation status list")]
     Revoked(usize),
-    #[error("no fresh revocation status list is available: {0}")]
-    NoFreshRevocationList(String),
+    /// Display is static on purpose; the source's own message is only in [`Error::detail`].
+    #[error("no fresh revocation list")]
+    NoFreshRevocationList { detail: String },
+    #[error("a revocation source called back into its own cache")]
+    RevocationReentrant,
     #[error("revocation status list fetch failed moments ago; retry shortly")]
     RevocationBackoff,
     #[error("the leaf has no well-formed key attestation extension")]
     NoAttestation,
     #[error("attestation challenge rejected: {0}")]
     Challenge(#[from] ChallengeError),
+}
+
+impl Error {
+    /// Source-provided detail for server-side logging; never shown to clients.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::NoFreshRevocationList { detail } => Some(detail),
+            _ => None,
+        }
+    }
 }
 
 /// A chain that passed every T18 check; T19 evaluates `extension` and `leaf_spki_der`.
