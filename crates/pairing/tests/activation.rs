@@ -4,9 +4,9 @@ use std::cell::Cell;
 use gentle_remote_e2ee::Transport;
 use gentle_remote_pairing::{
     ActivationError, ApprovalKey, ApprovalKeyError, ClaimedSecurityLevel, ConfirmPrompt,
-    DeviceState, Fingerprint, Grant, METHOD_HOST_INFO, METHOD_REGISTER_APPROVAL_KEY,
-    PendingDevices, PromptFailed, RegistrationRequest, StoreFailed, TrustStore, TrustedDevice,
-    Unauthorized, gate, guarded,
+    DeviceLabel, DeviceState, Fingerprint, Grant, LabelError, MAX_LABEL_CHARS, METHOD_HOST_INFO,
+    METHOD_REGISTER_APPROVAL_KEY, PendingDevices, PromptFailed, RegistrationRequest, StoreFailed,
+    TrustStore, TrustedDevice, Unauthorized, gate, guarded,
 };
 
 const FP_OF_0X11: &str =
@@ -29,23 +29,31 @@ fn request(level: ClaimedSecurityLevel) -> RegistrationRequest {
     RegistrationRequest {
         approval_key: key(),
         claimed_level: level,
+        label: DeviceLabel::new(LABEL).unwrap(),
     }
 }
+
+const LABEL: &str = "Pixel 9 (Sam)";
 
 #[derive(Default)]
 struct FakePrompt {
     answer: Option<Result<bool, PromptFailed>>,
-    shown: Vec<(String, ClaimedSecurityLevel, bool)>,
+    shown: Vec<(String, String, ClaimedSecurityLevel, bool)>,
 }
 impl ConfirmPrompt for FakePrompt {
     fn confirm(
         &mut self,
         fingerprint: &Fingerprint,
+        label: &DeviceLabel,
         claimed_level: ClaimedSecurityLevel,
         attestation_verified: bool,
     ) -> Result<bool, PromptFailed> {
-        self.shown
-            .push((fingerprint.to_string(), claimed_level, attestation_verified));
+        self.shown.push((
+            fingerprint.to_string(),
+            label.to_string(),
+            claimed_level,
+            attestation_verified,
+        ));
         self.answer.unwrap_or(Ok(true))
     }
 }
@@ -134,6 +142,49 @@ fn approval_key_validates_length_and_prefix_only() {
 }
 
 #[test]
+fn device_label_is_bounded_at_64_characters() {
+    let ok = "a".repeat(MAX_LABEL_CHARS);
+    assert_eq!(DeviceLabel::new(&ok).unwrap().as_str(), ok);
+    // 64 multibyte characters are 64 characters, not 64 bytes.
+    assert!(DeviceLabel::new(&"é".repeat(64)).is_ok());
+    assert_eq!(DeviceLabel::new(&"a".repeat(65)), Err(LabelError::TooLong));
+    assert_eq!(DeviceLabel::new(&"é".repeat(65)), Err(LabelError::TooLong));
+    assert_eq!(DeviceLabel::new(""), Err(LabelError::Empty));
+    assert_eq!(
+        LabelError::TooLong.to_string(),
+        "device label is longer than 64 characters"
+    );
+}
+
+#[test]
+fn device_label_rejects_control_characters_so_it_cannot_inject_escape_sequences() {
+    for bad in [
+        "\u{1b}[2J",
+        "phone\u{1b}]0;pwned\u{7}",
+        "a\nb",
+        "a\rb",
+        "a\tb",
+        "a\0b",
+        "a\u{7f}b",
+        // C1 controls, including the single-byte CSI some terminals honour.
+        "a\u{9b}31mb",
+        "a\u{85}b",
+        // Bidi overrides, zero-width and line separators.
+        "a\u{202e}b",
+        "a\u{2066}b",
+        "a\u{200b}b",
+        "a\u{2028}b",
+        "a\u{feff}b",
+    ] {
+        assert_eq!(DeviceLabel::new(bad), Err(LabelError::Forbidden), "{bad:?}");
+    }
+    // Ordinary printable text, spaces, punctuation and non-ASCII letters pass unchanged.
+    for good in ["Pixel 9 (Sam)", "Téléphone de Zoé", "電話", "a-b_c.d'e"] {
+        assert_eq!(DeviceLabel::new(good).unwrap().as_str(), good);
+    }
+}
+
+#[test]
 fn fingerprint_is_sha256_of_key_in_grouped_hex() {
     assert_eq!(key().fingerprint().to_string(), FP_OF_0X11);
 }
@@ -151,12 +202,14 @@ fn confirmation_shows_fingerprint_and_level_then_persists_once() {
         prompt.shown,
         vec![(
             FP_OF_0X11.to_string(),
+            LABEL.to_string(),
             ClaimedSecurityLevel::StrongBox,
             false
         )]
     );
     assert_eq!(store.saved.len(), 1);
     assert_eq!(store.saved[0].approval_key, key());
+    assert_eq!(store.saved[0].label.as_str(), LABEL);
     assert_eq!(
         store.saved[0].claimed_level,
         ClaimedSecurityLevel::StrongBox
@@ -224,6 +277,7 @@ fn store_is_only_attempted_after_the_prompt_was_shown() {
         fn confirm(
             &mut self,
             _: &Fingerprint,
+            _: &DeviceLabel,
             _: ClaimedSecurityLevel,
             _: bool,
         ) -> Result<bool, PromptFailed> {
