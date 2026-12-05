@@ -116,11 +116,69 @@ pub enum ClaimedSecurityLevel {
     StrongBox,
 }
 
+/// Longest accepted device label, in characters.
+pub const MAX_LABEL_CHARS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LabelError {
+    #[error("device label is empty")]
+    Empty,
+    #[error("device label is longer than 64 characters")]
+    TooLong,
+    #[error("device label contains a control or formatting character")]
+    Forbidden,
+}
+
+/// The name a device gives itself: PROVISIONAL and UNVERIFIED (it is the phone's claim, shown
+/// to the operator next to the fingerprint, never an identity). It is bounded to 64 characters
+/// and rejects every control character (so no terminal escape sequence, newline or CSI can
+/// reach the prompt) and the invisible Unicode formatting and line-separator characters that
+/// could reorder or hide text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceLabel(String);
+
+impl DeviceLabel {
+    pub fn new(label: &str) -> Result<Self, LabelError> {
+        if label.is_empty() {
+            return Err(LabelError::Empty);
+        }
+        // Count first, bounded, so an enormous input is not scanned in full.
+        if label.chars().nth(MAX_LABEL_CHARS).is_some() {
+            return Err(LabelError::TooLong);
+        }
+        if label.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{FEFF}'
+                )
+        }) {
+            return Err(LabelError::Forbidden);
+        }
+        Ok(Self(label.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for DeviceLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// PROVISIONAL registration request (Q5). TODO(T18): built from a verified attestation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationRequest {
     pub approval_key: ApprovalKey,
     pub claimed_level: ClaimedSecurityLevel,
+    /// The device's own, unverified name; validated by [`DeviceLabel::new`].
+    pub label: DeviceLabel,
 }
 
 /// What the trust store persists after a positive confirmation.
@@ -128,6 +186,8 @@ pub struct RegistrationRequest {
 pub struct TrustedDevice {
     pub approval_key: ApprovalKey,
     pub claimed_level: ClaimedSecurityLevel,
+    /// The device's unverified, sanitized self-chosen name.
+    pub label: DeviceLabel,
     /// False until T18 verifies the attestation; `claimed_level` is then only a claim.
     pub attestation_verified: bool,
 }
@@ -139,12 +199,14 @@ pub struct PromptFailed;
 pub struct StoreFailed;
 
 /// The host-local terminal prompt. It is never reachable from the phone-facing channel.
-/// `Ok(true)` is the only positive answer. The level is the device's claim; when
-/// `attestation_verified` is false the terminal must show it as unverified.
+/// `Ok(true)` is the only positive answer. The level and the label are the device's claims;
+/// when `attestation_verified` is false the terminal must show the level as unverified, and
+/// the label is always unverified (it is already free of control characters).
 pub trait ConfirmPrompt {
     fn confirm(
         &mut self,
         fingerprint: &Fingerprint,
+        label: &DeviceLabel,
         claimed_level: ClaimedSecurityLevel,
         attestation_verified: bool,
     ) -> Result<bool, PromptFailed>;
@@ -266,7 +328,12 @@ impl PendingDevices {
         let fingerprint = request.approval_key.fingerprint();
         // TODO(T18): set this from the verified attestation chain.
         let attestation_verified = false;
-        match prompt.confirm(&fingerprint, request.claimed_level, attestation_verified) {
+        match prompt.confirm(
+            &fingerprint,
+            &request.label,
+            request.claimed_level,
+            attestation_verified,
+        ) {
             Ok(true) => {}
             Ok(false) => return Err(ActivationError::Declined),
             Err(PromptFailed) => return Err(ActivationError::PromptFailed),
@@ -278,6 +345,7 @@ impl PendingDevices {
             .persist(TrustedDevice {
                 approval_key: request.approval_key,
                 claimed_level: request.claimed_level,
+                label: request.label,
                 attestation_verified,
             })
             .map_err(|StoreFailed| ActivationError::StoreFailed)?;
