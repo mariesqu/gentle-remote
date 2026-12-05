@@ -33,6 +33,28 @@ impl Clock for SystemClock {
     }
 }
 
+/// A source's error message: kept for server-side logging, hidden from `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Detail(String);
+
+impl std::fmt::Debug for Detail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl From<String> for Detail {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for Detail {
+    fn from(s: &str) -> Self {
+        Self(s.into())
+    }
+}
+
 /// Why verification failed. Every variant means: register nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -54,7 +76,7 @@ pub enum Error {
     Revoked(usize),
     /// Display is static on purpose; the source's own message is only in [`Error::detail`].
     #[error("no fresh revocation list")]
-    NoFreshRevocationList { detail: String },
+    NoFreshRevocationList { detail: Detail },
     #[error("a revocation source called back into its own cache")]
     RevocationReentrant,
     #[error("revocation status list fetch failed moments ago; retry shortly")]
@@ -69,7 +91,7 @@ impl Error {
     /// Source-provided detail for server-side logging; never shown to clients.
     pub fn detail(&self) -> Option<&str> {
         match self {
-            Self::NoFreshRevocationList { detail } => Some(detail),
+            Self::NoFreshRevocationList { detail } => Some(&detail.0),
             _ => None,
         }
     }
@@ -98,6 +120,12 @@ impl Verifier {
             .map(chain::pem_to_der)
             .to_vec();
         Self::from_roots(roots, source, clock)
+    }
+
+    /// Test-only: how many roots were parsed and kept.
+    #[cfg(test)]
+    pub(crate) fn root_count(&self) -> usize {
+        self.roots.len()
     }
 
     /// Test-only: trust arbitrary DER roots. Never compiled into production builds.
