@@ -76,6 +76,22 @@ impl Signer for NoPresence {
     }
 }
 
+/// A signer that counts its calls, to prove a refused rotation never reaches the prompt.
+struct CountingSigner<'a> {
+    inner: &'a SoftwareSigner,
+    calls: std::cell::Cell<u32>,
+}
+
+impl Signer for CountingSigner<'_> {
+    fn public_key(&self) -> [u8; 65] {
+        self.inner.public_key()
+    }
+    fn sign(&self, message: &[u8]) -> Result<[u8; 64], SignError> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.sign(message)
+    }
+}
+
 fn vkey(signer: &SoftwareSigner) -> VerifyingKey {
     VerifyingKey::from_sec1_bytes(&signer.public_key()).unwrap()
 }
@@ -192,6 +208,33 @@ fn a_corrupt_identity_file_is_refused() {
         store.load().unwrap_err(),
         IdentityError::Handover(HandoverError::BadTag)
     ));
+}
+
+/// The same single flipped public-key byte as above, but through `rotate`: the secret half is
+/// intact, so the old key is still recoverable, and rotation must refuse the file as `Corrupt`
+/// before prompting or writing — not sign a handover from the wrong key and replace it.
+#[test]
+fn rotate_refuses_a_file_whose_halves_do_not_match() {
+    let f = fixture();
+    let store = HostIdentityStore::new(&f.identity_path());
+    store.create().unwrap();
+    let path = f.identity_path();
+    let mut b = std::fs::read(&path).unwrap();
+    b[5] ^= 1;
+    write_private(&path, &b);
+    let signer = CountingSigner {
+        inner: &f.signer,
+        calls: std::cell::Cell::new(0),
+    };
+
+    let err = store.rotate(&signer, &f.head()).unwrap_err();
+    assert!(matches!(err, IdentityError::Corrupt), "{err:?}");
+    assert_eq!(signer.calls.get(), 0, "the signer was never called");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b,
+        "the file is byte-identical afterwards"
+    );
 }
 
 /// The statement layout, pinned as a golden vector (the phone reproduces these bytes; see

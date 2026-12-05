@@ -357,13 +357,7 @@ impl HostIdentityStore {
     /// Load and verify the identity file. No passphrase, no presence: the host needs the key
     /// unattended for every connection.
     pub fn load(&self) -> Result<HostIdentity, IdentityError> {
-        let (secret, public, handovers) = parse_file(&read_blob(&self.path)?)?;
-        let keys = StaticHostKey::from_secret(secret);
-        // The stored public half must be the secret's: a file whose halves were swapped or
-        // edited is corrupt, not a key the host should use.
-        if keys.public_key() != public {
-            return Err(IdentityError::Corrupt);
-        }
+        let (keys, public, handovers) = parse_checked(&read_blob(&self.path)?)?;
         Ok(HostIdentity {
             keys,
             public,
@@ -377,7 +371,9 @@ impl HostIdentityStore {
     /// head the rotation accompanies) and the old and new public keys, and has it signed by
     /// `signer`, which must hold the registry key current at `head` (the passphrase is asked
     /// there; this is the rotation's presence). Nothing is written if signing fails or presence
-    /// is not given: the file keeps the old key, byte for byte.
+    /// is not given: the file keeps the old key, byte for byte. Like [`HostIdentityStore::load`],
+    /// it refuses a file whose halves do not match (`Corrupt`) before anything is signed or
+    /// written.
     ///
     /// On success the new key file is written atomically — the old secret is not kept — with
     /// the new handover entry appended (the most recent [`MAX_HANDOVERS`] entries are kept;
@@ -393,8 +389,8 @@ impl HostIdentityStore {
         head: &VerifiedHead,
     ) -> Result<Handover, IdentityError> {
         let before = read_blob(&self.path)?;
-        let (old_secret, old_public, mut handovers) = parse_file(&before)?;
-        drop(old_secret);
+        let (old_keys, old_public, mut handovers) = parse_checked(&before)?;
+        drop(old_keys);
         // The statement is signed by the registry key current at the head it names; a signer
         // holding any other key would produce a handover no phone accepts.
         let head_key: [u8; 65] = head
@@ -481,7 +477,7 @@ type Parsed = (Zeroizing<[u8; 32]>, [u8; 32], Vec<Handover>);
 
 /// Strictly parse the identity file: magic, version, exact length for the declared count, the
 /// public half, the secret half and the handover entries. The public half is returned as
-/// stored (it is checked against the secret in [`HostIdentityStore::load`]).
+/// stored; the key-pair check lives in the shared [`parse_checked`].
 fn parse_file(bytes: &[u8]) -> Result<Parsed, IdentityError> {
     if bytes.len() < FILE_FIXED || &bytes[..MAGIC.len()] != MAGIC {
         return Err(IdentityError::Corrupt);
@@ -502,4 +498,18 @@ fn parse_file(bytes: &[u8]) -> Result<Parsed, IdentityError> {
     let public: [u8; 32] = bytes[5..37].try_into().expect("32 bytes");
     let secret: [u8; 32] = bytes[37..69].try_into().expect("32 bytes");
     Ok((Zeroizing::new(secret), public, handovers))
+}
+
+/// Parse the identity file and check its halves: the stored public key must be the secret's
+/// public half. One helper shared by [`HostIdentityStore::load`] and
+/// [`HostIdentityStore::rotate`], so a file whose halves were swapped or edited is refused as
+/// `Corrupt` everywhere; `rotate` checks before prompting or writing, never replacing a
+/// still-recoverable secret with a handover signed from the wrong key.
+fn parse_checked(bytes: &[u8]) -> Result<(StaticHostKey, [u8; 32], Vec<Handover>), IdentityError> {
+    let (secret, public, handovers) = parse_file(bytes)?;
+    let keys = StaticHostKey::from_secret(secret);
+    if keys.public_key() != public {
+        return Err(IdentityError::Corrupt);
+    }
+    Ok((keys, public, handovers))
 }
