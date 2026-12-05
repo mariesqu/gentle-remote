@@ -119,7 +119,7 @@ pub fn verify_key_properties(
         return Err(Bad);
     }
 
-    const KEYMINT_MIN_VERSION: i64 = 100;
+    const KEYMASTER4_VERSIONS: [i64; 2] = [3, 4];
     if version < MIN_VERSION {
         return Err(AuthzError::UnsupportedVersion);
     }
@@ -140,10 +140,11 @@ pub fn verify_key_properties(
     }
     // Keymaster 4 and 4.1 (attestation versions 3 and 4) may omit ecCurve: then a 256-bit
     // hardware keySize is accepted, and `check_key` proves the key is P-256 by comparing it with
-    // the registration key. KeyMint (version 100 and later) always reports the curve.
+    // the registration key. KeyMint (version 100 and later) always reports the curve, and no
+    // other version may omit it.
     let curve_ok = match list.curve {
         Some(c) => c == P256_CURVE,
-        None => version < KEYMINT_MIN_VERSION && list.key_size == Some(P256_KEY_SIZE),
+        None => KEYMASTER4_VERSIONS.contains(&version) && list.key_size == Some(P256_KEY_SIZE),
     };
     if !curve_ok {
         return Err(AuthzError::Curve);
