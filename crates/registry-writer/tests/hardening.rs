@@ -479,6 +479,41 @@ fn a_registry_that_became_a_symlink_during_the_signer_call_is_a_conflict() {
     assert!(matches!(err, WriterError::Conflict), "{err:?}");
 }
 
+/// A genuine I/O error on the pre-install read is its own error, not a `Conflict`.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_registry_during_the_signer_call_is_io_and_nothing_is_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, path) = paths();
+    // Root reads mode 000 files: skip there.
+    let probe = d.path().join("probe");
+    std::fs::write(&probe, b"x").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&probe).is_ok() {
+        eprintln!("SKIPPED: running as a user that ignores file modes");
+        return;
+    }
+    let hook = Hook::new();
+    let mut w = RegistryWriter::create(&path, &hook, DeviceList::default())
+        .unwrap()
+        .0;
+    let head = w.head().clone();
+    let before = std::fs::read(&path).unwrap();
+    let p = path.clone();
+    hook.during_next_sign(move || {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+    });
+    let err = w.apply(Change::Pair(phone("b"))).unwrap_err();
+    assert!(
+        matches!(&err, WriterError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{err:?}"
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+    assert_eq!(*w.head(), head);
+    assert!(names(d.path()).iter().all(|n| !n.contains(".tmp-")));
+}
+
 // ---- 5. device validation -----------------------------------------------------------------
 
 #[test]
