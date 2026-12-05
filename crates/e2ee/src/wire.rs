@@ -206,8 +206,9 @@ impl Ready {
         .to_string()
     }
 
-    /// Checks this ready against the hello it answers and the host key the client pinned,
-    /// all in constant time.
+    /// Checks this ready against the hello it answers and the host key the client pinned.
+    /// Only the host key and nonce comparisons are constant time. The transport comparison
+    /// is on public data and is not. The function returns at the first mismatch.
     pub fn check_against(&self, hello: &Hello, pinned_host_key: &[u8; 32]) -> Result<(), Error> {
         if !bool::from(self.desktop_public_key.ct_eq(pinned_host_key)) {
             return Err(Error::HostKeyMismatch);

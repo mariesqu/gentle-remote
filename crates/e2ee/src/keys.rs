@@ -8,7 +8,7 @@ use salsa20::cipher::{consts::U10, generic_array::GenericArray};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// `nacl.box.before`: HSalsa20 over the X25519 output. This, not the raw X25519 output, is
 /// the HKDF input.
@@ -20,11 +20,13 @@ impl SharedKey {
         if !raw.was_contributory() {
             return Err(Error::WeakSharedKey);
         }
-        let k = salsa20::hsalsa::<U10>(
+        let mut k = salsa20::hsalsa::<U10>(
             GenericArray::from_slice(raw.as_bytes()),
             &GenericArray::default(),
         );
-        Ok(Self(Zeroizing::new(k.into())))
+        let out = Zeroizing::new(<[u8; 32]>::from(k));
+        k.as_mut_slice().zeroize();
+        Ok(Self(out))
     }
 
     pub fn as_bytes(&self) -> &[u8; 32] {
@@ -83,11 +85,13 @@ pub fn derive_session_keys(
     Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes())
         .expand(&info, &mut *okm)
         .expect("96 <= 255*32");
-    let part = |i: usize| -> [u8; 32] { okm[i * 32..i * 32 + 32].try_into().expect("32 bytes") };
+    let part = |i: usize| -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(okm[i * 32..i * 32 + 32].try_into().expect("32 bytes"))
+    };
     let keys = SessionKeys {
-        m2d: Zeroizing::new(part(0)),
-        d2m: Zeroizing::new(part(1)),
-        sid: part(2),
+        m2d: part(0),
+        d2m: part(1),
+        sid: *part(2),
     };
     (keys, hash)
 }
@@ -106,12 +110,9 @@ pub struct StaticHostKey {
 }
 
 impl StaticHostKey {
-    pub fn from_secret(secret: [u8; 32]) -> Self {
-        let public = PublicKey::from(&StaticSecret::from(secret)).to_bytes();
-        Self {
-            secret: Zeroizing::new(secret),
-            public,
-        }
+    pub fn from_secret(secret: Zeroizing<[u8; 32]>) -> Self {
+        let public = PublicKey::from(&StaticSecret::from(*secret)).to_bytes();
+        Self { secret, public }
     }
 }
 
