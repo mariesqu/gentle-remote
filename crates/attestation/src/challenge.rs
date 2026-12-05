@@ -20,8 +20,16 @@ pub enum ChallengeError {
     Full,
     #[error("the system random source failed")]
     Random,
+    #[error("the challenge lifetime is out of range")]
+    BadTtl,
 }
 
+/// Outstanding registration challenges.
+///
+/// SECURITY: `issue` MUST only be called for an authenticated E2EE channel and a pending device
+/// (T20 enforces this), with `device` and `channel` taken from that transport and never from the
+/// request body. Otherwise an attacker could fill the bounded store (`Full`) or replace a
+/// legitimate device's outstanding challenge.
 pub struct ChallengeStore {
     clock: Arc<dyn Clock>,
     ttl: Duration,
@@ -57,7 +65,7 @@ impl ChallengeStore {
         }
         let mut challenge = [0u8; 32];
         getrandom::fill(&mut challenge).map_err(|_| ChallengeError::Random)?;
-        let expires = now + self.ttl;
+        let expires = now.checked_add(self.ttl).ok_or(ChallengeError::BadTtl)?;
         entries.push(Entry {
             device: device.into(),
             channel: channel.into(),
@@ -67,7 +75,9 @@ impl ChallengeStore {
         Ok(challenge)
     }
 
-    /// Consume the challenge for `device` and `channel` (single use: any attempt removes it).
+    /// Consume the challenge for `device` and `channel`. Single use: a matching or expired entry
+    /// is removed; a wrong challenge leaves the outstanding one in place (it cannot be burned by
+    /// someone who does not know it), so a later replay of a used challenge is `NotIssued`.
     pub fn consume(
         &self,
         device: &str,
@@ -80,11 +90,12 @@ impl ChallengeStore {
             .iter()
             .position(|e| e.device == device && e.channel == channel)
             .ok_or(ChallengeError::NotIssued)?;
-        let entry = entries.swap_remove(at);
-        if entry.expires <= now {
+        if entries[at].expires <= now {
+            entries.swap_remove(at);
             return Err(ChallengeError::Expired);
         }
-        if entry.challenge.ct_eq(presented).into() {
+        if entries[at].challenge.ct_eq(presented).into() {
+            entries.swap_remove(at);
             Ok(())
         } else {
             Err(ChallengeError::Mismatch)
