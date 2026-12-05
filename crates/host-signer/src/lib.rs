@@ -21,6 +21,11 @@
 #[cfg(all(feature = "test-support", not(debug_assertions)))]
 compile_error!("test-support is for tests only");
 
+// ADR-0017: the host supports macOS, Linux and Windows; the key-file code has a Unix and a
+// Windows path and nothing else.
+#[cfg(not(any(unix, windows)))]
+compile_error!("gentle-remote-host-signer supports Unix (macOS, Linux) and Windows only");
+
 mod blob;
 mod passphrase;
 mod rotation;
