@@ -4,8 +4,10 @@
 //! not bounded by the host-signer blob limit (16 KiB, sized for a 170-byte key file). This
 //! module has its own atomic writer, with the same steps as the blob writer (temp file in the
 //! same directory, fsync, rename, directory fsync, mode 0600 on Unix) and a 4 MiB cap for
-//! pairings, allowlist edits and rotations (a revocation may exceed it by at most 64 KiB, so it
-//! always stays possible). Chain compaction is future work (ADR-0017).
+//! pairings, allowlist edits and rotations. A revocation may go on to 8 MiB (twice the cap),
+//! which leaves room for at least ~18,000 further revocations past the cap (a record is 233
+//! bytes; each revocation also shrinks the list): bounded, not unlimited. Chain compaction is
+//! the real fix and is future work (ADR-0017).
 //!
 //! ```text
 //! file = "GRRG" || version u8 = 1 || record count u32 BE || records (233 each) || device list
@@ -30,7 +32,9 @@
 //!
 //! Creation installs with a hard link (so an existing registry is never replaced): the file
 //! system must support hard links, as for the host-signer blob. Without them `create` fails with
-//! `Io` and creates nothing.
+//! `Io` and creates nothing. Every change also needs advisory file locks (`<registry>.lock`);
+//! where the lock call fails for any reason but contention the writer refuses with
+//! `LockUnsupported`.
 
 use crate::{DeviceList, WriterError};
 use gentle_remote_registry::{RECORD_LEN, Record, VerifiedHead, verify_chain};
@@ -46,8 +50,10 @@ use rustix::io::Errno;
 /// Largest registry file a pairing, allowlist edit or rotation may produce.
 pub const MAX_FILE_LEN: u64 = 4 * 1024 * 1024;
 /// Largest registry file read, and the most a revocation may produce: a revocation is exempt
-/// from [`MAX_FILE_LEN`] (its device list only shrinks, one record is 233 bytes), within 64 KiB.
-pub const HARD_MAX_FILE_LEN: u64 = MAX_FILE_LEN + 64 * 1024;
+/// from [`MAX_FILE_LEN`] up to twice that (its device list only shrinks, one record is 233
+/// bytes), so revocation stays possible for a bounded number of changes past the cap (at least
+/// ~18,000), not forever; chain compaction is the real fix.
+pub const HARD_MAX_FILE_LEN: u64 = 2 * MAX_FILE_LEN;
 const MAGIC: &[u8; 4] = b"GRRG";
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 9;
@@ -77,15 +83,31 @@ pub(crate) fn file_len(records: usize, devices: &DeviceList) -> u64 {
     (HEADER_LEN + records * RECORD_LEN + devices.encode().len()) as u64
 }
 
-/// Decode `bytes` and require the chain and list to be exactly `records` and `devices`.
+/// Require `bytes` to be exactly the encoding of `records` and `devices`: the framing and each
+/// record's bytes compared, and only the device list decoded. The chain's signatures are not
+/// checked again here: `records` were verified by the caller and are compared byte for byte.
 pub(crate) fn check_round_trip(
     bytes: &[u8],
     records: &[Record],
     devices: &DeviceList,
 ) -> Result<(), WriterError> {
-    let back = decode_file(bytes)?;
-    if back.records != records || back.devices != *devices {
-        return Err(WriterError::Corrupt("encoded registry does not round-trip"));
+    let bad = || WriterError::Corrupt("encoded registry does not round-trip");
+    let chain_end = HEADER_LEN + records.len() * RECORD_LEN;
+    if bytes.len() < chain_end
+        || &bytes[..4] != MAGIC
+        || bytes[4] != VERSION
+        || bytes[5..9] != (records.len() as u32).to_be_bytes()
+    {
+        return Err(bad());
+    }
+    let same_chain = bytes[HEADER_LEN..chain_end]
+        .as_chunks::<RECORD_LEN>()
+        .0
+        .iter()
+        .zip(records)
+        .all(|(stored, r)| *stored == r.encode());
+    if !same_chain || DeviceList::decode(&bytes[chain_end..])? != *devices {
+        return Err(bad());
     }
     Ok(())
 }
@@ -106,6 +128,19 @@ fn is_reparse_point(m: &fs::Metadata) -> bool {
 /// swapped in after the check), strict framing, the full chain, and a device list whose digest
 /// equals the head's devices digest.
 pub fn load(path: &Path) -> Result<Loaded, WriterError> {
+    decode_file(&read_registry(path)?)
+}
+
+/// `load`, also returning the exact bytes that were verified.
+pub(crate) fn load_with_bytes(path: &Path) -> Result<(Vec<u8>, Loaded), WriterError> {
+    let bytes = read_registry(path)?;
+    let loaded = decode_file(&bytes)?;
+    Ok((bytes, loaded))
+}
+
+/// The registry file's bytes (bounded), after the regular-file and swap checks of `load`, with
+/// no decoding or verification.
+pub(crate) fn read_registry(path: &Path) -> Result<Vec<u8>, WriterError> {
     let before = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(WriterError::Missing),
@@ -114,7 +149,7 @@ pub fn load(path: &Path) -> Result<Loaded, WriterError> {
     if !before.file_type().is_file() || is_reparse_point(&before) {
         return Err(WriterError::NotRegular);
     }
-    decode_file(&read_checked(path, &before)?)
+    read_checked(path, &before)
 }
 
 /// Open `path` without following symlinks or blocking, check that it is the very file `before`
@@ -237,11 +272,32 @@ pub(crate) fn open_lock(path: &Path) -> Result<fd_lock::RwLock<File>, WriterErro
             .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
         opts.mode(0o600).custom_flags(flags);
     }
-    let file = opts.open(lock_path(path)?)?;
+    let lock = lock_path(path)?;
+    let file = match opts.open(&lock) {
+        Ok(f) => f,
+        // A symlink (O_NOFOLLOW gives ELOOP), a directory (EISDIR) or anything else that is
+        // not a regular file is a lock path problem, not a generic I/O error.
+        Err(e) => {
+            let odd = fs::symlink_metadata(&lock)
+                .is_ok_and(|m| !m.file_type().is_file() || is_reparse_point(&m));
+            return Err(if odd { WriterError::LockPath } else { e.into() });
+        }
+    };
+    // A FIFO opens (without blocking); it is still not a lock file.
     if !file.metadata()?.is_file() {
-        return Err(WriterError::NotRegular);
+        return Err(WriterError::LockPath);
     }
     Ok(fd_lock::RwLock::new(file))
+}
+
+/// Contention is `Busy`; any other failure to lock (typically a file system without advisory
+/// locks) is `LockUnsupported`.
+pub(crate) fn lock_error(e: std::io::Error) -> WriterError {
+    if e.kind() == ErrorKind::WouldBlock {
+        WriterError::Busy
+    } else {
+        WriterError::LockUnsupported(e)
+    }
 }
 
 /// Take the exclusive lock without waiting; `Busy` if another writer holds it. The lock is
@@ -249,11 +305,7 @@ pub(crate) fn open_lock(path: &Path) -> Result<fd_lock::RwLock<File>, WriterErro
 pub(crate) fn try_lock(
     lock: &mut fd_lock::RwLock<File>,
 ) -> Result<fd_lock::RwLockWriteGuard<'_, File>, WriterError> {
-    match lock.try_write() {
-        Ok(guard) => Ok(guard),
-        Err(e) if e.kind() == ErrorKind::WouldBlock => Err(WriterError::Busy),
-        Err(e) => Err(e.into()),
-    }
+    lock.try_write().map_err(lock_error)
 }
 
 /// Atomically write `bytes` to `path`: `replace` renames over it; otherwise the temp file is
@@ -261,14 +313,15 @@ pub(crate) fn try_lock(
 /// after the temp file is durable and immediately before it is installed (a seam for a failing
 /// write, and the place the writer re-checks that the registry is unchanged); any error before
 /// the install removes the temp file and leaves `path` untouched. `sync` fsyncs the directory
-/// after the install: its failure is `DirSync`, and the new file IS in place.
+/// after the install: its failure is returned as `Ok(Some(error))`, and the new file IS in
+/// place (the caller turns it into `DirSync` with the result it holds).
 pub(crate) fn write_atomic(
     path: &Path,
     bytes: &[u8],
     replace: bool,
     sync: &dyn Fn(&Path) -> std::io::Result<()>,
     before_install: &dyn Fn(&Path) -> Result<(), WriterError>,
-) -> Result<(), WriterError> {
+) -> Result<Option<std::io::Error>, WriterError> {
     if bytes.len() as u64 > HARD_MAX_FILE_LEN {
         return Err(WriterError::TooLarge);
     }
@@ -318,7 +371,7 @@ pub(crate) fn write_atomic(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    sync(dir).map_err(WriterError::DirSync)
+    Ok(sync(dir).err())
 }
 
 #[cfg(test)]
@@ -397,6 +450,20 @@ mod tests {
     }
 
     #[test]
+    fn only_contention_is_busy_any_other_lock_failure_is_unsupported() {
+        let busy = lock_error(std::io::Error::from(ErrorKind::WouldBlock));
+        assert!(matches!(busy, WriterError::Busy), "{busy:?}");
+        for kind in [
+            ErrorKind::Unsupported,
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+        ] {
+            let e = lock_error(std::io::Error::from(kind));
+            assert!(matches!(e, WriterError::LockUnsupported(_)), "{e:?}");
+        }
+    }
+
+    #[test]
     fn a_failed_write_keeps_the_old_file_and_removes_the_temp() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.bin");
@@ -434,8 +501,8 @@ mod tests {
             } else {
                 dir.path().join("fresh.bin")
             };
-            let err = write_atomic(&target, b"new", replace, &fail, &ok_check).unwrap_err();
-            assert!(matches!(err, WriterError::DirSync(_)), "{err:?}");
+            let failure = write_atomic(&target, b"new", replace, &fail, &ok_check).unwrap();
+            assert_eq!(failure.unwrap().to_string(), "injected fsync failure");
             assert_eq!(fs::read(&target).unwrap(), b"new");
         }
         assert_eq!(names(dir.path()), ["fresh.bin", "registry.bin"]);

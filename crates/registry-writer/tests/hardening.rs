@@ -328,6 +328,157 @@ fn a_fifo_registry_is_refused_without_hanging() {
     assert!(matches!(load(&path).unwrap_err(), WriterError::NotRegular));
 }
 
+// ---- 7. lock path and pre-install check ---------------------------------------------------
+
+#[cfg(unix)]
+fn lock_of(path: &Path) -> PathBuf {
+    path.with_file_name("registry.bin.lock")
+}
+
+/// A registry with its lock file removed, so a test can put something else at the lock path.
+#[cfg(unix)]
+fn registry_without_lock(hook: &Hook) -> (tempfile::TempDir, PathBuf, RegistryWriter<'_>) {
+    let (d, path) = paths();
+    let w = RegistryWriter::create(&path, hook, DeviceList::default())
+        .unwrap()
+        .0;
+    std::fs::remove_file(lock_of(&path)).unwrap();
+    (d, path, w)
+}
+
+#[cfg(unix)]
+fn assert_lock_path_refused(hook: &Hook, path: &Path, w: &mut RegistryWriter<'_>) {
+    let before = std::fs::read(path).unwrap();
+    let calls = hook.calls.get();
+    let err = w.apply(Change::Pair(phone("x"))).unwrap_err();
+    assert!(matches!(err, WriterError::LockPath), "{err:?}");
+    assert_eq!(hook.calls.get(), calls, "refused before presence is asked");
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_at_the_lock_path_is_refused() {
+    let hook = Hook::new();
+    let (d, path, mut w) = registry_without_lock(&hook);
+    let target = d.path().join("elsewhere");
+    std::fs::write(&target, b"keep").unwrap();
+    std::os::unix::fs::symlink(&target, lock_of(&path)).unwrap();
+    assert_lock_path_refused(&hook, &path, &mut w);
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_symlink_at_the_lock_path_is_refused_and_creates_nothing() {
+    let hook = Hook::new();
+    let (d, path, mut w) = registry_without_lock(&hook);
+    let target = d.path().join("elsewhere");
+    std::os::unix::fs::symlink(&target, lock_of(&path)).unwrap();
+    assert_lock_path_refused(&hook, &path, &mut w);
+    assert!(!target.exists(), "the symlink was not followed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_at_the_lock_path_is_refused() {
+    let hook = Hook::new();
+    let (_d, path, mut w) = registry_without_lock(&hook);
+    std::fs::create_dir(lock_of(&path)).unwrap();
+    assert_lock_path_refused(&hook, &path, &mut w);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_at_the_lock_path_is_refused_without_hanging() {
+    let hook = Hook::new();
+    let (_d, path, mut w) = registry_without_lock(&hook);
+    match std::process::Command::new("mkfifo")
+        .arg(lock_of(&path))
+        .status()
+    {
+        Ok(s) => assert!(s.success()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("SKIPPED: the mkfifo binary is not installed");
+            return;
+        }
+        Err(e) => panic!("cannot run mkfifo: {e}"),
+    }
+    assert_lock_path_refused(&hook, &path, &mut w);
+}
+
+#[cfg(unix)]
+#[test]
+fn create_refuses_a_bad_lock_path_and_creates_no_registry() {
+    let hook = Hook::new();
+    let (_d, path) = paths();
+    std::fs::create_dir(lock_of(&path)).unwrap();
+    let err = RegistryWriter::create(&path, &hook, DeviceList::default())
+        .err()
+        .unwrap();
+    assert!(matches!(err, WriterError::LockPath), "{err:?}");
+    assert!(!path.exists());
+    assert_eq!(hook.calls.get(), 0);
+}
+
+#[test]
+fn a_registry_deleted_during_the_signer_call_is_a_conflict() {
+    let (d, path) = paths();
+    let hook = Hook::new();
+    let mut w = RegistryWriter::create(&path, &hook, DeviceList::default())
+        .unwrap()
+        .0;
+    let head = w.head().clone();
+    let p = path.clone();
+    hook.during_next_sign(move || std::fs::remove_file(&p).unwrap());
+    let err = w.apply(Change::Pair(phone("b"))).unwrap_err();
+    assert!(matches!(err, WriterError::Conflict), "{err:?}");
+    assert!(!path.exists(), "nothing was installed");
+    assert_eq!(*w.head(), head);
+    assert!(names(d.path()).iter().all(|n| !n.contains(".tmp-")));
+}
+
+#[test]
+fn a_registry_corrupted_during_the_signer_call_is_a_conflict() {
+    let (d, path) = paths();
+    let hook = Hook::new();
+    let mut w = RegistryWriter::create(&path, &hook, DeviceList::default())
+        .unwrap()
+        .0;
+    let head = w.head().clone();
+    let mut corrupt = std::fs::read(&path).unwrap();
+    corrupt[20] ^= 0xff;
+    let (p, c) = (path.clone(), corrupt.clone());
+    hook.during_next_sign(move || std::fs::write(&p, &c).unwrap());
+    let err = w.apply(Change::Pair(phone("b"))).unwrap_err();
+    assert!(matches!(err, WriterError::Conflict), "{err:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt, "not overwritten");
+    assert_eq!(*w.head(), head);
+    assert!(names(d.path()).iter().all(|n| !n.contains(".tmp-")));
+}
+
+#[test]
+fn a_registry_that_became_a_symlink_during_the_signer_call_is_a_conflict() {
+    let (_d, path) = paths();
+    let hook = Hook::new();
+    let mut w = RegistryWriter::create(&path, &hook, DeviceList::default())
+        .unwrap()
+        .0;
+    let p = path.clone();
+    hook.during_next_sign(move || {
+        let bytes = std::fs::read(&p).unwrap();
+        let other = p.with_file_name("real");
+        std::fs::write(&other, bytes).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &p).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&p, b"x").unwrap();
+    });
+    let err = w.apply(Change::Pair(phone("b"))).unwrap_err();
+    assert!(matches!(err, WriterError::Conflict), "{err:?}");
+}
+
 // ---- 5. device validation -----------------------------------------------------------------
 
 #[test]
