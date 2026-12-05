@@ -51,6 +51,8 @@ pub enum Refusal {
     PinnedRecordMismatch,
     #[error("host head counter is lower than the pin")]
     LowerCounter,
+    #[error("host reports a head ahead of the cursor but returned no records")]
+    RecordsWithheld,
     #[error("records are beyond the reported head")]
     BeyondHead,
     #[error("head digest differs from the digest of the verified chain")]
@@ -129,6 +131,9 @@ impl Pin {
         let Reply::Page { head, records } = reply else {
             return Err(Refusal::UnknownSince);
         };
+        if head.counter < self.counter {
+            return Err(Refusal::LowerCounter);
+        }
         let start = VerifiedHead::from_pinned(self.counter, self.digest, self.key);
         let verified = verify_extension(&start, records).map_err(Refusal::Chain)?;
         let next = Pin::from(HeadClaim {
@@ -138,7 +143,7 @@ impl Pin {
         });
         match next.counter.cmp(&head.counter) {
             std::cmp::Ordering::Greater => Err(Refusal::BeyondHead),
-            std::cmp::Ordering::Less if records.is_empty() => Err(Refusal::LowerCounter),
+            std::cmp::Ordering::Less if records.is_empty() => Err(Refusal::RecordsWithheld),
             std::cmp::Ordering::Less => Ok(Checked::More(next)),
             std::cmp::Ordering::Equal if next.digest == head.digest => Ok(Checked::Done(next)),
             std::cmp::Ordering::Equal => Err(Refusal::HeadDigestMismatch),
@@ -217,6 +222,112 @@ mod tests {
         let mut bad = bytes;
         bad[0] = 2;
         assert_eq!(Pin::decode(&bad), None);
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn pin_encoding_golden_vector() {
+        let pin = Pin {
+            counter: 0x0102030405060708,
+            digest: [0xAB; 32],
+            key: *sk(1).verifying_key(),
+        };
+        let bytes = pin.encode();
+        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[1..9], [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(bytes[9..41], [0xAB; 32]);
+        assert_eq!(bytes[41], 0x04);
+        assert_eq!(hex(&bytes), GOLDEN);
+        assert_eq!(Pin::decode(&bytes), Some(pin));
+    }
+
+    const GOLDEN: &str = concat!(
+        "01",
+        "0102030405060708",
+        "abababababababababababababababababababababababababababababababab",
+        "04",
+        "6ff03b949241ce1dadd43519e6960e0a85b41a69a05c328103aa2bce1594ca16",
+        "3c4f753a55bf01dc53f6c0b0c7eee78b40c6ff7d25a96e2282b989cef71c144a",
+    );
+
+    #[test]
+    fn decode_rejects_malformed_inputs() {
+        let good = pin_at(&chain(1), 1).encode();
+        // Valid version and length, key not on the curve.
+        let mut off_curve = good;
+        off_curve[41] = 0x04;
+        off_curve[42..].fill(1);
+        assert_eq!(Pin::decode(&off_curve), None);
+        // Wrong SEC1 tag (compressed-point tag).
+        let mut tag = good;
+        tag[41] = 0x02;
+        assert_eq!(Pin::decode(&tag), None);
+        // Too long, empty.
+        let mut long = good.to_vec();
+        long.push(0);
+        assert_eq!(Pin::decode(&long), None);
+        assert_eq!(Pin::decode(&[]), None);
+    }
+
+    #[test]
+    fn next_page_refusals() {
+        let c = chain(5);
+        let cursor = pin_at(&c, 2);
+        let head3 = Head {
+            counter: 3,
+            digest: c[2].digest(),
+        };
+        // `invalid` on a later page.
+        assert_eq!(
+            cursor.check_next_page(Reply::Invalid),
+            Err(Refusal::UnknownSince)
+        );
+        // Non-empty verified page, head at the same counter with another digest.
+        let forked = Reply::Page {
+            head: Head {
+                counter: 3,
+                digest: [9; 32],
+            },
+            records: &c[2..3],
+        };
+        assert_eq!(
+            cursor.check_next_page(forked),
+            Err(Refusal::HeadDigestMismatch)
+        );
+        // Head ahead of the cursor but no records: withheld, not a lower counter.
+        let empty = Reply::Page {
+            head: head3,
+            records: &[],
+        };
+        assert_eq!(cursor.check_next_page(empty), Err(Refusal::RecordsWithheld));
+        assert_eq!(
+            cursor.check_first_page(Some(&c[1]), empty),
+            Err(Refusal::RecordsWithheld)
+        );
+        // Head below the cursor, with and without records: lower counter, not beyond head.
+        let below = Head {
+            counter: 1,
+            digest: c[0].digest(),
+        };
+        let below_empty = Reply::Page {
+            head: below,
+            records: &[],
+        };
+        let below_full = Reply::Page {
+            head: below,
+            records: &c[2..],
+        };
+        assert_eq!(
+            cursor.check_next_page(below_empty),
+            Err(Refusal::LowerCounter)
+        );
+        assert_eq!(
+            cursor.check_next_page(below_full),
+            Err(Refusal::LowerCounter)
+        );
     }
 
     #[test]
