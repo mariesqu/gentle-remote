@@ -1,0 +1,195 @@
+//! Approved-device registry: record encoding and chain verification.
+//!
+//! Byte layout, signer rule and low-S rule are fixed by ADR-0016. Verifiers check only the
+//! chain and the signer rule, never proof of possession of a new key (a writer check).
+
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+/// Domain-separation tag, the first 32 bytes of every record.
+pub const TAG: &[u8; 32] = b"gentle-remote/v1/registry-record";
+/// Total record length.
+pub const RECORD_LEN: usize = 233;
+/// Length of the signed prefix (everything before the signature).
+pub const SIGNED_LEN: usize = 169;
+
+/// Why a record or a chain was refused. `index` is the position in the supplied slice.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegistryError {
+    #[error("record has the wrong domain tag")]
+    BadTag,
+    #[error("record has length {0}, expected 233")]
+    BadLength(usize),
+    #[error("record key is not a valid uncompressed P-256 point")]
+    BadPoint,
+    #[error("the chain is empty")]
+    Empty,
+    #[error("counter gap at record {index}")]
+    CounterGap { index: usize },
+    #[error("prev digest mismatch at record {index}")]
+    PrevMismatch { index: usize },
+    #[error("record {index} is signed by a key other than the one the signer rule requires")]
+    WrongSigner { index: usize },
+    #[error("bad signature at record {index}")]
+    BadSignature { index: usize },
+    #[error("high-S signature at record {index}")]
+    HighS { index: usize },
+    #[error("head digest does not match the anchor")]
+    AnchorMismatch,
+}
+
+/// One registry record (the 233 bytes of ADR-0016, decoded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub counter: u64,
+    pub prev: [u8; 32],
+    pub devices: [u8; 32],
+    pub key: VerifyingKey,
+    pub signature: [u8; 64],
+}
+
+/// The verified head of a chain: counter, record digest and the key current at that head.
+/// This is also the shape a phone pin stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedHead {
+    pub counter: u64,
+    pub digest: [u8; 32],
+    pub key: VerifyingKey,
+}
+
+/// The 169 signed bytes for the given fields.
+pub fn signed_prefix(
+    counter: u64,
+    prev: &[u8; 32],
+    devices: &[u8; 32],
+    key: &VerifyingKey,
+) -> [u8; SIGNED_LEN] {
+    let mut out = [0u8; SIGNED_LEN];
+    out[..32].copy_from_slice(TAG);
+    out[32..40].copy_from_slice(&counter.to_be_bytes());
+    out[40..72].copy_from_slice(prev);
+    out[72..104].copy_from_slice(devices);
+    out[104..].copy_from_slice(key.to_sec1_point(false).as_bytes());
+    out
+}
+
+impl Record {
+    /// Canonical encoding: 233 bytes.
+    pub fn encode(&self) -> [u8; RECORD_LEN] {
+        let mut out = [0u8; RECORD_LEN];
+        out[..SIGNED_LEN].copy_from_slice(&signed_prefix(
+            self.counter,
+            &self.prev,
+            &self.devices,
+            &self.key,
+        ));
+        out[SIGNED_LEN..].copy_from_slice(&self.signature);
+        out
+    }
+
+    /// Strict decoding; the tag, the exact length and the key point are validated.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RegistryError> {
+        if bytes.len() != RECORD_LEN {
+            return Err(RegistryError::BadLength(bytes.len()));
+        }
+        if &bytes[..32] != TAG {
+            return Err(RegistryError::BadTag);
+        }
+        let key = VerifyingKey::from_sec1_bytes(&bytes[104..SIGNED_LEN])
+            .map_err(|_| RegistryError::BadPoint)?;
+        Ok(Self {
+            counter: u64::from_be_bytes(bytes[32..40].try_into().expect("8 bytes")),
+            prev: bytes[40..72].try_into().expect("32 bytes"),
+            devices: bytes[72..104].try_into().expect("32 bytes"),
+            key,
+            signature: bytes[SIGNED_LEN..].try_into().expect("64 bytes"),
+        })
+    }
+
+    /// Head digest: SHA-256 of all 233 bytes.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.encode()).into()
+    }
+
+    pub fn head(&self) -> VerifiedHead {
+        VerifiedHead {
+            counter: self.counter,
+            digest: self.digest(),
+            key: self.key,
+        }
+    }
+}
+
+/// Check one record against the previous head (`None` for the first record).
+fn check(index: usize, rec: &Record, prev: Option<&VerifiedHead>) -> Result<(), RegistryError> {
+    let (want_counter, want_prev) = match prev {
+        None => (1, [0u8; 32]),
+        Some(p) => (p.counter.wrapping_add(1), p.digest),
+    };
+    if rec.counter != want_counter || want_counter == 0 {
+        return Err(RegistryError::CounterGap { index });
+    }
+    if rec.prev != want_prev {
+        return Err(RegistryError::PrevMismatch { index });
+    }
+    let sig =
+        Signature::from_slice(&rec.signature).map_err(|_| RegistryError::BadSignature { index })?;
+    if sig.normalize_s() != sig {
+        return Err(RegistryError::HighS { index });
+    }
+    let signer = prev.map_or(&rec.key, |p| &p.key);
+    let msg = &rec.encode()[..SIGNED_LEN];
+    if signer.verify(msg, &sig).is_ok() {
+        return Ok(());
+    }
+    // Distinguish a record signed by a key the rule does not allow from a plain bad signature.
+    if signer != &rec.key && rec.key.verify(msg, &sig).is_ok() {
+        return Err(RegistryError::WrongSigner { index });
+    }
+    Err(RegistryError::BadSignature { index })
+}
+
+fn verify_from(
+    start: Option<&VerifiedHead>,
+    records: &[Record],
+) -> Result<VerifiedHead, RegistryError> {
+    let mut head = start.cloned();
+    for (index, rec) in records.iter().enumerate() {
+        check(index, rec, head.as_ref())?;
+        head = Some(rec.head());
+    }
+    head.ok_or(RegistryError::Empty)
+}
+
+/// Verify a full chain from its first record.
+pub fn verify_chain(records: &[Record]) -> Result<VerifiedHead, RegistryError> {
+    verify_from(None, records)
+}
+
+/// Verify a full chain, then require its head digest to equal `anchor_digest`.
+///
+/// Per ADR-0010 this does not stop a same-user process that replaces the registry and the
+/// anchor together: such a pair passes this check.
+pub fn verify_anchored(
+    records: &[Record],
+    anchor_digest: &[u8; 32],
+) -> Result<VerifiedHead, RegistryError> {
+    let head = verify_chain(records)?;
+    if &head.digest != anchor_digest {
+        return Err(RegistryError::AnchorMismatch);
+    }
+    Ok(head)
+}
+
+/// Verify records after a pinned head: the first must follow the pin (counter, `prev`, signed by
+/// the pinned key), each later one the rule. An empty extension returns the pin itself.
+pub fn verify_extension(
+    pinned: &VerifiedHead,
+    records: &[Record],
+) -> Result<VerifiedHead, RegistryError> {
+    if records.is_empty() {
+        return Ok(pinned.clone());
+    }
+    verify_from(Some(pinned), records)
+}
