@@ -1,9 +1,11 @@
-//! The registry file: framing, bounded strict loading and the atomic write.
+//! The registry file: framing, bounded strict loading, the writer lock and the atomic write.
 //!
 //! The chain grows with every change and the device list with every pairing, so the file is
 //! not bounded by the host-signer blob limit (16 KiB, sized for a 170-byte key file). This
 //! module has its own atomic writer, with the same steps as the blob writer (temp file in the
-//! same directory, fsync, rename, directory fsync, mode 0600 on Unix) and a 4 MiB cap.
+//! same directory, fsync, rename, directory fsync, mode 0600 on Unix) and a 4 MiB cap for
+//! pairings, allowlist edits and rotations (a revocation may exceed it by at most 64 KiB, so it
+//! always stays possible). Chain compaction is future work (ADR-0017).
 //!
 //! ```text
 //! file = "GRRG" || version u8 = 1 || record count u32 BE || records (233 each) || device list
@@ -11,15 +13,41 @@
 //!
 //! The device list is the exact canonical encoding of [`DeviceList::encode`] to the end of the
 //! file, so the digest the head record signs can be recomputed from what is stored.
+//!
+//! # Platforms
+//!
+//! Mirrors `gentle-remote-host-signer`'s `blob.rs`, whose helpers are crate-private, so the
+//! steps are repeated here.
+//!
+//! **Unix:** `load` opens the file with `O_NOFOLLOW | O_NONBLOCK` and checks the opened handle
+//! (regular file, same device and inode as the `lstat`), so a symlink or FIFO swapped in
+//! between the check and the open is refused and cannot block.
+//!
+//! **Windows (type-checked, not run in any test):** `load` opens with
+//! `FILE_FLAG_OPEN_REPARSE_POINT` and requires a regular, non-reparse file with the length and
+//! last-write time of the checked file (best effort, as in the blob reader). The directory fsync
+//! is a no-op.
+//!
+//! Creation installs with a hard link (so an existing registry is never replaced): the file
+//! system must support hard links, as for the host-signer blob. Without them `create` fails with
+//! `Io` and creates nothing.
 
 use crate::{DeviceList, WriterError};
 use gentle_remote_registry::{RECORD_LEN, Record, VerifiedHead, verify_chain};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Largest registry file read or written.
+#[cfg(unix)]
+use rustix::fs::OFlags;
+#[cfg(unix)]
+use rustix::io::Errno;
+
+/// Largest registry file a pairing, allowlist edit or rotation may produce.
 pub const MAX_FILE_LEN: u64 = 4 * 1024 * 1024;
+/// Largest registry file read, and the most a revocation may produce: a revocation is exempt
+/// from [`MAX_FILE_LEN`] (its device list only shrinks, one record is 233 bytes), within 64 KiB.
+pub const HARD_MAX_FILE_LEN: u64 = MAX_FILE_LEN + 64 * 1024;
 const MAGIC: &[u8; 4] = b"GRRG";
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 9;
@@ -43,24 +71,105 @@ pub(crate) fn encode_file(records: &[Record], devices: &DeviceList) -> Vec<u8> {
     out
 }
 
-/// Read and verify the registry at `path`: a regular file (a symlink is refused), strict
-/// framing, the full chain, and a device list whose digest equals the head's devices digest.
+/// The encoded size of a file with `records` records and `devices`, without signing anything
+/// (a record is always `RECORD_LEN` bytes).
+pub(crate) fn file_len(records: usize, devices: &DeviceList) -> u64 {
+    (HEADER_LEN + records * RECORD_LEN + devices.encode().len()) as u64
+}
+
+/// Decode `bytes` and require the chain and list to be exactly `records` and `devices`.
+pub(crate) fn check_round_trip(
+    bytes: &[u8],
+    records: &[Record],
+    devices: &DeviceList,
+) -> Result<(), WriterError> {
+    let back = decode_file(bytes)?;
+    if back.records != records || back.devices != *devices {
+        return Err(WriterError::Corrupt("encoded registry does not round-trip"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_reparse_point(m: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(m: &fs::Metadata) -> bool {
+    m.file_type().is_symlink()
+}
+
+/// Read and verify the registry at `path`: a regular file (a symlink is refused, also when
+/// swapped in after the check), strict framing, the full chain, and a device list whose digest
+/// equals the head's devices digest.
 pub fn load(path: &Path) -> Result<Loaded, WriterError> {
-    let meta = match fs::symlink_metadata(path) {
+    let before = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(WriterError::Missing),
         Err(e) => return Err(e.into()),
     };
-    if !meta.is_file() {
+    if !before.file_type().is_file() || is_reparse_point(&before) {
         return Err(WriterError::NotRegular);
     }
+    decode_file(&read_checked(path, &before)?)
+}
+
+/// Open `path` without following symlinks or blocking, check that it is the very file `before`
+/// described and regular, and read it (bounded). Separate from `load` so a FIFO or a swapped
+/// symlink can reach it in tests.
+#[cfg(unix)]
+pub(crate) fn read_checked(path: &Path, before: &fs::Metadata) -> Result<Vec<u8>, WriterError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits())
+        .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
+    let mut file = match OpenOptions::new().read(true).custom_flags(flags).open(path) {
+        Ok(f) => f,
+        // A symlink swapped in after the check.
+        Err(e) if e.raw_os_error() == Some(Errno::LOOP.raw_os_error()) => {
+            return Err(WriterError::NotRegular);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.dev() != before.dev() || meta.ino() != before.ino() {
+        return Err(WriterError::NotRegular);
+    }
+    read_bounded(&mut file)
+}
+
+/// Windows: open without following reparse points; the opened file must be a regular
+/// non-reparse file with the length and last-write time of the checked one (best effort).
+#[cfg(windows)]
+pub(crate) fn read_checked(path: &Path, before: &fs::Metadata) -> Result<Vec<u8>, WriterError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h): open a reparse point itself instead of
+    /// following it.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || is_reparse_point(&meta)
+        || meta.len() != before.len()
+        || meta.modified().ok() != before.modified().ok()
+    {
+        return Err(WriterError::NotRegular);
+    }
+    read_bounded(&mut file)
+}
+
+fn read_bounded(file: &mut File) -> Result<Vec<u8>, WriterError> {
     let mut bytes = Vec::new();
-    let mut file = fs::File::open(path)?;
-    Read::take(&mut file, MAX_FILE_LEN + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_LEN {
+    Read::take(&mut *file, HARD_MAX_FILE_LEN + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > HARD_MAX_FILE_LEN {
         return Err(WriterError::TooLarge);
     }
-    decode_file(&bytes)
+    Ok(bytes)
 }
 
 fn decode_file(bytes: &[u8]) -> Result<Loaded, WriterError> {
@@ -94,17 +203,73 @@ fn decode_file(bytes: &[u8]) -> Result<Loaded, WriterError> {
     })
 }
 
+/// Fsync a directory so a rename in it survives a crash. Unix only; a no-op elsewhere.
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir).and_then(|d| d.sync_all())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The writer lock file next to the registry: `<registry>.lock`.
+fn lock_path(path: &Path) -> Result<PathBuf, WriterError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(ErrorKind::InvalidInput))?;
+    let mut lock = name.to_owned();
+    lock.push(".lock");
+    Ok(path.with_file_name(lock))
+}
+
+/// Open (creating, mode 0600 on Unix, never following a symlink or blocking) the lock file.
+/// The file is never removed: removing a lock file others may have open would let two writers
+/// lock two different files.
+pub(crate) fn open_lock(path: &Path) -> Result<fd_lock::RwLock<File>, WriterError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits())
+            .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
+        opts.mode(0o600).custom_flags(flags);
+    }
+    let file = opts.open(lock_path(path)?)?;
+    if !file.metadata()?.is_file() {
+        return Err(WriterError::NotRegular);
+    }
+    Ok(fd_lock::RwLock::new(file))
+}
+
+/// Take the exclusive lock without waiting; `Busy` if another writer holds it. The lock is
+/// released when the guard is dropped (or the process ends).
+pub(crate) fn try_lock(
+    lock: &mut fd_lock::RwLock<File>,
+) -> Result<fd_lock::RwLockWriteGuard<'_, File>, WriterError> {
+    match lock.try_write() {
+        Ok(guard) => Ok(guard),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Err(WriterError::Busy),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Atomically write `bytes` to `path`: `replace` renames over it; otherwise the temp file is
 /// hard-linked, which fails if anything is at `path` (`AlreadyExists`). `before_install` runs
-/// after the temp file is durable and before it is installed (a seam for a failing write);
-/// any error before the install removes the temp file and leaves `path` untouched.
+/// after the temp file is durable and immediately before it is installed (a seam for a failing
+/// write, and the place the writer re-checks that the registry is unchanged); any error before
+/// the install removes the temp file and leaves `path` untouched. `sync` fsyncs the directory
+/// after the install: its failure is `DirSync`, and the new file IS in place.
 pub(crate) fn write_atomic(
     path: &Path,
     bytes: &[u8],
     replace: bool,
-    before_install: &dyn Fn(&Path) -> std::io::Result<()>,
+    sync: &dyn Fn(&Path) -> std::io::Result<()>,
+    before_install: &dyn Fn(&Path) -> Result<(), WriterError>,
 ) -> Result<(), WriterError> {
-    if bytes.len() as u64 > MAX_FILE_LEN {
+    if bytes.len() as u64 > HARD_MAX_FILE_LEN {
         return Err(WriterError::TooLarge);
     }
     let name = path
@@ -129,30 +294,31 @@ pub(crate) fn write_atomic(
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut file = opts.open(&tmp)?;
-    let staged = (|| {
+    let staged = (|| -> Result<(), WriterError> {
         file.write_all(bytes)?;
         file.sync_all()?;
         before_install(&tmp)
     })();
     drop(file); // Windows cannot rename an open file.
     let installed = staged.and_then(|()| {
-        if replace {
+        let r = if replace {
             fs::rename(&tmp, path)
         } else {
             fs::hard_link(&tmp, path).and_then(|()| fs::remove_file(&tmp).or(Ok(())))
-        }
+        };
+        r.map_err(|e| {
+            if !replace && e.kind() == ErrorKind::AlreadyExists {
+                WriterError::AlreadyExists
+            } else {
+                e.into()
+            }
+        })
     });
     if let Err(e) = installed {
         let _ = fs::remove_file(&tmp);
-        return Err(if !replace && e.kind() == ErrorKind::AlreadyExists {
-            WriterError::AlreadyExists
-        } else {
-            e.into()
-        });
+        return Err(e);
     }
-    #[cfg(unix)]
-    fs::File::open(dir).and_then(|d| d.sync_all())?;
-    Ok(())
+    sync(dir).map_err(WriterError::DirSync)
 }
 
 #[cfg(test)]
@@ -168,13 +334,75 @@ mod tests {
         v
     }
 
+    fn ok_sync(_: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn ok_check(_: &Path) -> Result<(), WriterError> {
+        Ok(())
+    }
+
+    /// Make a FIFO with the external `mkfifo` binary (std cannot, and this crate forbids
+    /// unsafe). False, after a note, if the binary is not installed: the test is skipped.
+    #[cfg(unix)]
+    fn mkfifo(p: &Path) -> bool {
+        match std::process::Command::new("mkfifo").arg(p).status() {
+            Ok(s) => {
+                assert!(s.success(), "mkfifo failed");
+                true
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                eprintln!("SKIPPED: the mkfifo binary is not installed");
+                false
+            }
+            Err(e) => panic!("cannot run mkfifo: {e}"),
+        }
+    }
+
+    /// The lstat pre-check is bypassed on purpose: this is the FIFO swapped in after the check.
+    /// A blocking open of a FIFO with no writer would hang here.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_reaches_the_open_and_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("registry.bin");
+        if !mkfifo(&p) {
+            return;
+        }
+        let before = fs::symlink_metadata(&p).unwrap();
+        let err = read_checked(&p, &before).unwrap_err();
+        assert!(matches!(err, WriterError::NotRegular), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_or_other_file_swapped_in_after_the_check_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("registry.bin");
+        fs::write(&p, b"x").unwrap();
+        let before = fs::symlink_metadata(&p).unwrap();
+        assert_eq!(read_checked(&p, &before).unwrap(), b"x");
+        // Another file at the path: different inode.
+        let other = dir.path().join("other");
+        fs::write(&other, b"y").unwrap();
+        fs::rename(&other, &p).unwrap();
+        let err = read_checked(&p, &before).unwrap_err();
+        assert!(matches!(err, WriterError::NotRegular), "{err:?}");
+        // A symlink at the path: O_NOFOLLOW refuses it.
+        let real = dir.path().join("real");
+        fs::rename(&p, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &p).unwrap();
+        let err = read_checked(&p, &before).unwrap_err();
+        assert!(matches!(err, WriterError::NotRegular), "{err:?}");
+    }
+
     #[test]
     fn a_failed_write_keeps_the_old_file_and_removes_the_temp() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.bin");
-        write_atomic(&path, b"old", true, &|_| Ok(())).unwrap();
-        let fail = |_: &Path| Err(std::io::Error::other("disk full"));
-        let err = write_atomic(&path, b"new contents", true, &fail).unwrap_err();
+        write_atomic(&path, b"old", true, &ok_sync, &ok_check).unwrap();
+        let fail = |_: &Path| Err(WriterError::Io(std::io::Error::other("disk full")));
+        let err = write_atomic(&path, b"new contents", true, &ok_sync, &fail).unwrap_err();
         assert!(matches!(err, WriterError::Io(_)), "{err:?}");
         assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(names(dir.path()), ["registry.bin"]);
@@ -184,13 +412,47 @@ mod tests {
     fn a_failed_create_leaves_nothing_and_never_replaces() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.bin");
-        let fail = |_: &Path| Err(std::io::Error::other("disk full"));
-        write_atomic(&path, b"x", false, &fail).unwrap_err();
+        let fail = |_: &Path| Err(WriterError::Io(std::io::Error::other("disk full")));
+        write_atomic(&path, b"x", false, &ok_sync, &fail).unwrap_err();
         assert!(names(dir.path()).is_empty());
-        write_atomic(&path, b"first", false, &|_| Ok(())).unwrap();
-        let err = write_atomic(&path, b"second", false, &|_| Ok(())).unwrap_err();
+        write_atomic(&path, b"first", false, &ok_sync, &ok_check).unwrap();
+        let err = write_atomic(&path, b"second", false, &ok_sync, &ok_check).unwrap_err();
         assert!(matches!(err, WriterError::AlreadyExists), "{err:?}");
         assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(names(dir.path()), ["registry.bin"]);
+    }
+
+    #[test]
+    fn a_directory_sync_failure_means_the_new_file_is_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.bin");
+        write_atomic(&path, b"old", true, &ok_sync, &ok_check).unwrap();
+        let fail = |_: &Path| Err(std::io::Error::other("injected fsync failure"));
+        for replace in [true, false] {
+            let target = if replace {
+                path.clone()
+            } else {
+                dir.path().join("fresh.bin")
+            };
+            let err = write_atomic(&target, b"new", replace, &fail, &ok_check).unwrap_err();
+            assert!(matches!(err, WriterError::DirSync(_)), "{err:?}");
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+        }
+        assert_eq!(names(dir.path()), ["fresh.bin", "registry.bin"]);
+    }
+
+    #[test]
+    fn the_check_before_install_runs_after_the_temp_is_durable_and_can_veto() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.bin");
+        write_atomic(&path, b"old", true, &ok_sync, &ok_check).unwrap();
+        let veto = |tmp: &Path| {
+            assert_eq!(fs::read(tmp).unwrap(), b"new", "temp file complete");
+            Err(WriterError::Conflict)
+        };
+        let err = write_atomic(&path, b"new", true, &ok_sync, &veto).unwrap_err();
+        assert!(matches!(err, WriterError::Conflict), "{err:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"old");
         assert_eq!(names(dir.path()), ["registry.bin"]);
     }
 
@@ -198,8 +460,8 @@ mod tests {
     fn an_oversized_file_is_refused_before_the_disk_is_touched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.bin");
-        let big = vec![0u8; MAX_FILE_LEN as usize + 1];
-        let err = write_atomic(&path, &big, true, &|_| Ok(())).unwrap_err();
+        let big = vec![0u8; HARD_MAX_FILE_LEN as usize + 1];
+        let err = write_atomic(&path, &big, true, &ok_sync, &ok_check).unwrap_err();
         assert!(matches!(err, WriterError::TooLarge), "{err:?}");
         assert!(names(dir.path()).is_empty());
         fs::write(&path, &big).unwrap();

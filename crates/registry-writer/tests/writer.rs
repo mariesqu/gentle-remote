@@ -172,11 +172,12 @@ fn create_without_presence_writes_nothing() {
             .unwrap();
         assert!(matches!(err, WriterError::Sign(_)), "{err:?}");
         assert!(!path.exists());
-        assert_eq!(
-            std::fs::read_dir(dir.path()).unwrap().count(),
-            0,
-            "no temp file left"
-        );
+        // Only the (persistent, empty) lock file is left, never a temp file.
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["registry.bin.lock"], "no temp file left");
     }
 }
 
@@ -248,7 +249,7 @@ fn revoke_removes_the_device_and_changes_the_digest() {
     let paired = w.apply(Change::Pair(b.clone())).unwrap();
     let pin = pin_of(&paired);
     let r = w
-        .apply(Change::Revoke(a.device.approval_key.clone()))
+        .apply(Change::Revoke(a.device().approval_key.clone()))
         .unwrap();
     assert_eq!(r.head.counter(), 4);
     let loaded = load(&path).unwrap();
@@ -259,7 +260,9 @@ fn revoke_removes_the_device_and_changes_the_digest() {
 
     let before = std::fs::read(&path).unwrap();
     let calls = gate.calls.get();
-    let err = w.apply(Change::Revoke(a.device.approval_key)).unwrap_err();
+    let err = w
+        .apply(Change::Revoke(a.device().approval_key.clone()))
+        .unwrap_err();
     assert!(matches!(err, WriterError::UnknownDevice), "{err:?}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(gate.calls.get(), calls);
@@ -271,7 +274,7 @@ fn set_allowlist_replaces_the_list_sorted_and_refuses_bad_names() {
     let gate = Gate::new();
     let mut w = genesis(&gate, &path);
     let dev = phone("a");
-    let key = dev.device.approval_key.clone();
+    let key = dev.device().approval_key.clone();
     w.apply(Change::Pair(dev)).unwrap();
     let a = w
         .apply(Change::SetAllowlist {
@@ -281,8 +284,8 @@ fn set_allowlist_replaces_the_list_sorted_and_refuses_bad_names() {
         .unwrap();
     let loaded = load(&path).unwrap();
     assert_eq!(
-        loaded.devices.get(&key).unwrap().allowlist,
-        vec!["host.info".to_string(), "session.list".to_string()]
+        loaded.devices.get(&key).unwrap().allowlist(),
+        ["host.info".to_string(), "session.list".to_string()]
     );
     assert_eq!(verify_chain(&loaded.records).unwrap(), a.head);
 
@@ -447,9 +450,9 @@ fn a_signing_failure_writes_nothing_for_every_change_kind() {
         let proof = prove_rotation(&new, &gate.public_key(), w.next_counter()).unwrap();
         let changes = vec![
             Change::Pair(phone("b")),
-            Change::Revoke(dev.device.approval_key.clone()),
+            Change::Revoke(dev.device().approval_key.clone()),
             Change::SetAllowlist {
-                key: dev.device.approval_key.clone(),
+                key: dev.device().approval_key.clone(),
                 allowlist: vec!["x".into()],
             },
             Change::Rotate {

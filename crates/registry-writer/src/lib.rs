@@ -5,15 +5,18 @@
 //! The writer fails closed: it verifies the whole stored chain, and that the stored device
 //! list hashes to the head record's devices digest, before it signs anything. A change that
 //! cannot be signed (no presence, cancelled, any signer error) leaves the file byte-identical.
-//! The file is replaced atomically. There is no cross-process lock: the caller runs one writer
-//! at a time (the host's single terminal session).
+//! The file is replaced atomically. `apply` and `create` hold an exclusive advisory lock on
+//! the sibling file `<registry>.lock` for their whole run (a second writer gets `Busy`), and
+//! immediately before the install they re-read the registry and require its head to be the one
+//! they signed on (otherwise `Conflict`, nothing written). A writer that has seen a head refuses
+//! a reloaded chain that does not extend it (`Rollback`), before it signs.
 
 mod devices;
 mod store;
 mod writer;
 
 pub use devices::{Device, DeviceList, LIST_TAG, MAX_ALLOWLIST_ENTRIES, MAX_LABEL_BYTES};
-pub use store::{Loaded, MAX_FILE_LEN, load};
+pub use store::{HARD_MAX_FILE_LEN, Loaded, MAX_FILE_LEN, load};
 pub use writer::{Applied, Change, RegistryWriter, fingerprint};
 
 use gentle_remote_host_signer::{RotationError, SignError};
@@ -26,8 +29,23 @@ pub enum WriterError {
     Missing,
     #[error("registry file already exists")]
     AlreadyExists,
-    #[error("registry file would exceed {MAX_FILE_LEN} bytes")]
+    #[error(
+        "registry file would exceed its size limit ({MAX_FILE_LEN} bytes; {HARD_MAX_FILE_LEN} for a revocation)"
+    )]
     TooLarge,
+    /// Another writer holds the registry's lock file.
+    #[error("another writer holds the registry lock")]
+    Busy,
+    /// The registry changed between the load the change was built on and the install.
+    #[error("the registry changed while the change was being signed")]
+    Conflict,
+    /// The reloaded chain does not extend the head this writer had already seen.
+    #[error("the registry chain no longer extends the head this writer saw (rollback or fork)")]
+    Rollback,
+    /// The new registry is in place, but the directory fsync after the install failed, so the
+    /// change may not survive a crash. Not a rollback: the new registry is in place.
+    #[error("the new registry is in place but the directory fsync failed: {0}")]
+    DirSync(std::io::Error),
     #[error("registry file is not a regular file")]
     NotRegular,
     #[error("registry file is corrupt: {0}")]

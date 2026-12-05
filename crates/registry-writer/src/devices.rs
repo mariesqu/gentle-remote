@@ -29,9 +29,9 @@ const MIN_ENTRY: usize = 65 + 1 + 1 + 2 + 1 + 2;
 /// One paired device and the methods it may call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
-    pub device: TrustedDevice,
+    device: TrustedDevice,
     /// Sorted ascending, unique, every name valid.
-    pub allowlist: Vec<String>,
+    allowlist: Vec<String>,
 }
 
 /// Sort and validate an allowlist: 1..=64 bytes of `[a-z0-9._-]`, unique, bounded count.
@@ -52,13 +52,39 @@ pub(crate) fn canonical_allowlist(mut names: Vec<String>) -> Result<Vec<String>,
 }
 
 impl Device {
+    /// The only constructor: validates the label and the allowlist (sorted into canonical
+    /// order), so every `Device` encodes within the documented bounds.
     pub fn new(device: TrustedDevice, allowlist: Vec<String>) -> Result<Self, WriterError> {
-        if device.label.as_str().len() > MAX_LABEL_BYTES {
-            return Err(WriterError::BadList("label too long"));
+        let len = device.label.as_str().len();
+        if !(1..=MAX_LABEL_BYTES).contains(&len) {
+            return Err(WriterError::BadList("label length out of range"));
         }
         Ok(Self {
             device,
             allowlist: canonical_allowlist(allowlist)?,
+        })
+    }
+
+    pub fn device(&self) -> &TrustedDevice {
+        &self.device
+    }
+
+    /// Sorted ascending, unique.
+    pub fn allowlist(&self) -> &[String] {
+        &self.allowlist
+    }
+
+    /// The same device with `allowlist` (validated and sorted) in place of the current one.
+    pub(crate) fn with_allowlist(&self, allowlist: Vec<String>) -> Result<Self, WriterError> {
+        Self::new(self.device.clone(), allowlist)
+    }
+
+    /// Re-check the invariants `new` enforces (cheap; defence in depth for `DeviceList::new`).
+    fn validate(&self) -> Result<(), WriterError> {
+        Self::new(self.device.clone(), self.allowlist.clone()).and_then(|d| {
+            (d.allowlist == self.allowlist)
+                .then_some(())
+                .ok_or(WriterError::BadList("allowlist not canonical"))
         })
     }
 
@@ -75,11 +101,15 @@ impl Device {
         });
         out.push(u8::from(d.attestation_verified));
         let label = d.label.as_str().as_bytes();
-        out.extend_from_slice(&(label.len() as u16).to_be_bytes());
+        // `Device::new` bounds the label to 256 bytes, the allowlist to 256 names of at most
+        // 64 bytes, so these conversions cannot fail.
+        let label_len = u16::try_from(label.len()).expect("label length validated");
+        out.extend_from_slice(&label_len.to_be_bytes());
         out.extend_from_slice(label);
-        out.extend_from_slice(&(self.allowlist.len() as u16).to_be_bytes());
+        let count = u16::try_from(self.allowlist.len()).expect("allowlist count validated");
+        out.extend_from_slice(&count.to_be_bytes());
         for name in &self.allowlist {
-            out.push(name.len() as u8);
+            out.push(u8::try_from(name.len()).expect("name length validated"));
             out.extend_from_slice(name.as_bytes());
         }
     }
@@ -90,8 +120,11 @@ impl Device {
 pub struct DeviceList(Vec<Device>);
 
 impl DeviceList {
-    /// Sorts the devices; two devices with the same approval key are refused.
+    /// Validates every device, sorts them; two devices with the same approval key are refused.
     pub fn new(mut devices: Vec<Device>) -> Result<Self, WriterError> {
+        for d in &devices {
+            d.validate()?;
+        }
         devices.sort_by_key(Device::sort_key);
         if devices
             .windows(2)
@@ -107,7 +140,7 @@ impl DeviceList {
     }
 
     pub fn get(&self, key: &ApprovalKey) -> Option<&Device> {
-        self.0.iter().find(|d| d.device.approval_key == *key)
+        self.0.iter().find(|d| d.device().approval_key == *key)
     }
 
     /// The canonical bytes the devices digest covers.
