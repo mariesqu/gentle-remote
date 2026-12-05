@@ -7,8 +7,10 @@
 //! Every AuthorizationList field is `[tag] EXPLICIT`; tags are stable across versions, so unknown
 //! ones are skipped. attestationVersion 3 (keymaster 4) and later are accepted: 3, 4 (KeyMint 1),
 //! 100, 200, 300, 400. Only `hardwareEnforced` is read, except `attestationApplicationId` (709): the
-//! keystore service inserts it into `softwareEnforced`, so it is taken from there only when the
-//! hardware `rootOfTrust` (704) shows a Verified, locked boot. A hardware 709 needs no such gate.
+//! keystore service inserts it into `softwareEnforced`, so it is taken from there when the
+//! hardware one is absent. For every key, `origin` (702) must be GENERATED (0) and the hardware
+//! `rootOfTrust` (704) must show a Verified, locked boot. Trailing data is rejected everywhere and
+//! INTEGERs must be minimally encoded.
 //! `RootOfTrust ::= SEQUENCE { verifiedBootKey OCTET STRING, deviceLocked BOOLEAN,
 //! verifiedBootState ENUMERATED, verifiedBootHash OCTET STRING OPTIONAL }`.
 
@@ -22,6 +24,7 @@ const MIN_VERSION: i64 = 3;
 const EC_ALGORITHM: i64 = 3;
 const P256_CURVE: i64 = 1;
 const SIGN: i64 = 2;
+const ORIGIN_GENERATED: i64 = 0;
 const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
 const OID_PRIME256V1: &str = "1.2.840.10045.3.1.7";
 
@@ -72,7 +75,9 @@ pub enum AuthzError {
     AuthTimeout,
     #[error("attested package name is not the expected one")]
     PackageName,
-    #[error("software-sourced app id without a verified, locked boot")]
+    #[error("key origin is not GENERATED in hardwareEnforced")]
+    NotGenerated,
+    #[error("hardware rootOfTrust is missing or not a Verified, locked boot")]
     UnverifiedBoot,
     #[error("attested signing certificate digest is not an allowed one")]
     CertDigest,
@@ -105,6 +110,9 @@ pub fn verify_key_properties(
     next(Tag::OctetString)?;
     let software = next(Tag::Sequence)?; // only tag 709 is ever read from it
     let hardware = next(Tag::Sequence)?;
+    if !r.is_finished() {
+        return Err(Bad);
+    }
 
     if version < MIN_VERSION {
         return Err(AuthzError::UnsupportedVersion);
@@ -136,14 +144,15 @@ pub fn verify_key_properties(
     if !matches!(list.auth_timeout, None | Some(0)) {
         return Err(AuthzError::AuthTimeout);
     }
+    if list.origin != Some(ORIGIN_GENERATED) {
+        return Err(AuthzError::NotGenerated);
+    }
+    check_boot(list.root_of_trust)?;
     let app_id = match list.app_id {
         Some(a) => a,
-        None => {
-            let a = AuthList::parse(software.value())?.app_id;
-            let a = a.ok_or(AuthzError::PackageName)?;
-            check_boot(list.root_of_trust)?;
-            a
-        }
+        None => AuthList::parse(software.value())?
+            .app_id
+            .ok_or(AuthzError::PackageName)?,
     };
     check_app_id(app_id, expected)?;
     check_key(&attested.leaf_spki_der, registration_spki)?;
@@ -162,6 +171,7 @@ struct AuthList<'a> {
     no_auth_required: bool,
     user_auth_type: Option<i64>,
     auth_timeout: Option<i64>,
+    origin: Option<i64>,
     app_id: Option<&'a [u8]>,
     root_of_trust: Option<&'a [u8]>,
 }
@@ -196,6 +206,7 @@ impl<'a> AuthList<'a> {
                 }
                 504 => out.user_auth_type = Some(int(inner()?)?),
                 505 => out.auth_timeout = Some(int(inner()?)?),
+                702 => out.origin = Some(int(inner()?)?),
                 704 => out.root_of_trust = Some(f.value()),
                 709 => {
                     let o = inner()?;
@@ -219,6 +230,13 @@ fn check_boot(root: Option<&[u8]>) -> Result<(), AuthzError> {
     let key = AnyRef::decode(&mut r).map_err(|_| Unv)?;
     let locked = AnyRef::decode(&mut r).map_err(|_| Unv)?;
     let state = AnyRef::decode(&mut r).map_err(|_| Unv)?;
+    if !r.is_finished() {
+        // Only the optional verifiedBootHash may follow, and then nothing.
+        let hash = AnyRef::decode(&mut r).map_err(|_| Unv)?;
+        if hash.tag() != Tag::OctetString || !r.is_finished() {
+            return Err(Unv);
+        }
+    }
     let shape = [
         Tag::Sequence,
         Tag::OctetString,
@@ -240,6 +258,10 @@ fn int(a: AnyRef<'_>) -> Result<i64, AuthzError> {
     }
     let v = a.value();
     if v.is_empty() || v.len() > 8 {
+        return Err(Bad);
+    }
+    // DER minimal form: no redundant leading 0x00 or 0xFF octet.
+    if v.len() > 1 && ((v[0] == 0 && v[1] & 0x80 == 0) || (v[0] == 0xFF && v[1] & 0x80 != 0)) {
         return Err(Bad);
     }
     let seed = if v[0] & 0x80 != 0 { -1i64 } else { 0 };
@@ -269,14 +291,23 @@ fn check_app_id(bytes: &[u8], expected: &ExpectedApp) -> Result<(), AuthzError> 
         AnyRef::decode(&mut r).map_err(|_| Bad)?,
         AnyRef::decode(&mut r).map_err(|_| Bad)?,
     );
-    if seq.tag() != Tag::Sequence || pkgs.tag() != Tag::Set || digests.tag() != Tag::Set {
+    if seq.tag() != Tag::Sequence
+        || pkgs.tag() != Tag::Set
+        || digests.tag() != Tag::Set
+        || !r.is_finished()
+    {
         return Err(Bad);
     }
     let mut p = SliceReader::new(pkgs.value()).map_err(|_| Bad)?;
     let info = AnyRef::decode(&mut p).map_err(|_| Bad)?;
     let mut i = SliceReader::new(info.value()).map_err(|_| Bad)?;
     let name = AnyRef::decode(&mut i).map_err(|_| Bad)?;
-    if info.tag() != Tag::Sequence || name.tag() != Tag::OctetString {
+    let version = AnyRef::decode(&mut i).map_err(|_| Bad)?;
+    if info.tag() != Tag::Sequence
+        || name.tag() != Tag::OctetString
+        || version.tag() != Tag::Integer
+        || !i.is_finished()
+    {
         return Err(Bad);
     }
     if !p.is_finished() || name.value() != expected.package_name.as_bytes() {

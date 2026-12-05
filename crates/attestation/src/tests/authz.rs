@@ -37,11 +37,24 @@ const PKG: &str = "app.gentle.mobile";
 const DIGEST: [u8; 32] = [7; 32];
 
 fn app_id(pkg: &str, digest: [u8; 32]) -> Vec<u8> {
-    let info = tlv(0x30, &[tlv(4, pkg.as_bytes()), int(1)].concat());
+    app_id_of(&[pkg], &[digest], &[])
+}
+
+/// `extra` is appended inside the outer sequence.
+fn app_id_of(pkgs: &[&str], digests: &[[u8; 32]], extra: &[u8]) -> Vec<u8> {
+    let infos: Vec<u8> = pkgs
+        .iter()
+        .flat_map(|p| tlv(0x30, &[tlv(4, p.as_bytes()), int(1)].concat()))
+        .collect();
+    let ds: Vec<u8> = digests.iter().flat_map(|d| tlv(4, d)).collect();
     tlv(
         0x30,
-        &[tlv(0x31, &info), tlv(0x31, &tlv(4, &digest))].concat(),
+        &[tlv(0x31, &infos), tlv(0x31, &ds), extra.to_vec()].concat(),
     )
+}
+
+fn sw_id(id: Vec<u8>) -> Auth {
+    Auth(vec![(709, tlv(4, &id))])
 }
 
 /// A hardwareEnforced list; `None` fields are omitted. Defaults are the valid ones.
@@ -52,6 +65,7 @@ fn good_auth() -> Auth {
         (1, tlv(0x31, &int(2))),
         (2, int(3)),
         (10, int(1)),
+        (702, int(0)),
         (504, int(1)),
         (505, int(0)),
         (704, boot(0, 0xFF)),
@@ -60,7 +74,17 @@ fn good_auth() -> Auth {
 
 /// RootOfTrust `{ verifiedBootKey, deviceLocked, verifiedBootState }`.
 fn boot(state: u8, locked: u8) -> Vec<u8> {
-    let body = [tlv(4, &[5; 32]), tlv(1, &[locked]), tlv(10, &[state])].concat();
+    boot_with(state, locked, &[])
+}
+
+fn boot_with(state: u8, locked: u8, tail: &[u8]) -> Vec<u8> {
+    let body = [
+        tlv(4, &[5; 32]),
+        tlv(1, &[locked]),
+        tlv(10, &[state]),
+        tail.to_vec(),
+    ]
+    .concat();
     tlv(0x30, &body)
 }
 
@@ -82,6 +106,18 @@ impl Auth {
 }
 
 fn description(version: u8, att: u8, km: u8, software: &Auth, hardware: &Auth) -> Vec<u8> {
+    description_ext(version, att, km, software, hardware, &[])
+}
+
+/// `extra` is appended inside the KeyDescription sequence.
+fn description_ext(
+    version: u8,
+    att: u8,
+    km: u8,
+    software: &Auth,
+    hardware: &Auth,
+    extra: &[u8],
+) -> Vec<u8> {
     let body = [
         int(version),
         tlv(10, &[att]),
@@ -91,6 +127,7 @@ fn description(version: u8, att: u8, km: u8, software: &Auth, hardware: &Auth) -
         tlv(4, b""),
         software.der(),
         hardware.der(),
+        extra.to_vec(),
     ]
     .concat();
     tlv(0x30, &body)
@@ -105,14 +142,37 @@ fn expected() -> ExpectedApp {
 
 fn spki() -> Vec<u8> {
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let point = key.public_key_raw().to_vec();
+    let curve = tlv(6, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7]);
+    ec_spki(&curve, key.public_key_raw())
+}
+
+fn ec_spki(curve_oid: &[u8], point: &[u8]) -> Vec<u8> {
     let alg = [
         tlv(6, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 2, 1]),
-        tlv(6, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7]),
+        curve_oid.to_vec(),
     ]
     .concat();
-    let bits = [vec![0], point].concat();
+    let bits = [vec![0], point.to_vec()].concat();
     tlv(0x30, &[tlv(0x30, &alg), tlv(3, &bits)].concat())
+}
+
+fn p384_spki() -> Vec<u8> {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    ec_spki(&tlv(6, &[0x2B, 0x81, 0x04, 0, 0x22]), key.public_key_raw())
+}
+
+/// A well-formed RSA SPKI (rsaEncryption, NULL parameters).
+fn rsa_spki() -> Vec<u8> {
+    let alg = [
+        tlv(6, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 1, 1, 1]),
+        tlv(5, &[]),
+    ]
+    .concat();
+    let key = tlv(0x30, &[tlv(2, &[0, 0xC5, 1, 2, 3]), int(3)].concat());
+    tlv(
+        0x30,
+        &[tlv(0x30, &alg), tlv(3, &[vec![0], key].concat())].concat(),
+    )
 }
 
 fn run(extension: Vec<u8>, spki: &[u8], reg: &[u8]) -> Result<KeyProperties, AuthzError> {
@@ -197,11 +257,83 @@ fn wrong_app_id_or_certificate_digest_is_rejected() {
 }
 
 #[test]
-fn app_id_in_hardware_is_accepted_and_needs_no_boot_state() {
+fn app_id_in_hardware_is_accepted_with_a_verified_locked_boot() {
     let app = (709, tlv(4, &app_id(PKG, DIGEST)));
-    let mut hw = good_auth().set(704, None);
-    hw.0.push(app);
+    let mut hw = good_auth();
+    hw.0.push(app.clone());
     assert!(with_sw(Auth(vec![]), hw).is_ok());
+    // A hardware app id on an unlocked or unverified device is no longer enough.
+    for root in [None, Some(boot(0, 0)), Some(boot(2, 0xFF))] {
+        let mut hw = good_auth().set(704, root);
+        hw.0.push(app.clone());
+        assert_eq!(with_sw(Auth(vec![]), hw), Err(AuthzError::UnverifiedBoot));
+    }
+}
+
+#[test]
+fn key_must_be_generated_in_hardware() {
+    assert_eq!(
+        with(good_auth().set(702, Some(int(2)))), // IMPORTED
+        Err(AuthzError::NotGenerated)
+    );
+    assert_eq!(
+        with(good_auth().set(702, Some(int(1)))), // DERIVED
+        Err(AuthzError::NotGenerated)
+    );
+    assert_eq!(
+        with(good_auth().set(702, None)),
+        Err(AuthzError::NotGenerated)
+    );
+}
+
+#[test]
+fn trailing_data_and_non_minimal_integers_are_rejected() {
+    let k = spki();
+    let bad = Err(AuthzError::Malformed);
+    // Inside the KeyDescription sequence, after the eighth field.
+    let d = description_ext(4, 1, 1, &good_sw(), &good_auth(), &int(0));
+    assert_eq!(run(d, &k, &k), bad);
+    // Inside AttestationApplicationId, after the digest set.
+    let sw = |id| with_sw(sw_id(id), good_auth());
+    assert_eq!(sw(app_id_of(&[PKG], &[DIGEST], &int(0))), bad);
+    // Inside the package info.
+    let info = tlv(0x30, &[tlv(4, PKG.as_bytes()), int(1), int(0)].concat());
+    let id = tlv(
+        0x30,
+        &[tlv(0x31, &info), tlv(0x31, &tlv(4, &DIGEST))].concat(),
+    );
+    assert_eq!(sw(id), bad);
+    // Inside RootOfTrust: the optional hash is fine, anything after it is not.
+    let hash = tlv(4, &[8; 32]);
+    assert!(with(good_auth().set(704, Some(boot_with(0, 0xFF, &hash)))).is_ok());
+    let two = [hash.clone(), int(0)].concat();
+    assert_eq!(
+        with(good_auth().set(704, Some(boot_with(0, 0xFF, &two)))),
+        Err(AuthzError::UnverifiedBoot)
+    );
+    // Non-minimal INTEGERs: a needless leading 0x00, a needless leading 0xFF.
+    assert_eq!(with(good_auth().set(2, Some(tlv(2, &[0, 3])))), bad);
+    assert_eq!(with(good_auth().set(505, Some(tlv(2, &[0xFF, 0x80])))), bad);
+    // Minimal ones with the same prefixes are accepted: 128 is 00 80, so authTimeout 128 is policy.
+    assert_eq!(
+        with(good_auth().set(505, Some(tlv(2, &[0, 0x80])))),
+        Err(AuthzError::AuthTimeout)
+    );
+}
+
+#[test]
+fn app_id_must_be_one_expected_package_with_only_allowed_digests() {
+    let id = |pkgs: &[&str], ds: &[[u8; 32]]| with_sw(sw_id(app_id_of(pkgs, ds, &[])), good_auth());
+    assert!(id(&[PKG], &[DIGEST, [1; 32]]).is_ok());
+    // Shared UID: two packages.
+    assert_eq!(
+        id(&[PKG, "other.app"], &[DIGEST]),
+        Err(AuthzError::PackageName)
+    );
+    // One known and one unknown signing digest.
+    assert_eq!(id(&[PKG], &[DIGEST, [9; 32]]), Err(AuthzError::CertDigest));
+    // No digest at all.
+    assert_eq!(id(&[PKG], &[]), Err(AuthzError::CertDigest));
 }
 
 #[test]
@@ -246,11 +378,18 @@ fn wrong_purpose_algorithm_or_curve_is_rejected() {
 }
 
 #[test]
-fn mismatched_or_non_p256_key_is_rejected() {
+fn key_must_be_the_same_p256_registration_key() {
     let (a, b) = (spki(), spki());
     let d = description(4, 1, 1, &good_sw(), &good_auth());
+    assert!(run(d.clone(), &a, &a).is_ok());
     assert_eq!(run(d.clone(), &a, &b), Err(AuthzError::KeyMismatch));
     assert_eq!(run(d.clone(), &a, &[1, 2, 3]), Err(AuthzError::KeyMismatch));
+    // Well-formed non-P-256 keys never match, even identical ones (curve and algorithm OIDs).
+    for other in [p384_spki(), rsa_spki()] {
+        assert_eq!(run(d.clone(), &other, &other), Err(AuthzError::KeyMismatch));
+        assert_eq!(run(d.clone(), &a, &other), Err(AuthzError::KeyMismatch));
+        assert_eq!(run(d.clone(), &other, &a), Err(AuthzError::KeyMismatch));
+    }
     assert_eq!(run(d, &[], &[]), Err(AuthzError::KeyMismatch));
 }
 
