@@ -32,10 +32,15 @@ impl TestClock {
 struct Src {
     list: Mutex<Result<RevocationList, String>>,
     calls: AtomicUsize,
+    /// Runs during each fetch (for example to move the clock).
+    during: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 impl RevocationSource for Arc<Src> {
     fn fetch(&self) -> Result<RevocationList, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(f) = self.during.lock().unwrap().as_ref() {
+            f();
+        }
         self.list.lock().unwrap().clone()
     }
 }
@@ -144,6 +149,7 @@ fn env() -> Env {
     let src = Arc::new(Src {
         list: Mutex::new(Ok(RevocationList::default())),
         calls: AtomicUsize::new(0),
+        during: Mutex::new(None),
     });
     let pki = Pki::new("root", IsCa::Ca(BasicConstraints::Unconstrained));
     let v = Verifier::with_roots(
@@ -151,7 +157,7 @@ fn env() -> Env {
         Box::new(src.clone()),
         clock.clone(),
     );
-    let store = ChallengeStore::new(clock.clone(), Duration::from_secs(300), 4);
+    let store = ChallengeStore::new(clock.clone(), Duration::from_secs(300), 4).unwrap();
     Env {
         v,
         clock,
@@ -280,10 +286,10 @@ fn no_fresh_list_fails_closed_and_stale_cache_is_not_used() {
     let c = e.issue();
     assert_eq!(
         e.run(&e.pki.chain(Some(&c)), "dev", "ch"),
-        Err(Error::NoFreshRevocationList)
+        Err(Error::NoFreshRevocationList("offline".into()))
     );
     *e.src.list.lock().unwrap() = Ok(RevocationList::default());
-    e.clock.advance(Duration::from_secs(31)); // past the failure backoff
+    e.clock.advance(Duration::from_secs(6)); // past the failure backoff
     assert!(e.run(&e.pki.chain(Some(&c)), "dev", "ch").is_ok());
     // A cached list is reused for under 24 h without refetching.
     e.clock.advance(23 * HOUR);
@@ -296,7 +302,7 @@ fn no_fresh_list_fails_closed_and_stale_cache_is_not_used() {
     let c = e.issue();
     assert_eq!(
         e.run(&e.pki.chain(Some(&c)), "dev", "ch"),
-        Err(Error::NoFreshRevocationList)
+        Err(Error::NoFreshRevocationList("offline".into()))
     );
 }
 
@@ -399,10 +405,18 @@ fn expired_entries_free_capacity_before_full() {
 }
 
 #[test]
-fn ttl_overflow_is_an_error_not_a_panic() {
+fn bad_ttl_is_rejected_at_construction() {
     let e = env();
-    let store = ChallengeStore::new(e.clock.clone(), Duration::MAX, 4);
-    assert_eq!(store.issue("dev", "ch"), Err(ChallengeError::BadTtl));
+    for ttl in [
+        Duration::MAX,
+        Duration::ZERO,
+        Duration::from_secs(24 * 3600 + 1),
+    ] {
+        let r = ChallengeStore::new(e.clock.clone(), ttl, 4);
+        assert_eq!(r.err(), Some(ChallengeError::BadTtl));
+    }
+    let ok = ChallengeStore::new(e.clock.clone(), Duration::from_secs(24 * 3600), 4).unwrap();
+    assert!(ok.issue("dev", "ch").is_ok());
 }
 
 const DEC17: &str = "86772003564839308183160524895100893921280"; // 255 * 2^128
@@ -459,7 +473,10 @@ fn reissued_root_with_the_same_key_is_the_pinned_anchor() {
     let key = KeyPair::generate().unwrap();
     let der = key.serialize_der();
     let ca = || IsCa::Ca(BasicConstraints::Unconstrained);
-    let pinned = Issuer::self_signed(ca_params("root", 1, ca()), key).unwrap();
+    // The pinned root is the only certificate that expires before 2044 (leaf, intermediate).
+    let mut pp = ca_params("root", 1, ca());
+    pp.not_after = date_time_ymd(2035, 1, 1);
+    let pinned = Issuer::self_signed(pp, key).unwrap();
     let mut p = ca_params("root", 9, ca());
     p.not_after = date_time_ymd(2025, 1, 1); // expired at the 2030 test clock
     let reissued = Issuer::self_signed(p, KeyPair::try_from(der.as_slice()).unwrap()).unwrap();
@@ -474,14 +491,14 @@ fn reissued_root_with_the_same_key_is_the_pinned_anchor() {
     let mut chain = pki.chain(Some(&c));
     chain[2] = reissued.der().to_vec();
     assert!(v.verify_registration(&chain, "dev", "ch", &e.store).is_ok());
-    // The pinned root's own validity applies once it is the anchor.
+    // The pinned root's own validity applies once it is the anchor: past 2035 only it is invalid.
     let c = e.issue();
     let mut chain = pki.chain(Some(&c));
     chain[2] = reissued.der().to_vec();
-    e.clock.advance(Duration::from_secs(15 * 365 * 24 * 3600)); // past 2044
+    e.clock.advance(Duration::from_secs(7 * 365 * 24 * 3600)); // 2037
     assert_eq!(
         v.verify_registration(&chain, "dev", "ch", &e.store),
-        Err(Error::NotValid(0))
+        Err(Error::NotValid(2))
     );
 }
 
@@ -496,6 +513,64 @@ fn chain_without_the_root_is_anchored_by_issuer() {
     let other = Pki::new("other", IsCa::Ca(BasicConstraints::Unconstrained));
     let c = e.issue();
     let mut chain = other.chain(Some(&c));
+    chain.truncate(2);
+    assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::UntrustedRoot));
+}
+
+#[test]
+fn last_certificate_with_the_pinned_subject_but_another_key_is_rejected() {
+    let e = env();
+    let c = e.issue();
+    // Same subject name (CN=root) as the pinned root, different key: neither the exact-match nor
+    // the same-key branch applies, and its own signature does not verify under the pinned key.
+    let impostor = Pki::new("root", IsCa::Ca(BasicConstraints::Unconstrained));
+    assert_eq!(
+        e.run(&impostor.chain(Some(&c)), "dev", "ch"),
+        Err(Error::UntrustedRoot)
+    );
+}
+
+#[test]
+fn single_certificate_chain_with_the_pinned_subject_and_key_is_not_replaced() {
+    let e = env();
+    let key = KeyPair::generate().unwrap();
+    let der = key.serialize_der();
+    let c = e.issue();
+    let mut pp = ca_params("root", 1, IsCa::Ca(BasicConstraints::Unconstrained));
+    // The pinned root (unrealistically) carries an attestation extension; the presented one does not.
+    pp.custom_extensions.push(CustomExtension::from_oid_content(
+        &[OID.as_slice(), &[17]].concat(),
+        description(&c),
+    ));
+    let pinned = Issuer::self_signed(pp, key).unwrap();
+    let same_key = KeyPair::try_from(der.as_slice()).unwrap();
+    let presented = Issuer::self_signed(
+        ca_params("root", 9, IsCa::Ca(BasicConstraints::Unconstrained)),
+        same_key,
+    )
+    .unwrap();
+    assert_ne!(pinned.der().to_vec(), presented.der().to_vec());
+    let v = Verifier::with_roots(
+        vec![pinned.der().to_vec()],
+        Box::new(e.src.clone()),
+        e.clock.clone(),
+    );
+    // Exact pinned bytes as the leaf would give the extension; different bytes must not be swapped
+    // for the pinned root (the `last > 0` guard), so the presented certificate is the leaf and has none.
+    let r = v.verify_registration(&[presented.der().to_vec()], "dev", "ch", &e.store);
+    assert_eq!(r, Err(Error::NoAttestation));
+}
+
+#[test]
+fn intermediate_naming_the_pinned_root_but_signed_by_another_key_is_rejected() {
+    let e = env();
+    let c = e.issue();
+    // Issuer name equals the pinned root's subject, signature is by a different CN=root key.
+    let impostor = Pki::new("root", IsCa::Ca(BasicConstraints::Unconstrained));
+    let mut chain = impostor.chain(Some(&c));
+    chain[2] = e.pki.root.der().to_vec(); // the genuine pinned root, exact bytes
+    assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::BadSignature(1)));
+    // Without the root in the chain the anchor-by-issuer branch checks the same signature.
     chain.truncate(2);
     assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::UntrustedRoot));
 }
@@ -603,13 +678,15 @@ fn failed_fetch_is_backed_off_then_retried() {
     *e.src.list.lock().unwrap() = Err("offline".into());
     let c = e.issue();
     let chain = e.pki.chain(Some(&c));
-    let fail = Err(Error::NoFreshRevocationList);
+    let fail = Err(Error::NoFreshRevocationList("offline".into()));
+    let backoff = Err(Error::RevocationBackoff);
+    assert_eq!(e.run(&chain, "dev", "ch"), fail);
     for _ in 0..3 {
-        assert_eq!(e.run(&chain, "dev", "ch"), fail);
+        assert_eq!(e.run(&chain, "dev", "ch"), backoff);
     }
     assert_eq!(e.src.calls.load(Ordering::SeqCst), 1, "no refetch storm");
-    e.clock.advance(Duration::from_secs(29));
-    assert_eq!(e.run(&chain, "dev", "ch"), fail);
+    e.clock.advance(Duration::from_secs(4));
+    assert_eq!(e.run(&chain, "dev", "ch"), backoff);
     assert_eq!(e.src.calls.load(Ordering::SeqCst), 1);
     e.clock.advance(Duration::from_secs(2));
     assert_eq!(e.run(&chain, "dev", "ch"), fail);
@@ -619,38 +696,101 @@ fn failed_fetch_is_backed_off_then_retried() {
         "retried after the backoff"
     );
     *e.src.list.lock().unwrap() = Ok(RevocationList::default());
-    e.clock.advance(Duration::from_secs(31));
+    e.clock.advance(Duration::from_secs(6));
     assert!(e.run(&chain, "dev", "ch").is_ok());
 }
 
-/// A source whose first fetch calls back into the cache: it would deadlock if the cache held
-/// its lock across `fetch`, so other callers are never blocked behind a slow fetch.
-struct Reentrant {
-    cache: std::sync::OnceLock<Arc<RevocationCache>>,
-    entered: std::sync::atomic::AtomicBool,
-}
-impl RevocationSource for Arc<Reentrant> {
-    fn fetch(&self) -> Result<RevocationList, String> {
-        if !self.entered.swap(true, Ordering::SeqCst) {
-            let inner = self.cache.get().unwrap().current();
-            inner.map_err(|e| e.to_string())?;
-        }
-        Ok(RevocationList::default())
-    }
+#[test]
+fn backoff_is_stamped_after_the_fetch_returns() {
+    let e = env();
+    *e.src.list.lock().unwrap() = Err("slow failure".into());
+    let clock = e.clock.clone();
+    *e.src.during.lock().unwrap() = Some(Box::new(move || clock.advance(Duration::from_secs(4))));
+    let c = e.issue();
+    let chain = e.pki.chain(Some(&c));
+    assert_eq!(
+        e.run(&chain, "dev", "ch"),
+        Err(Error::NoFreshRevocationList("slow failure".into()))
+    );
+    // 4 s after the fetch started but 0 s after it failed: still backing off.
+    assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::RevocationBackoff));
+    *e.src.during.lock().unwrap() = None;
+    e.clock.advance(Duration::from_secs(4));
+    assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::RevocationBackoff));
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 1);
+    e.clock.advance(Duration::from_secs(2));
+    assert!(matches!(
+        e.run(&chain, "dev", "ch"),
+        Err(Error::NoFreshRevocationList(_))
+    ));
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
-fn cache_lock_is_not_held_across_fetch() {
+fn failure_stamp_never_moves_backwards() {
+    let e = env();
+    *e.src.list.lock().unwrap() = Err("offline".into());
+    let c = e.issue();
+    let chain = e.pki.chain(Some(&c));
+    let t0 = e.clock.now();
+    assert!(e.run(&chain, "dev", "ch").is_err()); // failed_at = t0
+    e.clock.advance(Duration::from_secs(6));
+    // The retry fails while the clock jumps far back: failed_at must stay t0, not move before it.
+    let clock = e.clock.clone();
+    *e.src.during.lock().unwrap() = Some(Box::new(move || clock.set(t0 - 100 * HOUR)));
+    assert!(e.run(&chain, "dev", "ch").is_err());
+    *e.src.during.lock().unwrap() = None;
+    e.clock.set(t0 + Duration::from_secs(4));
+    assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::RevocationBackoff));
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 2);
+}
+
+/// A source that takes a while, so concurrent callers overlap the fetch.
+struct Slow {
+    calls: AtomicUsize,
+    result: Result<RevocationList, String>,
+}
+impl RevocationSource for Arc<Slow> {
+    fn fetch(&self) -> Result<RevocationList, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        self.result.clone()
+    }
+}
+
+fn stampede(result: Result<RevocationList, String>) -> (Vec<Result<(), Error>>, usize) {
     let clock = Arc::new(TestClock(Mutex::new(SystemTime::from(date_time_ymd(
         2030, 1, 1,
     )))));
-    let src = Arc::new(Reentrant {
-        cache: std::sync::OnceLock::new(),
-        entered: std::sync::atomic::AtomicBool::new(false),
+    let src = Arc::new(Slow {
+        calls: AtomicUsize::new(0),
+        result,
     });
     let cache = Arc::new(RevocationCache::new(Box::new(src.clone()), clock));
-    src.cache.set(cache.clone()).ok().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(cache.current().is_ok()));
-    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+    let start = Arc::new(std::sync::Barrier::new(8));
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let (cache, start) = (cache.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                cache.current().map(|_| ())
+            })
+        })
+        .collect();
+    let out = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    (out, src.calls.load(Ordering::SeqCst))
+}
+
+#[test]
+fn concurrent_callers_on_a_stale_cache_cause_one_fetch() {
+    let (out, calls) = stampede(Ok(RevocationList::default()));
+    assert_eq!(calls, 1, "single flight");
+    assert!(out.iter().all(Result::is_ok), "{out:?}");
+}
+
+#[test]
+fn concurrent_callers_all_fail_closed_after_one_failed_fetch() {
+    let (out, calls) = stampede(Err("offline".into()));
+    assert_eq!(calls, 1, "single flight");
+    assert!(out.iter().all(Result::is_err), "{out:?}");
 }

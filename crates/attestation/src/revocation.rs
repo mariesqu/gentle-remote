@@ -1,7 +1,7 @@
 //! Google attestation revocation status list with a 24 h in-memory cache (ADR-0016 Q4).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -12,7 +12,8 @@ use crate::{Clock, Error};
 pub const REVOCATION_URL: &str = "https://android.googleapis.com/attestation/status";
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// After a failed fetch every call fails closed for this long, without calling the source again.
-const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+/// Kept short: a transient failure must not block registrations for long.
+const FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 /// RFC 5280 serials are at most 20 octets (after the DER sign byte).
 const MAX_SERIAL_LEN: usize = 20;
 
@@ -80,7 +81,10 @@ fn normalise(serial: &str) -> String {
 /// (T20, registration exchange); this crate ships only the trait.
 ///
 /// Implementations MUST bound their own fetch time (connect and total timeouts): the cache does
-/// not hold its lock during `fetch`, but a call that has to fetch waits for it.
+/// not hold its lock during `fetch`, but concurrent callers wait for the one fetch in flight, and
+/// that wait is bounded only by the source's own timeout.
+/// A source must not call back into the cache (it would wait on itself).
+/// The error string is surfaced in [`Error::NoFreshRevocationList`]: it must carry no secrets.
 pub trait RevocationSource: Send + Sync {
     fn fetch(&self) -> Result<RevocationList, String>;
 }
@@ -89,14 +93,40 @@ pub trait RevocationSource: Send + Sync {
 struct State {
     list: Option<(SystemTime, Arc<RevocationList>)>,
     failed_at: Option<SystemTime>,
+    /// Message of the most recent failed fetch.
+    last_error: String,
+    in_flight: bool,
+    /// Incremented when a fetch completes (either way), so waiters can tell theirs finished.
+    generation: u64,
 }
 
 /// Process-memory cache: a list is reused for 24 h, then refetched; never persisted.
-/// A failed fetch is remembered for 30 s so callers fail closed without a refetch storm.
+/// A failed fetch is remembered for 5 s so callers fail closed without a refetch storm.
 pub struct RevocationCache {
     source: Box<dyn RevocationSource>,
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
+    done: Condvar,
+}
+
+/// Clears the in-flight marker and wakes the waiters, also if the fetching call unwinds.
+struct FlightGuard<'a>(&'a RevocationCache);
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock();
+        st.in_flight = false;
+        st.generation += 1;
+        drop(st);
+        self.0.done.notify_all();
+    }
+}
+
+fn fresh(st: &State, now: SystemTime) -> Option<Arc<RevocationList>> {
+    let (at, list) = st.list.as_ref()?;
+    now.duration_since(*at)
+        .is_ok_and(|age| age < MAX_AGE)
+        .then(|| list.clone())
 }
 
 impl RevocationCache {
@@ -105,45 +135,82 @@ impl RevocationCache {
             source,
             clock,
             state: Mutex::new(State::default()),
+            done: Condvar::new(),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A list fetched less than 24 h ago, fetching if needed. Fails closed: when the cache is
     /// stale (or the clock moved backwards) and the fetch fails, there is no fallback to the old list.
     ///
-    /// The lock is held only to check freshness and to store the result, never across `fetch`, so
-    /// a fresh list is served immediately even while another call is fetching (a fetch only starts
-    /// when no fresh list exists). Concurrent callers of a stale cache may each fetch once.
+    /// Single flight: a fresh list is returned under a short lock; otherwise exactly one caller
+    /// marks a fetch in flight, releases the lock, fetches, stores the result and wakes the others,
+    /// who wait for that outcome instead of fetching themselves. The lock is never held across
+    /// `fetch`. The wait is bounded only by the source's own timeout (see [`RevocationSource`]).
+    ///
+    /// A failure is stamped with the clock read after the fetch returned (and never moves backwards),
+    /// and calls within 5 s of it get [`Error::RevocationBackoff`] without a fetch.
     pub fn current(&self) -> Result<Arc<RevocationList>, Error> {
-        let now = self.clock.now();
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((at, list)) = st.list.as_ref()
-                && now.duration_since(*at).is_ok_and(|age| age < MAX_AGE)
-            {
-                return Ok(list.clone());
+        let mut st = self.lock();
+        loop {
+            let now = self.clock.now();
+            if let Some(list) = fresh(&st, now) {
+                return Ok(list);
             }
-            st.list = None;
+            if st.in_flight {
+                let seen = st.generation;
+                while st.in_flight && st.generation == seen {
+                    st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                // The fetch we waited for finished: use its stored outcome.
+                if let Some(list) = fresh(&st, self.clock.now()) {
+                    return Ok(list);
+                }
+                if !st.in_flight {
+                    return Err(Error::NoFreshRevocationList(st.last_error.clone()));
+                }
+                continue;
+            }
             if st
                 .failed_at
                 .is_some_and(|f| now.duration_since(f).is_ok_and(|age| age < FAILURE_BACKOFF))
             {
-                return Err(Error::NoFreshRevocationList);
+                return Err(Error::RevocationBackoff);
             }
-        }
-        let fetched = self.source.fetch();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match fetched {
-            Ok(list) => {
-                let list = Arc::new(list);
-                st.list = Some((now, list.clone()));
-                st.failed_at = None;
-                Ok(list)
-            }
-            Err(_) => {
-                st.failed_at = Some(now);
-                Err(Error::NoFreshRevocationList)
-            }
+            st.in_flight = true;
+            st.last_error = "revocation fetch aborted".into();
+            drop(st);
+            let guard = FlightGuard(self);
+            let fetched = self.source.fetch();
+            let after = self.clock.now();
+            let mut st = self.lock();
+            let out = match fetched {
+                Ok(list) => {
+                    // Never replace a list that is still fresh (a newer one) with this older result.
+                    if let Some(newer) = fresh(&st, after) {
+                        Ok(newer)
+                    } else {
+                        let list = Arc::new(list);
+                        st.list = Some((now, list.clone()));
+                        st.failed_at = None;
+                        Ok(list)
+                    }
+                }
+                Err(msg) => {
+                    if st.failed_at.is_none_or(|f| f < after) {
+                        st.failed_at = Some(after);
+                    }
+                    st.last_error = msg.clone();
+                    // Re-check: a fresh list wins over an error.
+                    fresh(&st, after).ok_or(Error::NoFreshRevocationList(msg))
+                }
+            };
+            drop(st);
+            drop(guard);
+            return out;
         }
     }
 }
