@@ -1,0 +1,126 @@
+//! Android key attestation chain verification (EPIC-3 T18; ADR-0016 Q4).
+//!
+//! Verifies the certificate chain to a pinned Google root, checks every serial against Google's
+//! revocation status list (24 h in-memory cache, fail closed) and matches the attested challenge
+//! against a host-issued, single-use one. The authorization-list checks are T19; this crate only
+//! hands over the raw extension.
+
+mod chain;
+mod challenge;
+mod revocation;
+mod roots;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+pub use challenge::{ChallengeError, ChallengeStore};
+pub use revocation::{REVOCATION_URL, RevocationCache, RevocationList, RevocationSource};
+
+/// Injectable time source; production uses [`SystemClock`].
+pub trait Clock: Send + Sync {
+    fn now(&self) -> SystemTime;
+}
+
+/// The wall clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+/// Why verification failed. Every variant means: register nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("attestation chain is empty or longer than {}", chain::MAX_CHAIN)]
+    BadChainLength,
+    #[error("certificate {0} cannot be parsed")]
+    Parse(usize),
+    #[error("certificate {0} issuer does not match the next certificate's subject")]
+    IssuerMismatch(usize),
+    #[error("certificate {0} signature is invalid or its algorithm is unsupported")]
+    BadSignature(usize),
+    #[error("certificate {0} is outside its validity period")]
+    NotValid(usize),
+    #[error("certificate {0} is not a valid CA (basicConstraints, keyUsage or pathLen)")]
+    NotCa(usize),
+    #[error("the chain does not end at a pinned Google attestation root")]
+    UntrustedRoot,
+    #[error("certificate {0} is listed in the revocation status list")]
+    Revoked(usize),
+    #[error("no fresh revocation status list is available")]
+    NoFreshRevocationList,
+    #[error("the leaf has no well-formed key attestation extension")]
+    NoAttestation,
+    #[error("attestation challenge rejected: {0}")]
+    Challenge(#[from] ChallengeError),
+}
+
+/// A chain that passed every T18 check; T19 evaluates `extension` and `leaf_spki_der`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attested {
+    /// The raw DER of the key attestation extension value (KeyDescription).
+    pub extension: Vec<u8>,
+    /// The leaf's DER SubjectPublicKeyInfo (the attested key).
+    pub leaf_spki_der: Vec<u8>,
+}
+
+/// Chain verifier bound to a set of trusted roots and a revocation cache.
+pub struct Verifier {
+    roots: Vec<Vec<u8>>,
+    revocation: RevocationCache,
+    clock: Arc<dyn Clock>,
+}
+
+impl Verifier {
+    /// Production constructor: trusts only the pinned Google roots.
+    pub fn new(source: Box<dyn RevocationSource>, clock: Arc<dyn Clock>) -> Self {
+        let roots = [roots::GOOGLE_RSA_ROOT_PEM, roots::GOOGLE_ECDSA_ROOT_PEM]
+            .map(chain::pem_to_der)
+            .to_vec();
+        Self::from_roots(roots, source, clock)
+    }
+
+    /// Test-only: trust arbitrary DER roots. Never compiled into production builds.
+    #[cfg(test)]
+    pub(crate) fn with_roots(
+        roots: Vec<Vec<u8>>,
+        source: Box<dyn RevocationSource>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self::from_roots(roots, source, clock)
+    }
+
+    fn from_roots(
+        roots: Vec<Vec<u8>>,
+        source: Box<dyn RevocationSource>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let revocation = RevocationCache::new(source, clock.clone());
+        Self {
+            roots,
+            revocation,
+            clock,
+        }
+    }
+
+    /// Verify the chain (leaf first, DER) and consume the host-issued challenge for
+    /// `device` and `channel`. The challenge is consumed only after the chain verified.
+    pub fn verify_registration(
+        &self,
+        chain_der: &[Vec<u8>],
+        device: &str,
+        channel: &str,
+        challenges: &ChallengeStore,
+    ) -> Result<Attested, Error> {
+        let list = self.revocation.current()?;
+        let attested = chain::verify(chain_der, &self.roots, &list, self.clock.now())?;
+        let challenge = chain::attested_challenge(&attested.extension)?;
+        challenges.consume(device, channel, &challenge)?;
+        Ok(attested)
+    }
+}
