@@ -29,7 +29,7 @@ The supported host platforms are therefore macOS, Linux and Windows.
 - The protection is weaker than hardware against same-user malware (keylogging, memory capture while signing, or capturing the typed passphrase). The owner accepted this weakness.
 - The passphrase cannot be recovered: losing it means re-setup and re-pairing.
 - A wrong passphrase and a key file modified before `open` (ciphertext, salt, nonce, parameters, or a different valid public key; all authenticated bytes) are indistinguishable by design and both report that presence was not given. A valid public key that changes **after** `open` is different: `sign` compares it with the key the signer was opened with, before any prompt, and reports `KeyFileCorrupt`. Only structural damage (magic, version, length, a public key that is not a curve point, parameters out of range) has its own error.
-- The T15 trust anchor (a Keychain item with an ACL naming the host binary and the extension's reader) is also macOS-only. Its platform-agnostic replacement must work on macOS, Linux and Windows and is an **OPEN item**, decided before T15 starts. This ADR does not decide it.
+- The T15 trust anchor (a Keychain item with an ACL naming the host binary and the extension's reader) was macOS-only. Its platform-agnostic replacement was an open item here and is decided in the amendment of 2026-12-05 below.
 - T24's attended Secure Enclave run is replaced by an attended passphrase run.
 - Other host parts must now be checked for Windows. **Open items, no decision here:**
   - the bridge's Unix domain sockets would need Windows named pipes;
@@ -37,3 +37,27 @@ The supported host platforms are therefore macOS, Linux and Windows.
 - Later hardening, not decided: a Windows ACL check of the key file (user-only DACL, owner) needs the `windows` crate's security APIs, which this workspace does not use under `unsafe_code = "forbid"`.
 - Review status of the crypto crates, verified facts only: NCC Group reviewed the RustCrypto AES-GCM and ChaCha20-Poly1305 implementations for MobileCoin in February 2020 ([report](https://www.nccgroup.com/research/public-report-rustcrypto-aesgcm-and-chacha20pluspoly1305-implementation-review/)), on an earlier release line than the `chacha20poly1305` 0.11 used here. `argon2` has no published formal audit, only community cargo-crev and cargo-vet reviews, and no open RustSec advisory. The external crypto review (EPIC-3 T26) must therefore cover `argon2` and the current `chacha20poly1305` line. `cargo audit` is not installed in the development environment, so the lock file was not scanned.
 - New dependencies of the host signer: `argon2`, `chacha20poly1305`, `zeroize`, and `rpassword` for the no-echo terminal prompt.
+
+## Amendment 2026-12-05: trust anchor (T15)
+This replaces the open item above. Asked which trust anchor the host should use on all three systems, the owner chose "Phones are the anchor (Recommended)".
+
+- **Decision:** the paired phones' pins (T12 `phone-pin`: head counter, digest and key) are the anchor. There is no local OS anchor item (no Keychain item, no ACL, no per-OS store).
+- **Host behaviour:** the host refuses remote access when a connecting phone has seen a newer head or a different key. The terminal shows the registry key fingerprint at start.
+- **Accepted limit:** a rollback is detected only when a still-trusted phone connects. Rollback of the registry file, or a rogue re-setup, by a same-user process is detected by phones, not locally.
+- **Re-pairing** after a detected mismatch needs terminal confirmation plus the passphrase.
+- **Follow-up, not decided here:** the Keychain anchor wording of ADR-0010 (anchor acquisition by the extension, T7) and of T17 no longer matches this decision and needs an owner-reviewed rework.
+
+## Device-list encoding (host-internal, T14)
+ADR-0016 Q1 leaves the encoding of the devices list host-internal (the phone treats the digest as opaque). Decided by the orchestrator under that rule; `crates/registry-writer` (`devices.rs`) is the single source of truth.
+
+`devices_digest = SHA-256( "gentle-remote/v1/devices-list" || u32 BE count || entries )`
+
+- Entries are sorted ascending by `fingerprint = SHA-256(approval key, 65 bytes SEC1)`; a duplicate key is refused.
+- Entry: `approval key (65, SEC1 uncompressed) || level u8 (1 TrustedEnvironment, 2 StrongBox) || attestation_verified u8 (0 or 1) || label length u16 BE || label UTF-8 (at most 256 bytes, the raw label as `DeviceLabel::as_str` stores it) || allowlist count u16 BE || allowlist entries`.
+- Allowlist entries are sorted ascending and unique, each `u8 length || method name ASCII`; a name is 1 to 64 bytes of `[a-z0-9._-]`; at most 256 names.
+- A revoked device is absent from the list. T21 derives the revoked keys from the difference between consecutive lists.
+- `decode` accepts only this canonical form (sorted, unique, no trailing bytes, flags 0 or 1, labels that `DeviceLabel::new` accepts unchanged), so one list has one encoding.
+
+**Registry file** (one atomically written file, 0600 on Unix): `"GRRG" || version u8 = 1 || record count u32 BE || records (233 bytes each) || device list` where the device list is the exact encoding above, to the end of the file. Loading verifies the full chain with `gentle-remote-registry`, decodes the list strictly, and requires `SHA-256(list bytes)` to equal the head record's devices digest; any failure refuses (fail closed). The file is capped at 4 MiB and a symlink is refused. It does not use the host-signer blob writer because that is capped at 16 KiB (sized for the 170-byte key file) and the chain grows with every change; the writer crate has an equivalent atomic writer (temp file in the same directory, fsync, rename, directory fsync on Unix; creation installs with a hard link so an existing registry is never replaced).
+
+**Writer rules:** the signer must hold the registry's current key; the registry is re-read and re-verified before every change; a rotation needs a proof of possession of the new key for the record's counter (`prove_rotation`), checked with `verify_rotation_pop` before the signer is asked; if signing fails, nothing is written. After each change the terminal prints the registry key fingerprint (SHA-256 of the 65-byte key, 16 groups of four lowercase hex characters, as `pairing::Fingerprint`). There is no cross-process lock: one writer at a time.
