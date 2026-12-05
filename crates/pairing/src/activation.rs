@@ -123,40 +123,51 @@ pub const MAX_LABEL_CHARS: usize = 64;
 pub enum LabelError {
     #[error("device label is empty")]
     Empty,
-    #[error("device label is longer than 64 characters")]
+    #[error("device label is longer than {} characters", MAX_LABEL_CHARS)]
     TooLong,
-    #[error("device label contains a control or formatting character")]
+    #[error("device label contains a character that is not allowed")]
     Forbidden,
 }
 
 /// The name a device gives itself: PROVISIONAL and UNVERIFIED (it is the phone's claim, shown
-/// to the operator next to the fingerprint, never an identity). It is bounded to 64 characters
-/// and rejects every control character (so no terminal escape sequence, newline or CSI can
-/// reach the prompt) and the invisible Unicode formatting and line-separator characters that
-/// could reorder or hide text.
+/// to the operator next to the fingerprint, never an identity). It is bounded to
+/// [`MAX_LABEL_CHARS`] characters and is an ALLOWLIST: a label may contain only
+///
+/// - printable ASCII U+0021..=U+007E;
+/// - the ASCII space U+0020, but never leading, trailing or twice in a row;
+/// - non-ASCII characters for which `char::is_alphanumeric()` is true, except the Hangul
+///   fillers U+115F, U+1160, U+3164 and U+FFA0.
+///
+/// Everything else is rejected: every other whitespace character, every control, format,
+/// bidi, tag, annotation, soft-hyphen and combining character. An empty or space-only label
+/// has no visible character and is rejected as [`LabelError::Empty`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceLabel(String);
 
 impl DeviceLabel {
     pub fn new(label: &str) -> Result<Self, LabelError> {
-        if label.is_empty() {
+        if label.trim_matches(' ').is_empty() {
             return Err(LabelError::Empty);
         }
         // Count first, bounded, so an enormous input is not scanned in full.
         if label.chars().nth(MAX_LABEL_CHARS).is_some() {
             return Err(LabelError::TooLong);
         }
-        if label.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{200B}'..='\u{200F}'
-                        | '\u{2028}'..='\u{202E}'
-                        | '\u{2060}'..='\u{206F}'
-                        | '\u{FEFF}'
-                )
-        }) {
-            return Err(LabelError::Forbidden);
+        let mut prev_space = true; // a leading space is rejected like a double one
+        for c in label.chars() {
+            let allowed = match c {
+                ' ' => !prev_space,
+                '\u{21}'..='\u{7E}' => true,
+                '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' => false,
+                c => !c.is_ascii() && c.is_alphanumeric(),
+            };
+            if !allowed {
+                return Err(LabelError::Forbidden);
+            }
+            prev_space = c == ' ';
+        }
+        if prev_space {
+            return Err(LabelError::Forbidden); // trailing space
         }
         Ok(Self(label.to_owned()))
     }

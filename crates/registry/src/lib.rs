@@ -57,13 +57,24 @@ pub struct Record {
 ///
 /// Fields are private: a value comes only from the verify functions or, for a stored pin,
 /// from [`VerifiedHead::from_pinned`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Equality compares counter, digest and key only. `devices` is extra verified context, not part
+/// of the head's identity, so a verified head equals the pin rebuilt from the same three values.
+#[derive(Debug, Clone)]
 pub struct VerifiedHead {
     counter: u64,
     digest: [u8; 32],
     key: VerifyingKey,
     devices: Option<[u8; 32]>,
 }
+
+impl PartialEq for VerifiedHead {
+    fn eq(&self, other: &Self) -> bool {
+        self.counter == other.counter && self.digest == other.digest && self.key == other.key
+    }
+}
+
+impl Eq for VerifiedHead {}
 
 impl VerifiedHead {
     /// Rebuild a head from a stored pin.
