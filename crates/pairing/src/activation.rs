@@ -373,6 +373,11 @@ impl PendingDevices {
         self.position(session).is_some()
     }
 
+    /// The gate state of the session: `Some(Pending)` while it is pending, `None` otherwise.
+    pub fn state(&self, session: &[u8; 32]) -> Option<DeviceState> {
+        self.is_pending(session).then_some(DeviceState::Pending)
+    }
+
     /// True when the session is pending and has already registered an approval key.
     pub fn is_registered(&self, session: &[u8; 32]) -> bool {
         self.position(session)

@@ -86,6 +86,15 @@ fn registered_with_capacity(capacity: usize, n: u8) -> PendingDevices {
 }
 
 #[test]
+fn state_is_pending_only_for_a_pending_session() {
+    let mut p = PendingDevices::new(4);
+    assert_eq!(p.state(&[1; 32]), None);
+    p.admit(grant(1)).unwrap();
+    assert_eq!(p.state(&[1; 32]), Some(DeviceState::Pending));
+    assert_eq!(p.state(&[2; 32]), None);
+}
+
+#[test]
 fn pending_device_passes_only_host_info_and_registration() {
     assert_eq!(gate(DeviceState::Pending, METHOD_HOST_INFO), Ok(()));
     assert_eq!(

@@ -5,6 +5,8 @@
 //! against a host-issued, single-use one. The authorization-list checks (T19) are in `authz`.
 
 // `Verifier::with_roots` trusts arbitrary roots: a release build must never carry it.
+// Deliberate: release-profile tests that enable test-support fail to compile by design (this
+// repository has no CI or release-profile test job); run tests in the debug profile.
 #[cfg(all(feature = "test-support", not(debug_assertions)))]
 compile_error!("test-support is for tests only");
 

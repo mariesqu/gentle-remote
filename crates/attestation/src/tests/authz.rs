@@ -217,8 +217,16 @@ fn the_proof_carries_the_registration_keys_point_and_the_level() {
     assert_eq!(p.verified.sec1()[..], *key.public_key_raw());
     assert_eq!(p.verified.security_level(), SecurityLevel::StrongBox);
     assert_eq!(p.verified.security_level(), p.security_level);
-    // The Debug output never prints the key.
-    assert!(!format!("{:?}", p.verified).contains("sec1"));
+    // The Debug output is exactly the level: no key byte, as a list or as hex.
+    let dbg = format!("{:?}", p.verified);
+    assert_eq!(dbg, "VerifiedKey { level: StrongBox, .. }");
+    assert!(!dbg.contains(&format!("{:?}", key.public_key_raw())));
+    let hex: String = key
+        .public_key_raw()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(!dbg.to_lowercase().contains(&hex));
 }
 
 #[test]
