@@ -81,9 +81,8 @@ pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
 
 /// Create the temp file: mode 0600 on Unix, `create_new` everywhere.
 ///
-/// Known surviving mutant: dropping `create_new` is not caught, because the temp name is
-/// random (64 bits) and a collision cannot be forced; `write_via_temp` is tested for the
-/// collision outcome by pre-creating the file, which `create_new` is what turns into an error.
+/// `create_new` is what turns a pre-existing file at the temp name into an error; the
+/// collision test through `write_via_temp` pre-creates that file and fails if it is dropped.
 fn create_temp(tmp: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);

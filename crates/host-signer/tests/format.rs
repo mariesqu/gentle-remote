@@ -1,5 +1,8 @@
 //! Regression probes from the independent T13 verification (ADR-0017 key file, KDF caps, blob
 //! mode bits). Each test names the surviving mutant it kills.
+//!
+//! These use the weak test parameters, which exist only with `test-support`; the crate's own
+//! tests always have it, through the self dev-dependency in `Cargo.toml`.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
@@ -188,7 +191,8 @@ fn setuid_bit_on_the_blob_is_refused() {
 /// that starts with 0x04. This pins that behavior at `open`, so the check stays removed safely.
 #[test]
 fn public_key_with_another_prefix_is_refused_at_open() {
-    for prefix in [0x00u8, 0x02, 0x03, 0x05] {
+    // 0x06 and 0x07 are the SEC1 hybrid encodings, also 65 bytes long.
+    for prefix in [0x00u8, 0x02, 0x03, 0x05, 0x06, 0x07] {
         let (_d, p, _s) = fresh();
         let mut b = fs::read(&p).unwrap();
         b[57] = prefix;
