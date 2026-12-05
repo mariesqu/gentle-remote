@@ -294,6 +294,12 @@ pub(crate) fn verify(
     // provisioning extension present the attestation extension must be in the very next
     // certificate (towards the leaf) from the provisioning one nearest the root.
     // The anchor (always last) is a root: it never carries an attestation, so it is not searched.
+    //
+    // Rejecting more than one attestation extension (`MultipleAttestation`) is DELIBERATELY
+    // stricter than Google's "trust the nearest one to the root": we accept no chain whose
+    // extra extensions we would have to ignore. A future attest-key chain (a leaf attested by
+    // an intermediate that itself carries an attestation) would legitimately hold two, and this
+    // rule would have to be revisited then.
     let issued = &path[..path.len() - 1];
     let total: usize = issued
         .iter()
