@@ -5,13 +5,16 @@ use p256::ecdsa::Signature;
 /// Why a signature was not produced. No variant carries key material.
 #[derive(Debug, thiserror::Error)]
 pub enum SignError {
-    /// The presence check (Touch ID or password) failed or was not given; no signature exists.
+    /// The presence check (passphrase, Touch ID or password) failed or was not given; no
+    /// signature exists. For the passphrase signer this is also what a failed authentication
+    /// of the key file looks like, because a wrong passphrase and a modified ciphertext are
+    /// indistinguishable by design.
     #[error("user presence not given")]
     PresenceNotGiven,
     /// The user dismissed the presence prompt.
     #[error("signing cancelled")]
     Cancelled,
-    /// The Secure Enclave (or the key in it) is not available.
+    /// The signing backend (or the key in it) is not available.
     #[error("secure enclave unavailable: {0}")]
     Unavailable(String),
     /// Reading or writing the key blob failed.
@@ -20,7 +23,29 @@ pub enum SignError {
     /// The backend returned something that is not an ECDSA signature.
     #[error("backend returned a malformed signature")]
     Malformed,
+    /// The key file was refused by the blob layer (missing, symlink, wide mode, wrong owner).
+    #[error("key file refused: {0}")]
+    KeyFile(#[from] crate::blob::BlobError),
+    /// The key file is structurally invalid or inconsistent: bad magic, length, public key or
+    /// header. Nothing was signed.
+    #[error("key file is corrupt")]
+    KeyFileCorrupt,
+    /// The key file declares a version this build does not know.
+    #[error("unsupported key file version {0}")]
+    UnsupportedVersion(u8),
+    /// The key file's KDF parameters are below the ADR-0017 minimum (or above the sanity cap).
+    #[error("key file KDF parameters are outside the allowed range")]
+    WeakKdfParams,
+    /// The two passphrases typed at creation differ.
+    #[error("the two passphrases do not match")]
+    PassphraseMismatch,
+    /// The passphrase is shorter than the minimum length.
+    #[error("the passphrase must be at least {MIN_PASSPHRASE_CHARS} characters")]
+    PassphraseTooShort,
 }
+
+/// Minimum passphrase length in characters (ADR-0017).
+pub const MIN_PASSPHRASE_CHARS: usize = 12;
 
 /// Signs registry records. Implementations must return exactly the registry's signature format.
 pub trait Signer {

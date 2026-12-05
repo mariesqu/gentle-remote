@@ -160,13 +160,13 @@ fn fifo_is_refused_without_blocking() {
         .status()
         .unwrap();
     assert!(status.success());
-    // A blocking open of a FIFO with no writer would hang this test.
+    // The lstat pre-check refuses the FIFO before any open, so this proves only the public
+    // result. The open step itself (O_NONBLOCK, no hang) is unit-tested in `src/blob.rs`
+    // (`fifo_reaches_the_open_and_is_refused_without_blocking`).
     assert!(matches!(read_blob(&p), Err(BlobError::NotRegular)));
 }
 
-// Not tested: `BlobError::NotOwned` and `BlobError::DirSync`. A file owned by another uid can be
-// made only by root, and a directory fsync that fails after a successful rename needs fault
-// injection; this crate has neither.
+// `NotOwned` (root-gated) and `DirSync` (injected sync) are unit-tested in `src/blob.rs`.
 #[test]
 fn own_file_passes_the_owner_check() {
     let d = tempfile::tempdir().unwrap();
