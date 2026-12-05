@@ -15,3 +15,4 @@ Target decisions (ADR-0004, 0005 and 0006 are superseded by ADR-0015); implement
 - [Interoperability CI](0013-interop-ci.md)
 - [Minimize upstream divergence](0014-upstream-divergence.md)
 - [Attach to Gentle Shell CLI](0015-attach-to-gentle-shell-cli.md) (supersedes 0004, 0005, 0006)
+- [EPIC-3 registry and attestation decisions](0016-epic-3-registry-and-attestation.md) (Accepted 2026-12-04)
