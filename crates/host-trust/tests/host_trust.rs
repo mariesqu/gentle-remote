@@ -1,9 +1,13 @@
 //! T15 tests: real chains built with `registry-writer` and the test-support `SoftwareSigner`,
-//! real pins taken with `phone-pin` exactly as a phone does at pairing (the operator confirms
-//! the record's digest against the terminal fingerprint).
+//! real pins taken with `phone-pin` exactly as a phone does at pairing (the helper builds
+//! already-confirmed pins: the operator confirms the head digest out of band, and the registry
+//! key fingerprint the terminal prints is of the signing key, a different value from the
+//! record digest the phone pins).
 
 use gentle_remote_host_signer::{Signer as _, SoftwareSigner};
-use gentle_remote_host_trust::{PhoneRefusal, StartCheck, StartError, check_phone_pin};
+use gentle_remote_host_trust::{
+    PhoneCheckError, PhoneRefusal, StartCheck, StartError, check_phone_pin, check_phone_pin_fresh,
+};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_phone_pin::Pin;
 use gentle_remote_registry_writer::Loaded;
@@ -46,8 +50,11 @@ fn chain(path: &Path, signer: &SoftwareSigner, labels: &[&str]) -> Loaded {
     load(path).unwrap()
 }
 
-/// The pin a phone takes at `counter` of `loaded`: at pairing the phone receives the full head
-/// record and pins it when the operator confirms its SHA-256 against the terminal fingerprint.
+/// The pin a phone holds at `counter` of `loaded`, built as an already-confirmed pin. At
+/// pairing the phone receives the full head record and pins its digest, counter and SE
+/// public key only after the operator confirms the head digest out of band; the registry key
+/// fingerprint the terminal prints (the start check's, of the signing key) is a different
+/// value from the record digest, and that confirmation is assumed to have happened here.
 fn pin_at(loaded: &Loaded, counter: u64) -> Pin {
     let rec = &loaded.records[usize::try_from(counter - 1).unwrap()];
     Pin::from_pairing(&rec.encode(), &rec.digest()).unwrap()
@@ -207,6 +214,23 @@ fn phone_behind_the_head_gets_the_catch_up_records_after_its_counter() {
 }
 
 #[test]
+fn catch_up_is_taken_by_counter_not_by_slice_offset() {
+    let (_dir, path) = temp();
+    let signer = SoftwareSigner::generate();
+    let mut loaded = chain(&path, &signer, &["a", "b", "c"]); // counters 1..=4
+    // A hand-built `records` vector no loader can produce (the loader verifies contiguous
+    // counters): a stale duplicate of counter 2 sitting after counter 3. The catch-up must
+    // be taken by counter, like the pinned-record lookup, never serving a record at or
+    // behind the pin.
+    let stale = loaded.records[1].clone();
+    loaded.records.insert(3, stale);
+    let pin = pin_at(&loaded, 2);
+    let ok = check_phone_pin(&loaded, &pin).unwrap();
+    let counters: Vec<u64> = ok.records.iter().map(|r| r.counter).collect();
+    assert_eq!(counters, [3, 4]);
+}
+
+#[test]
 fn phone_ahead_of_the_local_head_is_a_rollback() {
     let (_dir, path) = temp();
     let signer = SoftwareSigner::generate();
@@ -331,4 +355,78 @@ fn phone_counter_naming_no_record_is_refused() {
         check_phone_pin(&loaded, &pin).unwrap_err(),
         PhoneRefusal::UnknownRecord { counter: 0 }
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fresh per-connection entry point
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn phone_pin_fresh_catches_a_rollback_after_start() {
+    let (_dir, path) = temp();
+    let signer = SoftwareSigner::generate();
+    let mut w = RegistryWriter::create(&path, &signer, DeviceList::default())
+        .unwrap()
+        .0;
+    w.apply(Change::Pair(device("a"))).unwrap();
+    w.apply(Change::Pair(device("b"))).unwrap();
+    let older = std::fs::read(&path).unwrap(); // head 3
+    w.apply(Change::Pair(device("c"))).unwrap();
+    w.apply(Change::Pair(device("d"))).unwrap(); // head 5
+    // What the host loaded at start, before the rollback: a stale `Loaded` cannot see the
+    // disk, so only a fresh load can catch what happened after start.
+    let at_start = load(&path).unwrap();
+    let pin = pin_at(&at_start, 5);
+
+    // The registry file is rolled back after start: the stale start-time `Loaded` still
+    // accepts the pin, and the fresh entry point refuses it.
+    std::fs::write(&path, &older).unwrap();
+    assert!(
+        check_phone_pin(&at_start, &pin).is_ok(),
+        "a stale start-time load cannot see the disk rollback"
+    );
+    let err = check_phone_pin_fresh(&path, &pin).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PhoneCheckError::Refused(PhoneRefusal::PinAhead { pin: 5, head: 3 })
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn phone_pin_fresh_accepts_a_pin_equal_to_the_fresh_head() {
+    let (_dir, path) = temp();
+    let signer = SoftwareSigner::generate();
+    let loaded = chain(&path, &signer, &["a", "b"]);
+    let pin = pin_at(&loaded, 3);
+    let ok = check_phone_pin_fresh(&path, &pin).unwrap();
+    assert_eq!(ok.head, loaded.head);
+    assert!(ok.records.is_empty());
+}
+
+#[test]
+fn phone_pin_fresh_maps_load_failures_to_the_start_errors() {
+    let (_dir, path) = temp();
+    let signer = SoftwareSigner::generate();
+    let loaded = chain(&path, &signer, &["a"]);
+    let pin = pin_at(&loaded, 2);
+    // A missing registry is fail closed exactly like at start.
+    let absent = path.parent().unwrap().join("absent.bin");
+    let err = check_phone_pin_fresh(&absent, &pin).unwrap_err();
+    assert!(
+        matches!(err, PhoneCheckError::Load(StartError::Missing)),
+        "{err:?}"
+    );
+    // A corrupt registry too.
+    std::fs::write(&path, b"garbage").unwrap();
+    let err = check_phone_pin_fresh(&path, &pin).unwrap_err();
+    assert!(
+        matches!(err, PhoneCheckError::Load(StartError::Corrupt(_))),
+        "{err:?}"
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("unpaired"), "{msg}");
+    assert!(msg.contains("passphrase"), "{msg}");
 }
