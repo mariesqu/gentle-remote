@@ -44,14 +44,22 @@ struct Entry {
     expires: SystemTime,
 }
 
+/// Longest accepted challenge lifetime.
+const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl ChallengeStore {
-    pub fn new(clock: Arc<dyn Clock>, ttl: Duration, max: usize) -> Self {
-        Self {
+    /// `ttl` must be non-zero and at most 24 h, otherwise `BadTtl`: checked here so that `issue`
+    /// cannot fail on the lifetime.
+    pub fn new(clock: Arc<dyn Clock>, ttl: Duration, max: usize) -> Result<Self, ChallengeError> {
+        if ttl.is_zero() || ttl > MAX_TTL {
+            return Err(ChallengeError::BadTtl);
+        }
+        Ok(Self {
             clock,
             ttl,
             max,
             entries: Mutex::new(Vec::new()),
-        }
+        })
     }
 
     /// Issue a fresh 32-byte OS-CSPRNG challenge, replacing any outstanding one for the same

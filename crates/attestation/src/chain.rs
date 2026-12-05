@@ -21,6 +21,19 @@ const ECDSA_SHA384: der::oid::ObjectIdentifier =
 const RSA_SHA256: der::oid::ObjectIdentifier =
     der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
 
+/// A trusted root, parsed once at `Verifier` construction.
+pub(crate) struct PinnedRoot {
+    der: Vec<u8>,
+    cert: Certificate,
+}
+
+impl PinnedRoot {
+    pub(crate) fn new(der: Vec<u8>) -> Option<Self> {
+        let cert = Certificate::from_der(&der).ok()?;
+        Some(Self { der, cert })
+    }
+}
+
 /// Decode a pinned PEM constant; a corrupt constant is a build defect, caught at construction.
 pub(crate) fn pem_to_der(pem: &str) -> Vec<u8> {
     let cert = Certificate::from_pem(pem.as_bytes()).expect("pinned root PEM is valid");
@@ -94,7 +107,7 @@ fn is_valid_ca(cert: &Certificate, below: usize) -> bool {
 /// Validate `chain_der` (leaf first) against `roots` (DER) at `now`, and every serial against `list`.
 pub(crate) fn verify(
     chain_der: &[Vec<u8>],
-    roots: &[Vec<u8>],
+    roots: &[PinnedRoot],
     list: &RevocationList,
     now: SystemTime,
 ) -> Result<Attested, Error> {
@@ -109,27 +122,26 @@ pub(crate) fn verify(
     // public key of one (a re-issued or superseded root: replaced by the pinned root, whose own
     // validity then applies), or is issued and signed by one.
     let last = chain_der.len() - 1;
-    let pinned: Vec<Certificate> = roots
-        .iter()
-        .filter_map(|r| Certificate::from_der(r).ok())
-        .collect();
     let tbs_last = path[last].tbs_certificate();
-    let same_root = |r: &&Certificate| {
-        let t = r.tbs_certificate();
+    let same_root = |r: &&PinnedRoot| {
+        let t = r.cert.tbs_certificate();
         t.subject() == tbs_last.subject()
             && t.subject_public_key_info() == tbs_last.subject_public_key_info()
     };
-    if roots.iter().any(|r| *r == chain_der[last]) {
+    if roots.iter().any(|r| r.der == chain_der[last]) {
         // Exactly a pinned root.
-    } else if let (true, Some(root)) = (last > 0, pinned.iter().find(same_root)) {
-        path[last] = root.clone();
+    } else if let (true, Some(root)) = (last > 0, roots.iter().find(same_root)) {
+        path[last] = root.cert.clone();
     } else {
-        let issued = |r: &&Certificate| {
-            r.tbs_certificate().subject() == tbs_last.issuer()
-                && signed_by(&path[last], r.tbs_certificate().subject_public_key_info())
+        let issued = |r: &&PinnedRoot| {
+            r.cert.tbs_certificate().subject() == tbs_last.issuer()
+                && signed_by(
+                    &path[last],
+                    r.cert.tbs_certificate().subject_public_key_info(),
+                )
         };
-        let root = pinned.iter().find(issued).ok_or(Error::UntrustedRoot)?;
-        path.push(root.clone());
+        let root = roots.iter().find(issued).ok_or(Error::UntrustedRoot)?;
+        path.push(root.cert.clone());
     }
     for (i, c) in path.iter().enumerate() {
         let tbs = c.tbs_certificate();

@@ -52,8 +52,10 @@ pub enum Error {
     UntrustedRoot,
     #[error("certificate {0} is listed in the revocation status list")]
     Revoked(usize),
-    #[error("no fresh revocation status list is available")]
-    NoFreshRevocationList,
+    #[error("no fresh revocation status list is available: {0}")]
+    NoFreshRevocationList(String),
+    #[error("revocation status list fetch failed moments ago; retry shortly")]
+    RevocationBackoff,
     #[error("the leaf has no well-formed key attestation extension")]
     NoAttestation,
     #[error("attestation challenge rejected: {0}")]
@@ -71,7 +73,7 @@ pub struct Attested {
 
 /// Chain verifier bound to a set of trusted roots and a revocation cache.
 pub struct Verifier {
-    roots: Vec<Vec<u8>>,
+    roots: Vec<chain::PinnedRoot>,
     revocation: RevocationCache,
     clock: Arc<dyn Clock>,
 }
@@ -102,7 +104,11 @@ impl Verifier {
     ) -> Self {
         let revocation = RevocationCache::new(source, clock.clone());
         Self {
-            roots,
+            // Parsed once here; an unparsable root is dropped, which can only reduce trust.
+            roots: roots
+                .into_iter()
+                .filter_map(chain::PinnedRoot::new)
+                .collect(),
             revocation,
             clock,
         }
