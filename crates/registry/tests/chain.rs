@@ -236,11 +236,70 @@ fn replace_both_passes_the_per_load_check() {
 }
 
 #[test]
+fn a_verified_head_carries_the_devices_digest_of_its_head_record() {
+    // Each record has a distinct devices digest (byte = counter), so a stale one is detectable.
+    let c = chain(3);
+    let h = verify_chain(&c).unwrap();
+    assert_eq!(h.devices(), Some(&[3u8; 32]));
+    assert_eq!(verify_chain(&c[..2]).unwrap().devices(), Some(&[2u8; 32]));
+    assert_eq!(
+        verify_anchored(&c, &c[2].digest()).unwrap().devices(),
+        Some(&[3u8; 32])
+    );
+    // A rotation record's own digest is the one reported, not the first record's.
+    let r = rotation();
+    assert_eq!(verify_chain(&r).unwrap().devices(), Some(&[3u8; 32]));
+    // An extension reports the digest of its last record; an empty one returns the pin as is.
+    let pin = pin_of(&c[0]);
+    assert_eq!(
+        verify_extension(&pin, &c[1..]).unwrap().devices(),
+        Some(&[3u8; 32])
+    );
+    assert_eq!(verify_extension(&pin, &[]).unwrap().devices(), None);
+    // A pin rebuilt from storage does not claim a devices digest.
+    assert_eq!(pin.devices(), None);
+    // A refused chain yields no head, hence no digest to compare against.
+    let mut bad = chain(2);
+    bad[1].prev[0] ^= 1;
+    assert!(verify_chain(&bad).is_err());
+}
+
+#[test]
+fn verified_head_equals_from_pinned_with_same_counter_digest_and_key() {
+    let c = rotation();
+    let h = verify_chain(&c).unwrap();
+    assert!(h.devices().is_some());
+    let pinned = VerifiedHead::from_pinned(h.counter(), *h.digest(), *h.key());
+    assert_eq!(h, pinned);
+    assert_eq!(pinned, h);
+    let other = VerifiedHead::from_pinned(h.counter() + 1, *h.digest(), *h.key());
+    assert_ne!(h, other);
+    // A differing digest or a differing key makes the heads unequal.
+    let mut digest = *h.digest();
+    digest[0] ^= 1;
+    assert_ne!(h, VerifiedHead::from_pinned(h.counter(), digest, *h.key()));
+    assert_ne!(VerifiedHead::from_pinned(h.counter(), digest, *h.key()), h);
+    let foreign = *sk(9).verifying_key();
+    assert_ne!(*h.key(), foreign);
+    assert_ne!(
+        h,
+        VerifiedHead::from_pinned(h.counter(), *h.digest(), foreign)
+    );
+    assert_ne!(
+        VerifiedHead::from_pinned(h.counter(), *h.digest(), foreign),
+        h
+    );
+}
+
+#[test]
 fn extension_of_a_pin() {
     let c = rotation();
     let pin = pin_of(&c[0]);
     let h = verify_extension(&pin, &c[1..]).unwrap();
+    // Equal to the pin of the last record (identity is counter, digest and key); the verified
+    // head also carries that record's devices digest, which a rebuilt pin does not.
     assert_eq!(h, pin_of(&c[2]));
+    assert_eq!(h.devices(), Some(&c[2].devices));
     // Intended: an empty extension returns the given pin unchanged.
     assert_eq!(verify_extension(&pin, &[]).unwrap(), pin);
     // The first extension record must be signed by the pinned key and follow the pin.
