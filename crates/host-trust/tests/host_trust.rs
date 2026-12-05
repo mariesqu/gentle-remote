@@ -147,6 +147,36 @@ fn start_refuses_a_tampered_device_list() {
     assert!(matches!(err, StartError::Corrupt(_)), "{err:?}");
 }
 
+/// Reading the registry fails with an I/O error: the message fails closed and names the
+/// repair like every other variant, without key material.
+#[cfg(unix)]
+#[test]
+fn start_io_error_fails_closed_with_the_repair_instructions() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, path) = temp();
+    let signer = SoftwareSigner::generate();
+    chain(&path, &signer, &["a"]);
+    // Root reads mode 000 files: skip there (the established hardening.rs pattern).
+    let probe = dir.path().join("probe");
+    std::fs::write(&probe, b"x").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&probe).is_ok() {
+        eprintln!("SKIPPED: running as a user that ignores file modes");
+        return;
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let err = StartCheck::run(&path, &signer.public_key()).unwrap_err();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(&err, StartError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{err:?}"
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("unpaired"), "{msg}");
+    assert!(msg.contains("passphrase"), "{msg}");
+    assert!(msg.contains("terminal confirmation"), "{msg}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Phone-anchor check
 // ---------------------------------------------------------------------------------------------

@@ -80,8 +80,12 @@ pub enum StartError {
         "the registry's current key is not this host's signing key: all devices are unpaired and re-pairing needs terminal confirmation plus the passphrase"
     )]
     SignerKeyMismatch,
-    /// Reading the registry failed.
-    #[error("registry I/O error: {0}")]
+    /// Reading the registry failed: remote access stays off and all devices are unpaired
+    /// until the registry is readable or re-created; re-pairing needs terminal confirmation
+    /// plus the passphrase.
+    #[error(
+        "registry I/O error ({0}): all devices are unpaired and re-pairing needs terminal confirmation plus the passphrase"
+    )]
     Io(#[from] std::io::Error),
 }
 
@@ -196,13 +200,15 @@ pub fn check_phone_pin(chain: &Loaded, pin: &Pin) -> Result<CatchUp, PhoneRefusa
             head: head.counter(),
         });
     }
-    // Counters are contiguous from 1 (the loader verified the chain), so index = counter - 1;
-    // a counter of 0 names no record. The counter re-check keeps a hand-made `Loaded` honest.
+    // Counters are contiguous from 1, so index = counter - 1; a counter of 0 names no record.
     let pinned = pin
         .counter
         .checked_sub(1)
         .and_then(|at| usize::try_from(at).ok())
         .and_then(|at| chain.records.get(at));
+    // Defensive guard for a hand-built `Loaded`: for a loader-produced chain this filter is
+    // equivalent (the counters are contiguous, verified by `verify_chain`), so it only keeps
+    // a hand-assembled `records` vector from being read at the wrong offset.
     let Some(pinned) = pinned.filter(|r| r.counter == pin.counter) else {
         return Err(PhoneRefusal::UnknownRecord {
             counter: pin.counter,
