@@ -283,15 +283,19 @@ impl Client {
         let (reader, writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
         let mut writer = writer;
-        // The ADR-0018 exchange: connect through the host proof, one attempt, one budget.
+        // The ADR-0018 exchange: connect through the host proof, one attempt, one budget. The
+        // deadline also goes into the exchange itself (a buffered proof at the deadline would
+        // complete before this outer timeout fires); the outer timeout guards pending reads.
+        let auth_deadline = deadline_after(config.auth_timeout);
         timeout_at(
-            deadline_after(config.auth_timeout),
+            auth_deadline,
             auth::host_exchange(
                 &mut reader,
                 &mut writer,
                 &secret,
                 &channel,
                 config.max_line_bytes,
+                auth_deadline,
             ),
         )
         .await

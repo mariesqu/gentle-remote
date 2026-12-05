@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::Error;
 
@@ -112,14 +113,17 @@ where
 
 /// The host role of the exchange (ADR-0018): send `auth.init`, verify the bridge's `auth.proof`
 /// in constant time, then send the host's proof. The caller bounds the whole exchange with one
-/// deadline (exactly 2,000 ms from the connect, one attempt) and abandons the connection on any
-/// failure. Not cancel safe: a dropped call ends the connection.
+/// absolute deadline (exactly 2,000 ms from the connect, one attempt) and abandons the
+/// connection on any failure. The deadline is re-checked after the verify, because an outer
+/// `tokio::time::timeout` polls this future first and a buffered proof would let a ready read
+/// and write finish before the timer fires. Not cancel safe: a dropped call ends the connection.
 pub(crate) async fn host_exchange<R, W>(
     reader: &mut R,
     writer: &mut W,
     secret: &[u8; MAC_BYTES],
     channel: &str,
     max_line: usize,
+    deadline: Instant,
 ) -> Result<(), Error>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -162,6 +166,13 @@ where
         return Err(Error::Auth("the bridge's proof does not verify".into()));
     }
 
+    // A proof buffered at the deadline still wins the outer `tokio::time::timeout` poll: the
+    // inner future is polled first and a ready read and write complete before the timer fires.
+    // So the exchange enforces its own budget: past the deadline the host proves nothing.
+    if Instant::now() >= deadline {
+        return Err(Error::Timeout("auth"));
+    }
+
     // 3. host → bridge: {"t":"auth.proof","v":1,"mac":MH}
     let host_mac = compute_mac(secret, ROLE_HOST, &host_nonce, &bridge_nonce, channel);
     write_frame(
@@ -174,4 +185,58 @@ where
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod deadline_check {
+    use super::*;
+
+    /// The finding: a proof buffered at the deadline wins an outer `tokio::time::timeout` poll
+    /// (the inner future runs first), so the write escaped the budget. Deterministic: the
+    /// deadline is already past, over a duplex pair, with no outer timeout.
+    #[tokio::test]
+    async fn the_host_writes_no_proof_once_the_deadline_has_passed() {
+        let deadline = Instant::now();
+        let secret = [0x5au8; MAC_BYTES];
+        let channel = "deadline";
+        let (host, fake) = tokio::io::duplex(8192);
+        let (host_rd, mut host_wr) = tokio::io::split(host);
+        let (fake_rd, mut fake_wr) = tokio::io::split(fake);
+        let mut host_rd = tokio::io::BufReader::new(host_rd);
+        let mut fake_rd = tokio::io::BufReader::new(fake_rd);
+        // The exchange owns its halves, so they close when it ends: the fake side sees EOF.
+        let exchange = async move {
+            host_exchange(&mut host_rd, &mut host_wr, &secret, channel, 1024, deadline).await
+        };
+        // The fake bridge: `auth.init` in, a proof that verifies out.
+        let bridge = async {
+            let init = read_auth_frame(&mut fake_rd, 1024)
+                .await
+                .expect("auth.init");
+            let AuthFrame::Init { nonce, .. } = init else {
+                panic!("the host did not speak first with auth.init")
+            };
+            let host_nonce = decode32(&nonce).expect("a 32-byte nonce");
+            let bridge_nonce = [1u8; MAC_BYTES];
+            let mac = compute_mac(&secret, ROLE_BRIDGE, &host_nonce, &bridge_nonce, channel);
+            let frame = AuthFrame::Proof {
+                v: AUTH_VERSION,
+                nonce: Some(encode32(&bridge_nonce)),
+                mac: Some(encode32(&mac)),
+            };
+            write_frame(&mut fake_wr, &frame)
+                .await
+                .expect("write the bridge proof");
+        };
+        let (result, ()) = tokio::join!(exchange, bridge);
+        // No host proof before the EOF: an escaped proof would be read here first.
+        let mut line = String::new();
+        let read = fake_rd.read_line(&mut line).await.expect("read");
+        assert_eq!(read, 0, "the host proof escaped: {line:?}");
+        match result {
+            Err(Error::Timeout(stage)) => assert_eq!(stage, "auth"),
+            Err(other) => panic!("expected the auth deadline error, got {other:?}"),
+            Ok(()) => panic!("the exchange completed past its deadline"),
+        }
+    }
 }
