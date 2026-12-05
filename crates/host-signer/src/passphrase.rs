@@ -25,8 +25,12 @@
 //! still a curve point) are indistinguishable: both fail authentication and report
 //! `PresenceNotGiven`. Distinct errors exist only for what is checkable without the key
 //! (magic, version, length, a public key that is not a curve point, parameters out of range).
-//! `rpassword` returns the typed passphrase as a plain `String` that is zeroized only after it
-//! is copied into a `Zeroizing<String>`; the intermediate allocation is not under our control.
+//! `rpassword` 7.5.5 moves its buffer out of the reader (`into_inner`), so the `Zeroizing<String>`
+//! wraps and wipes the final allocation. Not wiped, and not under our control: the intermediate
+//! buffers left behind when the string grows while the owner types (rtoolbox `SafeString`), and
+//! the copy made by a Ctrl-W (delete word). An end of input while reading returns `Ok` with the
+//! partial passphrase typed so far, which is harmless: it is too short at creation and fails
+//! authentication at signing.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -73,6 +77,11 @@ pub trait PassphrasePrompt {
 /// **Untested:** reading the terminal needs a TTY, which no automated test here has, so
 /// `passphrase` itself is covered only by the attended run (EPIC-3 T24). The error mapping it
 /// uses is unit-tested.
+///
+/// Memory: the returned `Zeroizing<String>` wipes the final allocation (`rpassword` moves its
+/// buffer out). The intermediate buffers left when the string grows while typing, and the copy
+/// made by Ctrl-W, are not wiped. An end of input mid-line returns `Ok` with the partial
+/// passphrase, which is harmless: too short at creation, fails authentication at signing.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TerminalPrompt;
 
@@ -86,6 +95,11 @@ impl PassphrasePrompt for TerminalPrompt {
 
 /// End of input and an interrupt at the prompt are the owner declining; anything else is I/O.
 /// Split out of `TerminalPrompt` so it is unit-tested without a terminal.
+///
+/// Not every end of input reaches here: when the input stream ends while reading, `rpassword`
+/// 7.5.5 returns `Ok` with the partial (possibly empty) passphrase, which is harmless: too
+/// short at creation, fails authentication at signing. `UnexpectedEof` arises from Ctrl-D on an
+/// empty line.
 fn map_prompt_error(e: std::io::Error) -> SignError {
     if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::Interrupted) {
         SignError::Cancelled
@@ -134,14 +148,21 @@ pub fn check_kdf_params(params: KdfParams, allow_weak: bool) -> Result<(), SignE
         return Err(SignError::WeakKdfParams);
     }
     let d = KdfParams::DEFAULT;
+    // Known equivalent mutant: `p < d.p` can never differ from the original, because `p >= 1`
+    // is already enforced above and `d.p` is 1.
     if !allow_weak && (m_kib < d.m_kib || t < d.t || p < d.p) {
         return Err(SignError::WeakKdfParams);
     }
     Ok(())
 }
 
-/// Whether this build accepts files below the ADR minimum.
-const ALLOW_WEAK: bool = cfg!(feature = "test-support");
+/// Whether this build accepts files below the ADR minimum. Every production entry point
+/// (`open`, `sign`) passes this value, never a literal.
+///
+/// Residual: every test build enables `test-support`, so the production value (`false`) is
+/// exercised only in non-test-support builds; tests pin the rule structurally instead
+/// (`allow_weak_is_exactly_the_test_support_feature`, `open_inner` with `false`).
+pub(crate) const ALLOW_WEAK: bool = cfg!(feature = "test-support");
 
 fn derive_key(
     passphrase: &str,
@@ -200,7 +221,9 @@ fn parse(bytes: &[u8], allow_weak: bool) -> Result<Parsed<'_>, SignError> {
     let public_key: [u8; PUB_LEN] = bytes[57..57 + PUB_LEN]
         .try_into()
         .map_err(|_| SignError::KeyFileCorrupt)?;
-    if public_key[0] != 0x04 || VerifyingKey::from_sec1_bytes(&public_key).is_err() {
+    // No separate 0x04 prefix check: `from_sec1_bytes` on 65 bytes accepts only an uncompressed
+    // point, so one would be redundant (pinned by `public_key_with_another_prefix_is_refused_at_open`).
+    if VerifyingKey::from_sec1_bytes(&public_key).is_err() {
         return Err(SignError::KeyFileCorrupt);
     }
     Ok(Parsed {
@@ -463,6 +486,25 @@ mod tests {
         // The key file is in place and usable.
         let s = PassphraseSigner::open_inner(&path, Box::new(Fixed(PASS)), true).unwrap();
         assert!(s.sign(b"m").is_ok());
+    }
+
+    /// The production rule, structurally: weak files are accepted exactly when `test-support`
+    /// is on, so the constant cannot become an unconditional `true` unnoticed. In a build
+    /// without `test-support` this runs against the production value itself.
+    #[test]
+    fn allow_weak_is_exactly_the_test_support_feature() {
+        assert_eq!(ALLOW_WEAK, cfg!(feature = "test-support"));
+        let weak = KdfParams {
+            m_kib: 8,
+            t: 1,
+            p: 1,
+        };
+        assert!(matches!(
+            check_kdf_params(weak, false),
+            Err(SignError::WeakKdfParams)
+        ));
+        assert!(check_kdf_params(weak, true).is_ok());
+        assert!(check_kdf_params(KdfParams::DEFAULT, false).is_ok());
     }
 
     #[test]

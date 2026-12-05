@@ -28,7 +28,7 @@ The supported host platforms are therefore macOS, Linux and Windows.
 ## Consequences
 - The protection is weaker than hardware against same-user malware (keylogging, memory capture while signing, or capturing the typed passphrase). The owner accepted this weakness.
 - The passphrase cannot be recovered: losing it means re-setup and re-pairing.
-- A wrong passphrase and a modified key file (ciphertext, salt, nonce, parameters, or a different valid public key) are indistinguishable by design and both report that presence was not given; only structural damage (magic, version, length, a public key that is not a curve point, parameters out of range) has its own error.
+- A wrong passphrase and a key file modified before `open` (ciphertext, salt, nonce, parameters, or a different valid public key; all authenticated bytes) are indistinguishable by design and both report that presence was not given. A valid public key that changes **after** `open` is different: `sign` compares it with the key the signer was opened with, before any prompt, and reports `KeyFileCorrupt`. Only structural damage (magic, version, length, a public key that is not a curve point, parameters out of range) has its own error.
 - The T15 trust anchor (a Keychain item with an ACL naming the host binary and the extension's reader) is also macOS-only. Its platform-agnostic replacement must work on macOS, Linux and Windows and is an **OPEN item**, decided before T15 starts. This ADR does not decide it.
 - T24's attended Secure Enclave run is replaced by an attended passphrase run.
 - Other host parts must now be checked for Windows. **Open items, no decision here:**
