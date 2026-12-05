@@ -256,3 +256,35 @@ pub fn answer_relay_host_challenge(
     mac.update(transcript);
     Ok(mac.finalize().into_bytes().into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_fields;
+
+    fn field(name: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        out.extend_from_slice(value);
+        out
+    }
+
+    #[test]
+    fn parsing_stops_at_the_seventeenth_field_before_reading_the_rest() {
+        let mut input: Vec<u8> = (0..16)
+            .flat_map(|i| field(&format!("f{i}"), b"v"))
+            .collect();
+        assert!(
+            parse_fields(&input).is_some(),
+            "16 well-formed fields parse"
+        );
+        // A 17th field followed by bytes that are not a field at all: the parser must give up at
+        // the 17th name, so the malformed tail (which would otherwise also fail) is never reached.
+        input.extend(field("f16", b"v"));
+        assert!(parse_fields(&input).is_none());
+        // A length prefix claiming 4 GiB after the 17th field is never followed.
+        input.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(parse_fields(&input).is_none());
+    }
+}
