@@ -4,6 +4,15 @@
 //! revocation status list (24 h in-memory cache, fail closed) and matches the attested challenge
 //! against a host-issued, single-use one. The authorization-list checks (T19) are in `authz`.
 
+// `Verifier::with_roots` trusts arbitrary roots: a release build must never carry it.
+// Deliberate: release-profile tests that enable test-support fail to compile by design (this
+// repository has no CI or release-profile test job); run tests in the debug profile.
+// Limit: the guard keys on `debug_assertions`, so a profile that sets `debug-assertions = true`
+// in a release build would bypass it. No such profile exists in this workspace; do not add one.
+// `test-support` exposes only `with_roots`; it cannot create an `Attested` or a `VerifiedKey`.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("test-support is for tests only");
+
 mod authz;
 mod chain;
 mod challenge;
@@ -15,7 +24,9 @@ mod tests;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-pub use authz::{AuthzError, ExpectedApp, KeyProperties, SecurityLevel, verify_key_properties};
+pub use authz::{
+    AuthzError, ExpectedApp, KeyProperties, SecurityLevel, VerifiedKey, verify_key_properties,
+};
 pub use challenge::{ChallengeError, ChallengeStore};
 pub use revocation::{
     HttpRevocationSource, REVOCATION_URL, RevocationCache, RevocationList, RevocationSource,
@@ -109,14 +120,45 @@ impl Error {
 }
 
 /// A chain that passed every T18 check; T19 evaluates `extension` and `leaf_spki_der`.
+///
+/// The fields are private and there is no public constructor: only chain verification inside this
+/// crate creates one, so no other crate can build it from bytes of its choosing.
+///
+/// ```compile_fail,E0451
+/// let _ = gentle_remote_attestation::Attested {
+///     extension: Vec::new(),
+///     leaf_spki_der: Vec::new(),
+/// };
+/// ```
+///
+/// Rustdoc on stable does not enforce the pinned error code (a wrong code still passes), so the
+/// snippet above must have privacy as its only possible error. This sibling compiles the same
+/// items (the public type, the `Vec` fields' types and the public accessors) without the literal:
+///
+/// ```
+/// fn _same_items(a: &gentle_remote_attestation::Attested) -> (Vec<u8>, Vec<u8>) {
+///     (a.extension().to_vec(), a.leaf_spki_der().to_vec())
+/// }
+/// let _: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Attested {
+    extension: Vec<u8>,
+    leaf_spki_der: Vec<u8>,
+}
+
+impl Attested {
     /// The raw DER of the key attestation extension value (KeyDescription).
-    pub extension: Vec<u8>,
+    pub fn extension(&self) -> &[u8] {
+        &self.extension
+    }
+
     /// The DER SubjectPublicKeyInfo of the certificate that carries the attestation extension
     /// (the attested key; the leaf in every genuine chain, but not assumed to be).
     /// Google: <https://developer.android.com/privacy-and-security/security-key-attestation>.
-    pub leaf_spki_der: Vec<u8>,
+    pub fn leaf_spki_der(&self) -> &[u8] {
+        &self.leaf_spki_der
+    }
 }
 
 /// Prints lengths only: the attestation bytes identify a device and never belong in logs.
@@ -169,9 +211,11 @@ impl Verifier {
             .collect()
     }
 
-    /// Test-only: trust arbitrary DER roots. Never compiled into production builds.
-    #[cfg(test)]
-    pub(crate) fn with_roots(
+    /// Test-only: trust arbitrary DER roots. Compiled only for this crate's tests or with the
+    /// `test-support` feature, which only a `[dev-dependencies]` entry may enable; never part of a
+    /// production build.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_roots(
         roots: Vec<Vec<u8>>,
         source: Box<dyn RevocationSource>,
         clock: Arc<dyn Clock>,

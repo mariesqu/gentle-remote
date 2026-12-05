@@ -1,0 +1,27 @@
+[package]
+name = "gentle-remote-registration"
+version = "0.1.0"
+description = "Host-side approval-key registration exchange: single-use challenge, attestation verification, pending device (provisional types, Q5)."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gentle-remote-attestation = { path = "../attestation" }
+gentle-remote-pairing = { path = "../pairing" }
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt"] }
+
+[dev-dependencies]
+gentle-remote-e2ee = { path = "../e2ee" }
+# `test-support` is tests only (`RegistrationRequest::unverified`); never under [dependencies].
+gentle-remote-pairing = { path = "../pairing", features = ["test-support"] }
+# `test-support` is tests only; it must never appear under [dependencies].
+gentle-remote-attestation = { path = "../attestation", features = ["test-support"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros"] }

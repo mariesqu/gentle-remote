@@ -26,11 +26,7 @@ fn grant(n: u8) -> Grant {
 }
 
 fn request(level: ClaimedSecurityLevel) -> RegistrationRequest {
-    RegistrationRequest {
-        approval_key: key(),
-        claimed_level: level,
-        label: DeviceLabel::new(LABEL).unwrap(),
-    }
+    RegistrationRequest::unverified(key(), level, DeviceLabel::new(LABEL).unwrap())
 }
 
 const LABEL: &str = "Pixel 9 (Sam)";
@@ -83,10 +79,20 @@ fn registered(n: u8) -> PendingDevices {
 
 fn registered_with_capacity(capacity: usize, n: u8) -> PendingDevices {
     let mut p = PendingDevices::new(capacity);
+    p.allow_unverified_for_tests();
     p.admit(grant(n)).unwrap();
     p.register(&[n; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
     p
+}
+
+#[test]
+fn state_is_pending_only_for_a_pending_session() {
+    let mut p = PendingDevices::new(4);
+    assert_eq!(p.state(&[1; 32]), None);
+    p.admit(grant(1)).unwrap();
+    assert_eq!(p.state(&[1; 32]), Some(DeviceState::Pending));
+    assert_eq!(p.state(&[2; 32]), None);
 }
 
 #[test]
@@ -246,14 +252,15 @@ fn marks_are_escaped_in_display() {
 fn prompt_receives_the_display_form_and_store_the_raw_label() {
     let raw = "Ana’s \u{1F4F1}  \u{1b}[2J";
     let mut p = PendingDevices::new(1);
+    p.allow_unverified_for_tests();
     p.admit(grant(1)).unwrap();
     p.register(
         &[1; 32],
-        RegistrationRequest {
-            approval_key: key(),
-            claimed_level: ClaimedSecurityLevel::StrongBox,
-            label: DeviceLabel::new(raw).unwrap(),
-        },
+        RegistrationRequest::unverified(
+            key(),
+            ClaimedSecurityLevel::StrongBox,
+            DeviceLabel::new(raw).unwrap(),
+        ),
     )
     .unwrap();
     let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
@@ -355,7 +362,7 @@ fn confirmation_shows_fingerprint_and_level_then_persists_once() {
         store.saved[0].claimed_level,
         ClaimedSecurityLevel::StrongBox
     );
-    // TODO(T18) flips this once attestation is verified; until then the level is a claim.
+    // An unverified request stays a claim.
     assert!(!store.saved[0].attestation_verified);
     assert!(!p.is_pending(&[1; 32]));
     // Nothing left to confirm a second time.
@@ -606,4 +613,37 @@ fn admission_is_bounded_and_one_per_session() {
     p.admit(grant(1)).unwrap();
     assert_eq!(p.admit(grant(1)), Err(ActivationError::Duplicate));
     assert_eq!(p.admit(grant(2)), Err(ActivationError::Full));
+}
+
+#[test]
+fn confirm_refuses_an_unverified_request_before_the_prompt_unless_allowed() {
+    let mut p = PendingDevices::new(1);
+    p.admit(grant(1)).unwrap();
+    p.register(&[1; 32], request(ClaimedSecurityLevel::StrongBox))
+        .unwrap();
+    let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
+    assert_eq!(
+        p.confirm(&[1; 32], &mut prompt, &mut store, &alive),
+        Err(ActivationError::Unverified)
+    );
+    assert!(prompt.shown.is_empty() && store.saved.is_empty());
+    assert!(p.is_pending(&[1; 32]) && p.is_registered(&[1; 32]));
+    // The test-support switch lifts the refusal, and only for tests.
+    p.allow_unverified_for_tests();
+    p.confirm(&[1; 32], &mut prompt, &mut store, &alive)
+        .unwrap();
+    assert_eq!(prompt.shown.len(), 1);
+    assert_eq!(store.saved.len(), 1);
+}
+
+#[test]
+fn capacity_is_reported() {
+    assert_eq!(PendingDevices::new(7).capacity(), 7);
+}
+
+// A verified request cannot be built here: `VerifiedKey` has no public constructor, by design.
+// The registration crate's tests cover verified=true reaching the prompt and the store.
+#[test]
+fn an_unverified_request_is_never_marked_verified() {
+    assert!(!request(ClaimedSecurityLevel::StrongBox).attestation_verified());
 }

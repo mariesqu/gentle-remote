@@ -62,12 +62,18 @@ impl ChallengeStore {
         })
     }
 
+    /// The most live challenges this store holds at once.
+    pub fn capacity(&self) -> usize {
+        self.max
+    }
+
     /// Issue a fresh 32-byte OS-CSPRNG challenge, replacing any outstanding one for the same
-    /// device and channel. Fails with `Full` when `max` live challenges are outstanding.
+    /// device on any channel (one device holds at most one, so it cannot flood the store).
+    /// Fails with `Full` when `max` live challenges are outstanding.
     pub fn issue(&self, device: &str, channel: &str) -> Result<[u8; 32], ChallengeError> {
         let now = self.clock.now();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|e| e.expires > now && !(e.device == device && e.channel == channel));
+        entries.retain(|e| e.expires > now && e.device != device);
         if entries.len() >= self.max {
             return Err(ChallengeError::Full);
         }
