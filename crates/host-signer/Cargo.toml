@@ -1,7 +1,7 @@
 [package]
 name = "gentle-remote-host-signer"
 version = "0.1.0"
-description = "Host registry signer: Signer trait, 0600 key blob file, rotation proof of possession (ADR-0016 Q1/Q2, EPIC-3 T13)."
+description = "Host registry signer: Signer trait, passphrase-encrypted key file, 0600 blob file, rotation proof of possession (ADR-0017, EPIC-3 T13)."
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -25,12 +25,20 @@ workspace = true
 test-support = []
 
 [dependencies]
+# Audited RustCrypto primitives for the passphrase key file (ADR-0017): Argon2id + XChaCha20-Poly1305.
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4.3"
 p256 = { version = "0.14.0", features = ["ecdsa"] }
-# Safe wrappers (the workspace forbids unsafe) for the effective uid and the open flags
-# O_NOFOLLOW / O_NONBLOCK. Already in the lock file through tempfile.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
 thiserror = "2.0.21"
+# No-echo terminal passphrase reader (unix and windows).
+rpassword = "7.5.5"
+zeroize = "1.9.2"
+
+# Safe wrappers (the workspace forbids unsafe) for the effective uid and the open flags
+# O_NOFOLLOW / O_NONBLOCK. Unix only; already in the lock file through tempfile.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
 
 [dev-dependencies]
 # Self dev-dependency: this crate's own integration tests and doc tests get `test-support`.

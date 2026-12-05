@@ -1,17 +1,16 @@
-//! Host registry signer (EPIC-3 T13): the `Signer` trait the registry writer signs through, a
-//! 0600 key-blob file for the Secure Enclave key (design B: never keychain-persistent), and the
-//! rotation proof of possession of a new key.
+//! Host registry signer (EPIC-3 T13): the `Signer` trait the registry writer signs through, the
+//! default passphrase-encrypted key file ([`PassphraseSigner`], ADR-0017), the 0600 blob file
+//! it is stored in, and the rotation proof of possession of a new key.
 //!
 //! Signatures are raw `r || s`, low-S, ECDSA P-256 over SHA-256 of the message: exactly what
-//! `gentle-remote-registry` accepts. No Secure Enclave backend ships yet; see the probe in
-//! `examples/se_probe.rs` and the report of T13.
+//! `gentle-remote-registry` accepts. No hardware backend ships; the `Signer` trait keeps one
+//! possible later (see the probe in `examples/se_probe.rs` and ADR-0017).
 //!
-//! Unix only: the blob file relies on Unix modes, ownership and open flags.
+//! Platforms: macOS, Linux and Windows. On Unix the blob file enforces mode, owner and
+//! no-follow opens; on Windows see [`blob`](crate::read_blob) for what is and is not checked.
 //!
 //! Release profile: release-profile builds of all targets (`--release --all-targets`) and
 //! release-profile tests fail by design, see the `test-support` guard below.
-#[cfg(not(unix))]
-compile_error!("gentle-remote-host-signer supports Unix only");
 
 // `SoftwareSigner` signs with no presence check, which S4 requires of every real registry
 // change: a release build must never carry it. Deliberate: release-profile tests that enable
@@ -23,13 +22,17 @@ compile_error!("gentle-remote-host-signer supports Unix only");
 compile_error!("test-support is for tests only");
 
 mod blob;
+mod passphrase;
 mod rotation;
 mod signer;
 
 pub use blob::{BlobError, MAX_BLOB_LEN, read_blob, write_blob};
+pub use passphrase::{
+    KdfParams, PassphrasePrompt, PassphraseSigner, TerminalPrompt, check_kdf_params,
+};
 pub use rotation::{
     ROTATION_POP_TAG, RotationError, prove_rotation, rotation_challenge, verify_rotation_pop,
 };
 #[cfg(feature = "test-support")]
 pub use signer::SoftwareSigner;
-pub use signer::{SignError, Signer, der_to_raw_low_s};
+pub use signer::{MIN_PASSPHRASE_CHARS, SignError, Signer, der_to_raw_low_s};
