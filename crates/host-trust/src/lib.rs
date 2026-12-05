@@ -33,6 +33,12 @@
 //!   against its pin; the phone's data is read for the comparison and never trusted for
 //!   anything else.
 //!
+//! [`check_phone_pin`] compares only against the [`Loaded`] it is given and never re-reads the
+//! file, so callers must pass a load reloaded for the connection.
+//! [`check_phone_pin_fresh`] is that entry point: it loads the registry fresh, with the same
+//! loader and checks as [`StartCheck::run`], and then runs [`check_phone_pin`], so a registry
+//! rolled back on disk after start is caught here.
+//!
 //! **Fail closed** (S4, S25): on any refusal the host treats every device as unpaired and
 //! remote access is refused; re-pairing needs terminal confirmation plus the passphrase. This
 //! crate only decides and reports: it holds no device state, no key material, and no error or
@@ -183,10 +189,11 @@ pub enum PhoneRefusal {
 /// Compare a connecting phone's pin with the local verified chain and decide whether the phone
 /// may connect (ADR-0017 amendment: the phones are the anchor).
 ///
-/// `chain` must be a fresh [`load`] (or writer) result, reloaded for this connection: the
-/// loader refuses a registry edited after start on its next load (S13), and this function
-/// compares the pin against verified local state only. The phone's data is read for the
-/// comparison and never trusted for anything else.
+/// This function compares the pin only against the `Loaded` it is given: it never re-reads
+/// the registry file, so a `Loaded` kept from the start check cannot see a rollback that
+/// happened on disk after start. Callers must pass a load reloaded for this connection — or
+/// call [`check_phone_pin_fresh`], which does that reload and then runs this function. The
+/// phone's data is read for the comparison and never trusted for anything else.
 ///
 /// Accepts a pin that is the head or behind it on the same chain, returning the catch-up
 /// records after the pin's counter ([`CatchUp`], the `host.info` `since_counter` bound,
@@ -226,12 +233,51 @@ pub fn check_phone_pin(chain: &Loaded, pin: &Pin) -> Result<CatchUp, PhoneRefusa
             counter: pin.counter,
         });
     }
-    // Accepted: the pin is the head or behind it on the same chain. The catch-up is the
-    // records with a counter greater than the pin's (the exclusive `since_counter` bound).
-    let from = usize::try_from(pin.counter).expect("the pin is at or behind the head");
-    let records = chain.records.get(from..).unwrap_or(&[]).to_vec();
+    // Accepted: the pin is the head or behind it on the same chain. The catch-up is taken by
+    // counter (`r.counter > pin.counter`, the exclusive `since_counter` bound), matching the
+    // pinned-record lookup above: for a loader-produced chain it equals the slice after the
+    // pin (contiguous counters, verified by `verify_chain`), and for a hand-built `records`
+    // vector it never serves a record at or behind the pin.
+    let records = chain
+        .records
+        .iter()
+        .filter(|r| r.counter > pin.counter)
+        .cloned()
+        .collect();
     Ok(CatchUp {
         head: head.clone(),
         records,
     })
+}
+
+/// Why the fresh per-connection check ([`check_phone_pin_fresh`]) failed: the registry could
+/// not be loaded and verified (fail closed exactly like the start check), or the pin was
+/// refused. No variant carries key material.
+#[derive(Debug, thiserror::Error)]
+pub enum PhoneCheckError {
+    /// The registry could not be loaded or verified: the same fail-closed conditions as the
+    /// start check (missing, corrupt, a device-list mismatch, unreadable). Remote access is
+    /// refused and all devices are treated as unpaired; re-pairing needs terminal
+    /// confirmation plus the passphrase.
+    #[error("{0}")]
+    Load(#[from] StartError),
+    /// The pin was refused: the registry was rolled back, forked or re-set up (or the pin
+    /// names no record). Remote access is refused for this phone.
+    #[error("{0}")]
+    Refused(#[from] PhoneRefusal),
+}
+
+/// The per-connection fresh entry point: load the registry now, with the same loader and
+/// checks as [`StartCheck::run`] (the full chain, the signer rule, the device list against the
+/// last signed record), and then run [`check_phone_pin`] against that fresh load.
+///
+/// Unlike the start check, the head key is not compared with the host signer's public key:
+/// that comparison does not fit the per-connection API, because the pin itself names the key
+/// lineage the local chain must carry — a replaced registry with another key is refused as
+/// [`PhoneRefusal::KeyLineage`] (or [`PhoneRefusal::PinAhead`]) whatever it is signed with —
+/// and [`StartCheck::run`] has already enforced the signer key at start. Every load failure
+/// is fail closed like at start ([`PhoneCheckError::Load`]).
+pub fn check_phone_pin_fresh(registry_path: &Path, pin: &Pin) -> Result<CatchUp, PhoneCheckError> {
+    let loaded = load(registry_path).map_err(StartError::from)?;
+    Ok(check_phone_pin(&loaded, pin)?)
 }
