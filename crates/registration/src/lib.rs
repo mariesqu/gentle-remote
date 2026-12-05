@@ -195,7 +195,7 @@ impl Registrar {
 
         // The key and the level come from the proof, which binds them to the attested key.
         let request = RegistrationRequest::attested(properties.verified, label);
-        let fingerprint = request.approval_key.fingerprint();
+        let fingerprint = request.approval_key().fingerprint();
         // The lock is taken after every await and released before returning.
         self.lock_pending()?.register(session, request)?;
         Ok(RegistrationReply::Pending { fingerprint })

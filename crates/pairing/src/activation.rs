@@ -255,7 +255,7 @@ impl DeviceLabel {
 ///
 /// Rustdoc on stable does not enforce the pinned error code (a wrong code still passes), so the
 /// snippet above must have privacy as its only possible error. This sibling builds every public
-/// field value the same way and reads them back through the public fields:
+/// field value the same way and reads them back through the public accessors:
 ///
 /// ```
 /// use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, RegistrationRequest};
@@ -263,15 +263,37 @@ impl DeviceLabel {
 /// let _ = ClaimedSecurityLevel::StrongBox;
 /// let _ = DeviceLabel::new("x").unwrap();
 /// fn _read(r: &RegistrationRequest) {
-///     let _ = (&r.approval_key, r.claimed_level, &r.label);
+///     let _ = (r.approval_key(), r.claimed_level(), r.label());
+/// }
+/// ```
+///
+/// A built request's key and level cannot be replaced, so a verified request cannot be made
+/// to carry another key (E0616, private field):
+///
+/// ```compile_fail,E0616
+/// use gentle_remote_pairing::{ClaimedSecurityLevel, RegistrationRequest};
+/// fn _swap(r: &mut RegistrationRequest) {
+///     r.claimed_level = ClaimedSecurityLevel::StrongBox;
+/// }
+/// ```
+///
+/// Its sibling, writing through a local of the same type, compiles:
+///
+/// ```
+/// use gentle_remote_pairing::ClaimedSecurityLevel;
+/// fn _swap(mut level: ClaimedSecurityLevel) -> ClaimedSecurityLevel {
+///     level = ClaimedSecurityLevel::StrongBox;
+///     level
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationRequest {
-    pub approval_key: ApprovalKey,
-    pub claimed_level: ClaimedSecurityLevel,
+    // Every field is private: a verified request's key and level must stay the ones its
+    // proof carried, so they are readable but never replaceable after construction.
+    approval_key: ApprovalKey,
+    claimed_level: ClaimedSecurityLevel,
     /// The device's own, unverified name; validated by [`DeviceLabel::new`].
-    pub label: DeviceLabel,
+    label: DeviceLabel,
     attestation_verified: bool,
 }
 
@@ -312,6 +334,18 @@ impl RegistrationRequest {
 
     pub fn attestation_verified(&self) -> bool {
         self.attestation_verified
+    }
+
+    pub fn approval_key(&self) -> &ApprovalKey {
+        &self.approval_key
+    }
+
+    pub fn claimed_level(&self) -> ClaimedSecurityLevel {
+        self.claimed_level
+    }
+
+    pub fn label(&self) -> &DeviceLabel {
+        &self.label
     }
 }
 
