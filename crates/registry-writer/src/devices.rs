@@ -21,6 +21,10 @@ pub const LIST_TAG: &[u8] = b"gentle-remote/v1/devices-list";
 /// Most allowlist names one device may have.
 pub const MAX_ALLOWLIST_ENTRIES: usize = 256;
 /// Most devices one list may hold.
+///
+/// The bound is part of registry format v1 from the start: no registry file has ever shipped
+/// without it (the format is new and unreleased), so no migration exists or is needed. Raising
+/// it later is a new format version, not a change to v1.
 pub const MAX_DEVICES: usize = 1024;
 /// Longest stored label (64 characters of at most 4 bytes).
 pub const MAX_LABEL_BYTES: usize = 256;

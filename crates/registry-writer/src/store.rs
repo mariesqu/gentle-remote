@@ -408,6 +408,20 @@ pub(crate) enum Installed {
 mod tests {
     use super::*;
 
+    /// `is_reparse_point` is compiled on every platform; on Unix only a symlink counts.
+    #[cfg(unix)]
+    #[test]
+    fn is_reparse_point_is_false_for_a_regular_file_and_true_for_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f");
+        fs::write(&f, b"x").unwrap();
+        let l = dir.path().join("l");
+        std::os::unix::fs::symlink(&f, &l).unwrap();
+        assert!(!is_reparse_point(&fs::symlink_metadata(&f).unwrap()));
+        assert!(!is_reparse_point(&fs::metadata(&l).unwrap()));
+        assert!(is_reparse_point(&fs::symlink_metadata(&l).unwrap()));
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut v: Vec<_> = fs::read_dir(dir)
             .unwrap()

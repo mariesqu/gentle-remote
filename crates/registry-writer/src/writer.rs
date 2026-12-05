@@ -136,6 +136,9 @@ impl<'s> RegistryWriter<'s> {
         let mut lock = open_lock(path)?;
         let _guard = try_lock(&mut lock)?;
         // Only a definite "not found" counts as absent; any other error is not an answer.
+        // The error arm is a defensive guard: the lock file sits in the same directory and
+        // was opened above, so a directory error (ENOTDIR, EACCES) stops `open_lock` first and
+        // no public input reaches it (see the ENOTDIR test in tests/hardening.rs).
         match std::fs::symlink_metadata(path) {
             Ok(_) => return Err(WriterError::AlreadyExists),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

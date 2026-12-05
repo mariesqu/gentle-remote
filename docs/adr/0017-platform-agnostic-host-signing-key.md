@@ -52,7 +52,7 @@ ADR-0016 Q1 leaves the encoding of the devices list host-internal (the phone tre
 
 `devices_digest = SHA-256( "gentle-remote/v1/devices-list" || u32 BE count || entries )`
 
-- Entries are sorted ascending by `fingerprint = SHA-256(approval key, 65 bytes SEC1)`; a duplicate key is refused; at most 1,024 devices (`MAX_DEVICES`), more is refused by construction and by `decode`.
+- Entries are sorted ascending by `fingerprint = SHA-256(approval key, 65 bytes SEC1)`; a duplicate key is refused; at most 1,024 devices (`MAX_DEVICES`), more is refused by construction and by `decode`. A `Pair` at the bound is refused with `BadList` (through `DeviceList::new`) before the signer is asked. The bound is part of format v1 from the start: no registry file has shipped before it (the format is new and unreleased), so no migration exists or is needed. Any future raise is a new format version.
 - Entry: `approval key (65, SEC1 uncompressed) || level u8 (1 TrustedEnvironment, 2 StrongBox) || attestation_verified u8 (0 or 1) || label length u16 BE || label UTF-8 (at most 256 bytes, the raw label as `DeviceLabel::as_str` stores it) || allowlist count u16 BE || allowlist entries`.
 - Allowlist entries are sorted ascending and unique, each `u8 length || method name ASCII`; a name is 1 to 64 bytes of `[a-z0-9._-]`; at most 256 names.
 - A revoked device is absent from the list. T21 derives the revoked keys from the difference between consecutive lists.
