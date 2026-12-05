@@ -1134,9 +1134,15 @@ dependencies = [
 name = "gentle-remote-shell-client"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "gentle-remote-protocol",
+ "getrandom 0.4.3",
+ "hmac 0.13.0",
  "rustix",
+ "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "subtle",
  "thiserror",
  "tokio",
 ]
