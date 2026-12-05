@@ -920,6 +920,7 @@ dependencies = [
  "gentle-remote-registry",
  "getrandom 0.4.3",
  "p256",
+ "rustix",
  "security-framework",
  "tempfile",
  "thiserror",

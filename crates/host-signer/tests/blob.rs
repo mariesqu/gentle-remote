@@ -129,10 +129,50 @@ fn directory_is_refused() {
 fn oversized_file_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("big");
-    write_blob(&p, &vec![0u8; MAX_BLOB_LEN as usize + 1]).unwrap();
+    // Built with std::fs: write_blob refuses to produce an oversized blob.
+    fs::write(&p, vec![0u8; MAX_BLOB_LEN as usize + 1]).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(matches!(read_blob(&p), Err(BlobError::TooLarge)));
     write_blob(&p, &vec![0u8; MAX_BLOB_LEN as usize]).unwrap();
     assert_eq!(read_blob(&p).unwrap().len(), MAX_BLOB_LEN as usize);
+}
+
+#[test]
+fn oversized_write_is_refused_and_leaves_the_old_blob_and_directory_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("se.blob");
+    write_blob(&p, b"old").unwrap();
+    assert!(matches!(
+        write_blob(&p, &vec![0u8; MAX_BLOB_LEN as usize + 1]),
+        Err(BlobError::TooLarge)
+    ));
+    assert_eq!(read_blob(&p).unwrap(), b"old");
+    let names: Vec<_> = fs::read_dir(d.path()).unwrap().collect();
+    assert_eq!(names.len(), 1);
+}
+
+#[test]
+fn fifo_is_refused_without_blocking() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&p)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // A blocking open of a FIFO with no writer would hang this test.
+    assert!(matches!(read_blob(&p), Err(BlobError::NotRegular)));
+}
+
+// Not tested: `BlobError::NotOwned` and `BlobError::DirSync`. A file owned by another uid can be
+// made only by root, and a directory fsync that fails after a successful rename needs fault
+// injection; this crate has neither.
+#[test]
+fn own_file_passes_the_owner_check() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("se.blob");
+    write_blob(&p, b"mine").unwrap();
+    assert_eq!(read_blob(&p).unwrap(), b"mine");
 }
 
 #[test]

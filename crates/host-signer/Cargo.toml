@@ -19,11 +19,17 @@ workspace = true
 # Deliberate: lib.rs refuses to compile this feature without debug assertions, so tests that
 # enable it fail by design in the release profile. This repository has no CI or release-profile
 # test job; run those tests in the debug profile.
+# Consequence, also deliberate and kept: a release-profile build of all targets
+# (`cargo build --release --all-targets`) or release-profile tests fail, because the self
+# dev-dependency enables this feature. A plain `cargo build --release` is unaffected.
 test-support = []
 
 [dependencies]
 getrandom = "0.4.3"
 p256 = { version = "0.14.0", features = ["ecdsa"] }
+# Safe wrappers (the workspace forbids unsafe) for the effective uid and the open flags
+# O_NOFOLLOW / O_NONBLOCK. Already in the lock file through tempfile.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
