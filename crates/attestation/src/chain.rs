@@ -105,18 +105,31 @@ pub(crate) fn verify(
     for (i, d) in chain_der.iter().enumerate() {
         path.push(Certificate::from_der(d).map_err(|_| Error::Parse(i))?);
     }
-    // Anchor: the last certificate is a pinned root, or is issued and signed by one.
+    // Anchor: the last certificate is a pinned root (exact bytes), or carries the subject and
+    // public key of one (a re-issued or superseded root: replaced by the pinned root, whose own
+    // validity then applies), or is issued and signed by one.
     let last = chain_der.len() - 1;
-    if !roots.iter().any(|r| *r == chain_der[last]) {
-        let issued = |r: &Certificate| {
-            r.tbs_certificate().subject() == path[last].tbs_certificate().issuer()
+    let pinned: Vec<Certificate> = roots
+        .iter()
+        .filter_map(|r| Certificate::from_der(r).ok())
+        .collect();
+    let tbs_last = path[last].tbs_certificate();
+    let same_root = |r: &&Certificate| {
+        let t = r.tbs_certificate();
+        t.subject() == tbs_last.subject()
+            && t.subject_public_key_info() == tbs_last.subject_public_key_info()
+    };
+    if roots.iter().any(|r| *r == chain_der[last]) {
+        // Exactly a pinned root.
+    } else if let (true, Some(root)) = (last > 0, pinned.iter().find(same_root)) {
+        path[last] = root.clone();
+    } else {
+        let issued = |r: &&Certificate| {
+            r.tbs_certificate().subject() == tbs_last.issuer()
                 && signed_by(&path[last], r.tbs_certificate().subject_public_key_info())
         };
-        let root = roots
-            .iter()
-            .filter_map(|r| Certificate::from_der(r).ok())
-            .find(issued);
-        path.push(root.ok_or(Error::UntrustedRoot)?);
+        let root = pinned.iter().find(issued).ok_or(Error::UntrustedRoot)?;
+        path.push(root.clone());
     }
     for (i, c) in path.iter().enumerate() {
         let tbs = c.tbs_certificate();
