@@ -50,6 +50,13 @@ impl RevocationList {
     /// hexadecimal serial numbers that contain only digits 0 through 9": a digits-only key is
     /// therefore hex, never decimal, so matching is by hex only. Leading zero (DER sign) bytes
     /// are stripped first.
+    ///
+    /// Google's JSON schema for the list gives every key the `propertyNames` pattern
+    /// `^[a-f1-9][a-f0-9]*$` (lowercase hex digits, no leading zero) and says to "Convert ... in
+    /// base 16, not base 10"; so a conforming key is hex by definition. The parser is more
+    /// tolerant than the schema on purpose: a key with uppercase, leading zeros or surrounding
+    /// blanks is normalised and still listed (dropping it would let a revoked key through), and a
+    /// non-hex key is kept but can never equal a hex serial.
     pub fn is_listed(&self, serial_be: &[u8]) -> bool {
         let start = serial_be.iter().take_while(|b| **b == 0).count();
         let hex: String = serial_be[start..]
@@ -83,58 +90,119 @@ impl RevocationList {
 }
 
 /// Longest status document accepted (the real one is a few hundred KiB at most).
-const MAX_BODY: u64 = 16 * 1024 * 1024;
-/// Connect and total request timeout of [`HttpRevocationSource`].
+pub(crate) const MAX_BODY: u64 = 16 * 1024 * 1024;
+/// Connect timeout, and the total time (request start to last body byte) of [`HttpRevocationSource`].
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Size of one body read, so the total deadline is checked at least every 16 KiB.
+const CHUNK: usize = 16 * 1024;
 
 /// The production [`RevocationSource`]: an HTTPS GET of [`REVOCATION_URL`] (rustls; no redirects,
-/// plain HTTP refused), 10 s connect and 10 s total timeouts, body capped at 16 MiB, parsed with
-/// [`RevocationList::parse`]. Any transport, status, size or parse failure is an `Err`, which the
-/// cache turns into a fail-closed rejection.
+/// plain HTTP refused), a 10 s connect timeout and 10 s TOTAL (request start to last body byte,
+/// enforced by the client and again between body chunks by [`read_status_body`]), body capped
+/// at 16 MiB, parsed with [`RevocationList::parse`]. Any failure is an `Err` whose text starts
+/// with a stable class prefix (`transport:`, `http-status:`, `too-large:`, `deadline:` or
+/// `parse:`) for server-side logs; the cache turns it into a fail-closed rejection.
 ///
-/// It is a blocking client: from async code call it through `tokio::task::spawn_blocking`.
-/// Its network fetch is not exercised by the unit tests.
+/// Safe to call from any context, including async code and a tokio runtime thread: `fetch`
+/// runs the whole blocking exchange on a dedicated `std::thread` that it spawns and joins (it
+/// blocks its caller for at most about 10 s). The reqwest blocking client, which owns an
+/// internal runtime and must not be created or dropped inside an async context, is built and
+/// dropped on that thread for every fetch (one per 24 h, so the cost is irrelevant).
+/// `new` therefore does no I/O and holds no client.
+///
+/// Tests cover the request against a local plain-HTTP server. There is no test from inside a
+/// tokio runtime: `tokio` is in `Cargo.lock`
+/// only as a transitive dependency of reqwest, and making it a dev-dependency would change
+/// `Cargo.lock`, outside the scope of this change.
 pub struct HttpRevocationSource {
-    client: reqwest::blocking::Client,
+    url: String,
+    https_only: bool,
 }
 
 impl HttpRevocationSource {
-    /// Build the client. Does no network I/O.
+    /// Does no network I/O and builds no client (see the type documentation).
+    #[allow(clippy::unnecessary_wraps)] // kept fallible: the public signature predates the change
     pub fn new() -> Result<Self, String> {
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(HTTP_TIMEOUT)
-            .timeout(HTTP_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .https_only(true)
-            .build()
-            .map_err(|e| format!("cannot build the revocation HTTP client: {e}"))?;
-        Ok(Self { client })
+        Ok(Self {
+            url: REVOCATION_URL.into(),
+            https_only: true,
+        })
     }
+
+    /// Test only: a plain-HTTP source for a local server.
+    #[cfg(test)]
+    pub(crate) fn for_test(url: String, https_only: bool) -> Self {
+        Self { url, https_only }
+    }
+}
+
+/// The blocking exchange; runs on its own thread (see [`HttpRevocationSource`]).
+fn http_fetch(url: &str, https_only: bool, start: Instant) -> Result<RevocationList, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(HTTP_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(https_only)
+        .build()
+        .map_err(|e| format!("transport: cannot build the HTTP client: {e}"))?;
+    let resp = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("transport: request failed: {e}"))?;
+    let status = resp.status().as_u16();
+    read_status_body(status, resp, || start.elapsed() >= HTTP_TIMEOUT)
 }
 
 impl RevocationSource for HttpRevocationSource {
     fn fetch(&self) -> Result<RevocationList, String> {
-        use std::io::Read;
-        let resp = self
-            .client
-            .get(REVOCATION_URL)
-            .send()
-            .map_err(|e| format!("revocation list request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "revocation list request returned {}",
-                resp.status()
-            ));
-        }
-        let mut body = Vec::new();
-        resp.take(MAX_BODY + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| format!("revocation list body failed: {e}"))?;
-        if body.len() as u64 > MAX_BODY {
-            return Err("revocation list is too large".into());
-        }
-        RevocationList::parse(&body)
+        let start = Instant::now();
+        let url = self.url.clone();
+        let https_only = self.https_only;
+        std::thread::Builder::new()
+            .name("revocation-fetch".into())
+            .spawn(move || http_fetch(&url, https_only, start))
+            .map_err(|e| format!("transport: cannot start the fetch thread: {e}"))?
+            .join()
+            .unwrap_or_else(|_| Err("transport: the fetch thread panicked".into()))
     }
+}
+
+/// The pure half of the fetch: check the HTTP `status`, read `body` and parse it.
+///
+/// A status outside 200..=299 is `http-status:` and the body is not read. The body is read in
+/// 16 KiB chunks; `deadline()` (true once the overall time budget is spent) is consulted before
+/// every read, so a trickling body ends in `deadline:`; more than [`MAX_BODY`] bytes in total is
+/// `too-large:` (exactly `MAX_BODY` is accepted); a read error is `transport:`; a body that is
+/// not a valid status document, including a truncated one, is `parse:`. A single read that
+/// blocks cannot be interrupted here: the HTTP client's own total timeout bounds that.
+pub(crate) fn read_status_body(
+    status: u16,
+    mut body: impl std::io::Read,
+    deadline: impl Fn() -> bool,
+) -> Result<RevocationList, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "http-status: revocation list request returned {status}"
+        ));
+    }
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; CHUNK];
+    loop {
+        if deadline() {
+            return Err("deadline: revocation list not received in time".into());
+        }
+        let n = match body.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("transport: reading the body failed: {e}")),
+        };
+        if buf.len() as u64 + n as u64 > MAX_BODY {
+            return Err("too-large: revocation list exceeds the size cap".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    RevocationList::parse(&buf).map_err(|e| format!("parse: {e}"))
 }
 
 fn normalise(serial: &str) -> String {

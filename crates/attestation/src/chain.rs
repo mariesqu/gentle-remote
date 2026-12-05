@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use der::asn1::AnyRef;
 use der::{Decode, DecodePem, Encode, Reader, SliceReader, Tag, Tagged};
+use sha2::Digest;
 use x509_cert::Certificate;
 use x509_cert::ext::pkix::{BasicConstraints, KeyUsage};
 use x509_cert::spki::SubjectPublicKeyInfoOwned;
@@ -38,7 +39,11 @@ pub(crate) struct PinnedRoot {
     der: Vec<u8>,
     cert: Certificate,
     /// The factory-key exception (Google: "Expired factory keys: still trustworthy"): chains
-    /// that are not RKP and end at this root are not checked for validity periods. Only the
+    /// that are not RKP and end at this root are not checked for validity periods. This follows
+    /// Google's rule G2 verbatim (factory-provisioned keys that chain to the legacy root stay
+    /// trusted past expiry), and RKP chains are recognised exactly as Google does: they carry the
+    /// provisioning information extension (see `PROVISIONING_OID`), judged on the presented
+    /// certificates, not on the root. Only the
     /// pinned RSA root (subject SERIALNUMBER=f92009e853b6b045) is marked in production.
     factory_legacy: bool,
 }
@@ -81,6 +86,30 @@ pub(crate) fn raw_tbs(der: &[u8]) -> Option<&[u8]> {
     body.get(..usize::try_from(r.position()).ok()?)
 }
 
+/// ECDSA over a message digest already computed with the hash the signature algorithm names.
+/// X.509 pairs any ECDSA hash with any curve, so the digest and the issuer curve are
+/// independent: `verify_prehash` reduces the digest to the curve order as FIPS 186 specifies
+/// (leftmost bits when longer, zero padding when shorter). Anything but an id-ecPublicKey key on
+/// P-256 or P-384 is refused.
+fn ecdsa_verifies(issuer: &SubjectPublicKeyInfoOwned, digest: &[u8], sig: &[u8]) -> bool {
+    let key = issuer.subject_public_key.raw_bytes();
+    if ec_key_on(issuer, CURVE_P256) {
+        use p256::ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier};
+        VerifyingKey::from_sec1_bytes(key)
+            .ok()
+            .zip(Signature::from_der(sig).ok())
+            .is_some_and(|(k, s)| k.verify_prehash(digest, &s).is_ok())
+    } else if ec_key_on(issuer, CURVE_P384) {
+        use p384::ecdsa::{Signature, VerifyingKey, signature::hazmat::PrehashVerifier};
+        VerifyingKey::from_sec1_bytes(key)
+            .ok()
+            .zip(Signature::from_der(sig).ok())
+            .is_some_and(|(k, s)| k.verify_prehash(digest, &s).is_ok())
+    } else {
+        false
+    }
+}
+
 /// An ECDSA issuer key must be an id-ecPublicKey key on exactly `curve`.
 fn ec_key_on(issuer: &SubjectPublicKeyInfoOwned, curve: Oid) -> bool {
     issuer.algorithm.oid == EC_PUBLIC_KEY
@@ -92,8 +121,9 @@ fn ec_key_on(issuer: &SubjectPublicKeyInfoOwned, curve: Oid) -> bool {
             == Some(curve)
 }
 
-/// Verify `cert` (whose original DER is `der`) with `issuer`'s public key: ECDSA P-256/SHA-256,
-/// P-384/SHA-384 (key curve checked against the signature algorithm), RSA PKCS#1 v1.5/SHA-256.
+/// Verify `cert` (whose original DER is `der`) with `issuer`'s public key: ecdsa-with-SHA256 or
+/// ecdsa-with-SHA384 over a P-256 or a P-384 key (any pairing, see [`ecdsa_verifies`]), or RSA
+/// PKCS#1 v1.5/SHA-256.
 /// The signed bytes are the raw TBS slice of `der`.
 pub(crate) fn signed_by(
     cert: &Certificate,
@@ -108,24 +138,9 @@ pub(crate) fn signed_by(
     if tbs.signature().oid != alg {
         return false;
     }
-    let key = issuer.subject_public_key.raw_bytes();
     match alg {
-        ECDSA_SHA256 if ec_key_on(issuer, CURVE_P256) => {
-            use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
-            let ok = || -> Option<()> {
-                let k = VerifyingKey::from_sec1_bytes(key).ok()?;
-                k.verify(msg, &Signature::from_der(sig).ok()?).ok()
-            };
-            ok().is_some()
-        }
-        ECDSA_SHA384 if ec_key_on(issuer, CURVE_P384) => {
-            use p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
-            let ok = || -> Option<()> {
-                let k = VerifyingKey::from_sec1_bytes(key).ok()?;
-                k.verify(msg, &Signature::from_der(sig).ok()?).ok()
-            };
-            ok().is_some()
-        }
+        ECDSA_SHA256 => ecdsa_verifies(issuer, &sha2::Sha256::digest(msg), sig),
+        ECDSA_SHA384 => ecdsa_verifies(issuer, &sha2::Sha384::digest(msg), sig),
         RSA_SHA256 => {
             use rsa::pkcs1v15::{Signature, VerifyingKey};
             use rsa::pkcs8::DecodePublicKey;
@@ -252,6 +267,10 @@ pub(crate) fn verify(
             if !is_valid_ca(c, i - 1) {
                 return Err(Error::NotCa(i));
             }
+            // Deliberate exemption: only the CAs (i > 0) are checked. The leaf is not, so real
+            // device certificates that carry vendor critical extensions are not rejected; a
+            // pinned test covers it. The leaf is never used for path building, only for its key
+            // and attestation extension.
             if has_unknown_critical_extension(c) {
                 return Err(Error::UnknownCriticalExtension(i));
             }

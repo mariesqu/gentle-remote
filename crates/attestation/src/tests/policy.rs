@@ -140,10 +140,80 @@ fn malformed_status_documents_fail_closed() {
     assert!(RevocationList::parse(&[0xff, 0xfe]).is_err());
 }
 
+/// Google's JSON schema for the list requires every key to match `^[a-f1-9][a-f0-9]*$`
+/// (lowercase hex, no leading zero), so a conforming document is always matched by hex. The
+/// parser is deliberately more tolerant than the schema: a key that violates the pattern
+/// (uppercase, leading zeros, surrounding blanks) is normalised and still listed, never
+/// dropped, because dropping an entry would let a revoked key through.
 #[test]
-fn http_source_is_constructible_without_network() {
-    // Constructing builds the client only; the fetch itself is never exercised in tests.
-    assert!(HttpRevocationSource::new().is_ok());
+fn keys_violating_googles_schema_pattern_are_still_listed() {
+    for (key, serial) in [
+        ("ABCDEF", vec![0xab, 0xcd, 0xef]),
+        ("0abcdef", vec![0xab, 0xcd, 0xef]),
+        ("00ABcdEF", vec![0xab, 0xcd, 0xef]),
+        (" abcdef ", vec![0xab, 0xcd, 0xef]),
+        ("0", vec![0]),
+    ] {
+        let doc = format!(r#"{{"entries":{{"{key}":{{"status":"REVOKED"}}}}}}"#);
+        let l = RevocationList::parse(doc.as_bytes()).unwrap();
+        assert!(l.is_listed(&serial), "{key:?}");
+        assert!(!l.is_listed(&[0x01, 0x02]), "{key:?}");
+    }
+    // A non-hex key is accepted by the parser (it can never equal a hex serial) and matches nothing.
+    let doc = br#"{"entries":{"xyz":{"status":"REVOKED"},"-1":{"status":"REVOKED"}}}"#;
+    let l = RevocationList::parse(doc).unwrap();
+    for serial in [vec![0x01], vec![0xff], vec![0x10]] {
+        assert!(!l.is_listed(&serial));
+    }
+}
+
+/// Google's documented example: its two keys are hex serials, matched as such in a real chain.
+#[test]
+fn google_example_keys_match_certificates_with_those_hex_serials() {
+    for (serial, what) in [
+        (
+            [0x2c, 0x8c, 0xdd, 0xdf, 0xd5, 0xe0, 0x3b, 0xfc],
+            "2c8cdddfd5e03bfc",
+        ),
+        (
+            [0xc8, 0x96, 0x6f, 0xcb, 0x2f, 0xbb, 0x0d, 0x7a],
+            "c8966fcb2fbb0d7a",
+        ),
+    ] {
+        let e = env();
+        *e.src.list.lock().unwrap() = Ok(RevocationList::parse(GOOGLE_EXAMPLE.as_bytes()).unwrap());
+        let c = e.issue();
+        let chain = e
+            .pki
+            .chain_serial(Some(&c), SerialNumber::from_slice(&serial));
+        assert_eq!(e.run(&chain, "dev", "ch"), Err(Error::Revoked(0)), "{what}");
+    }
+    // Another serial is not listed.
+    let e = env();
+    *e.src.list.lock().unwrap() = Ok(RevocationList::parse(GOOGLE_EXAMPLE.as_bytes()).unwrap());
+    let c = e.issue();
+    let chain = e
+        .pki
+        .chain_serial(Some(&c), SerialNumber::from_slice(&[0x2c, 0x8c]));
+    assert!(e.run(&chain, "dev", "ch").is_ok());
+}
+
+/// Deliberate exemption: the leaf (the attested key's certificate) is NOT checked for unknown
+/// critical extensions, so real device certificates that carry vendor critical extensions are
+/// accepted. Only the CAs above it are (RFC 5280 section 6.1.4 applies to the CA path).
+#[test]
+fn leaf_with_an_unknown_critical_extension_is_accepted() {
+    let e = env();
+    let c = e.issue();
+    let chain = build(&e.pki.root, vec![vec![]], vec![att(&c), unknown_ext(true)]);
+    assert!(e.run(&chain, "dev", "ch").is_ok());
+    // The same extension on the CA above it is fatal.
+    let c = e.issue();
+    let chain = build(&e.pki.root, vec![vec![unknown_ext(true)]], vec![att(&c)]);
+    assert_eq!(
+        e.run(&chain, "dev", "ch"),
+        Err(Error::UnknownCriticalExtension(1))
+    );
 }
 
 /// F2: only the exact 32 bytes match: a prefix, a truncation or an extension is refused and
