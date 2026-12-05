@@ -547,6 +547,27 @@ fn missing_curve_is_accepted_only_with_a_256_bit_hardware_key_size() {
         Err(AuthzError::Curve)
     );
     assert!(with(good_auth().set(3, size(&[1, 0x80]))).is_ok()); // curve 1 wins
+    // The fallback is Keymaster 4 only (versions 3 and 4): KeyMint always reports the curve.
+    let k = spki();
+    let km4 = |v: u8| {
+        run(
+            description(v, 1, 1, &good_sw(), &no_curve().set(3, size(&[1, 0]))),
+            &k,
+            &k,
+        )
+    };
+    assert!(km4(3).is_ok());
+    assert_eq!(km4(100), Err(AuthzError::Curve));
+    assert_eq!(km4(99).map(|_| ()), Ok(()));
+    // keySize is decoded strictly like every other field, even when ecCurve makes it unused.
+    assert_eq!(
+        with(good_auth().set(3, Some(tlv(4, &[1, 0])))),
+        Err(AuthzError::Malformed)
+    );
+    assert_eq!(
+        with(good_auth().set(3, Some(tlv(2, &[0, 1])))),
+        Err(AuthzError::Malformed)
+    ); // non-minimal
 }
 
 #[test]
@@ -556,7 +577,7 @@ fn attested_debug_prints_lengths_never_the_bytes() {
         leaf_spki_der: vec![0xCD; 7],
     };
     let s = format!("{a:?} {a:#?}");
-    assert!(s.contains("leaf_spki: <7 bytes>"), "{s}");
+    assert!(s.contains("leaf_spki_der: <7 bytes>"), "{s}");
     assert!(s.contains("extension: <5 bytes>"), "{s}");
     for leak in ["171", "205", "AB", "ab", "CD", "cd", "["] {
         assert!(!s.contains(leak), "{leak} in {s}");
