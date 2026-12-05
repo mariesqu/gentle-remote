@@ -56,11 +56,24 @@ pub enum SecurityLevel {
 /// passed, and its point is derived from the registration key that `check_key` proved equal to
 /// the attested one, so it cannot be attached to a different key.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// let _ = gentle_remote_attestation::VerifiedKey {
 ///     sec1: [4; 65],
 ///     level: gentle_remote_attestation::SecurityLevel::StrongBox,
 /// };
+/// ```
+///
+/// Rustdoc on stable does not enforce the pinned error code (a wrong code still passes), so the
+/// snippet above must have privacy as its only possible error. This sibling compiles the same
+/// items (the public type, `SecurityLevel::StrongBox`, a `[u8; 65]` and the accessors):
+///
+/// ```
+/// fn _same_items(k: &gentle_remote_attestation::VerifiedKey)
+///     -> ([u8; 65], gentle_remote_attestation::SecurityLevel)
+/// {
+///     (*k.sec1(), k.security_level())
+/// }
+/// let _ = ([4u8; 65], gentle_remote_attestation::SecurityLevel::StrongBox);
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedKey {

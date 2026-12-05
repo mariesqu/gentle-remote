@@ -31,6 +31,12 @@ pub const MAX_CHAIN_CERTS: usize = 10;
 pub const MAX_CERT_BYTES: usize = 16 * 1024;
 pub const MAX_SPKI_BYTES: usize = 512;
 
+/// The host-side registration handler.
+///
+/// A poisoned pending lock fails closed: every call is refused ([`Reject::Poisoned`], phone-facing
+/// [`Unauthorized`]) and nothing is read or stored until the host restarts. This is intended: a
+/// thread that panicked mid-update leaves state that is not trusted, and there is no recovery
+/// path that could re-trust it.
 pub struct Registrar {
     verifier: Arc<Verifier>,
     challenges: Arc<ChallengeStore>,
@@ -48,8 +54,11 @@ fn device_id(session: &[u8; 32]) -> String {
 /// Why a [`Registrar`] could not be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RegistrarError {
-    /// The challenge store could be filled by fewer devices than may be pending, so a pending
-    /// device could be refused its challenge.
+    /// The challenge store is smaller than the pending set: a misconfiguration, refused at
+    /// construction. This is a necessary condition only, not a guarantee. The store is shared and
+    /// a dropped session's challenge stays until its TTL, so even with enough capacity a pending
+    /// device may still be refused a challenge. That fails closed (`Unauthorized`) and recovers
+    /// after the TTL.
     #[error("challenge capacity {challenges} is smaller than pending capacity {pending}")]
     ChallengeCapacity { challenges: usize, pending: usize },
     #[error("pending-device state is poisoned")]
@@ -58,6 +67,11 @@ pub enum RegistrarError {
 
 impl Registrar {
     /// Refuses a `challenges` store whose capacity is smaller than the `pending` capacity.
+    ///
+    /// This guards against a misconfiguration and does not guarantee that every pending device
+    /// gets a challenge: the store is shared and a dropped session's challenge stays until its
+    /// TTL, so a refusal (`Unauthorized`, recovering after the TTL) remains possible. A poisoned
+    /// `pending` lock gives [`RegistrarError::Poisoned`].
     pub fn new(
         verifier: Arc<Verifier>,
         challenges: Arc<ChallengeStore>,

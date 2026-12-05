@@ -13,6 +13,9 @@ workspace = true
 [features]
 # Tests only: exposes `RegistrationRequest::unverified` and `PendingDevices::allow_unverified_for_tests`.
 # Never enable it from a `[dependencies]` entry; only `[dev-dependencies]` may.
+# The guarantee that the self dev-dependency below does not leak the feature into normal builds
+# relies on the workspace `resolver = "3"` (root `Cargo.toml`), which keeps dev-dependency
+# features out of normal builds. Do not lower the resolver.
 # Deliberate: lib.rs refuses to compile this feature without debug assertions, so tests that
 # enable it fail by design in the release profile. This repository has no CI or release-profile
 # test job; run those tests in the debug profile.

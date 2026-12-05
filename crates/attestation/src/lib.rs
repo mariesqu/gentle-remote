@@ -124,11 +124,22 @@ impl Error {
 /// The fields are private and there is no public constructor: only chain verification inside this
 /// crate creates one, so no other crate can build it from bytes of its choosing.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// let _ = gentle_remote_attestation::Attested {
 ///     extension: Vec::new(),
 ///     leaf_spki_der: Vec::new(),
 /// };
+/// ```
+///
+/// Rustdoc on stable does not enforce the pinned error code (a wrong code still passes), so the
+/// snippet above must have privacy as its only possible error. This sibling compiles the same
+/// items (the public type, the `Vec` fields' types and the public accessors) without the literal:
+///
+/// ```
+/// fn _same_items(a: &gentle_remote_attestation::Attested) -> (Vec<u8>, Vec<u8>) {
+///     (a.extension().to_vec(), a.leaf_spki_der().to_vec())
+/// }
+/// let _: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Attested {
