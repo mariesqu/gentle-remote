@@ -1,0 +1,209 @@
+//! Android key attestation chain verification (EPIC-3 T18; ADR-0016 Q4).
+//!
+//! Verifies the certificate chain to a pinned Google root, checks every serial against Google's
+//! revocation status list (24 h in-memory cache, fail closed) and matches the attested challenge
+//! against a host-issued, single-use one. The authorization-list checks are T19; this crate only
+//! hands over the raw extension.
+
+mod chain;
+mod challenge;
+mod revocation;
+mod roots;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+use std::time::SystemTime;
+
+pub use challenge::{ChallengeError, ChallengeStore};
+pub use revocation::{
+    HttpRevocationSource, REVOCATION_URL, RevocationCache, RevocationList, RevocationSource,
+};
+
+/// Injectable time source; production uses [`SystemClock`].
+pub trait Clock: Send + Sync {
+    fn now(&self) -> SystemTime;
+}
+
+/// The wall clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+/// A source's error message: kept for server-side logging, hidden from `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Detail(String);
+
+impl std::fmt::Debug for Detail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl From<String> for Detail {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for Detail {
+    fn from(s: &str) -> Self {
+        Self(s.into())
+    }
+}
+
+/// Why verification failed. Every variant means: register nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("attestation chain is empty or longer than {}", chain::MAX_CHAIN)]
+    BadChainLength,
+    #[error("certificate {0} cannot be parsed")]
+    Parse(usize),
+    #[error("certificate {0} issuer does not match the next certificate's subject")]
+    IssuerMismatch(usize),
+    #[error("certificate {0} signature is invalid or its algorithm is unsupported")]
+    BadSignature(usize),
+    #[error("certificate {0} is outside its validity period")]
+    NotValid(usize),
+    #[error("certificate {0} is not a valid CA (basicConstraints, keyUsage or pathLen)")]
+    NotCa(usize),
+    #[error("the chain does not end at a pinned Google attestation root")]
+    UntrustedRoot,
+    #[error("certificate {0} is listed in the revocation status list")]
+    Revoked(usize),
+    /// Display is static on purpose; the source's own message is only in [`Error::detail`].
+    #[error("no fresh revocation list")]
+    NoFreshRevocationList { detail: Detail },
+    #[error("a revocation source called back into its own cache")]
+    RevocationReentrant,
+    #[error("revocation status list fetch failed moments ago; retry shortly")]
+    RevocationBackoff,
+    #[error("the leaf has no well-formed key attestation extension")]
+    NoAttestation,
+    #[error("the key attestation extension appears more than once in the chain")]
+    MultipleAttestation,
+    #[error(
+        "the key attestation extension is not in the certificate right after the provisioning information one"
+    )]
+    ProvisioningMismatch,
+    #[error("certificate {0} has a critical extension this verifier does not understand")]
+    UnknownCriticalExtension(usize),
+    #[error("attestation challenge rejected: {0}")]
+    Challenge(#[from] ChallengeError),
+}
+
+impl Error {
+    /// Source-provided detail for server-side logging; never shown to clients.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::NoFreshRevocationList { detail } => Some(&detail.0),
+            _ => None,
+        }
+    }
+}
+
+/// A chain that passed every T18 check; T19 evaluates `extension` and `leaf_spki_der`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attested {
+    /// The raw DER of the key attestation extension value (KeyDescription).
+    pub extension: Vec<u8>,
+    /// The DER SubjectPublicKeyInfo of the certificate that carries the attestation extension
+    /// (the attested key; the leaf in every genuine chain, but not assumed to be).
+    /// Google: <https://developer.android.com/privacy-and-security/security-key-attestation>.
+    pub leaf_spki_der: Vec<u8>,
+}
+
+/// Chain verifier bound to a set of trusted roots and a revocation cache.
+pub struct Verifier {
+    roots: Vec<chain::PinnedRoot>,
+    revocation: RevocationCache,
+    clock: Arc<dyn Clock>,
+}
+
+impl Verifier {
+    /// Production constructor: trusts only the pinned Google roots.
+    pub fn new(source: Box<dyn RevocationSource>, clock: Arc<dyn Clock>) -> Self {
+        // Only the RSA root (subject SERIALNUMBER=f92009e853b6b045) anchors factory-provisioned
+        // keys whose expired certificates Google says to keep trusting; the ECDSA root never does.
+        let roots = vec![
+            (chain::pem_to_der(roots::GOOGLE_RSA_ROOT_PEM), true),
+            (chain::pem_to_der(roots::GOOGLE_ECDSA_ROOT_PEM), false),
+        ];
+        Self::from_roots(roots, source, clock)
+    }
+
+    /// Test-only: how many roots were parsed and kept.
+    #[cfg(test)]
+    pub(crate) fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// Test-only: the factory-legacy flag of each kept root.
+    #[cfg(test)]
+    pub(crate) fn legacy_flags(&self) -> Vec<bool> {
+        self.roots
+            .iter()
+            .map(chain::PinnedRoot::factory_legacy)
+            .collect()
+    }
+
+    /// Test-only: trust arbitrary DER roots. Never compiled into production builds.
+    #[cfg(test)]
+    pub(crate) fn with_roots(
+        roots: Vec<Vec<u8>>,
+        source: Box<dyn RevocationSource>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let roots = roots.into_iter().map(|r| (r, false)).collect();
+        Self::from_roots(roots, source, clock)
+    }
+
+    /// Test-only: like `with_roots`, but every root is marked factory-legacy (G2).
+    #[cfg(test)]
+    pub(crate) fn with_legacy_roots(
+        roots: Vec<Vec<u8>>,
+        source: Box<dyn RevocationSource>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let roots = roots.into_iter().map(|r| (r, true)).collect();
+        Self::from_roots(roots, source, clock)
+    }
+
+    fn from_roots(
+        roots: Vec<(Vec<u8>, bool)>,
+        source: Box<dyn RevocationSource>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let revocation = RevocationCache::new(source, clock.clone());
+        Self {
+            // Parsed once here; an unparsable root is dropped, which can only reduce trust.
+            roots: roots
+                .into_iter()
+                .filter_map(|(der, legacy)| chain::PinnedRoot::new(der, legacy))
+                .collect(),
+            revocation,
+            clock,
+        }
+    }
+
+    /// Verify the chain (leaf first, DER) and consume the host-issued challenge for
+    /// `device` and `channel`. The challenge is consumed only after the chain verified.
+    pub fn verify_registration(
+        &self,
+        chain_der: &[Vec<u8>],
+        device: &str,
+        channel: &str,
+        challenges: &ChallengeStore,
+    ) -> Result<Attested, Error> {
+        let list = self.revocation.current()?;
+        let attested = chain::verify(chain_der, &self.roots, &list, self.clock.now())?;
+        let challenge = chain::attested_challenge(&attested.extension)?;
+        challenges.consume(device, channel, &challenge)?;
+        Ok(attested)
+    }
+}

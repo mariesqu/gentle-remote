@@ -164,7 +164,8 @@ fn is_mark(c: char) -> bool {
     )
 }
 
-/// Shown unescaped: printable ASCII U+0020..=U+007E; non-ASCII characters that are
+/// Visible: printable ASCII U+0020..=U+007E (`display` still escapes the backslash, as
+/// `\u{5C}`, so an escape written by the device cannot imitate one of ours); non-ASCII characters that are
 /// `is_alphanumeric()` and not a Hangul filler (U+115F, U+1160, U+3164, U+FFA0) or a mark
 /// per [`is_mark`]; and the typographic apostrophes U+2018 and U+2019.
 fn is_shown_raw(c: char) -> bool {
@@ -187,7 +188,8 @@ fn is_shown_raw(c: char) -> bool {
 /// [`DeviceLabel::display`] is the only form given to the terminal prompt. It keeps printable
 /// ASCII, non-ASCII alphanumeric characters (except the Hangul fillers U+115F, U+1160, U+3164
 /// and U+FFA0, and except marks) and U+2018/U+2019; every other character (controls, format,
-/// bidi, tag, emoji, marks) becomes `\u{XXXX}` in uppercase hex. Runs of spaces collapse to
+/// bidi, tag, emoji, marks) and the backslash itself (as `\u{5C}`, so the rendering is
+/// unambiguous) becomes `\u{XXXX}` in uppercase hex. Runs of spaces collapse to
 /// one and leading and trailing spaces are dropped. Marks are detected by an approximation of
 /// the Unicode categories Mn, Mc and Me (combining blocks plus a partial list of Hebrew,
 /// Arabic, Indic and Thai ranges, see `is_mark`), so a mark outside those ranges that is
@@ -220,7 +222,7 @@ impl DeviceLabel {
                 if !out.is_empty() && !out.ends_with(' ') {
                     out.push(' ');
                 }
-            } else if is_shown_raw(c) {
+            } else if c != '\\' && is_shown_raw(c) {
                 out.push(c);
             } else {
                 out.push_str(&format!("\\u{{{:X}}}", c as u32));
