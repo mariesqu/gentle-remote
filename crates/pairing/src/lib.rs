@@ -6,7 +6,7 @@ mod invite;
 mod offer;
 
 pub use activation::{
-    ActivationError, ApprovalKey, ApprovalKeyError, AttestedSecurityLevel, ConfirmPrompt,
+    ActivationError, ApprovalKey, ApprovalKeyError, ClaimedSecurityLevel, ConfirmPrompt,
     DeviceState, Fingerprint, METHOD_HOST_INFO, METHOD_REGISTER_APPROVAL_KEY, PendingDevices,
     PromptFailed, RegistrationRequest, StoreFailed, TrustStore, TrustedDevice, Unauthorized, gate,
     guarded,

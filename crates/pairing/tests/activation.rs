@@ -3,7 +3,7 @@ use std::cell::Cell;
 
 use gentle_remote_e2ee::Transport;
 use gentle_remote_pairing::{
-    ActivationError, ApprovalKey, ApprovalKeyError, AttestedSecurityLevel, ConfirmPrompt,
+    ActivationError, ApprovalKey, ApprovalKeyError, ClaimedSecurityLevel, ConfirmPrompt,
     DeviceState, Fingerprint, Grant, METHOD_HOST_INFO, METHOD_REGISTER_APPROVAL_KEY,
     PendingDevices, PromptFailed, RegistrationRequest, StoreFailed, TrustStore, TrustedDevice,
     Unauthorized, gate, guarded,
@@ -25,25 +25,27 @@ fn grant(n: u8) -> Grant {
     }
 }
 
-fn request(level: AttestedSecurityLevel) -> RegistrationRequest {
+fn request(level: ClaimedSecurityLevel) -> RegistrationRequest {
     RegistrationRequest {
         approval_key: key(),
-        attested_level: level,
+        claimed_level: level,
     }
 }
 
 #[derive(Default)]
 struct FakePrompt {
     answer: Option<Result<bool, PromptFailed>>,
-    shown: Vec<(String, AttestedSecurityLevel)>,
+    shown: Vec<(String, ClaimedSecurityLevel, bool)>,
 }
 impl ConfirmPrompt for FakePrompt {
     fn confirm(
         &mut self,
         fingerprint: &Fingerprint,
-        level: AttestedSecurityLevel,
+        claimed_level: ClaimedSecurityLevel,
+        attestation_verified: bool,
     ) -> Result<bool, PromptFailed> {
-        self.shown.push((fingerprint.to_string(), level));
+        self.shown
+            .push((fingerprint.to_string(), claimed_level, attestation_verified));
         self.answer.unwrap_or(Ok(true))
     }
 }
@@ -68,9 +70,13 @@ fn alive(_: &[u8; 32]) -> bool {
 }
 
 fn registered(n: u8) -> PendingDevices {
-    let mut p = PendingDevices::new(4);
+    registered_with_capacity(4, n)
+}
+
+fn registered_with_capacity(capacity: usize, n: u8) -> PendingDevices {
+    let mut p = PendingDevices::new(capacity);
     p.admit(grant(n)).unwrap();
-    p.register(&[n; 32], request(AttestedSecurityLevel::StrongBox))
+    p.register(&[n; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
     p
 }
@@ -143,14 +149,20 @@ fn confirmation_shows_fingerprint_and_level_then_persists_once() {
     assert_eq!(fp.to_string(), FP_OF_0X11);
     assert_eq!(
         prompt.shown,
-        vec![(FP_OF_0X11.to_string(), AttestedSecurityLevel::StrongBox)]
+        vec![(
+            FP_OF_0X11.to_string(),
+            ClaimedSecurityLevel::StrongBox,
+            false
+        )]
     );
     assert_eq!(store.saved.len(), 1);
     assert_eq!(store.saved[0].approval_key, key());
     assert_eq!(
-        store.saved[0].attested_level,
-        AttestedSecurityLevel::StrongBox
+        store.saved[0].claimed_level,
+        ClaimedSecurityLevel::StrongBox
     );
+    // TODO(T18) flips this once attestation is verified; until then the level is a claim.
+    assert!(!store.saved[0].attestation_verified);
     assert!(!p.is_pending(&[1; 32]));
     // Nothing left to confirm a second time.
     assert_eq!(
@@ -188,11 +200,133 @@ fn store_failure_drops_the_device_and_reports_it() {
         fail: true,
         ..Default::default()
     };
+    let mut prompt = FakePrompt::default();
     assert_eq!(
-        p.confirm(&[1; 32], &mut FakePrompt::default(), &mut store, &alive),
+        p.confirm(&[1; 32], &mut prompt, &mut store, &alive),
         Err(ActivationError::StoreFailed)
     );
+    assert_eq!(prompt.shown.len(), 1, "prompt shown exactly once");
+    assert!(store.saved.is_empty());
     assert!(!p.is_pending(&[1; 32]));
+}
+
+#[test]
+fn store_is_only_attempted_after_the_prompt_was_shown() {
+    struct OrderedStore<'a>(&'a std::cell::RefCell<Vec<&'static str>>);
+    impl TrustStore for OrderedStore<'_> {
+        fn persist(&mut self, _: TrustedDevice) -> Result<(), StoreFailed> {
+            self.0.borrow_mut().push("persist");
+            Err(StoreFailed)
+        }
+    }
+    struct OrderedPrompt<'a>(&'a std::cell::RefCell<Vec<&'static str>>);
+    impl ConfirmPrompt for OrderedPrompt<'_> {
+        fn confirm(
+            &mut self,
+            _: &Fingerprint,
+            _: ClaimedSecurityLevel,
+            _: bool,
+        ) -> Result<bool, PromptFailed> {
+            self.0.borrow_mut().push("prompt");
+            Ok(true)
+        }
+    }
+    let log = std::cell::RefCell::new(Vec::new());
+    let mut p = registered(1);
+    assert_eq!(
+        p.confirm(
+            &[1; 32],
+            &mut OrderedPrompt(&log),
+            &mut OrderedStore(&log),
+            &alive
+        ),
+        Err(ActivationError::StoreFailed)
+    );
+    assert_eq!(*log.borrow(), vec!["prompt", "persist"]);
+}
+
+#[test]
+fn dead_session_before_the_prompt_shows_nothing_and_saves_nothing() {
+    let mut p = registered(1);
+    let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
+    assert_eq!(
+        p.confirm(&[1; 32], &mut prompt, &mut store, &|_| false),
+        Err(ActivationError::SessionGone)
+    );
+    assert!(prompt.shown.is_empty());
+    assert!(store.saved.is_empty());
+    assert!(!p.is_pending(&[1; 32]));
+}
+
+#[test]
+fn capacity_is_released_after_drop_and_every_confirm_outcome() {
+    let mut p = registered_with_capacity(1, 1);
+    assert_eq!(p.admit(grant(2)), Err(ActivationError::Full));
+    p.drop_session(&[1; 32]);
+    assert_eq!(p.admit(grant(2)), Ok(()));
+
+    type Case = (
+        &'static str,
+        FakePrompt,
+        FakeStore,
+        bool,
+        Result<(), ActivationError>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "success",
+            FakePrompt::default(),
+            FakeStore::default(),
+            true,
+            Ok(()),
+        ),
+        (
+            "declined",
+            FakePrompt {
+                answer: Some(Ok(false)),
+                ..Default::default()
+            },
+            FakeStore::default(),
+            true,
+            Err(ActivationError::Declined),
+        ),
+        (
+            "prompt error",
+            FakePrompt {
+                answer: Some(Err(PromptFailed)),
+                ..Default::default()
+            },
+            FakeStore::default(),
+            true,
+            Err(ActivationError::PromptFailed),
+        ),
+        (
+            "store error",
+            FakePrompt::default(),
+            FakeStore {
+                fail: true,
+                ..Default::default()
+            },
+            true,
+            Err(ActivationError::StoreFailed),
+        ),
+        (
+            "session gone",
+            FakePrompt::default(),
+            FakeStore::default(),
+            false,
+            Err(ActivationError::SessionGone),
+        ),
+    ];
+    for (name, mut prompt, mut store, is_live, want) in cases {
+        let mut p = registered_with_capacity(1, 1);
+        assert_eq!(p.admit(grant(2)), Err(ActivationError::Full), "{name}");
+        let got = p
+            .confirm(&[1; 32], &mut prompt, &mut store, &|_| is_live)
+            .map(|_| ());
+        assert_eq!(got, want, "{name}");
+        assert_eq!(p.admit(grant(2)), Ok(()), "{name}: capacity released");
+    }
 }
 
 #[test]
@@ -229,7 +363,7 @@ fn registration_is_bound_to_the_granting_session() {
     let mut p = PendingDevices::new(4);
     p.admit(grant(1)).unwrap();
     assert_eq!(
-        p.register(&[2; 32], request(AttestedSecurityLevel::StrongBox)),
+        p.register(&[2; 32], request(ClaimedSecurityLevel::StrongBox)),
         Err(ActivationError::NotPending)
     );
     let mut store = FakeStore::default();
@@ -246,15 +380,15 @@ fn registration_is_bound_to_the_granting_session() {
 fn second_registration_cannot_replace_the_first() {
     let mut p = registered(1);
     assert_eq!(
-        p.register(&[1; 32], request(AttestedSecurityLevel::TrustedEnvironment)),
+        p.register(&[1; 32], request(ClaimedSecurityLevel::TrustedEnvironment)),
         Err(ActivationError::AlreadyRegistered)
     );
     let mut store = FakeStore::default();
     p.confirm(&[1; 32], &mut FakePrompt::default(), &mut store, &alive)
         .unwrap();
     assert_eq!(
-        store.saved[0].attested_level,
-        AttestedSecurityLevel::StrongBox
+        store.saved[0].claimed_level,
+        ClaimedSecurityLevel::StrongBox
     );
 }
 

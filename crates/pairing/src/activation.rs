@@ -107,11 +107,11 @@ impl std::fmt::Display for Fingerprint {
     }
 }
 
-/// Attested security level shown to the operator. TODO(T18): this is an opaque value taken
-/// from the (provisional) request; T18 derives it from the verified attestation chain and
-/// rejects software keys.
+/// Security level the device *claims* for its approval key. It is unverified until T18
+/// checks the attestation chain (then `TrustedDevice::attestation_verified` becomes true)
+/// and rejects software keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttestedSecurityLevel {
+pub enum ClaimedSecurityLevel {
     TrustedEnvironment,
     StrongBox,
 }
@@ -120,14 +120,16 @@ pub enum AttestedSecurityLevel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationRequest {
     pub approval_key: ApprovalKey,
-    pub attested_level: AttestedSecurityLevel,
+    pub claimed_level: ClaimedSecurityLevel,
 }
 
 /// What the trust store persists after a positive confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedDevice {
     pub approval_key: ApprovalKey,
-    pub attested_level: AttestedSecurityLevel,
+    pub claimed_level: ClaimedSecurityLevel,
+    /// False until T18 verifies the attestation; `claimed_level` is then only a claim.
+    pub attestation_verified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,12 +139,14 @@ pub struct PromptFailed;
 pub struct StoreFailed;
 
 /// The host-local terminal prompt. It is never reachable from the phone-facing channel.
-/// `Ok(true)` is the only positive answer.
+/// `Ok(true)` is the only positive answer. The level is the device's claim; when
+/// `attestation_verified` is false the terminal must show it as unverified.
 pub trait ConfirmPrompt {
     fn confirm(
         &mut self,
         fingerprint: &Fingerprint,
-        level: AttestedSecurityLevel,
+        claimed_level: ClaimedSecurityLevel,
+        attestation_verified: bool,
     ) -> Result<bool, PromptFailed>;
 }
 
@@ -260,7 +264,9 @@ impl PendingDevices {
             return Err(ActivationError::SessionGone);
         }
         let fingerprint = request.approval_key.fingerprint();
-        match prompt.confirm(&fingerprint, request.attested_level) {
+        // TODO(T18): set this from the verified attestation chain.
+        let attestation_verified = false;
+        match prompt.confirm(&fingerprint, request.claimed_level, attestation_verified) {
             Ok(true) => {}
             Ok(false) => return Err(ActivationError::Declined),
             Err(PromptFailed) => return Err(ActivationError::PromptFailed),
@@ -271,7 +277,8 @@ impl PendingDevices {
         store
             .persist(TrustedDevice {
                 approval_key: request.approval_key,
-                attested_level: request.attested_level,
+                claimed_level: request.claimed_level,
+                attestation_verified,
             })
             .map_err(|StoreFailed| ActivationError::StoreFailed)?;
         Ok(fingerprint)
