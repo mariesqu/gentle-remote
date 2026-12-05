@@ -223,8 +223,9 @@ fn write_via_temp(
     sync(dir).map_err(BlobError::DirSync)
 }
 
-/// Read a blob. The returned bytes are [`Zeroizing`]: they are wiped when the value drops,
-/// so a key material blob read this way never sits un-zeroized in a buffer.
+/// Read a blob. The returned allocation is [`Zeroizing`]: it is wiped when the value drops.
+/// Only that returned allocation is covered: no guarantee is made for any intermediate
+/// buffer used while reading, nor for the bytes of a read that fails.
 ///
 /// Unix: refuses anything but a regular, non-symlink file owned by the effective user with
 /// mode no wider than 0600; the file is opened with `O_NOFOLLOW | O_NONBLOCK`, so a symlink or
