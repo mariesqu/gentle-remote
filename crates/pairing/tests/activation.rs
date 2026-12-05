@@ -26,11 +26,7 @@ fn grant(n: u8) -> Grant {
 }
 
 fn request(level: ClaimedSecurityLevel) -> RegistrationRequest {
-    RegistrationRequest {
-        approval_key: key(),
-        claimed_level: level,
-        label: DeviceLabel::new(LABEL).unwrap(),
-    }
+    RegistrationRequest::unverified(key(), level, DeviceLabel::new(LABEL).unwrap())
 }
 
 const LABEL: &str = "Pixel 9 (Sam)";
@@ -249,11 +245,11 @@ fn prompt_receives_the_display_form_and_store_the_raw_label() {
     p.admit(grant(1)).unwrap();
     p.register(
         &[1; 32],
-        RegistrationRequest {
-            approval_key: key(),
-            claimed_level: ClaimedSecurityLevel::StrongBox,
-            label: DeviceLabel::new(raw).unwrap(),
-        },
+        RegistrationRequest::unverified(
+            key(),
+            ClaimedSecurityLevel::StrongBox,
+            DeviceLabel::new(raw).unwrap(),
+        ),
     )
     .unwrap();
     let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
@@ -355,7 +351,7 @@ fn confirmation_shows_fingerprint_and_level_then_persists_once() {
         store.saved[0].claimed_level,
         ClaimedSecurityLevel::StrongBox
     );
-    // TODO(T18) flips this once attestation is verified; until then the level is a claim.
+    // An unverified request stays a claim.
     assert!(!store.saved[0].attestation_verified);
     assert!(!p.is_pending(&[1; 32]));
     // Nothing left to confirm a second time.
@@ -606,4 +602,22 @@ fn admission_is_bounded_and_one_per_session() {
     p.admit(grant(1)).unwrap();
     assert_eq!(p.admit(grant(1)), Err(ActivationError::Duplicate));
     assert_eq!(p.admit(grant(2)), Err(ActivationError::Full));
+}
+
+#[test]
+fn an_attested_request_reaches_the_prompt_and_the_store_as_verified() {
+    let mut p = PendingDevices::new(1);
+    p.admit(grant(1)).unwrap();
+    let req = RegistrationRequest::attested(
+        key(),
+        ClaimedSecurityLevel::TrustedEnvironment,
+        DeviceLabel::new(LABEL).unwrap(),
+    );
+    assert!(req.attestation_verified());
+    p.register(&[1; 32], req).unwrap();
+    let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
+    p.confirm(&[1; 32], &mut prompt, &mut store, &alive)
+        .unwrap();
+    assert!(prompt.shown[0].3);
+    assert!(store.saved[0].attestation_verified);
 }

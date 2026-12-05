@@ -10,6 +10,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Tests only: exposes `Verifier::with_roots` so other crates' tests can trust a synthetic CA.
+# Never enable it from a `[dependencies]` entry; only `[dev-dependencies]` may.
+test-support = []
+
 [dependencies]
 der = "0.8.3"
 getrandom = "0.4.3"
