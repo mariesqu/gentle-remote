@@ -1,7 +1,7 @@
 //! The passphrase-encrypted key file signer (ADR-0017).
 
 use gentle_remote_host_signer::{
-    KdfParams, PassphrasePrompt, PassphraseSigner, SignError, Signer, write_blob,
+    BlobError, KdfParams, PassphrasePrompt, PassphraseSigner, SignError, Signer, write_blob,
 };
 use gentle_remote_registry::{Record, SIGNED_LEN, verify_chain};
 use p256::ecdsa::{Signature, VerifyingKey};
@@ -203,6 +203,95 @@ fn create_never_overwrites_an_existing_key() {
     assert_eq!(fs::read(&p).unwrap(), before);
     let (s2, _) = open(&p, vec![]);
     assert_eq!(s2.public_key(), s.public_key());
+}
+
+/// Creates another file at `target` while it is being asked for the first passphrase: a file
+/// that appears between the pre-check and the write.
+struct CreatesTarget {
+    target: std::path::PathBuf,
+    inner: Fake,
+}
+
+impl PassphrasePrompt for CreatesTarget {
+    fn passphrase(&mut self, purpose: &str) -> Result<Zeroizing<String>, SignError> {
+        if !self.target.exists() {
+            fs::write(&self.target, b"someone else's file").unwrap();
+        }
+        self.inner.passphrase(purpose)
+    }
+}
+
+#[test]
+fn create_does_not_replace_a_file_that_appears_while_prompting() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("host.key");
+    let prompt = CreatesTarget {
+        target: p.clone(),
+        inner: Fake::with(vec![Ok(GOOD), Ok(GOOD)]),
+    };
+    let r = PassphraseSigner::create_with_params(&p, Box::new(prompt), KdfParams::TEST);
+    assert!(
+        matches!(r, Err(SignError::KeyFile(BlobError::AlreadyExists))),
+        "{:?}",
+        r.err()
+    );
+    assert_eq!(fs::read(&p).unwrap(), b"someone else's file");
+    // No temp file is left behind.
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn create_returns_an_existing_file_as_already_exists() {
+    let (_d, p, _s) = fresh();
+    let r = create(&p, &Fake::with(vec![]));
+    assert!(
+        matches!(r, Err(SignError::KeyFile(BlobError::AlreadyExists))),
+        "{:?}",
+        r.err()
+    );
+}
+
+#[test]
+fn create_returns_a_pre_check_error_other_than_not_found() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("plain");
+    fs::write(&file, b"x").unwrap();
+    // A path below a regular file: the lstat fails with "not a directory", which is not
+    // "absent". It is returned before any prompt.
+    let f = Fake::with(vec![]);
+    let r = create(&file.join("host.key"), &f);
+    assert!(matches!(r, Err(SignError::Io(_))), "{:?}", r.err());
+    assert_eq!(f.calls(), 0);
+}
+
+/// The production path: ADR default Argon2id parameters (64 MiB, t = 3), no test parameters.
+/// About a second of Argon2 per derivation in a release build, much more in debug, so it is
+/// ignored by default: run it with `cargo test -p gentle-remote-host-signer -- --ignored`.
+#[test]
+#[ignore = "runs Argon2id at 64 MiB twice (create, sign), about 2.4 s in the debug profile"]
+fn production_parameters_create_open_sign_and_verify() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("host.key");
+    let created =
+        PassphraseSigner::create(&p, Box::new(Fake::with(vec![Ok(GOOD), Ok(GOOD)]))).unwrap();
+    let b = fs::read(&p).unwrap();
+    assert_eq!(u32::from_be_bytes(b[5..9].try_into().unwrap()), 65536);
+    assert_eq!(u32::from_be_bytes(b[9..13].try_into().unwrap()), 3);
+    assert_eq!(u32::from_be_bytes(b[13..17].try_into().unwrap()), 1);
+    let (s, f) = open(&p, vec![Ok(GOOD)]);
+    assert_eq!(s.public_key(), created.public_key());
+    let key = VerifyingKey::from_sec1_bytes(&s.public_key()).unwrap();
+    let mut rec = Record {
+        counter: 1,
+        prev: [0; 32],
+        devices: [3; 32],
+        key,
+        signature: [0; 64],
+    };
+    let enc = rec.encode();
+    rec.signature = s.sign(&enc[..SIGNED_LEN]).unwrap();
+    assert_eq!(verify_chain(&[rec]).unwrap().counter(), 1);
+    assert_eq!(f.calls(), 1);
 }
 
 #[test]

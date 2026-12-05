@@ -14,9 +14,13 @@ pub enum SignError {
     /// The user dismissed the presence prompt.
     #[error("signing cancelled")]
     Cancelled,
-    /// The signing backend (or the key in it) is not available.
-    #[error("secure enclave unavailable: {0}")]
+    /// A hardware signing backend (or the key in it) is not available.
+    #[error("hardware signer unavailable: {0}")]
     Unavailable(String),
+    /// An internal failure of the software signer (key derivation, a poisoned prompt lock).
+    /// The text is a fixed description, never key material or a passphrase.
+    #[error("signing key unavailable: {0}")]
+    Internal(&'static str),
     /// Reading or writing the key blob failed.
     #[error("key storage I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -80,8 +84,8 @@ impl SoftwareSigner {
     /// A fresh random key.
     pub fn generate() -> Self {
         loop {
-            let mut seed = [0u8; 32];
-            getrandom::fill(&mut seed).expect("OS randomness");
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *seed).expect("OS randomness");
             if let Ok(s) = Self::from_secret_bytes(&seed) {
                 return s;
             }

@@ -26,7 +26,7 @@ mod passphrase;
 mod rotation;
 mod signer;
 
-pub use blob::{BlobError, MAX_BLOB_LEN, read_blob, write_blob};
+pub use blob::{BlobError, MAX_BLOB_LEN, read_blob, write_blob, write_blob_new};
 pub use passphrase::{
     KdfParams, PassphrasePrompt, PassphraseSigner, TerminalPrompt, check_kdf_params,
 };

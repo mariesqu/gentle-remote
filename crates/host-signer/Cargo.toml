@@ -25,7 +25,12 @@ workspace = true
 test-support = []
 
 [dependencies]
-# Audited RustCrypto primitives for the passphrase key file (ADR-0017): Argon2id + XChaCha20-Poly1305.
+# RustCrypto primitives for the passphrase key file (ADR-0017): Argon2id + XChaCha20-Poly1305.
+# Review status, verified facts only: NCC Group reviewed the RustCrypto AES-GCM and
+# ChaCha20-Poly1305 implementations for MobileCoin in February 2020, on an earlier release line
+# than the 0.11 used here (https://www.nccgroup.com/research/public-report-rustcrypto-aesgcm-and-chacha20pluspoly1305-implementation-review/).
+# `argon2` has no published formal audit, only community cargo-crev and cargo-vet reviews, and
+# no open RustSec advisory. The external crypto review (EPIC-3 T26) must cover both.
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4.3"
