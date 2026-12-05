@@ -621,6 +621,17 @@ fn junk_and_spent_presentations_never_affect_another_live_invite() {
     let live = s.issue(relay.clone(), TTL).unwrap();
     let spent = s.issue(relay.clone(), TTL).unwrap();
     assert!(s.consume(&spent.token, &relay, [2; 32]).is_ok());
+    // The live token presented on another channel is refused and not spent, however often.
+    let other = Transport::Relay("AAAAAAAAAAAAAAAA".into());
+    for channel in [&other, &Transport::Direct] {
+        for _ in 0..10 {
+            assert_eq!(
+                s.consume(&live.token, channel, [4; 32]).unwrap_err(),
+                InviteError::WrongChannel
+            );
+        }
+        wrong(&mut s, channel, 20);
+    }
     wrong(&mut s, &relay, 50);
     for _ in 0..50 {
         assert_eq!(
@@ -630,6 +641,16 @@ fn junk_and_spent_presentations_never_affect_another_live_invite() {
         s.consume("not base64url!", &relay, [3; 32]).unwrap_err();
     }
     assert!(s.consume(&live.token, &relay, [1; 32]).is_ok());
+}
+
+#[test]
+fn a_clock_at_the_top_of_the_u64_range_rejects_without_panicking() {
+    // Out-of-domain clock values: the offer is long expired relative to them, so parsing must
+    // reject cleanly (no overflow panic in the expiry window arithmetic).
+    let url = fixture_offer().encode().unwrap();
+    for now in [u64::MAX, u64::MAX - 1, u64::MAX - 600_000] {
+        assert!(parse_pairing_code(&url, now).is_err(), "{now}");
+    }
 }
 
 #[test]
@@ -660,6 +681,8 @@ fn canonical_ipv4_origins_are_accepted_and_other_numeric_hosts_rejected() {
         "0x7f.0.0.1",
         "1.2.3.",
         "1..2.3",
+        "00.1.2.3",
+        "01.2.3.4:8443",
     ] {
         let url = format!("https://{host}");
         assert!(
