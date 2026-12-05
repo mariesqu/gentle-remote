@@ -797,6 +797,24 @@ fn a_list_already_stale_after_the_fetch_is_refused_and_not_stored() {
 }
 
 #[test]
+fn a_backward_clock_step_during_the_fetch_keeps_the_fetched_list() {
+    let e = env();
+    let cache = RevocationCache::new(Box::new(e.src.clone()), e.clock.clone());
+    let t0 = e.clock.now();
+    let clock = e.clock.clone();
+    *e.src.during.lock().unwrap() = Some(Box::new(move || clock.set(t0 - Duration::from_secs(60))));
+    assert!(
+        cache.current().is_ok(),
+        "a backward step does not make the list stale"
+    );
+    *e.src.during.lock().unwrap() = None;
+    // The list was stored: the next call is served without a second fetch.
+    e.clock.set(t0);
+    assert!(cache.current().is_ok());
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn unparsable_pinned_roots_are_dropped() {
     let e = env();
     let v = Verifier::with_roots(
