@@ -237,9 +237,21 @@ impl DeviceLabel {
 /// PROVISIONAL registration request (Q5).
 ///
 /// Whether the attestation was verified is private: a struct literal cannot claim it. Only
-/// [`RegistrationRequest::attested`] sets it, and that needs a [`VerifiedKey`], which only the
-/// attestation crate can build after the chain, the challenge and the key properties verified; [`RegistrationRequest::unverified`]
-/// is the default for every other caller.
+/// [`RegistrationRequest::attested`] sets it, and that needs a [`VerifiedKey`], which exists only
+/// after `Verifier::verify_registration` (chain and challenge) and `verify_key_properties` both
+/// passed. A production build has no other constructor: `RegistrationRequest::unverified` exists
+/// only with the `test-support` feature, and `PendingDevices::confirm` refuses an unverified
+/// request unless that feature is on.
+///
+/// ```compile_fail
+/// use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, RegistrationRequest};
+/// let _ = RegistrationRequest {
+///     approval_key: ApprovalKey::from_sec1(&[4; 65]).unwrap(),
+///     claimed_level: ClaimedSecurityLevel::StrongBox,
+///     label: DeviceLabel::new("x").unwrap(),
+///     attestation_verified: true,
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationRequest {
     pub approval_key: ApprovalKey,
@@ -250,7 +262,10 @@ pub struct RegistrationRequest {
 }
 
 impl RegistrationRequest {
-    /// A claim only: the level is not backed by a verified attestation.
+    /// A claim only: the level is not backed by a verified attestation (S3 makes attestation
+    /// required, so only tests may create one). Compiled only with the `test-support` feature,
+    /// which only a `[dev-dependencies]` entry may enable.
+    #[cfg(feature = "test-support")]
     pub fn unverified(
         approval_key: ApprovalKey,
         claimed_level: ClaimedSecurityLevel,
@@ -273,9 +288,11 @@ impl RegistrationRequest {
             SecurityLevel::StrongBox => ClaimedSecurityLevel::StrongBox,
         };
         Self {
-            attestation_verified: true,
             // The proof's point is a valid uncompressed P-256 point: 65 bytes, prefix 0x04.
-            ..Self::unverified(ApprovalKey(*proof.sec1()), claimed_level, label)
+            approval_key: ApprovalKey(*proof.sec1()),
+            claimed_level,
+            label,
+            attestation_verified: true,
         }
     }
 
@@ -342,6 +359,8 @@ pub enum ActivationError {
     SessionGone,
     #[error("trust store failed")]
     StoreFailed,
+    #[error("the registration is not attestation-verified")]
+    Unverified,
 }
 
 struct Pending {
@@ -353,6 +372,9 @@ struct Pending {
 pub struct PendingDevices {
     capacity: usize,
     entries: Vec<Pending>,
+    /// Test-only switch: let `confirm` accept a request that is not attestation-verified.
+    #[cfg(feature = "test-support")]
+    allow_unverified: bool,
 }
 
 impl PendingDevices {
@@ -360,6 +382,33 @@ impl PendingDevices {
         Self {
             capacity,
             entries: Vec::new(),
+            #[cfg(feature = "test-support")]
+            allow_unverified: false,
+        }
+    }
+
+    /// The most pending devices this set holds at once.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Test-only: let `confirm` accept requests that are not attestation-verified, so tests can
+    /// exercise the prompt and store flows with `RegistrationRequest::unverified`. Without this
+    /// call `confirm` returns [`ActivationError::Unverified`]. Does not exist in a production
+    /// build.
+    #[cfg(feature = "test-support")]
+    pub fn allow_unverified_for_tests(&mut self) {
+        self.allow_unverified = true;
+    }
+
+    fn unverified_allowed(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        {
+            self.allow_unverified
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            false
         }
     }
 
@@ -432,8 +481,13 @@ impl PendingDevices {
         live: &dyn Fn(&[u8; 32]) -> bool,
     ) -> Result<Fingerprint, ActivationError> {
         let i = self.position(session).ok_or(ActivationError::NotPending)?;
-        if self.entries[i].request.is_none() {
+        let Some(registered) = &self.entries[i].request else {
             return Err(ActivationError::NotRegistered);
+        };
+        // Before the prompt: S3 makes attestation required, so an operator is never asked to
+        // approve a key whose attestation was not verified.
+        if !registered.attestation_verified && !self.unverified_allowed() {
+            return Err(ActivationError::Unverified);
         }
         let entry = self.entries.swap_remove(i);
         let request = entry.request.ok_or(ActivationError::NotRegistered)?;

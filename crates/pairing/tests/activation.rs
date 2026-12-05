@@ -79,6 +79,7 @@ fn registered(n: u8) -> PendingDevices {
 
 fn registered_with_capacity(capacity: usize, n: u8) -> PendingDevices {
     let mut p = PendingDevices::new(capacity);
+    p.allow_unverified_for_tests();
     p.admit(grant(n)).unwrap();
     p.register(&[n; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
@@ -251,6 +252,7 @@ fn marks_are_escaped_in_display() {
 fn prompt_receives_the_display_form_and_store_the_raw_label() {
     let raw = "Ana’s \u{1F4F1}  \u{1b}[2J";
     let mut p = PendingDevices::new(1);
+    p.allow_unverified_for_tests();
     p.admit(grant(1)).unwrap();
     p.register(
         &[1; 32],
@@ -611,6 +613,32 @@ fn admission_is_bounded_and_one_per_session() {
     p.admit(grant(1)).unwrap();
     assert_eq!(p.admit(grant(1)), Err(ActivationError::Duplicate));
     assert_eq!(p.admit(grant(2)), Err(ActivationError::Full));
+}
+
+#[test]
+fn confirm_refuses_an_unverified_request_before_the_prompt_unless_allowed() {
+    let mut p = PendingDevices::new(1);
+    p.admit(grant(1)).unwrap();
+    p.register(&[1; 32], request(ClaimedSecurityLevel::StrongBox))
+        .unwrap();
+    let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
+    assert_eq!(
+        p.confirm(&[1; 32], &mut prompt, &mut store, &alive),
+        Err(ActivationError::Unverified)
+    );
+    assert!(prompt.shown.is_empty() && store.saved.is_empty());
+    assert!(p.is_pending(&[1; 32]) && p.is_registered(&[1; 32]));
+    // The test-support switch lifts the refusal, and only for tests.
+    p.allow_unverified_for_tests();
+    p.confirm(&[1; 32], &mut prompt, &mut store, &alive)
+        .unwrap();
+    assert_eq!(prompt.shown.len(), 1);
+    assert_eq!(store.saved.len(), 1);
+}
+
+#[test]
+fn capacity_is_reported() {
+    assert_eq!(PendingDevices::new(7).capacity(), 7);
 }
 
 // A verified request cannot be built here: `VerifiedKey` has no public constructor, by design.

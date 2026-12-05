@@ -50,9 +50,18 @@ pub enum SecurityLevel {
 
 /// Proof that an attestation was verified for exactly one key at one security level.
 ///
-/// The fields are private and the only constructor is inside this module, so code outside the
-/// attestation crate cannot forge it, and it cannot be attached to a different key: the point is
-/// derived from the registration key that `check_key` proved equal to the attested one.
+/// The fields are private and the only constructor is inside this module, so a struct literal
+/// outside the attestation crate does not compile. The guarantee: a `VerifiedKey` exists only
+/// after `Verifier::verify_registration` (chain and challenge) and `verify_key_properties` both
+/// passed, and its point is derived from the registration key that `check_key` proved equal to
+/// the attested one, so it cannot be attached to a different key.
+///
+/// ```compile_fail
+/// let _ = gentle_remote_attestation::VerifiedKey {
+///     sec1: [4; 65],
+///     level: gentle_remote_attestation::SecurityLevel::StrongBox,
+/// };
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedKey {
     sec1: [u8; 65],
@@ -83,7 +92,7 @@ impl std::fmt::Debug for VerifiedKey {
 pub struct KeyProperties {
     pub security_level: SecurityLevel,
     pub attestation_version: u32,
-    /// The unforgeable proof, carrying the exact key and level.
+    /// The proof, carrying the exact key and level; it cannot be built outside this crate.
     pub verified: VerifiedKey,
 }
 
@@ -130,7 +139,7 @@ pub fn verify_key_properties(
     expected: &ExpectedApp,
     registration_spki: &[u8],
 ) -> Result<KeyProperties, AuthzError> {
-    let seq = AnyRef::from_der(&attested.extension).map_err(|_| Bad)?;
+    let seq = AnyRef::from_der(attested.extension()).map_err(|_| Bad)?;
     if seq.tag() != Tag::Sequence {
         return Err(Bad);
     }
@@ -201,7 +210,7 @@ pub fn verify_key_properties(
             .ok_or(AuthzError::PackageName)?,
     };
     check_app_id(app_id, expected)?;
-    let sec1 = check_key(&attested.leaf_spki_der, registration_spki)?;
+    let sec1 = check_key(attested.leaf_spki_der(), registration_spki)?;
     let security_level = att.min(km);
     Ok(KeyProperties {
         security_level,

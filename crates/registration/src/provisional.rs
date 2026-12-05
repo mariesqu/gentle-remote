@@ -39,13 +39,27 @@ impl std::fmt::Debug for RegistrationCall {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RegistrationReply {
     Challenge([u8; 32]),
     /// Registered; the device stays pending until local terminal confirmation.
     Pending {
         fingerprint: Fingerprint,
     },
+}
+
+/// The challenge is a live single-use secret: only its size is printed. The fingerprint is
+/// public (it is shown to the operator) and may be printed.
+impl std::fmt::Debug for RegistrationReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Challenge(c) => write!(f, "Challenge(<{} bytes>)", c.len()),
+            Self::Pending { fingerprint } => f
+                .debug_struct("Pending")
+                .field("fingerprint", fingerprint)
+                .finish(),
+        }
+    }
 }
 
 /// Why a call was refused. Host-local, for the terminal or logs; it holds no key or attestation
@@ -72,6 +86,8 @@ pub enum Reject {
     Authz(#[from] gentle_remote_attestation::AuthzError),
     #[error("verification task failed")]
     Task,
+    #[error("pending-device state is poisoned")]
+    Poisoned,
     #[error("pending state refused the registration: {0}")]
     Activation(#[from] gentle_remote_pairing::ActivationError),
 }
