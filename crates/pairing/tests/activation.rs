@@ -152,8 +152,44 @@ fn device_label_is_bounded_at_64_characters() {
     assert_eq!(DeviceLabel::new(""), Err(LabelError::Empty));
     assert_eq!(
         LabelError::TooLong.to_string(),
-        "device label is longer than 64 characters"
+        format!("device label is longer than {MAX_LABEL_CHARS} characters")
     );
+}
+
+#[test]
+fn device_label_is_an_allowlist_of_visible_characters() {
+    let mut bad: Vec<String> = [
+        "a\u{61c}b",
+        "a\u{ad}b",
+        "a\u{180e}b",
+        "a\u{34f}b",
+        "a\u{115f}b",
+        "a\u{1160}b",
+        "a\u{3164}b",
+        "a\u{ffa0}b",
+        "a\u{e0001}b",
+        "\u{a0}",
+        "\u{3000}",
+        "a\u{a0}b",
+        "a\u{3000}b",
+        "a\u{301}b",
+        " ",
+        " a",
+        "a ",
+        "a  b",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for c in ('\u{fff9}'..='\u{fffb}').chain('\u{e0020}'..='\u{e007f}') {
+        bad.push(format!("a{c}b"));
+    }
+    for b in &bad {
+        assert!(DeviceLabel::new(b).is_err(), "{b:?}");
+    }
+    for good in ["Pixel 8", "Teléfono de María", "手机"] {
+        assert_eq!(DeviceLabel::new(good).unwrap().as_str(), good);
+    }
 }
 
 #[test]

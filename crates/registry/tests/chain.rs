@@ -265,17 +265,25 @@ fn a_verified_head_carries_the_devices_digest_of_its_head_record() {
 }
 
 #[test]
+fn verified_head_equals_from_pinned_with_same_counter_digest_and_key() {
+    let c = rotation();
+    let h = verify_chain(&c).unwrap();
+    assert!(h.devices().is_some());
+    let pinned = VerifiedHead::from_pinned(h.counter(), *h.digest(), *h.key());
+    assert_eq!(h, pinned);
+    assert_eq!(pinned, h);
+    let other = VerifiedHead::from_pinned(h.counter() + 1, *h.digest(), *h.key());
+    assert_ne!(h, other);
+}
+
+#[test]
 fn extension_of_a_pin() {
     let c = rotation();
     let pin = pin_of(&c[0]);
     let h = verify_extension(&pin, &c[1..]).unwrap();
-    // Same counter, digest and key as the pin of the last record; the verified head also
-    // carries that record's devices digest, which a rebuilt pin does not.
-    let want = pin_of(&c[2]);
-    assert_eq!(
-        (h.counter(), h.digest(), h.key()),
-        (want.counter(), want.digest(), want.key())
-    );
+    // Equal to the pin of the last record (identity is counter, digest and key); the verified
+    // head also carries that record's devices digest, which a rebuilt pin does not.
+    assert_eq!(h, pin_of(&c[2]));
     assert_eq!(h.devices(), Some(&c[2].devices));
     // Intended: an empty extension returns the given pin unchanged.
     assert_eq!(verify_extension(&pin, &[]).unwrap(), pin);
