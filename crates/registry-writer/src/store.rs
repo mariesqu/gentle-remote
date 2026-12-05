@@ -25,7 +25,8 @@
 //! (regular file, same device and inode as the `lstat`), so a symlink or FIFO swapped in
 //! between the check and the open is refused and cannot block.
 //!
-//! **Windows (type-checked, not run in any test):** `load` opens with
+//! **Windows (type-checked, not run in any test):** the lock file is opened with
+//! `FILE_FLAG_OPEN_REPARSE_POINT` and a reparse point there is refused with `LockPath`. `load` opens with
 //! `FILE_FLAG_OPEN_REPARSE_POINT` and requires a regular, non-reparse file with the length and
 //! last-write time of the checked file (best effort, as in the blob reader). The directory fsync
 //! is a no-op.
@@ -66,10 +67,15 @@ pub struct Loaded {
     pub devices: DeviceList,
 }
 
+/// The framing's record count; `None` if it does not fit (the file caps make that impossible).
+fn record_count(n: usize) -> Option<[u8; 4]> {
+    u32::try_from(n).ok().map(u32::to_be_bytes)
+}
+
 pub(crate) fn encode_file(records: &[Record], devices: &DeviceList) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.push(VERSION);
-    out.extend_from_slice(&(records.len() as u32).to_be_bytes());
+    out.extend_from_slice(&record_count(records.len()).expect("record count fits"));
     for r in records {
         out.extend_from_slice(&r.encode());
     }
@@ -96,7 +102,7 @@ pub(crate) fn check_round_trip(
     if bytes.len() < chain_end
         || &bytes[..4] != MAGIC
         || bytes[4] != VERSION
-        || bytes[5..9] != (records.len() as u32).to_be_bytes()
+        || record_count(records.len()).is_none_or(|n| bytes[5..9] != n)
     {
         return Err(bad());
     }
@@ -259,7 +265,8 @@ fn lock_path(path: &Path) -> Result<PathBuf, WriterError> {
     Ok(path.with_file_name(lock))
 }
 
-/// Open (creating, mode 0600 on Unix, never following a symlink or blocking) the lock file.
+/// Open (creating, mode 0600 on Unix, never following a symlink or reparse point, never
+/// blocking on Unix) the lock file.
 /// The file is never removed: removing a lock file others may have open would let two writers
 /// lock two different files.
 pub(crate) fn open_lock(path: &Path) -> Result<fd_lock::RwLock<File>, WriterError> {
@@ -271,6 +278,14 @@ pub(crate) fn open_lock(path: &Path) -> Result<fd_lock::RwLock<File>, WriterErro
         let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits())
             .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
         opts.mode(0o600).custom_flags(flags);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// `FILE_FLAG_OPEN_REPARSE_POINT` (winbase.h): open a reparse point itself instead of
+        /// following it; it is then refused below.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let lock = lock_path(path)?;
     let file = match opts.open(&lock) {
@@ -284,7 +299,8 @@ pub(crate) fn open_lock(path: &Path) -> Result<fd_lock::RwLock<File>, WriterErro
         }
     };
     // A FIFO opens (without blocking); it is still not a lock file.
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_reparse_point(&meta) {
         return Err(WriterError::LockPath);
     }
     Ok(fd_lock::RwLock::new(file))

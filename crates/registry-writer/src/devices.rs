@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 pub const LIST_TAG: &[u8] = b"gentle-remote/v1/devices-list";
 /// Most allowlist names one device may have.
 pub const MAX_ALLOWLIST_ENTRIES: usize = 256;
+/// Most devices one list may hold.
+pub const MAX_DEVICES: usize = 1024;
 /// Longest stored label (64 characters of at most 4 bytes).
 pub const MAX_LABEL_BYTES: usize = 256;
 const MAX_NAME_BYTES: usize = 64;
@@ -122,6 +124,9 @@ pub struct DeviceList(Vec<Device>);
 impl DeviceList {
     /// Validates every device, sorts them; two devices with the same approval key are refused.
     pub fn new(mut devices: Vec<Device>) -> Result<Self, WriterError> {
+        if devices.len() > MAX_DEVICES {
+            return Err(WriterError::BadList("too many devices"));
+        }
         for d in &devices {
             d.validate()?;
         }
@@ -146,7 +151,9 @@ impl DeviceList {
     /// The canonical bytes the devices digest covers.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = LIST_TAG.to_vec();
-        out.extend_from_slice(&(self.0.len() as u32).to_be_bytes());
+        // `new` and `decode` bound the count to `MAX_DEVICES`, so this cannot fail.
+        let count = u32::try_from(self.0.len()).expect("device count validated");
+        out.extend_from_slice(&count.to_be_bytes());
         for d in &self.0 {
             d.encode_into(&mut out);
         }
@@ -166,10 +173,12 @@ impl DeviceList {
             return Err(BAD);
         }
         let count = u32::from_be_bytes(r.array()?) as usize;
-        if count > r.0.len() / MIN_ENTRY {
+        // No entry is smaller than `MIN_ENTRY`, so the input length bounds what is possible.
+        let possible = r.0.len() / MIN_ENTRY;
+        if count > MAX_DEVICES || count > possible {
             return Err(BAD);
         }
-        let mut devices: Vec<Device> = Vec::with_capacity(count);
+        let mut devices: Vec<Device> = Vec::with_capacity(count.min(possible));
         for _ in 0..count {
             let key = ApprovalKey::from_sec1(r.take(65)?).map_err(|_| BAD)?;
             let claimed_level = match r.byte()? {
