@@ -11,12 +11,8 @@ pub mod provisional;
 
 use std::sync::{Arc, Mutex};
 
-use gentle_remote_attestation::{
-    ChallengeStore, ExpectedApp, SecurityLevel, Verifier, verify_key_properties,
-};
-use gentle_remote_pairing::{
-    ApprovalKey, ClaimedSecurityLevel, DeviceLabel, PendingDevices, RegistrationRequest,
-};
+use gentle_remote_attestation::{ChallengeStore, ExpectedApp, Verifier, verify_key_properties};
+use gentle_remote_pairing::{ApprovalKey, DeviceLabel, PendingDevices, RegistrationRequest};
 use p256::PublicKey;
 use p256::pkcs8::DecodePublicKey;
 
@@ -136,7 +132,8 @@ impl Registrar {
         {
             return Err(Reject::TooLarge);
         }
-        let key = approval_key(&spki_der)?;
+        // An early input check only; the stored key comes from the attestation proof.
+        check_spki(&spki_der)?;
         let label = DeviceLabel::new(&label).map_err(|_| Reject::BadLabel)?;
 
         // The revocation fetch blocks, so verification leaves the async executor.
@@ -154,23 +151,23 @@ impl Registrar {
         .await
         .map_err(|_| Reject::Task)??;
 
-        let level = match properties.security_level {
-            SecurityLevel::TrustedEnvironment => ClaimedSecurityLevel::TrustedEnvironment,
-            SecurityLevel::StrongBox => ClaimedSecurityLevel::StrongBox,
-        };
-        let fingerprint = key.fingerprint();
+        // The key and the level come from the proof, which binds them to the attested key.
+        let request = RegistrationRequest::attested(properties.verified, label);
+        let fingerprint = request.approval_key.fingerprint();
         // The lock is taken after every await and released before returning.
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .register(session, RegistrationRequest::attested(key, level, label))?;
+            .register(session, request)?;
         Ok(RegistrationReply::Pending { fingerprint })
     }
 }
 
-/// SubjectPublicKeyInfo to the 65-byte uncompressed SEC1 approval key; also checks curve
-/// membership, which `ApprovalKey::from_sec1` alone does not.
-fn approval_key(spki_der: &[u8]) -> Result<ApprovalKey, Reject> {
+/// The SubjectPublicKeyInfo must be a P-256 key on the curve (`ApprovalKey::from_sec1` alone
+/// does not check membership).
+fn check_spki(spki_der: &[u8]) -> Result<(), Reject> {
     let public = PublicKey::from_public_key_der(spki_der).map_err(|_| Reject::BadKey)?;
-    ApprovalKey::from_sec1(public.to_sec1_bytes().as_ref()).map_err(|_| Reject::BadKey)
+    ApprovalKey::from_sec1(public.to_sec1_bytes().as_ref())
+        .map(drop)
+        .map_err(|_| Reject::BadKey)
 }

@@ -937,6 +937,7 @@ name = "gentle-remote-pairing"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "gentle-remote-attestation",
  "gentle-remote-e2ee",
  "getrandom 0.4.3",
  "serde",

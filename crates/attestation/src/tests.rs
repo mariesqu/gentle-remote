@@ -369,13 +369,37 @@ fn store_is_bounded_and_reissue_replaces() {
     let first = e.issue();
     assert_ne!(first, e.issue(), "re-issue yields a new challenge");
     for i in 0..3 {
-        e.store.issue("d", &format!("c{i}")).unwrap();
+        e.store.issue(&format!("d{i}"), "c").unwrap();
     }
     assert_eq!(e.store.issue("x", "y"), Err(ChallengeError::Full));
     assert_eq!(
         e.store.consume("dev", "ch", &first),
         Err(ChallengeError::Mismatch)
     );
+}
+
+#[test]
+fn one_device_holds_one_challenge_on_any_channel() {
+    let e = env();
+    let first = e.store.issue("dev", "a").unwrap();
+    let second = e.store.issue("dev", "b").unwrap();
+    // The first channel's challenge was replaced, not kept alongside.
+    assert_eq!(
+        e.store.consume("dev", "a", &first),
+        Err(ChallengeError::NotIssued)
+    );
+    // Flooding channels never fills the store: capacity is 4, one device used one slot.
+    for i in 0..20 {
+        e.store.issue("dev", &format!("c{i}")).unwrap();
+    }
+    assert_eq!(
+        e.store.consume("dev", "b", &second),
+        Err(ChallengeError::NotIssued)
+    );
+    for i in 0..3 {
+        e.store.issue(&format!("d{i}"), "c").unwrap();
+    }
+    assert_eq!(e.store.issue("x", "y"), Err(ChallengeError::Full));
 }
 
 #[test]
@@ -408,7 +432,7 @@ fn wrong_consume_keeps_the_entry_and_a_used_one_is_not_issued() {
 fn expired_entries_free_capacity_before_full() {
     let e = env();
     for i in 0..4 {
-        e.store.issue("d", &format!("c{i}")).unwrap();
+        e.store.issue(&format!("d{i}"), "c").unwrap();
     }
     assert_eq!(e.store.issue("x", "y"), Err(ChallengeError::Full));
     e.clock.advance(Duration::from_secs(301));

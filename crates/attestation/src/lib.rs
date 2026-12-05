@@ -4,6 +4,10 @@
 //! revocation status list (24 h in-memory cache, fail closed) and matches the attested challenge
 //! against a host-issued, single-use one. The authorization-list checks (T19) are in `authz`.
 
+// `Verifier::with_roots` trusts arbitrary roots: a release build must never carry it.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("test-support is for tests only");
+
 mod authz;
 mod chain;
 mod challenge;
@@ -15,7 +19,9 @@ mod tests;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-pub use authz::{AuthzError, ExpectedApp, KeyProperties, SecurityLevel, verify_key_properties};
+pub use authz::{
+    AuthzError, ExpectedApp, KeyProperties, SecurityLevel, VerifiedKey, verify_key_properties,
+};
 pub use challenge::{ChallengeError, ChallengeStore};
 pub use revocation::{
     HttpRevocationSource, REVOCATION_URL, RevocationCache, RevocationList, RevocationSource,

@@ -209,6 +209,19 @@ fn valid_key_is_accepted_and_reports_the_lower_level() {
 }
 
 #[test]
+fn the_proof_carries_the_registration_keys_point_and_the_level() {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let curve = tlv(6, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7]);
+    let k = ec_spki(&curve, key.public_key_raw());
+    let p = run(description(4, 2, 2, &good_sw(), &good_auth()), &k, &k).unwrap();
+    assert_eq!(p.verified.sec1()[..], *key.public_key_raw());
+    assert_eq!(p.verified.security_level(), SecurityLevel::StrongBox);
+    assert_eq!(p.verified.security_level(), p.security_level);
+    // The Debug output never prints the key.
+    assert!(!format!("{:?}", p.verified).contains("sec1"));
+}
+
+#[test]
 fn software_security_levels_are_rejected() {
     let (k, hw) = (spki(), good_auth());
     let sw = Auth(vec![]);

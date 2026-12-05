@@ -7,6 +7,7 @@
 //!
 //! Method names and the registration request are PROVISIONAL internal types (Q5, L5);
 //! EPIC-5 fixes the wire schema and replaces them. They are defined only here.
+use gentle_remote_attestation::{SecurityLevel, VerifiedKey};
 use sha2::{Digest, Sha256};
 
 use crate::invite::Grant;
@@ -236,8 +237,8 @@ impl DeviceLabel {
 /// PROVISIONAL registration request (Q5).
 ///
 /// Whether the attestation was verified is private: a struct literal cannot claim it. Only
-/// [`RegistrationRequest::attested`] sets it, and the registration crate calls that only after
-/// the chain, the challenge and the key properties all verified; [`RegistrationRequest::unverified`]
+/// [`RegistrationRequest::attested`] sets it, and that needs a [`VerifiedKey`], which only the
+/// attestation crate can build after the chain, the challenge and the key properties verified; [`RegistrationRequest::unverified`]
 /// is the default for every other caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistrationRequest {
@@ -263,16 +264,18 @@ impl RegistrationRequest {
         }
     }
 
-    /// For the registration exchange only, after the attestation chain, the host challenge and
-    /// the key properties all verified; the level is then the attested one.
-    pub fn attested(
-        approval_key: ApprovalKey,
-        claimed_level: ClaimedSecurityLevel,
-        label: DeviceLabel,
-    ) -> Self {
+    /// For the registration exchange only. The key and the level come from the proof itself:
+    /// a [`VerifiedKey`] exists only after the attestation chain, the host challenge and the key
+    /// properties all verified, and it cannot be paired with any other key or level.
+    pub fn attested(proof: VerifiedKey, label: DeviceLabel) -> Self {
+        let claimed_level = match proof.security_level() {
+            SecurityLevel::TrustedEnvironment => ClaimedSecurityLevel::TrustedEnvironment,
+            SecurityLevel::StrongBox => ClaimedSecurityLevel::StrongBox,
+        };
         Self {
             attestation_verified: true,
-            ..Self::unverified(approval_key, claimed_level, label)
+            // The proof's point is a valid uncompressed P-256 point: 65 bytes, prefix 0x04.
+            ..Self::unverified(ApprovalKey(*proof.sec1()), claimed_level, label)
         }
     }
 
