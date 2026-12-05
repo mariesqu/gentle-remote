@@ -51,8 +51,45 @@ pub struct Record {
 
 /// The verified head of a chain: counter, record digest and the key current at that head.
 /// This is also the shape a phone pin stores.
+///
+/// Fields are private: a value comes only from the verify functions or, for a stored pin,
+/// from [`VerifiedHead::from_pinned`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedHead {
+    counter: u64,
+    digest: [u8; 32],
+    key: VerifyingKey,
+}
+
+impl VerifiedHead {
+    /// Rebuild a head from a stored pin.
+    ///
+    /// The caller vouches that these values came from a head returned by a previous successful
+    /// verification; nothing is checked here.
+    pub fn from_pinned(counter: u64, digest: [u8; 32], key: VerifyingKey) -> Self {
+        Self {
+            counter,
+            digest,
+            key,
+        }
+    }
+
+    pub fn counter(&self) -> u64 {
+        self.counter
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
+    pub fn key(&self) -> &VerifyingKey {
+        &self.key
+    }
+}
+
+/// What a record claims to be the head, with nothing verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadClaim {
     pub counter: u64,
     pub digest: [u8; 32],
     pub key: VerifyingKey,
@@ -112,8 +149,10 @@ impl Record {
         Sha256::digest(self.encode()).into()
     }
 
-    pub fn head(&self) -> VerifiedHead {
-        VerifiedHead {
+    /// The head this record claims to be. Unverified: only the verify functions yield a
+    /// [`VerifiedHead`].
+    pub fn claimed_head(&self) -> HeadClaim {
+        HeadClaim {
             counter: self.counter,
             digest: self.digest(),
             key: self.key,
@@ -135,6 +174,8 @@ fn check(index: usize, rec: &Record, prev: Option<&VerifiedHead>) -> Result<(), 
     }
     let sig =
         Signature::from_slice(&rec.signature).map_err(|_| RegistryError::BadSignature { index })?;
+    // High-S is reported before the signature is verified: a high-S signature over tampered
+    // bytes is `HighS`, not `BadSignature`.
     if sig.normalize_s() != sig {
         return Err(RegistryError::HighS { index });
     }
@@ -157,7 +198,11 @@ fn verify_from(
     let mut head = start.cloned();
     for (index, rec) in records.iter().enumerate() {
         check(index, rec, head.as_ref())?;
-        head = Some(rec.head());
+        head = Some(VerifiedHead::from_pinned(
+            rec.counter,
+            rec.digest(),
+            rec.key,
+        ));
     }
     head.ok_or(RegistryError::Empty)
 }

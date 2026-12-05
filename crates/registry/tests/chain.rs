@@ -22,6 +22,12 @@ fn rec(counter: u64, prev: [u8; 32], devices: u8, key: &SigningKey, signer: &Sig
     }
 }
 
+/// A pin as a phone would rebuild it from a head verified earlier.
+fn pin_of(r: &Record) -> VerifiedHead {
+    let h = r.claimed_head();
+    VerifiedHead::from_pinned(h.counter, h.digest, h.key)
+}
+
 /// n records, all with key 1 (ordinary changes).
 fn chain(n: u64) -> Vec<Record> {
     let k = sk(1);
@@ -47,12 +53,12 @@ fn valid_chains_verify() {
     for n in [1, 3] {
         let c = chain(n);
         let h = verify_chain(&c).unwrap();
-        assert_eq!(h.counter, n);
-        assert_eq!(h.digest, c.last().unwrap().digest());
+        assert_eq!(h.counter(), n);
+        assert_eq!(h.digest(), &c.last().unwrap().digest());
     }
     let r = rotation();
     let h = verify_chain(&r).unwrap();
-    assert_eq!((h.counter, h.key), (3, *sk(2).verifying_key()));
+    assert_eq!((h.counter(), *h.key()), (3, *sk(2).verifying_key()));
 }
 
 #[test]
@@ -179,10 +185,20 @@ fn high_s_is_rejected() {
 }
 
 #[test]
+fn high_s_over_tampered_bytes_is_high_s_not_bad_signature() {
+    let mut c = chain(2);
+    let sig = Signature::from_slice(&c[1].signature).unwrap();
+    let high = Signature::from_scalars(sig.r().to_bytes(), (-*sig.s()).to_bytes()).unwrap();
+    c[1].signature = high.to_bytes().into();
+    c[1].devices[0] ^= 1; // signed bytes changed: the signature no longer verifies
+    assert_eq!(verify_chain(&c), Err(RegistryError::HighS { index: 1 }));
+}
+
+#[test]
 fn anchored_verification() {
     let c = chain(3);
     let head = c[2].digest();
-    assert_eq!(verify_anchored(&c, &head).unwrap().counter, 3);
+    assert_eq!(verify_anchored(&c, &head).unwrap().counter(), 3);
     // Rollback: truncated registry against the newer anchor.
     assert_eq!(
         verify_anchored(&c[..2], &head),
@@ -217,13 +233,14 @@ fn replace_both_passes_the_per_load_check() {
 #[test]
 fn extension_of_a_pin() {
     let c = rotation();
-    let pin = c[0].head();
+    let pin = pin_of(&c[0]);
     let h = verify_extension(&pin, &c[1..]).unwrap();
-    assert_eq!(h, c[2].head());
+    assert_eq!(h, pin_of(&c[2]));
+    // Intended: an empty extension returns the given pin unchanged.
     assert_eq!(verify_extension(&pin, &[]).unwrap(), pin);
     // The first extension record must be signed by the pinned key and follow the pin.
     assert_eq!(
-        verify_extension(&c[1].head(), &c[..1]),
+        verify_extension(&pin_of(&c[1]), &c[..1]),
         Err(RegistryError::CounterGap { index: 0 })
     );
     let other = chain(3); // same keys, different devices digests
@@ -238,8 +255,7 @@ fn extension_of_a_pin() {
         Err(RegistryError::PrevMismatch { index: 0 })
     );
     // Pin of a different chain (key 5): first record signed by key 1 is not accepted.
-    let mut foreign = pin.clone();
-    foreign.key = *sk(5).verifying_key();
+    let foreign = VerifiedHead::from_pinned(pin.counter(), *pin.digest(), *sk(5).verifying_key());
     assert_eq!(
         verify_extension(&foreign, &c[1..]),
         Err(RegistryError::BadSignature { index: 0 })
@@ -265,5 +281,20 @@ fn golden_record() {
     assert_eq!(hex::encode(r.encode()), GOLDEN_HEX);
     assert_eq!(hex::encode(r.digest()), GOLDEN_DIGEST);
     let decoded = Record::decode(&hex::decode(GOLDEN_HEX).unwrap()).unwrap();
-    assert_eq!(verify_chain(&[decoded]).unwrap().counter, 1);
+    assert_eq!(verify_chain(&[decoded]).unwrap().counter(), 1);
+}
+
+#[test]
+fn pin_at_max_counter_rejects_any_next_record() {
+    let k = sk(1);
+    let r = rec(1, [0; 32], 1, &k, &k);
+    let pin = VerifiedHead::from_pinned(u64::MAX, r.digest(), *k.verifying_key());
+    // Counter 0 is what wrapping would require; MAX repeats the pin's counter.
+    for counter in [0, u64::MAX] {
+        let next = rec(counter, r.digest(), 2, &k, &k);
+        assert_eq!(
+            verify_extension(&pin, &[next]),
+            Err(RegistryError::CounterGap { index: 0 })
+        );
+    }
 }
