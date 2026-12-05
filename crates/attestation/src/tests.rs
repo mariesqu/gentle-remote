@@ -11,6 +11,8 @@ use rcgen::{
 
 use crate::*;
 
+mod ecdsa;
+mod fetch;
 mod policy;
 
 const HOUR: Duration = Duration::from_secs(3600);

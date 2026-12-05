@@ -587,6 +587,19 @@ fn second_registration_cannot_replace_the_first() {
     );
 }
 
+/// The backslash is escaped too, so the literal text `\u{202E}` and the real U+202E never
+/// render the same.
+#[test]
+fn backslash_is_escaped_so_the_rendering_is_unambiguous() {
+    let literal = DeviceLabel::new("a\\u{202E}b").unwrap().display();
+    let real = DeviceLabel::new("a\u{202E}b").unwrap().display();
+    assert_eq!(literal, "a\\u{5C}u{202E}b");
+    assert_eq!(real, "a\\u{202E}b");
+    assert_ne!(literal, real);
+    assert_eq!(DeviceLabel::new("\\").unwrap().display(), "\\u{5C}");
+    assert_eq!(DeviceLabel::new("a\\\\b").unwrap().as_str(), "a\\\\b");
+}
+
 #[test]
 fn admission_is_bounded_and_one_per_session() {
     let mut p = PendingDevices::new(1);
