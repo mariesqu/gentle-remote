@@ -2,9 +2,9 @@
 //!
 //! Verifies the certificate chain to a pinned Google root, checks every serial against Google's
 //! revocation status list (24 h in-memory cache, fail closed) and matches the attested challenge
-//! against a host-issued, single-use one. The authorization-list checks are T19; this crate only
-//! hands over the raw extension.
+//! against a host-issued, single-use one. The authorization-list checks (T19) are in `authz`.
 
+mod authz;
 mod chain;
 mod challenge;
 mod revocation;
@@ -15,6 +15,7 @@ mod tests;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+pub use authz::{AuthzError, ExpectedApp, KeyProperties, SecurityLevel, verify_key_properties};
 pub use challenge::{ChallengeError, ChallengeStore};
 pub use revocation::{
     HttpRevocationSource, REVOCATION_URL, RevocationCache, RevocationList, RevocationSource,
@@ -108,7 +109,7 @@ impl Error {
 }
 
 /// A chain that passed every T18 check; T19 evaluates `extension` and `leaf_spki_der`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Attested {
     /// The raw DER of the key attestation extension value (KeyDescription).
     pub extension: Vec<u8>,
@@ -116,6 +117,22 @@ pub struct Attested {
     /// (the attested key; the leaf in every genuine chain, but not assumed to be).
     /// Google: <https://developer.android.com/privacy-and-security/security-key-attestation>.
     pub leaf_spki_der: Vec<u8>,
+}
+
+/// Prints lengths only: the attestation bytes identify a device and never belong in logs.
+impl std::fmt::Debug for Attested {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attested")
+            .field(
+                "extension",
+                &format_args!("<{} bytes>", self.extension.len()),
+            )
+            .field(
+                "leaf_spki_der",
+                &format_args!("<{} bytes>", self.leaf_spki_der.len()),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// Chain verifier bound to a set of trusted roots and a revocation cache.
