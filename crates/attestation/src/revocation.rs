@@ -1,4 +1,14 @@
 //! Google attestation revocation status list with a 24 h in-memory cache (ADR-0016 Q4).
+//!
+//! Trade-offs, all deliberate:
+//!
+//! - A list that is not fresh is dropped, never served later. That includes a list that looks
+//!   newer than the clock after a backward clock step. This is fail closed: availability yields
+//!   to never trusting a stale or future-stamped list.
+//! - The failure stamp (`failed_at`) may move backwards on a clock step. The cost is at most one
+//!   extra fetch before the 5 s backoff re-arms.
+//! - Callers MUST log [`Error::detail`] server-side: `Display` of
+//!   [`Error::NoFreshRevocationList`] is static by design and carries no detail.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -102,6 +112,9 @@ struct State {
     generation: u64,
     /// Outcome of the flight that produced `generation`, handed to its waiters.
     outcome: Option<Result<Arc<RevocationList>, Error>>,
+    /// Test only: callers currently waiting on the flight in progress.
+    #[cfg(test)]
+    waiters: usize,
 }
 
 /// Process-memory cache: a list is reused for 24 h, then refetched; never persisted.
@@ -172,6 +185,20 @@ impl RevocationCache {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Test only: block until `n` callers are provably inside the condvar wait (the count is
+    /// raised under the state lock, which only the wait releases).
+    #[cfg(test)]
+    pub(crate) fn wait_for_waiters(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if self.lock().waiters >= n {
+                return;
+            }
+            assert!(Instant::now() < deadline, "waiters never arrived");
+            std::thread::yield_now();
+        }
+    }
+
     /// A list fetched less than 24 h ago, fetching if needed. Fails closed: when the cache is
     /// stale (or the clock moved backwards) and the fetch fails, there is no fallback to the old list.
     ///
@@ -182,9 +209,10 @@ impl RevocationCache {
     /// a source that calls back into the cache gets [`Error::RevocationReentrant`] at once.
     ///
     /// A list that is not fresh (including one from the "future" after a backward clock step) is
-    /// dropped, never served later. A fetch result is stamped with the clock read after the fetch
-    /// returned; a failure always overwrites `failed_at`, and calls within 5 s after it get
-    /// [`Error::RevocationBackoff`] without a fetch.
+    /// dropped, never served later. A fetched list is stamped with the clock read BEFORE the fetch
+    /// started, so its lifetime never exceeds 24 h after the source produced it; a failure is
+    /// stamped with the clock read after the fetch returned, always overwrites `failed_at`, and
+    /// calls within 5 s after it get [`Error::RevocationBackoff`] without a fetch.
     pub fn current(&self) -> Result<Arc<RevocationList>, Error> {
         let mut st = self.lock();
         let now = self.clock.now();
@@ -204,9 +232,17 @@ impl RevocationCache {
             }
             let seen = st.generation;
             let deadline = Instant::now() + self.wait_cap;
+            #[cfg(test)]
+            {
+                st.waiters += 1;
+            }
             while st.generation == seen {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
+                    #[cfg(test)]
+                    {
+                        st.waiters -= 1;
+                    }
                     return Err(no_fresh("timed out waiting for the revocation fetch"));
                 }
                 st = self
@@ -214,6 +250,10 @@ impl RevocationCache {
                     .wait_timeout(st, left)
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
+            }
+            #[cfg(test)]
+            {
+                st.waiters -= 1;
             }
             return st
                 .outcome
@@ -226,6 +266,7 @@ impl RevocationCache {
             cache: self,
             armed: true,
         };
+        let before = self.clock.now();
         let fetched = self.source.fetch();
         let after = self.clock.now();
         let mut st = self.lock();
@@ -233,13 +274,15 @@ impl RevocationCache {
         let out = match fetched {
             Ok(list) => {
                 let list = Arc::new(list);
-                st.list = Some((after, list.clone()));
+                st.list = Some((before, list.clone()));
                 st.failed_at = None;
                 Ok(list)
             }
             Err(detail) => {
                 st.failed_at = Some(after);
-                Err(Error::NoFreshRevocationList { detail })
+                Err(Error::NoFreshRevocationList {
+                    detail: detail.into(),
+                })
             }
         };
         st.in_flight = None;

@@ -784,6 +784,33 @@ fn no_fresh_display_is_static_and_detail_is_separate() {
 }
 
 #[test]
+fn detail_is_hidden_from_debug_but_kept_in_the_accessor() {
+    let err = no_fresh("token=abc123");
+    let dbg = format!("{err:?}");
+    assert!(!dbg.contains("abc123"), "{dbg}");
+    assert!(dbg.contains("<redacted>"), "{dbg}");
+    assert_eq!(err.detail(), Some("token=abc123"));
+}
+
+#[test]
+fn list_is_stamped_before_the_fetch_started() {
+    let e = env();
+    let cache = RevocationCache::new(Box::new(e.src.clone()), e.clock.clone());
+    let t0 = e.clock.now();
+    let clock = e.clock.clone();
+    *e.src.during.lock().unwrap() = Some(Box::new(move || clock.advance(2 * HOUR)));
+    assert!(cache.current().is_ok());
+    *e.src.during.lock().unwrap() = None;
+    // The list counts as 24 h old at t0 + 24 h, not at t0 + 26 h.
+    e.clock.set(t0 + 24 * HOUR - Duration::from_secs(1));
+    assert!(cache.current().is_ok());
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 1);
+    e.clock.set(t0 + 24 * HOUR);
+    assert!(cache.current().is_ok());
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 2, "expired at 24 h");
+}
+
+#[test]
 fn unparsable_pinned_roots_are_dropped() {
     let e = env();
     let v = Verifier::with_roots(
@@ -793,31 +820,64 @@ fn unparsable_pinned_roots_are_dropped() {
     );
     let c = e.issue();
     let chain = e.pki.chain(Some(&c));
+    assert_eq!(v.root_count(), 0, "both unparsable roots are dropped");
     assert_eq!(
         v.verify_registration(&chain, "dev", "ch", &e.store),
         Err(Error::UntrustedRoot)
     );
 }
 
-/// A source whose fetch can be slow, fail, or panic (once), and which may call back into the cache.
+/// Handshake for a fetch in flight: the source signals `started`, then blocks until `release`.
+struct Gate {
+    started: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// A source whose fetch can be held open, fail, or panic (once), and which may call back into the cache.
 struct Gated {
     calls: AtomicUsize,
-    delay: Duration,
+    gate: Option<Gate>,
     result: Result<RevocationList, String>,
     panic_first: bool,
     cache: std::sync::OnceLock<Arc<RevocationCache>>,
     inner: Mutex<Option<Result<Arc<RevocationList>, Error>>>,
 }
 impl Gated {
-    fn new(delay_ms: u64, result: Result<RevocationList, String>) -> Arc<Self> {
+    fn new(result: Result<RevocationList, String>) -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
-            delay: Duration::from_millis(delay_ms),
+            gate: None,
             result,
             panic_first: false,
             cache: std::sync::OnceLock::new(),
             inner: Mutex::new(None),
         })
+    }
+
+    /// A source that holds every fetch open: the receiver fires once a fetch has started, and
+    /// sending on the sender lets it go on.
+    fn held_open(
+        result: Result<RevocationList, String>,
+        panic_first: bool,
+    ) -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let src = Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            gate: Some(Gate {
+                started: Mutex::new(started_tx),
+                release: Mutex::new(release_rx),
+            }),
+            result,
+            panic_first,
+            cache: std::sync::OnceLock::new(),
+            inner: Mutex::new(None),
+        });
+        (src, started_rx, release_tx)
     }
 }
 impl RevocationSource for Arc<Gated> {
@@ -826,7 +886,10 @@ impl RevocationSource for Arc<Gated> {
         if let Some(cache) = self.cache.get() {
             *self.inner.lock().unwrap() = Some(cache.current());
         }
-        std::thread::sleep(self.delay);
+        if let Some(gate) = &self.gate {
+            gate.started.lock().unwrap().send(()).ok();
+            gate.release.lock().unwrap().recv().ok();
+        }
         assert!(!(self.panic_first && n == 0), "fetch panicked");
         self.result.clone()
     }
@@ -840,7 +903,7 @@ fn test_clock() -> Arc<TestClock> {
 
 #[test]
 fn reentrant_source_gets_an_error_and_does_not_hang() {
-    let src = Gated::new(0, Ok(RevocationList::default()));
+    let src = Gated::new(Ok(RevocationList::default()));
     let cache = Arc::new(RevocationCache::new(Box::new(src.clone()), test_clock()));
     src.cache.set(cache.clone()).ok();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -858,31 +921,29 @@ fn reentrant_source_gets_an_error_and_does_not_hang() {
 
 #[test]
 fn panicking_fetch_clears_in_flight_and_wakes_waiters_with_an_error() {
-    let src = Arc::new(Gated {
-        panic_first: true,
-        ..Arc::try_unwrap(Gated::new(200, Ok(RevocationList::default())))
-            .ok()
-            .unwrap()
-    });
+    let (src, started, release) = Gated::held_open(Ok(RevocationList::default()), true);
     let cache = Arc::new(RevocationCache::new(Box::new(src.clone()), test_clock()));
     let c = cache.clone();
     let fetcher = std::thread::spawn(move || c.current().map(|_| ()));
-    std::thread::sleep(Duration::from_millis(50));
+    started.recv().unwrap(); // the fetch is in flight
     let c = cache.clone();
     let waiter = std::thread::spawn(move || c.current().map(|_| ()));
+    cache.wait_for_waiters(1);
+    release.send(()).unwrap(); // now the fetch panics
     assert!(fetcher.join().is_err(), "the fetch panicked");
     assert!(matches!(
         waiter.join().unwrap(),
         Err(Error::NoFreshRevocationList { .. })
     ));
     // In-flight was cleared: the next call fetches again (no failure was recorded for a panic).
+    release.send(()).unwrap();
     assert!(cache.current().is_ok());
     assert_eq!(src.calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
 fn waiter_gives_up_after_the_wait_cap() {
-    let src = Gated::new(1500, Ok(RevocationList::default()));
+    let (src, started, release) = Gated::held_open(Ok(RevocationList::default()), false);
     let cache = Arc::new(RevocationCache::with_wait_cap(
         Box::new(src.clone()),
         test_clock(),
@@ -890,52 +951,34 @@ fn waiter_gives_up_after_the_wait_cap() {
     ));
     let c = cache.clone();
     let fetcher = std::thread::spawn(move || c.current().map(|_| ()));
-    std::thread::sleep(Duration::from_millis(50));
-    let started = std::time::Instant::now();
+    started.recv().unwrap(); // the fetch is in flight and stays so until released
+    // This caller is the waiter; it can only return through the cap, as the fetch is held open.
     let out = cache.current().map(|_| ());
-    let waited = started.elapsed();
     assert!(
         matches!(out, Err(Error::NoFreshRevocationList { .. })),
         "{out:?}"
     );
-    assert!(waited < Duration::from_millis(1000), "waited {waited:?}");
+    release.send(()).unwrap();
     assert_eq!(fetcher.join().unwrap(), Ok(()));
     assert_eq!(src.calls.load(Ordering::SeqCst), 1);
 }
 
-/// A source that takes a while, so concurrent callers overlap the fetch.
-struct Slow {
-    calls: AtomicUsize,
-    result: Result<RevocationList, String>,
-}
-impl RevocationSource for Arc<Slow> {
-    fn fetch(&self) -> Result<RevocationList, String> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(150));
-        self.result.clone()
-    }
-}
-
 fn stampede(result: Result<RevocationList, String>) -> (Vec<Result<(), Error>>, usize) {
-    let clock = Arc::new(TestClock(Mutex::new(SystemTime::from(date_time_ymd(
-        2030, 1, 1,
-    )))));
-    let src = Arc::new(Slow {
-        calls: AtomicUsize::new(0),
-        result,
-    });
-    let cache = Arc::new(RevocationCache::new(Box::new(src.clone()), clock));
-    let start = Arc::new(std::sync::Barrier::new(8));
-    let handles: Vec<_> = (0..8)
+    let (src, started, release) = Gated::held_open(result, false);
+    let cache = Arc::new(RevocationCache::new(Box::new(src.clone()), test_clock()));
+    let c = cache.clone();
+    let fetcher = std::thread::spawn(move || c.current().map(|_| ()));
+    started.recv().unwrap(); // one fetch is in flight; the others start only now
+    let waiters: Vec<_> = (0..7)
         .map(|_| {
-            let (cache, start) = (cache.clone(), start.clone());
-            std::thread::spawn(move || {
-                start.wait();
-                cache.current().map(|_| ())
-            })
+            let c = cache.clone();
+            std::thread::spawn(move || c.current().map(|_| ()))
         })
         .collect();
-    let out = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    cache.wait_for_waiters(7);
+    release.send(()).unwrap();
+    let mut out = vec![fetcher.join().unwrap()];
+    out.extend(waiters.into_iter().map(|h| h.join().unwrap()));
     (out, src.calls.load(Ordering::SeqCst))
 }
 
