@@ -9,7 +9,7 @@
 //! No `host.info` handler exists yet; [`capabilities`] is what its builder will list.
 pub mod provisional;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use gentle_remote_attestation::{ChallengeStore, ExpectedApp, Verifier, verify_key_properties};
 use gentle_remote_pairing::{ApprovalKey, DeviceLabel, PendingDevices, RegistrationRequest};
@@ -45,19 +45,47 @@ fn device_id(session: &[u8; 32]) -> String {
     session.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Why a [`Registrar`] could not be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RegistrarError {
+    /// The challenge store could be filled by fewer devices than may be pending, so a pending
+    /// device could be refused its challenge.
+    #[error("challenge capacity {challenges} is smaller than pending capacity {pending}")]
+    ChallengeCapacity { challenges: usize, pending: usize },
+    #[error("pending-device state is poisoned")]
+    Poisoned,
+}
+
 impl Registrar {
+    /// Refuses a `challenges` store whose capacity is smaller than the `pending` capacity.
     pub fn new(
         verifier: Arc<Verifier>,
         challenges: Arc<ChallengeStore>,
         expected: ExpectedApp,
         pending: Arc<Mutex<PendingDevices>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, RegistrarError> {
+        let pending_capacity = pending
+            .lock()
+            .map_err(|_| RegistrarError::Poisoned)?
+            .capacity();
+        if challenges.capacity() < pending_capacity {
+            return Err(RegistrarError::ChallengeCapacity {
+                challenges: challenges.capacity(),
+                pending: pending_capacity,
+            });
+        }
+        Ok(Self {
             verifier,
             challenges,
             expected,
             pending,
-        }
+        })
+    }
+
+    /// Fail closed: a poisoned lock means some thread panicked mid-update, so its state is not
+    /// trusted and nothing is read or stored.
+    fn lock_pending(&self) -> Result<MutexGuard<'_, PendingDevices>, Reject> {
+        self.pending.lock().map_err(|_| Reject::Poisoned)
     }
 
     /// The phone-facing entry point: any failure is [`Unauthorized`], with no detail.
@@ -102,7 +130,7 @@ impl Registrar {
 
     /// Only a pending device that has not registered yet may proceed; nothing is touched.
     fn gate(&self, session: &[u8; 32]) -> Result<(), Reject> {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = self.lock_pending()?;
         if !pending.is_pending(session) {
             return Err(Reject::NotPending);
         }
@@ -155,10 +183,7 @@ impl Registrar {
         let request = RegistrationRequest::attested(properties.verified, label);
         let fingerprint = request.approval_key.fingerprint();
         // The lock is taken after every await and released before returning.
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .register(session, request)?;
+        self.lock_pending()?.register(session, request)?;
         Ok(RegistrationReply::Pending { fingerprint })
     }
 }

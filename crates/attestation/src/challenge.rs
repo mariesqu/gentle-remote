@@ -62,6 +62,11 @@ impl ChallengeStore {
         })
     }
 
+    /// The most live challenges this store holds at once.
+    pub fn capacity(&self) -> usize {
+        self.max
+    }
+
     /// Issue a fresh 32-byte OS-CSPRNG challenge, replacing any outstanding one for the same
     /// device on any channel (one device holds at most one, so it cannot flood the store).
     /// Fails with `Full` when `max` live challenges are outstanding.

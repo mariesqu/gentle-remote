@@ -753,3 +753,18 @@ fn parser_never_panics_on_random_or_mutated_input() {
         let _ = run(input, &k, &k);
     }
 }
+
+#[test]
+fn the_proof_carries_the_lower_of_the_two_levels() {
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let curve = tlv(6, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7]);
+    let k = ec_spki(&curve, key.public_key_raw());
+    for (att, km) in [(1, 2), (2, 1)] {
+        let p = run(description(4, att, km, &good_sw(), &good_auth()), &k, &k).unwrap();
+        assert_eq!(
+            p.verified.security_level(),
+            SecurityLevel::TrustedEnvironment,
+            "att {att} km {km}"
+        );
+    }
+}

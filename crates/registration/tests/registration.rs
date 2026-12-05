@@ -9,15 +9,16 @@ use gentle_remote_attestation::{
 };
 use gentle_remote_e2ee::Transport;
 use gentle_remote_pairing::{
-    ActivationError, ApprovalKey, ClaimedSecurityLevel, ConfirmPrompt, DeviceState, Fingerprint,
-    Grant, METHOD_HOST_INFO, METHOD_REGISTER_APPROVAL_KEY, PendingDevices, PromptFailed,
-    StoreFailed, TrustStore, TrustedDevice, gate,
+    ActivationError, ApprovalKey, ClaimedSecurityLevel, ConfirmPrompt, DeviceLabel, DeviceState,
+    Fingerprint, Grant, METHOD_HOST_INFO, METHOD_REGISTER_APPROVAL_KEY, PendingDevices,
+    PromptFailed, RegistrationRequest, StoreFailed, TrustStore, TrustedDevice, gate,
 };
 use gentle_remote_registration::provisional::{
     RegistrationCall, RegistrationReply, Reject, Unauthorized,
 };
 use gentle_remote_registration::{
-    ALGORITHM, CAPABILITY, MAX_CERT_BYTES, MAX_CHAIN_CERTS, MAX_SPKI_BYTES, Registrar, capabilities,
+    ALGORITHM, CAPABILITY, MAX_CERT_BYTES, MAX_CHAIN_CERTS, MAX_SPKI_BYTES, Registrar,
+    RegistrarError, capabilities,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, CustomExtension, DistinguishedName,
@@ -206,11 +207,14 @@ impl TrustStore for Store {
 struct Env {
     reg: Registrar,
     pending: Arc<Mutex<PendingDevices>>,
+    challenges: Arc<ChallengeStore>,
     clock: Arc<TestClock>,
     revoked: Arc<Src>,
     pki: Pki,
 }
 
+/// The challenge store holds `max_challenges`; the pending set holds the same number, the most
+/// the registrar accepts.
 fn env_with(max_challenges: usize) -> Env {
     let clock = Arc::new(TestClock(Mutex::new(SystemTime::from(date_time_ymd(
         2030, 1, 1,
@@ -228,9 +232,10 @@ fn env_with(max_challenges: usize) -> Env {
         Box::new(Shared(src.clone())),
         clock.clone(),
     );
-    let challenges =
-        ChallengeStore::new(clock.clone(), Duration::from_secs(300), max_challenges).unwrap();
-    let pending = Arc::new(Mutex::new(PendingDevices::new(4)));
+    let challenges = Arc::new(
+        ChallengeStore::new(clock.clone(), Duration::from_secs(300), max_challenges).unwrap(),
+    );
+    let pending = Arc::new(Mutex::new(PendingDevices::new(max_challenges)));
     pending.lock().unwrap().admit(grant(A)).unwrap();
     let expected = ExpectedApp {
         package_name: PKG.into(),
@@ -239,11 +244,13 @@ fn env_with(max_challenges: usize) -> Env {
     Env {
         reg: Registrar::new(
             Arc::new(verifier),
-            Arc::new(challenges),
+            challenges.clone(),
             expected,
             pending.clone(),
-        ),
+        )
+        .unwrap(),
         pending,
+        challenges,
         clock,
         revoked: src,
         pki,
@@ -357,8 +364,10 @@ async fn challenge_then_register_leaves_a_verified_pending_device() {
 
 #[tokio::test]
 async fn an_unknown_session_gets_unauthorized_and_no_challenge_is_issued() {
-    // One challenge slot: an issued challenge for the unknown session would make B's `Full`.
-    let e = env_with(1);
+    // Two challenge slots, A holds one: an issued challenge for the unknown session would take
+    // the other and make B's `Full`.
+    let e = env_with(2);
+    e.challenge(A, CH).await;
     let key = p256_key();
     let unknown = [9; 32];
     let chain = e.pki.chain(&key, description(&[1; 32], 1, PKG));
@@ -691,8 +700,11 @@ async fn a_repeat_challenge_replaces_the_previous_one() {
 
 #[tokio::test]
 async fn a_full_challenge_store_is_unauthorized_and_recovers_after_the_ttl() {
-    let e = env_with(1);
+    let e = env_with(2);
     e.pending.lock().unwrap().admit(grant(B)).unwrap();
+    // Another holder fills one slot directly (the registrar alone cannot: its pending set is no
+    // larger than the store), A takes the other.
+    e.challenges.issue("other-device", "other").unwrap();
     e.challenge(A, CH).await;
     // The store is at capacity: B gets nothing, and nothing is stored for B.
     assert_eq!(
@@ -755,4 +767,248 @@ fn capability_and_debug_output_carry_no_secrets() {
     let shown = format!("{call:?}");
     assert!(shown.contains("4 bytes") && !shown.contains("171") && !shown.contains("205"));
     assert_eq!(Unauthorized.to_string(), "unauthorized");
+}
+
+#[test]
+fn reply_debug_hides_the_challenge_but_may_show_the_fingerprint() {
+    let shown = format!("{:?}", RegistrationReply::Challenge([0xAB; 32]));
+    assert_eq!(shown, "Challenge(<32 bytes>)");
+    let fingerprint = ApprovalKey::from_sec1(&[[4u8].as_slice(), &[0x11; 64]].concat())
+        .unwrap()
+        .fingerprint();
+    let shown = format!("{:?}", RegistrationReply::Pending { fingerprint });
+    assert_eq!(shown, format!("Pending {{ fingerprint: {fingerprint:?} }}"));
+}
+
+#[test]
+fn the_registrar_refuses_a_challenge_store_smaller_than_the_pending_set() {
+    let build = |challenges: usize, pending: usize| {
+        let clock = Arc::new(TestClock(Mutex::new(SystemTime::from(date_time_ymd(
+            2030, 1, 1,
+        )))));
+        let verifier = Verifier::with_roots(
+            Vec::new(),
+            Box::new(Src(Mutex::new(Vec::new()))),
+            clock.clone(),
+        );
+        let store = ChallengeStore::new(clock, Duration::from_secs(300), challenges).unwrap();
+        assert_eq!(store.capacity(), challenges);
+        let pending = PendingDevices::new(pending);
+        let expected = ExpectedApp {
+            package_name: PKG.into(),
+            cert_digests: vec![DIGEST],
+        };
+        Registrar::new(
+            Arc::new(verifier),
+            Arc::new(store),
+            expected,
+            Arc::new(Mutex::new(pending)),
+        )
+        .err()
+    };
+    assert_eq!(
+        build(3, 4),
+        Some(RegistrarError::ChallengeCapacity {
+            challenges: 3,
+            pending: 4
+        })
+    );
+    assert_eq!(build(4, 4), None);
+    assert_eq!(build(5, 4), None);
+}
+
+#[tokio::test]
+async fn mixed_levels_reach_the_prompt_as_the_lower_level() {
+    for (att, km) in [(1u8, 2u8), (2, 1)] {
+        let e = env();
+        let key = p256_key();
+        let c = e.challenge(A, CH).await;
+        let chain = e.pki.chain(&key, description_at(&c, att, km, PKG));
+        e.call(A, CH, register_call(&key, chain)).await.unwrap();
+        let mut p = e.pending.lock().unwrap();
+        let (mut prompt, mut store) = (Prompt::default(), Store::default());
+        p.confirm(&A, &mut prompt, &mut store, &|_| true).unwrap();
+        assert_eq!(
+            prompt.0,
+            [(ClaimedSecurityLevel::TrustedEnvironment, true)],
+            "att {att} km {km}"
+        );
+        assert_eq!(
+            store.0[0].claimed_level,
+            ClaimedSecurityLevel::TrustedEnvironment
+        );
+    }
+}
+
+// ---- verification runs between the gate and the store: its failure modes ----
+
+/// A revocation source that runs a hook during verification (after the gate, before the store).
+struct Hook(Box<dyn Fn() + Send + Sync>);
+impl RevocationSource for Hook {
+    fn fetch(&self) -> Result<RevocationList, String> {
+        (self.0)();
+        Ok(RevocationList::from_entries(Vec::new()))
+    }
+}
+
+fn env_hook(
+    pending: Arc<Mutex<PendingDevices>>,
+    hook: Box<dyn Fn() + Send + Sync>,
+) -> (Registrar, Pki) {
+    let clock = Arc::new(TestClock(Mutex::new(SystemTime::from(date_time_ymd(
+        2030, 1, 1,
+    )))));
+    let pki = Pki::new();
+    let verifier = Verifier::with_roots(
+        vec![pki.root.der().to_vec()],
+        Box::new(Hook(hook)),
+        clock.clone(),
+    );
+    let challenges = Arc::new(ChallengeStore::new(clock, Duration::from_secs(300), 4).unwrap());
+    let expected = ExpectedApp {
+        package_name: PKG.into(),
+        cert_digests: vec![DIGEST],
+    };
+    let reg = Registrar::new(Arc::new(verifier), challenges, expected, pending).unwrap();
+    (reg, pki)
+}
+
+async fn hooked_challenge(reg: &Registrar) -> [u8; 32] {
+    match reg
+        .handle_detailed(&A, CH, RegistrationCall::Challenge)
+        .await
+    {
+        Ok(RegistrationReply::Challenge(c)) => c,
+        other => panic!("expected a challenge, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_dropped_during_verification_stores_nothing() {
+    let pending = Arc::new(Mutex::new(PendingDevices::new(4)));
+    pending.lock().unwrap().admit(grant(A)).unwrap();
+    let p2 = pending.clone();
+    let (reg, pki) = env_hook(
+        pending.clone(),
+        Box::new(move || p2.lock().unwrap().drop_session(&A)),
+    );
+    let key = p256_key();
+    let c = hooked_challenge(&reg).await;
+    let chain = pki.chain(&key, description(&c, 1, PKG));
+    let r = reg
+        .handle_detailed(&A, CH, register_call(&key, chain.clone()))
+        .await;
+    assert_eq!(r, Err(Reject::Activation(ActivationError::NotPending)));
+    assert_eq!(
+        reg.handle(&A, CH, register_call(&key, chain)).await,
+        Err(Unauthorized)
+    );
+    assert!(!pending.lock().unwrap().is_pending(&A));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registration_racing_into_pending_during_verification_is_refused() {
+    let pending = Arc::new(Mutex::new(PendingDevices::new(4)));
+    pending.lock().unwrap().admit(grant(A)).unwrap();
+    pending.lock().unwrap().allow_unverified_for_tests();
+    let p2 = pending.clone();
+    let other = p256_key();
+    let other_key = ApprovalKey::from_sec1(other.public_key_raw()).unwrap();
+    let racing = other_key.clone();
+    let (reg, pki) = env_hook(
+        pending.clone(),
+        Box::new(move || {
+            let request = RegistrationRequest::unverified(
+                racing.clone(),
+                ClaimedSecurityLevel::StrongBox,
+                DeviceLabel::new("y").unwrap(),
+            );
+            let _ = p2.lock().unwrap().register(&A, request);
+        }),
+    );
+    let key = p256_key();
+    let c = hooked_challenge(&reg).await;
+    let chain = pki.chain(&key, description(&c, 1, PKG));
+    let r = reg
+        .handle_detailed(&A, CH, register_call(&key, chain))
+        .await;
+    assert_eq!(
+        r,
+        Err(Reject::Activation(ActivationError::AlreadyRegistered))
+    );
+    // The racing key is the one stored; the refused registration did not replace it.
+    let mut p = pending.lock().unwrap();
+    let (mut prompt, mut store) = (Prompt::default(), Store::default());
+    p.confirm(&A, &mut prompt, &mut store, &|_| true).unwrap();
+    assert_eq!(store.0[0].approval_key, other_key);
+    assert!(!store.0[0].attestation_verified);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panic_in_verification_is_unauthorized_and_stores_nothing() {
+    let pending = Arc::new(Mutex::new(PendingDevices::new(4)));
+    pending.lock().unwrap().admit(grant(A)).unwrap();
+    let (reg, pki) = env_hook(pending.clone(), Box::new(|| panic!("boom")));
+    let key = p256_key();
+    let c = hooked_challenge(&reg).await;
+    let chain = pki.chain(&key, description(&c, 1, PKG));
+    let r = reg
+        .handle_detailed(&A, CH, register_call(&key, chain.clone()))
+        .await;
+    assert_eq!(r, Err(Reject::Task));
+    assert_eq!(
+        reg.handle(&A, CH, register_call(&key, chain)).await,
+        Err(Unauthorized)
+    );
+    assert!(!pending.lock().unwrap().is_registered(&A));
+}
+
+/// The state of a possibly poisoned pending set, read the way a test may.
+fn registered_despite_poison(pending: &Mutex<PendingDevices>) -> (bool, bool) {
+    let p = pending.lock().unwrap_or_else(|e| e.into_inner());
+    (p.is_pending(&A), p.is_registered(&A))
+}
+
+fn poison(pending: &Arc<Mutex<PendingDevices>>) {
+    let p = pending.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = p.lock().unwrap();
+        panic!("poison");
+    })
+    .join();
+    assert!(pending.is_poisoned());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poisoned_pending_lock_is_unauthorized_and_stores_nothing() {
+    let e = env();
+    let key = p256_key();
+    let c = e.challenge(A, CH).await;
+    let chain = e.pki.chain(&key, description(&c, 1, PKG));
+    poison(&e.pending);
+    for call in [RegistrationCall::Challenge, register_call(&key, chain)] {
+        assert_eq!(
+            e.call(A, CH, call.clone()).await,
+            Err(Reject::Poisoned),
+            "{call:?}"
+        );
+        assert_eq!(e.reg.handle(&A, CH, call).await, Err(Unauthorized));
+    }
+    assert_eq!(registered_despite_poison(&e.pending), (true, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_poisoned_during_verification_stores_nothing() {
+    let pending = Arc::new(Mutex::new(PendingDevices::new(4)));
+    pending.lock().unwrap().admit(grant(A)).unwrap();
+    let p2 = pending.clone();
+    let (reg, pki) = env_hook(pending.clone(), Box::new(move || poison(&p2)));
+    let key = p256_key();
+    let c = hooked_challenge(&reg).await;
+    let chain = pki.chain(&key, description(&c, 1, PKG));
+    let r = reg
+        .handle_detailed(&A, CH, register_call(&key, chain))
+        .await;
+    assert_eq!(r, Err(Reject::Poisoned));
+    assert_eq!(registered_despite_poison(&pending), (true, false));
 }

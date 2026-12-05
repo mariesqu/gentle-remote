@@ -939,6 +939,7 @@ dependencies = [
  "base64",
  "gentle-remote-attestation",
  "gentle-remote-e2ee",
+ "gentle-remote-pairing",
  "getrandom 0.4.3",
  "serde",
  "serde_json",

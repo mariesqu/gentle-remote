@@ -19,6 +19,8 @@ tokio = { version = "1.54.1", features = ["rt"] }
 
 [dev-dependencies]
 gentle-remote-e2ee = { path = "../e2ee" }
+# `test-support` is tests only (`RegistrationRequest::unverified`); never under [dependencies].
+gentle-remote-pairing = { path = "../pairing", features = ["test-support"] }
 # `test-support` is tests only; it must never appear under [dependencies].
 gentle-remote-attestation = { path = "../attestation", features = ["test-support"] }
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring"] }
