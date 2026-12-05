@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { basename, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -314,6 +314,55 @@ test("close() never removes a secret another file has put in the old one's place
 	server.close();
 	assert.ok(lstatSync(secretPath).isFile(), "the replacement still exists after close()");
 	assert.deepEqual(readFileSync(secretPath), successor, "the file we did not create is left in place");
+});
+
+test("close() never removes a replacement secret written at the freed path", async (t) => {
+	const { server, sock } = await open(t);
+	const secretPath = secretPathOf(sock);
+	unlinkSync(secretPath); // the identity's inode is freed once nothing holds it open
+	const replacement = Buffer.alloc(32, 4);
+	writeFileSync(secretPath, replacement, { mode: 0o600 }); // a successor's file, which on an inode-reusing fs takes the very inode the identity still names
+	server.close();
+	assert.ok(existsSync(secretPath), "the replacement still exists after close()");
+	assert.deepEqual(readFileSync(secretPath), replacement, "the file we did not create is left in place");
+});
+
+test("the secret's fd is held open until close() releases it, so its inode can never be reused", async (t) => {
+	const { server, sock } = await open(t);
+	const secretPath = secretPathOf(sock);
+	const stat = lstatSync(secretPath);
+	const fdsOnSecret = (): number[] => {
+		const found: number[] = [];
+		for (const name of readdirSync("/dev/fd")) {
+			try {
+				const fdStat = fstatSync(Number(name));
+			if (fdStat.dev === stat.dev && fdStat.ino === stat.ino) found.push(Number(name));
+			} catch { /* a fd closed between the listing and the fstat is not ours */ }
+		}
+		return found;
+	};
+	assert.equal(fdsOnSecret().length, 1, "the secret's fd is held open from the create until the cleanup: while it is, no new file can take its freed inode");
+	server.close();
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.equal(fdsOnSecret().length, 0, "close() released the secret's fd");
+});
+
+test("no fd leaks across open/close cycles", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "remote", "s-fd.sock");
+	const settle = () => new Promise((resolve) => setTimeout(resolve, 100)); // libuv releases the listener asynchronously
+	await new Promise((resolve) => setTimeout(resolve, 600)); // let the fds of the earlier tests settle
+	const first = await BridgeServer.open({ sockPath: sock, sessionId: "fd" });
+	first.close();
+	await settle();
+	const baseline = readdirSync("/dev/fd").length; // one full, settled cycle
+	for (let i = 0; i < 5; i += 1) {
+		const server = await BridgeServer.open({ sockPath: sock, sessionId: "fd" });
+		server.close();
+		await settle();
+	}
+	assert.equal(readdirSync("/dev/fd").length, baseline, "five open/close cycles leave no fd behind");
 });
 
 test("a crash between the create and the write never leaves a short file at the final path; the next start sweeps the leftover temp", async (t) => {
