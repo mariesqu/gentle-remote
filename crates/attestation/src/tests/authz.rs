@@ -558,7 +558,9 @@ fn missing_curve_is_accepted_only_with_a_256_bit_hardware_key_size() {
     };
     assert!(km4(3).is_ok());
     assert_eq!(km4(100), Err(AuthzError::Curve));
-    assert_eq!(km4(99).map(|_| ()), Ok(()));
+    assert!(km4(4).is_ok());
+    assert_eq!(km4(5), Err(AuthzError::Curve));
+    assert_eq!(km4(99), Err(AuthzError::Curve));
     // keySize is decoded strictly like every other field, even when ecCurve makes it unused.
     assert_eq!(
         with(good_auth().set(3, Some(tlv(4, &[1, 0])))),
