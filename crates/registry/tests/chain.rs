@@ -189,8 +189,13 @@ fn high_s_over_tampered_bytes_is_high_s_not_bad_signature() {
     let mut c = chain(2);
     let sig = Signature::from_slice(&c[1].signature).unwrap();
     let high = Signature::from_scalars(sig.r().to_bytes(), (-*sig.s()).to_bytes()).unwrap();
-    c[1].signature = high.to_bytes().into();
     c[1].devices[0] ^= 1; // signed bytes changed: the signature no longer verifies
+    // Control: the same tamper under the original low-S signature is a BadSignature.
+    assert_eq!(
+        verify_chain(&c),
+        Err(RegistryError::BadSignature { index: 1 })
+    );
+    c[1].signature = high.to_bytes().into();
     assert_eq!(verify_chain(&c), Err(RegistryError::HighS { index: 1 }));
 }
 
