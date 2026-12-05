@@ -54,8 +54,19 @@ fn good_auth() -> Auth {
         (10, int(1)),
         (504, int(1)),
         (505, int(0)),
-        (709, tlv(4, &app_id(PKG, DIGEST))),
+        (704, boot(0, 0xFF)),
     ])
+}
+
+/// RootOfTrust `{ verifiedBootKey, deviceLocked, verifiedBootState }`.
+fn boot(state: u8, locked: u8) -> Vec<u8> {
+    let body = [tlv(4, &[5; 32]), tlv(1, &[locked]), tlv(10, &[state])].concat();
+    tlv(0x30, &body)
+}
+
+/// The softwareEnforced list a real device produces: only the keystore-inserted app id.
+fn good_sw() -> Auth {
+    Auth(vec![(709, tlv(4, &app_id(PKG, DIGEST)))])
 }
 
 impl Auth {
@@ -112,15 +123,19 @@ fn run(extension: Vec<u8>, spki: &[u8], reg: &[u8]) -> Result<KeyProperties, Aut
     verify_key_properties(&attested, &expected(), reg)
 }
 
-fn with(hw: Auth) -> Result<KeyProperties, AuthzError> {
+fn with_sw(sw: Auth, hw: Auth) -> Result<KeyProperties, AuthzError> {
     let k = spki();
-    run(description(4, 1, 1, &Auth(vec![]), &hw), &k, &k)
+    run(description(4, 1, 1, &sw, &hw), &k, &k)
+}
+
+fn with(hw: Auth) -> Result<KeyProperties, AuthzError> {
+    with_sw(good_sw(), hw)
 }
 
 #[test]
 fn valid_key_is_accepted_and_reports_the_lower_level() {
     let k = spki();
-    let ok = |att, km| run(description(4, att, km, &Auth(vec![]), &good_auth()), &k, &k);
+    let ok = |att, km| run(description(4, att, km, &good_sw(), &good_auth()), &k, &k);
     let p = ok(2, 1).unwrap();
     assert_eq!(p.security_level, SecurityLevel::TrustedEnvironment);
     assert_eq!(ok(2, 2).unwrap().security_level, SecurityLevel::StrongBox);
@@ -130,7 +145,7 @@ fn valid_key_is_accepted_and_reports_the_lower_level() {
         .set(504, Some(int(2)))
         .set(600, Some(int(9)))
         .set(5, Some(tlv(0x31, &int(4))));
-    assert!(run(description(3, 1, 1, &Auth(vec![]), &hw), &k, &k).is_ok());
+    assert!(run(description(3, 1, 1, &good_sw(), &hw), &k, &k).is_ok());
 }
 
 #[test]
@@ -174,19 +189,34 @@ fn key_must_be_authentication_bound_per_use() {
 
 #[test]
 fn wrong_app_id_or_certificate_digest_is_rejected() {
-    let id = |p, d| Some(tlv(4, &app_id(p, d)));
-    assert_eq!(
-        with(good_auth().set(709, id("evil.app", DIGEST))),
-        Err(AuthzError::PackageName)
-    );
-    assert_eq!(
-        with(good_auth().set(709, id(PKG, [9; 32]))),
-        Err(AuthzError::CertDigest)
-    );
-    assert_eq!(
-        with(good_auth().set(709, None)),
-        Err(AuthzError::PackageName)
-    );
+    let id = |p, d| Auth(vec![(709, tlv(4, &app_id(p, d)))]);
+    let sw = |a| with_sw(a, good_auth());
+    assert_eq!(sw(id("evil.app", DIGEST)), Err(AuthzError::PackageName));
+    assert_eq!(sw(id(PKG, [9; 32])), Err(AuthzError::CertDigest));
+    assert_eq!(sw(Auth(vec![])), Err(AuthzError::PackageName));
+}
+
+#[test]
+fn app_id_in_hardware_is_accepted_and_needs_no_boot_state() {
+    let app = (709, tlv(4, &app_id(PKG, DIGEST)));
+    let mut hw = good_auth().set(704, None);
+    hw.0.push(app);
+    assert!(with_sw(Auth(vec![]), hw).is_ok());
+}
+
+#[test]
+fn software_app_id_needs_a_verified_locked_boot() {
+    let rot = |v: Option<Vec<u8>>| with(good_auth().set(704, v));
+    let bad = Err(AuthzError::UnverifiedBoot);
+    assert_eq!(rot(Some(boot(0, 0))), bad); // unlocked
+    assert_eq!(rot(Some(boot(1, 0xFF))), bad); // SelfSigned
+    assert_eq!(rot(Some(boot(2, 0xFF))), bad); // Unverified
+    assert_eq!(rot(None), bad);
+    assert_eq!(rot(Some(tlv(0x30, &[]))), bad);
+    assert_eq!(rot(Some(tlv(4, &[0]))), bad);
+    // rootOfTrust only in softwareEnforced does not count.
+    let sw = good_sw().set(704, Some(boot(0, 0xFF)));
+    assert_eq!(with_sw(sw, good_auth().set(704, None)), bad);
 }
 
 #[test]
@@ -218,7 +248,7 @@ fn wrong_purpose_algorithm_or_curve_is_rejected() {
 #[test]
 fn mismatched_or_non_p256_key_is_rejected() {
     let (a, b) = (spki(), spki());
-    let d = description(4, 1, 1, &Auth(vec![]), &good_auth());
+    let d = description(4, 1, 1, &good_sw(), &good_auth());
     assert_eq!(run(d.clone(), &a, &b), Err(AuthzError::KeyMismatch));
     assert_eq!(run(d.clone(), &a, &[1, 2, 3]), Err(AuthzError::KeyMismatch));
     assert_eq!(run(d, &[], &[]), Err(AuthzError::KeyMismatch));
@@ -231,7 +261,7 @@ fn properties_only_in_software_enforced_do_not_count() {
     let d = description(4, 1, 1, &good_auth(), &Auth(vec![]));
     assert_eq!(run(d, &k, &k), Err(AuthzError::Purpose));
     // A bad value in softwareEnforced does not poison a good hardwareEnforced.
-    let sw = good_auth()
+    let sw = good_sw()
         .set(505, Some(int(30)))
         .set(503, Some(tlv(5, &[])));
     assert!(run(description(4, 1, 1, &sw, &good_auth()), &k, &k).is_ok());
@@ -250,7 +280,7 @@ fn duplicate_tags_and_trailing_bytes_are_rejected() {
     let mut dup = good_auth();
     dup.0.push((2, int(3)));
     assert_eq!(with(dup), Err(AuthzError::Malformed));
-    let mut d = description(4, 1, 1, &Auth(vec![]), &good_auth());
+    let mut d = description(4, 1, 1, &good_sw(), &good_auth());
     d.push(0);
     assert_eq!(run(d, &k, &k), Err(AuthzError::Malformed));
 }
@@ -258,7 +288,7 @@ fn duplicate_tags_and_trailing_bytes_are_rejected() {
 #[test]
 fn parser_never_panics_on_random_or_mutated_input() {
     let k = spki();
-    let valid = description(4, 1, 1, &Auth(vec![]), &good_auth());
+    let valid = description(4, 1, 1, &good_sw(), &good_auth());
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
         s ^= s << 13;
