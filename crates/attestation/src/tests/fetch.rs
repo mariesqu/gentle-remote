@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
+use std::time::Instant;
 
 use super::*;
 use crate::revocation::{MAX_BODY, read_status_body};
@@ -206,14 +207,8 @@ fn the_http_request_classifies_failures() {
     let garbage = HttpRevocationSource::for_test(serve(http("200 OK", "", "{")), false);
     assert!(class(garbage.fetch()).starts_with("parse:"));
 
-    // Nothing is listening: the port was just released.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let refused = HttpRevocationSource::for_test(format!("http://127.0.0.1:{port}/"), false);
-    assert!(class(refused.fetch()).starts_with("transport:"));
+    // No refused-port case: a released ephemeral port can be re-bound by another process before
+    // the request, so it is not deterministic. The https-only refusal below is.
 
     // Plain HTTP is refused by the production setting, before any connection is made.
     let plain = HttpRevocationSource::for_test("http://127.0.0.1:1/".into(), true);
@@ -222,6 +217,55 @@ fn the_http_request_classifies_failures() {
 
 #[test]
 fn the_production_source_targets_google_over_https_only() {
-    assert!(HttpRevocationSource::new().is_ok());
+    let src = HttpRevocationSource::new().unwrap();
+    assert_eq!(src.url(), REVOCATION_URL);
+    assert!(src.https_only());
     assert!(REVOCATION_URL.starts_with("https://"));
+}
+
+/// A server that accepts the connection and never answers (the sockets are kept open).
+fn stalled() -> (
+    String,
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let h = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        if let Ok((s, _)) = listener.accept() {
+            held.push(s);
+        }
+        let _ = stopped.recv();
+    });
+    (format!("http://127.0.0.1:{port}/"), h, stop)
+}
+
+#[test]
+fn a_server_that_never_answers_ends_in_a_deadline_error_within_the_budget() {
+    let budget = Duration::from_millis(300);
+    let (url, server, stop) = stalled();
+    let src = HttpRevocationSource::for_test_with_budget(url, false, budget);
+    let t = Instant::now();
+    let err = class(src.fetch());
+    let took = t.elapsed();
+    assert!(err.starts_with("deadline:"), "{err}");
+    assert!(took >= budget, "returned early: {took:?}");
+    assert!(took < budget + Duration::from_millis(700), "{took:?}");
+    stop.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn reqwest_timeouts_are_deadline_errors_not_transport() {
+    // The client timeout is the budget too, so a stalled server makes the client time out on its
+    // own as well; whichever fires first, the class is `deadline:`.
+    let (url, server, stop) = stalled();
+    let src = HttpRevocationSource::for_test_with_budget(url, false, Duration::from_millis(200));
+    let err = class(src.fetch());
+    assert!(err.starts_with("deadline:"), "{err}");
+    assert!(!err.starts_with("transport:"), "{err}");
+    stop.send(()).unwrap();
+    server.join().unwrap();
 }

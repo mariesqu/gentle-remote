@@ -267,10 +267,11 @@ pub(crate) fn verify(
             if !is_valid_ca(c, i - 1) {
                 return Err(Error::NotCa(i));
             }
-            // Deliberate exemption: only the CAs (i > 0) are checked. The leaf is not, so real
-            // device certificates that carry vendor critical extensions are not rejected; a
-            // pinned test covers it. The leaf is never used for path building, only for its key
-            // and attestation extension.
+            // Deliberate deviation from RFC 5280, which rejects an unrecognised critical
+            // extension on ANY certificate: only the CAs (i > 0) are checked. Device leaf
+            // certificates may carry vendor critical extensions and Google's guidance does not
+            // require rejecting them. Trust in the leaf rests on the chain and on the
+            // attestation extension; the leaf is never used for path building. A test pins it.
             if has_unknown_critical_extension(c) {
                 return Err(Error::UnknownCriticalExtension(i));
             }
