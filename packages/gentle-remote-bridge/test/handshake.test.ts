@@ -192,11 +192,12 @@ test("a secret path held by a foreign file is refused; our own leftover is repla
 	assert.equal(lstatSync(secretPath).mode & 0o777, 0o600);
 });
 
-test("an existing secret file is replaced only when it is a regular, user-owned, 0600, 32-byte file", async (t) => {
+test("an existing secret file is replaced only when its full mode is exactly 0600", async (t) => {
 	const cases = [
 		{ name: "a 0644 file of 32 bytes", bytes: 32, mode: 0o644, replaced: false },
 		{ name: "a 0600 file of 31 bytes", bytes: 31, mode: 0o600, replaced: false },
 		{ name: "a 0600 file of 33 bytes", bytes: 33, mode: 0o600, replaced: false },
+		{ name: "a 04600 file of 32 bytes", bytes: 32, mode: 0o4600, replaced: false }, // the permission bits are 0600, the full mode is not
 		{ name: "a 0600 file of 32 bytes", bytes: 32, mode: 0o600, replaced: true },
 	];
 	for (const one of cases) {
@@ -221,6 +222,44 @@ test("an existing secret file is replaced only when it is a regular, user-owned,
 			assert.deepEqual(readFileSync(secretPath), original, `${one.name}: left untouched`);
 		}
 	}
+});
+
+test("a failed secret write keeps the failing operation and its errno in the error", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "remote", "s-wr.sock");
+	mkdirSync(dirname(sock), { recursive: true, mode: 0o700 });
+	const secretWriter = () => {
+		throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+	};
+	await assert.rejects(
+		BridgeServer.open({ sockPath: sock, sessionId: "wr", secretWriter }),
+		(error: unknown) => {
+			assert.ok(error instanceof BridgeStartError, "a typed start error");
+			assert.equal(error.code, "unsafe_secret");
+			assert.match(error.message, /the write failed \(ENOSPC\)/, "the failing operation and its errno are kept");
+			return true;
+		},
+	);
+});
+
+test("an auth.init with an extra key closes the connection without any frame", async (t) => {
+	const { sock } = await open(t, { authDeadlineMs: 2000 });
+	const lines = new Lines(connect(sock));
+	t.after(() => lines.socket.destroy());
+	lines.write({ t: "auth.init", v: 1, nonce: b64(randomBytes(32)), extra: "x" });
+	await lines.waitClosed();
+	assert.equal(lines.lines.length, 0, "no frame was sent to the refused peer");
+});
+
+test("a host proof with an extra key closes the connection without any frame", async (t) => {
+	const { sock } = await open(t, { authDeadlineMs: 2000 });
+	const secret = readFileSync(secretPathOf(sock));
+	const { lines, hostNonce, bridgeNonce } = await startAuth(t, sock, secret, basename(sock));
+	// a correct MAC plus an extra nonce key: the MAC alone must not be enough
+	lines.write({ t: "auth.proof", v: 1, nonce: b64(hostNonce), mac: b64(mac(secret, "host", hostNonce, bridgeNonce, basename(sock))) });
+	await lines.waitClosed();
+	assert.equal(lines.lines.length, 0, "hello is never sent after a refused proof");
 });
 
 test("the secret is written in full across short writes, so the file holds the very secret the MACs use", async (t) => {
