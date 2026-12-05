@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { connect, type Socket } from "node:net";
+import { basename, dirname, join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { BridgeServer, type BridgeServerOptions } from "../src/server.ts";
+import { BridgeStartError } from "../src/socket-path.ts";
+import { scratchDir } from "./support.ts";
+
+// The ADR-0018 local-channel handshake on the bridge side. The MAC below is hand-built from
+// the ADR text (T || role || H || B || C), independent of src/handshake.ts, so this suite
+// cross-checks the implementation instead of agreeing with it.
+
+const DOMAIN = "gentle-remote/v1/local-channel";
+const b64 = (bytes: Buffer): string => bytes.toString("base64url");
+const unb64 = (text: unknown): Buffer | undefined => (typeof text === "string" && /^[A-Za-z0-9_-]{43}$/.test(text)) ? Buffer.from(text, "base64url") : undefined;
+const mac = (secret: Buffer, role: "host" | "bridge", hostNonce: Buffer, bridgeNonce: Buffer, channel: string): Buffer =>
+	createHmac("sha256", secret).update(DOMAIN, "ascii").update(role, "ascii").update(hostNonce).update(bridgeNonce).update(channel, "utf8").digest();
+
+const secretPathOf = (sock: string): string => join(dirname(sock), `${basename(sock).slice(0, -".sock".length)}.secret`);
+
+async function open(t: TestContext, options: Partial<BridgeServerOptions> = {}): Promise<{ server: BridgeServer; sock: string; root: string }> {
+	const root = scratchDir();
+	const sock = join(root, "remote", "s-test.sock");
+	const server = await BridgeServer.open({ sockPath: sock, sessionId: "session-1", ...options });
+	t.after(() => { server.close(); rmSync(root, { recursive: true, force: true }); });
+	return { server, sock, root };
+}
+
+/** One connection's received lines; `next` fails the test when the bridge stays silent past `ms`. */
+class Lines {
+	private buffer = "";
+	readonly lines: string[] = [];
+	readonly socket: Socket;
+	constructor(socket: Socket) {
+		this.socket = socket;
+		socket.setEncoding("utf8");
+		socket.on("data", (chunk: string) => {
+			this.buffer += chunk;
+			let index: number;
+			while ((index = this.buffer.indexOf("\n")) >= 0) {
+				this.lines.push(this.buffer.slice(0, index));
+				this.buffer = this.buffer.slice(index + 1);
+			}
+		});
+	}
+	async next(label: string, ms = 3000): Promise<Record<string, unknown>> {
+		const deadline = Date.now() + ms;
+		for (;;) {
+			if (this.lines.length > 0) return JSON.parse(this.lines.shift()!) as Record<string, unknown>;
+			if (this.socket.destroyed) throw new Error(`the connection closed while waiting for ${label}`);
+			if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+	}
+	async waitClosed(ms = 3000): Promise<void> {
+		const deadline = Date.now() + ms;
+		while (!this.socket.destroyed) {
+			if (Date.now() > deadline) throw new Error("timed out waiting for the connection to close");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+	}
+	write(frame: Record<string, unknown>): void { this.socket.write(`${JSON.stringify(frame)}\n`); }
+}
+
+/** Connects, sends auth.init and returns the bridge's proof, verified against the local MAC. */
+async function startAuth(t: TestContext, sock: string, secret: Buffer, channel: string): Promise<{ lines: Lines; hostNonce: Buffer; bridgeNonce: Buffer }> {
+	const lines = new Lines(connect(sock));
+	t.after(() => lines.socket.destroy());
+	const hostNonce = randomBytes(32);
+	lines.write({ t: "auth.init", v: 1, nonce: b64(hostNonce) });
+	const proof = await lines.next("auth.proof");
+	assert.equal(proof["t"], "auth.proof");
+	assert.equal(proof["v"], 1);
+	const bridgeNonce = unb64(proof["nonce"]);
+	const presented = unb64(proof["mac"]);
+	assert.ok(bridgeNonce && presented, "the proof carries 32-byte base64url nonce and mac");
+	assert.ok(timingSafeEqual(presented!, mac(secret, "bridge", hostNonce, bridgeNonce!, channel)), "the bridge's MAC verifies");
+	return { lines, hostNonce, bridgeNonce: bridgeNonce! };
+}
+
+test("the bridge writes a 0600 32-byte secret next to the socket and removes it on stop", async (t) => {
+	const { server, sock } = await open(t);
+	const secretPath = secretPathOf(sock);
+	const stat = lstatSync(secretPath);
+	assert.ok(stat.isFile(), "a plain file, never a symlink");
+	assert.equal(stat.uid, process.getuid!());
+	assert.equal(stat.mode & 0o777, 0o600);
+	assert.equal(stat.size, 32);
+	server.close();
+	assert.ok(!existsSync(secretPath), "the secret is removed on stop");
+});
+
+test("the greeting hello arrives only after the host proof verifies; nothing is sent before it", async (t) => {
+	const { sock } = await open(t, { authDeadlineMs: 2000 });
+	const secret = readFileSync(secretPathOf(sock));
+	const { lines, hostNonce, bridgeNonce } = await startAuth(t, sock, secret, basename(sock));
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	assert.equal(lines.lines.length, 0, "no frame before the host proof");
+	lines.write({ t: "auth.proof", v: 1, mac: b64(mac(secret, "host", hostNonce, bridgeNonce, basename(sock))) });
+	const hello = await lines.next("hello");
+	assert.equal(hello["type"], "hello");
+	assert.equal(hello["sessionId"], "session-1");
+});
+
+test("a wrong host MAC closes the connection and hello is never sent", async (t) => {
+	const { sock } = await open(t, { authDeadlineMs: 2000 });
+	const secret = readFileSync(secretPathOf(sock));
+	const { lines, hostNonce, bridgeNonce } = await startAuth(t, sock, secret, basename(sock));
+	lines.write({ t: "auth.proof", v: 1, mac: b64(mac(secret, "bridge", hostNonce, bridgeNonce, basename(sock))) }); // the wrong role: a reflected proof
+	await lines.waitClosed();
+	assert.equal(lines.lines.length, 0, "hello is never sent after a failed handshake");
+});
+
+test("a client that never sends auth.init is closed at the deadline without any frame", async (t) => {
+	const { sock } = await open(t, { authDeadlineMs: 150 });
+	const lines = new Lines(connect(sock));
+	t.after(() => lines.socket.destroy());
+	await lines.waitClosed(1000);
+	assert.equal(lines.lines.length, 0, "no frame was sent to the unauthenticated peer");
+});
+
+test("a frame that is not auth.init closes the connection without any frame", async (t) => {
+	const { sock } = await open(t, { authDeadlineMs: 2000 });
+	const lines = new Lines(connect(sock));
+	t.after(() => lines.socket.destroy());
+	lines.write({ cmd: "hello", id: "x" });
+	await lines.waitClosed();
+	assert.equal(lines.lines.length, 0, "no frame was sent to the unauthenticated peer");
+});
+
+test("a secret path held by a foreign file is refused; our own leftover is replaced by a fresh secret", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "remote", "s-hs.sock");
+	const secretPath = secretPathOf(sock);
+	mkdirSync(dirname(sock), { recursive: true, mode: 0o700 });
+	const target = join(root, "target");
+	writeFileSync(target, "x");
+	symlinkSync(target, secretPath); // not a plain file of ours: refused, never replaced
+	await assert.rejects(
+		BridgeServer.open({ sockPath: sock, sessionId: "hs" }),
+		(error: unknown) => error instanceof BridgeStartError && error.code === "unsafe_secret",
+	);
+	rmSync(secretPath);
+	writeFileSync(secretPath, Buffer.alloc(32, 1), { mode: 0o600 }); // a crash leftover of ours
+	const server = await BridgeServer.open({ sockPath: sock, sessionId: "hs" });
+	t.after(() => server.close());
+	const fresh = readFileSync(secretPath);
+	assert.notDeepEqual(fresh, Buffer.alloc(32, 1), "every start writes a fresh secret");
+	assert.equal(lstatSync(secretPath).mode & 0o777, 0o600);
+});

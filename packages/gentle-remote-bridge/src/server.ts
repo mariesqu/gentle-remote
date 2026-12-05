@@ -1,7 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
+import {
+	AUTH_DEADLINE_MS, MAC_BYTES, authProofLine, computeMac, macsEqual, parseAuthInit, parseAuthProof,
+	removeSessionSecret, sessionSecretPath, writeSessionSecret,
+} from "./handshake.ts";
 import {
 	encode, errorFrame, eventFrame, gapFrame, helloFrame, MAX_COMMAND_BYTES, parseCommand, replayFrame,
 	type Command, type EventBody, type EventKind, type ServerFrame,
@@ -16,6 +20,10 @@ export const DEFAULT_MAX_BUFFERED_BYTES = 1 * MiB;
 const DEFAULT_MAX_CLIENTS = 16;
 /** How long a start waits for this path's lock held by another bridge (for example a stale-socket sweep probing it, 200 ms). */
 export const START_LOCK_WAIT_MS = 2_000;
+
+/** The ADR-0018 auth deadline: a finite value is clamped to at least 0; undefined, NaN and Infinity use the default. */
+export const resolveAuthDeadlineMs = (value: number | undefined): number =>
+	value !== undefined && Number.isFinite(value) ? Math.max(0, value) : AUTH_DEADLINE_MS;
 
 /**
  * The start's lock wait: a finite value is clamped to at least 0 (0 = fail at once); undefined, NaN and
@@ -44,12 +52,14 @@ export interface BridgeServerOptions {
 	state?: () => SessionState;
 	/** How long a start waits for this path's lock held by another bridge (default 2000 ms). */
 	lockWaitMs?: number;
+	/** The ADR-0018 auth deadline counted from the accept (default 2000 ms); tests shorten it. */
+	authDeadlineMs?: number;
 	/** Runtime errors after startup (startup errors are thrown by `open`). */
 	onError?: (error: Error) => void;
 }
 
 /** `pending` counts every queued byte; `replayPending` the part of it that answers a replay request. */
-interface Client { socket: Socket; pending: number; replayPending: number; dropping: boolean }
+interface Client { socket: Socket; pending: number; replayPending: number; dropping: boolean; authed: boolean; hostNonce?: Buffer; bridgeNonce?: Buffer; authTimer?: NodeJS.Timeout }
 interface RingEntry { body: EventBody; bytes: number }
 
 export interface BridgeStats { clients: number; bufferedBytes: number; droppedFrames: number; ringBytes: number; ringFrames: number }
@@ -61,6 +71,11 @@ export interface BridgeStats { clients: number; bufferedBytes: number; droppedFr
 export class BridgeServer {
 	readonly epoch = randomBytes(8).toString("hex");
 	readonly sessionId: string;
+	/** The ADR-0018 channel name: the socket basename on Unix. */
+	readonly channel: string;
+	private readonly secret: Buffer;
+	private readonly secretPath: string;
+	private readonly authDeadlineMs: number;
 	private revision = 0;
 	private closed = false;
 	private dropped = 0;
@@ -70,9 +85,13 @@ export class BridgeServer {
 	private readonly server: Server;
 	private readonly options: Required<Pick<BridgeServerOptions, "ringMaxBytes" | "maxBufferedBytes" | "maxClients">> & BridgeServerOptions;
 
-	private constructor(server: Server, options: BridgeServerOptions) {
+	private constructor(server: Server, options: BridgeServerOptions, secret: Buffer, secretPath: string) {
 		this.server = server;
 		this.sessionId = options.sessionId;
+		this.channel = basename(options.sockPath);
+		this.secret = secret;
+		this.secretPath = secretPath;
+		this.authDeadlineMs = resolveAuthDeadlineMs(options.authDeadlineMs);
 		this.options = {
 			...options,
 			ringMaxBytes: Math.min(options.ringMaxBytes ?? DEFAULT_RING_BYTES, MAX_RING_BYTES),
@@ -87,23 +106,27 @@ export class BridgeServer {
 		// One bridge at a time checks, clears and binds this path, so a stale-socket unlink can never remove a socket another bridge just bound.
 		return withSocketLock(options.sockPath, async () => {
 			await clearStaleSocket(options.sockPath);
+			// ADR-0018: the fresh per-session secret is written before the listen, next to the socket.
+			const secretPath = sessionSecretPath(options.sockPath);
+			const secret = writeSessionSecret(secretPath);
 			const server = createServer();
-			const bridge = new BridgeServer(server, options);
+			const bridge = new BridgeServer(server, options, secret, secretPath);
 			server.on("connection", (socket) => bridge.accept(socket));
-			await new Promise<void>((resolve, reject) => {
-				const failed = (error: NodeJS.ErrnoException) => reject(new BridgeStartError("bind_failed", `cannot listen on ${options.sockPath}: ${error.code ?? error.message}`));
-				server.once("error", failed);
-				// bind() runs synchronously inside listen(): the node is created 0600 from the start.
-				const previousUmask = process.umask(0o177);
-				try { server.listen(options.sockPath, () => { server.off("error", failed); resolve(); }); } finally { process.umask(previousUmask); }
-			});
-			server.on("error", (error) => options.onError?.(error));
 			try {
+				await new Promise<void>((resolve, reject) => {
+					const failed = (error: NodeJS.ErrnoException) => reject(new BridgeStartError("bind_failed", `cannot listen on ${options.sockPath}: ${error.code ?? error.message}`));
+					server.once("error", failed);
+					// bind() runs synchronously inside listen(): the node is created 0600 from the start.
+					const previousUmask = process.umask(0o177);
+					try { server.listen(options.sockPath, () => { server.off("error", failed); resolve(); }); } finally { process.umask(previousUmask); }
+				});
+				server.on("error", (error) => options.onError?.(error));
 				chmodSync(options.sockPath, 0o600);
 				const stat = lstatSync(options.sockPath);
 				if (!stat.isSocket() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600) throw new BridgeStartError("unsafe_socket", `${options.sockPath} is not a private socket owned by this user`);
 			} catch (error) {
 				server.close();
+				removeSessionSecret(secretPath); // never leave a secret behind a failed start
 				throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_socket", `cannot secure ${options.sockPath}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
 			}
 			return bridge;
@@ -150,18 +173,24 @@ export class BridgeServer {
 		if (final) this.emit(final.kind, final.data);
 		this.closed = true;
 		for (const client of this.clients) {
+			if (client.authTimer !== undefined) clearTimeout(client.authTimer);
 			client.socket.end();
 			setTimeout(() => client.socket.destroy(), CLOSE_GRACE_MS).unref();
 		}
 		this.clients.clear();
 		this.server.close(); // libuv unlinks the bound path
+		removeSessionSecret(this.secretPath); // ADR-0018: the secret lives only while we listen
 	}
 
 	private accept(socket: Socket): void {
 		if (this.closed || this.clients.size >= this.options.maxClients) { socket.destroy(); return; }
-		const client: Client = { socket, pending: 0, replayPending: 0, dropping: false };
+		const client: Client = { socket, pending: 0, replayPending: 0, dropping: false, authed: false };
 		this.clients.add(client);
 		socket.setEncoding("utf8");
+		// ADR-0018: the whole exchange — accept through the verified host proof — is bounded from
+		// the accept; a peer that never finishes it is dropped without a single frame in reply.
+		client.authTimer = setTimeout(() => socket.destroy(), this.authDeadlineMs);
+		client.authTimer.unref();
 		let buffer = "";
 		socket.on("data", (chunk: string) => {
 			buffer += chunk;
@@ -170,14 +199,40 @@ export class BridgeServer {
 				const line = buffer.slice(0, index);
 				buffer = buffer.slice(index + 1);
 				if (line.length > MAX_COMMAND_BYTES) { socket.destroy(); return; }
-				this.handle(client, line);
+				if (client.authed) this.handle(client, line);
+				else {
+					this.authStep(client, line);
+					if (socket.destroyed) return;
+				}
 			}
 			if (buffer.length > MAX_COMMAND_BYTES) socket.destroy();
 		});
-		const gone = () => { this.clients.delete(client); };
+		const gone = () => {
+			if (client.authTimer !== undefined) clearTimeout(client.authTimer);
+			this.clients.delete(client);
+		};
 		socket.on("close", gone);
 		socket.on("error", gone);
-		this.reply(client, this.hello());
+	}
+
+	/** One line of the ADR-0018 exchange: `auth.init`, then the host's `auth.proof`. Anything
+	 * else — a wrong MAC included — closes the connection with no frame and no detail. */
+	private authStep(client: Client, line: string): void {
+		if (client.hostNonce === undefined) {
+			const init = parseAuthInit(line);
+			if (init === undefined) { client.socket.destroy(); return; }
+			client.hostNonce = init.nonce;
+			client.bridgeNonce = randomBytes(MAC_BYTES);
+			const mac = computeMac(this.secret, "bridge", client.hostNonce, client.bridgeNonce, this.channel);
+			client.socket.write(authProofLine(mac, client.bridgeNonce));
+		} else {
+			const proof = parseAuthProof(line);
+			const expected = computeMac(this.secret, "host", client.hostNonce, client.bridgeNonce!, this.channel);
+			if (proof === undefined || !macsEqual(proof.mac, expected)) { client.socket.destroy(); return; }
+			client.authed = true;
+			if (client.authTimer !== undefined) clearTimeout(client.authTimer);
+			this.reply(client, this.hello()); // the greeting moved after the handshake (ADR-0018)
+		}
 	}
 
 	private hello(id?: string) {

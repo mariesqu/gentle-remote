@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, rmSync, statSync } from "node:fs";
+import { connect as rawConnect } from "node:net";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { BridgeServer, type BridgeServerOptions, resolveLockWaitMs, START_LOCK_WAIT_MS } from "../src/server.ts";
@@ -124,10 +125,14 @@ test("clients beyond maxClients are refused", async (t) => {
 	const { server, sock } = await open(t, { maxClients: 2 });
 	await connect(t, sock);
 	await connect(t, sock);
-	const third = await TestClient.connect(sock);
-	t.after(() => third.close());
-	await third.waitClosed();
-	assert.ok(!third.frames.some((frame) => frame.type === "hello"));
+	// A raw socket: the refused peer never authenticates, so it is not a TestClient (which
+	// speaks the ADR-0018 host role and writes the first frame).
+	const third = rawConnect(sock);
+	let refused = false;
+	third.on("close", () => { refused = true; });
+	third.on("error", () => { refused = true; }); // EPIPE: the bridge destroyed the socket
+	t.after(() => third.destroy());
+	await until("the refused client to be disconnected", () => refused);
 	assert.equal(server.stats().clients, 2);
 });
 

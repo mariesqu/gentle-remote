@@ -91,7 +91,7 @@ async fn refuses_a_symlinked_directory() {
     let dir_link = outer.path().join("d");
     symlink(fake.dir.path(), &dir_link).unwrap();
     assert!(matches!(
-        check_socket_file(&dir_link.join("s.sock"), current_uid()),
+        check_socket_file(&dir_link.join("s-fake.sock"), current_uid()),
         Err(Error::Insecure(_))
     ));
 }

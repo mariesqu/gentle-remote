@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { connect, type Socket } from "node:net";
-import { join } from "node:path";
-import { readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { MAC_BYTES, authInitLine, authProofLine, computeMac, macsEqual, sessionSecretPath, unb64 } from "../src/handshake.ts";
 
 export type Frame = Record<string, any>;
 
@@ -33,10 +34,49 @@ export class TestClient {
 	private nextId = 1;
 	private constructor(socket: Socket) { this.socket = socket; }
 
-	static async connect(path: string): Promise<TestClient> {
+	static async connect(path: string, options: { secret?: Buffer } = {}): Promise<TestClient> {
 		const socket = connect(path);
 		const client = new TestClient(socket);
-		socket.setEncoding("utf8");
+		// Attached before any await: the connect event must not be missed while the auth runs.
+		const ready = new Promise<void>((resolve, reject) => {
+			socket.once("connect", () => resolve());
+			socket.once("error", reject);
+		});
+		// The ADR-0018 host role, before any frame is consumed: the secret is read from the same
+		// derived file the Rust client reads, the bridge's proof is verified, then ours is sent.
+		const secret = options.secret ?? readFileSync(sessionSecretPath(path));
+		const channel = basename(path);
+		const hostNonce = randomBytes(MAC_BYTES);
+		let leftover = "";
+		await new Promise<void>((resolve, reject) => {
+			let buffer = "";
+			const step = (chunk: string) => {
+				buffer += chunk;
+				const index = buffer.indexOf("\n");
+				if (index < 0) return;
+				const line = buffer.slice(0, index);
+				leftover = buffer.slice(index + 1);
+				socket.off("data", step);
+				try {
+					const proof = JSON.parse(line) as Record<string, unknown>;
+					const nonce = typeof proof["nonce"] === "string" ? unb64(proof["nonce"]) : undefined;
+					const presented = typeof proof["mac"] === "string" ? unb64(proof["mac"]) : undefined;
+					if (proof["t"] !== "auth.proof" || proof["v"] !== 1 || !nonce || !presented) throw new Error("the bridge did not send a valid auth.proof");
+					if (!macsEqual(presented, computeMac(secret, "bridge", hostNonce, nonce, channel))) throw new Error("the bridge's MAC does not verify");
+					socket.write(authProofLine(computeMac(secret, "host", hostNonce, nonce, channel)));
+				} catch (error) {
+					reject(error instanceof Error ? error : new Error(String(error)));
+					return;
+				}
+				resolve();
+			};
+			socket.setEncoding("utf8");
+			socket.on("data", step);
+			socket.on("error", reject);
+			socket.on("close", () => reject(new Error("the bridge closed the connection during the handshake")));
+			socket.write(authInitLine(hostNonce));
+		});
+		client.buffer = leftover;
 		socket.on("data", (chunk: string) => {
 			client.buffer += chunk;
 			let index: number;
@@ -47,7 +87,7 @@ export class TestClient {
 		});
 		socket.on("close", () => { client.closed = true; });
 		socket.on("error", () => { client.closed = true; });
-		await new Promise<void>((resolve, reject) => { socket.once("connect", () => resolve()); socket.once("error", reject); });
+		await ready;
 		return client;
 	}
 

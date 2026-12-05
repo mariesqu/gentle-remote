@@ -72,6 +72,7 @@ async fn connect_exposes_the_hello_snapshot_and_streams_events_in_order() {
 #[tokio::test]
 async fn events_that_arrive_between_the_two_hellos_are_covered_by_the_explicit_hello() {
     let (client, server) = start(Config::default(), |mut c| async move {
+        c.auth().await;
         c.send(&hello(5, 1, None)).await;
         let command = c.recv().await;
         c.send(&event(6)).await; // sent before the answer, so the answer's rev covers it
@@ -257,19 +258,22 @@ async fn an_event_from_another_epoch_ends_the_stream_with_an_error() {
 }
 
 #[tokio::test]
-async fn the_hello_must_come_first_and_agree_on_the_epoch() {
+async fn a_stream_frame_before_or_after_the_handshake_in_place_of_hello_is_refused() {
+    // A stream frame as the very first answer to auth.init: not an auth frame at all.
     let (result, server) = start(Config::default(), |mut c| async move {
+        c.expect_auth_init().await;
         c.send(&event(1)).await;
         c
     })
     .await;
     assert!(
-        matches!(result, Err(Error::Protocol(_))),
-        "first frame is not hello"
+        matches!(result, Err(Error::Auth(_))),
+        "a stream frame during the handshake is refused"
     );
     drop(server.await.unwrap());
 
     let (result, server) = start(Config::default(), |mut c| async move {
+        c.auth().await;
         c.send(&hello(0, 1, None)).await;
         let command = c.recv().await;
         let mut other = hello(0, 1, command["id"].as_str());
@@ -285,6 +289,7 @@ async fn the_hello_must_come_first_and_agree_on_the_epoch() {
     drop(server.await.unwrap());
 
     let (result, server) = start(Config::default(), |mut c| async move {
+        c.auth().await;
         c.send(&hello(5, 9, None)).await; // oldest_rev beyond rev + 1 cannot be true
         c
     })
@@ -475,6 +480,7 @@ async fn the_handshake_budget_covers_connect_greeting_and_explicit_hello_togethe
         ..Config::default()
     };
     let (result, server) = start(config, |mut c| async move {
+        c.auth().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         c.send(&hello(0, 1, None)).await;
         let command = c.recv().await;
@@ -526,12 +532,30 @@ async fn an_unreasonably_large_request_timeout_does_not_overflow_the_deadline() 
 
 #[tokio::test]
 async fn a_handshake_timeout_names_the_stage_that_was_stuck() {
+    // The auth exchange stalls: the bridge never answers auth.init.
+    let config = Config {
+        auth_timeout: Duration::from_millis(150),
+        ..Config::default()
+    };
+    let (result, server) = start(config, |mut c| async move {
+        c.expect_auth_init().await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        c
+    })
+    .await;
+    match result {
+        Err(Error::Timeout(stage)) => assert_eq!(stage, "auth"),
+        other => panic!("expected an auth timeout, got {other:?}"),
+    }
+    drop(server.await.unwrap());
+
+    // The auth exchange completes, but the bridge never greets.
     let config = Config {
         handshake_timeout: Duration::from_millis(150),
         ..Config::default()
     };
-    // Connected, but the bridge never greets: stuck waiting for hello.
-    let (result, server) = start(config, |c| async move {
+    let (result, server) = start(config, |mut c| async move {
+        c.auth().await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         c
     })

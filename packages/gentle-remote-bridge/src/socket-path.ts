@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 const SAFE_PATH_BYTES = 100;
 const PROBE_TIMEOUT_MS = 1000;
 
-export type StartErrorCode = "unsafe_dir" | "not_a_socket" | "foreign_owner" | "in_use" | "probe_failed" | "bind_failed" | "unsafe_socket";
+export type StartErrorCode = "unsafe_dir" | "not_a_socket" | "foreign_owner" | "in_use" | "probe_failed" | "bind_failed" | "unsafe_socket" | "unsafe_secret";
 
 /** A bind or startup failure. Always surfaced to the user, never swallowed. */
 export class BridgeStartError extends Error {
@@ -21,7 +21,7 @@ export class BridgeStartError extends Error {
 }
 
 const sha = (text: string, length: number): string => createHash("sha256").update(text).digest("hex").slice(0, length);
-const currentUid = (): number => {
+export const currentUid = (): number => {
 	const uid = process.getuid?.();
 	if (uid === undefined) throw new BridgeStartError("unsafe_dir", "the bridge needs a unix platform");
 	return uid;

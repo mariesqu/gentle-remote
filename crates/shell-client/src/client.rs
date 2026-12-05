@@ -10,7 +10,10 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::Error;
-use crate::guard::{check_peer, check_socket_file, current_uid};
+use crate::auth;
+use crate::guard::{
+    check_peer, check_socket_file, current_uid, read_secret_file, secret_and_channel,
+};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -20,6 +23,10 @@ pub struct Config {
     pub max_line_bytes: usize,
     /// One budget for the whole handshake: connect, the greeting and the explicit hello together.
     pub handshake_timeout: Duration,
+    /// One budget for the ADR-0018 auth exchange, counted from the connect and ending with the
+    /// host's proof: exactly 2,000 ms by default, one attempt, and a timeout closes the
+    /// connection.
+    pub auth_timeout: Duration,
     /// Budget for a replay or resync answer, counted from the moment the request is issued.
     pub request_timeout: Duration,
 }
@@ -30,6 +37,7 @@ impl Default for Config {
             expected_uid: current_uid(),
             max_line_bytes: MAX_LINE_BYTES,
             handshake_timeout: Duration::from_secs(5),
+            auth_timeout: Duration::from_millis(2_000),
             request_timeout: Duration::from_secs(10),
         }
     }
@@ -266,12 +274,30 @@ impl Client {
         config: &Config,
         connected: &AtomicBool,
     ) -> Result<Client, Error> {
+        // ADR-0018: the secret is read before the connect, as strictly as the socket is checked.
+        let (secret_path, channel) = secret_and_channel(path)?;
+        let secret = read_secret_file(&secret_path, config.expected_uid)?;
         let stream = UnixStream::connect(path).await?;
         check_peer(&stream, config.expected_uid)?;
         connected.store(true, Ordering::Relaxed);
         let (reader, writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let mut writer = writer;
+        // The ADR-0018 exchange: connect through the host proof, one attempt, one budget.
+        timeout_at(
+            deadline_after(config.auth_timeout),
+            auth::host_exchange(
+                &mut reader,
+                &mut writer,
+                &secret,
+                &channel,
+                config.max_line_bytes,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout("auth"))??;
         let mut wire = Wire {
-            reader: BufReader::new(reader),
+            reader,
             writer,
             partial: Vec::new(),
             outbox: Vec::new(),
