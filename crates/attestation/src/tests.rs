@@ -11,6 +11,7 @@ use rcgen::{
 
 use crate::*;
 
+mod authz;
 mod ecdsa;
 mod fetch;
 mod policy;

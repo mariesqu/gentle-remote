@@ -2,9 +2,9 @@
 //!
 //! Verifies the certificate chain to a pinned Google root, checks every serial against Google's
 //! revocation status list (24 h in-memory cache, fail closed) and matches the attested challenge
-//! against a host-issued, single-use one. The authorization-list checks are T19; this crate only
-//! hands over the raw extension.
+//! against a host-issued, single-use one. The authorization-list checks (T19) are in `authz`.
 
+mod authz;
 mod chain;
 mod challenge;
 mod revocation;
@@ -15,6 +15,7 @@ mod tests;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+pub use authz::{AuthzError, ExpectedApp, KeyProperties, SecurityLevel, verify_key_properties};
 pub use challenge::{ChallengeError, ChallengeStore};
 pub use revocation::{
     HttpRevocationSource, REVOCATION_URL, RevocationCache, RevocationList, RevocationSource,
