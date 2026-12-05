@@ -498,6 +498,16 @@ impl RevocationCache {
         let mut st = self.lock();
         // Single flight: nobody else writes, so store unconditionally.
         let out = match fetched {
+            // The list is stamped with the pre-fetch reading; it must still be fresh by the
+            // post-fetch clock (a forward clock step during the fetch can age it past 24 h).
+            // A list already stale is neither returned nor stored: fail closed.
+            Ok(_) if !after.duration_since(before).is_ok_and(|age| age < MAX_AGE) => {
+                st.list = None;
+                st.failed_at = Some(after);
+                Err(no_fresh(
+                    "fetched revocation list is already stale by the clock",
+                ))
+            }
             Ok(list) => {
                 let list = Arc::new(list);
                 st.list = Some((before, list.clone()));
