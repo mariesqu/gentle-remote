@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { basename, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -209,6 +210,7 @@ test("a writer that cannot finish the secret fails the start and removes the inc
 			(error: unknown) => error instanceof BridgeStartError && error.code === "unsafe_secret",
 		);
 		assert.ok(!existsSync(secretPath), "the incomplete secret file was removed");
+		assert.ok(readdirSync(dirname(sock)).every((name) => !name.includes(".tmp")), "the temp of the failed write was removed too");
 	}
 });
 
@@ -248,4 +250,90 @@ test("a socket that never authenticates receives no event, not even the final on
 	server.close({ kind: "session", data: {} }); // the final event must not leak to the pending peer
 	await pending.waitClosed(2000);
 	assert.equal(pending.lines.length, 0, "no frame reached the unauthenticated peer");
+});
+
+test("the secret is removed before the listener closes, so the next start on the same path owns a clean path", async (t) => {
+	const { server, sock } = await open(t);
+	const secretPath = secretPathOf(sock);
+	server.close();
+	// close() returns once the path can be reused: the secret must already be gone by then
+	assert.ok(!existsSync(secretPath), "the secret is removed before the listener releases the socket path");
+	const successor = await BridgeServer.open({ sockPath: sock, sessionId: "session-1" });
+	t.after(() => successor.close());
+	const stat = lstatSync(secretPath);
+	assert.ok(stat.isFile() && stat.size === 32, "the successor wrote its own fresh secret");
+});
+
+test("close() never removes a secret another file has put in the old one's place", async (t) => {
+	const { server, sock } = await open(t);
+	const secretPath = secretPathOf(sock);
+	// a successor or the user replaced the file at the path: a different inode, not our creation
+	const successor = Buffer.alloc(32, 9);
+	unlinkSync(secretPath);
+	writeFileSync(secretPath, successor, { mode: 0o600 });
+	chmodSync(secretPath, 0o600);
+	server.close();
+	assert.ok(lstatSync(secretPath).isFile(), "the replacement still exists after close()");
+	assert.deepEqual(readFileSync(secretPath), successor, "the file we did not create is left in place");
+});
+
+test("a crash between the create and the write never leaves a short file at the final path; the next start sweeps the leftover temp", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "remote", "s-crash.sock");
+	const secretPath = secretPathOf(sock);
+	mkdirSync(dirname(sock), { recursive: true, mode: 0o700 });
+	// A child performs the secret write and is killed (SIGKILL) mid-write, the way a crash does: no cleanup runs.
+	const driver = join(root, "crash-writer.mts");
+	writeFileSync(driver, [
+		'import { writeSync } from "node:fs";',
+		"const [secretPath, source] = process.argv.slice(2);",
+		"const { writeSessionSecret } = await import(source);",
+		"writeSessionSecret(secretPath, {",
+		"	write: (fd, data) => {",
+		"		const count = writeSync(fd, data.subarray(0, 10));",
+		'		process.kill(process.pid, "SIGKILL");',
+		"		return count;",
+		"	},",
+		"});",
+		"",
+	].join("\n"));
+	const source = new URL("../src/handshake.ts", import.meta.url).href;
+	const child = spawn(process.execPath, ["--experimental-strip-types", driver, secretPath, source], { stdio: ["ignore", "ignore", "pipe"] });
+	let stderr = "";
+	child.stderr!.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+	await new Promise<void>((resolve, reject) => {
+		child.once("exit", (code, signal) => signal === "SIGKILL" ? resolve() : reject(new Error(`the writer did not crash mid-write (code ${code}, signal ${signal})${stderr ? `: ${stderr.trim()}` : ""}`)));
+		child.once("error", reject);
+	});
+	assert.ok(!existsSync(secretPath), "no short file was left at the final path");
+	const server = await BridgeServer.open({ sockPath: sock, sessionId: "crash" }); // the leftover temp must not block it
+	t.after(() => server.close());
+	assert.equal(lstatSync(secretPath).size, 32, "the start wrote a fresh full secret");
+	assert.ok(readdirSync(dirname(sock)).every((name) => !name.includes(".tmp")), "the stale temp of the crash was swept");
+});
+
+test("a 0-byte stale temp leftover does not block a later start and is swept away", async (t) => {
+	const root = scratchDir();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sock = join(root, "remote", "s-tmp.sock");
+	const secretPath = secretPathOf(sock);
+	mkdirSync(dirname(sock), { recursive: true, mode: 0o700 });
+	const stale = join(dirname(sock), "s-tmp.secret.0123456789abcdef.tmp");
+	writeFileSync(stale, Buffer.alloc(0), { mode: 0o600 });
+	const server = await BridgeServer.open({ sockPath: sock, sessionId: "tmp" });
+	t.after(() => server.close());
+	assert.equal(lstatSync(secretPath).size, 32, "the start wrote its own secret");
+	assert.ok(!existsSync(stale), "the stale temp of ours was removed");
+});
+
+test("a proof that arrives after the deadline is refused while the timer has not fired", async (t) => {
+	let now = 1_000;
+	const { sock } = await open(t, { authDeadlineMs: 2_000, now: () => now });
+	const secret = readFileSync(secretPathOf(sock));
+	const { lines, hostNonce, bridgeNonce } = await startAuth(t, sock, secret, basename(sock));
+	now = 3_001; // past the deadline recorded at the accept, while the real timer is still far away
+	lines.write({ t: "auth.proof", v: 1, mac: b64(mac(secret, "host", hostNonce, bridgeNonce, basename(sock))) });
+	await lines.waitClosed();
+	assert.equal(lines.lines.length, 0, "the late proof was refused without a frame");
 });

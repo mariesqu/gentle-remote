@@ -6,7 +6,7 @@
 // The secret, the nonces and the MACs never appear in an error message.
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, closeSync, lstatSync, openSync, unlinkSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, fsyncSync, linkSync, lstatSync, openSync, readdirSync, unlinkSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { BridgeStartError, currentUid } from "./socket-path.ts";
 
@@ -79,33 +79,61 @@ export interface WriteSessionSecretOptions {
 	write?: (fd: number, data: Buffer) => number;
 }
 
+/** The identity of the created secret file: a later stop removes only the very file it made, never a successor's. */
+export interface SecretFileIdentity { dev: number; ino: number }
+/** What one start created: the secret value and the identity of the file that holds it. */
+export interface WrittenSessionSecret { secret: Buffer; identity: SecretFileIdentity }
+
+const escapeForPattern = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** The temp name one start's write can leave behind: `<secret>.<16 hex>.tmp`, swept on the next start. */
+const secretTempPattern = (path: string): RegExp => new RegExp(`^${escapeForPattern(basename(path))}\\.[0-9a-f]{16}\\.tmp$`);
+
+/** On start: removes stale temp files of ours — only names our own crashed writes can leave behind
+ * (this final name + 16 hex + `.tmp`), regular files owned by this user; anything else is left alone. */
+const removeStaleSecretTemps = (path: string): void => {
+	let names: string[];
+	try { names = readdirSync(dirname(path)); } catch { return; } // best effort: the start fails later if the directory is unusable
+	const uid = currentUid();
+	const pattern = secretTempPattern(path);
+	for (const name of names) {
+		if (!pattern.test(name)) continue;
+		const target = join(dirname(path), name);
+		try {
+			const stat = lstatSync(target);
+			if (!stat.isFile() || stat.uid !== uid) continue;
+			unlinkSync(target);
+		} catch { /* best effort */ }
+	}
+};
+
 /**
- * Writes the fresh 32-byte session secret before the listen: created exclusively, mode forced
- * to 0600, then verified. An existing file is replaced only when it is a regular, user-owned,
- * 0600 file of exactly 32 bytes (our own crash leftover: no live bridge can share this socket
- * path's start lock); anything else — a symlink, another user's file, a wrong mode or size —
- * is refused. A write that cannot deliver all 32 bytes removes the file it created and fails
- * the start.
+ * Writes the fresh 32-byte session secret before the listen, atomically: the bytes go to an exclusive
+ * temp file in the same directory (mode 0600, fsynced), which is installed at `path` with `link` —
+ * the final path only ever appears complete, and a crash mid-write can only leave a temp file.
+ * Stale temp files of ours are swept first. An existing file at `path` is replaced only when it is
+ * a regular, user-owned, 0600 file of exactly 32 bytes (our own crash leftover: no live bridge can
+ * share this socket path's start lock); anything else — a symlink, another user's file, a wrong mode
+ * or size — is refused and left untouched. A write that cannot deliver all 32 bytes removes its temp
+ * and fails the start. Returns the secret and the identity of the file that holds it, so a later
+ * stop removes only that file.
  */
-export const writeSessionSecret = (path: string, options: WriteSessionSecretOptions = {}): Buffer => {
+export const writeSessionSecret = (path: string, options: WriteSessionSecretOptions = {}): WrittenSessionSecret => {
 	const write = options.write ?? writeSync;
+	removeStaleSecretTemps(path);
 	const secret = randomBytes(MAC_BYTES);
-	for (let attempt = 0; ; attempt++) {
+	let tempCollisions = 0; // another same-user process drew the same temp name: pick a fresh one
+	let finalCollisions = 0; // a leftover replaced once; a file recreated again is somebody else's race
+	for (;;) {
+		const tmp = `${path}.${randomBytes(8).toString("hex")}.tmp`;
 		let fd: number;
 		try {
-			fd = openSync(path, "wx", 0o600);
+			fd = openSync(tmp, "wx", 0o600);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
-			if (code !== "EEXIST" || attempt > 0) throw new BridgeStartError("unsafe_secret", `cannot create ${path}${code === undefined ? "" : ` (${code})`}`);
-			let stat;
-			try { stat = lstatSync(path); } catch { continue; } // gone already: create again
-			// Only ever our own crash leftover: a regular, user-owned, 0600 file of exactly 32 bytes.
-			if (!stat.isFile() || stat.uid !== currentUid() || (stat.mode & 0o777) !== 0o600 || stat.size !== MAC_BYTES) throw new BridgeStartError("unsafe_secret", `${path} exists and is not a secret file of this user; refusing to replace it`);
-			unlinkSync(path);
-			continue;
+			if (code === "EEXIST" && tempCollisions < 16) { tempCollisions += 1; continue; }
+			throw new BridgeStartError("unsafe_secret", `cannot create ${path}${code === undefined ? "" : ` (${code})`}`);
 		}
-		// From here the file at `path` is ours (the exclusive create above made it): any failure
-		// removes it, so no incomplete secret is ever left behind a failed start.
+		// The final path is still untouched: any failure from here removes only the temp.
 		try {
 			let written = 0;
 			while (written < secret.length) {
@@ -113,22 +141,53 @@ export const writeSessionSecret = (path: string, options: WriteSessionSecretOpti
 				if (count <= 0) throw new Error("the secret was not fully written");
 				written += count;
 			}
-			chmodSync(path, 0o600); // umask can only have removed bits; 0600 is forced
-			const stat = lstatSync(path);
-			if (!stat.isFile() || stat.uid !== currentUid() || (stat.mode & 0o777) !== 0o600 || stat.size !== MAC_BYTES) {
-				throw new BridgeStartError("unsafe_secret", `${path} is not a private file of this user`);
-			}
-			return secret;
+			chmodSync(tmp, 0o600); // umask can only have removed bits; 0600 is forced
+			const tmpStat = lstatSync(tmp);
+			if (!tmpStat.isFile() || tmpStat.uid !== currentUid() || (tmpStat.mode & 0o777) !== 0o600 || tmpStat.size !== MAC_BYTES) {
+					throw new BridgeStartError("unsafe_secret", `${tmp} is not a private file of this user`);
+				}
+			fsyncSync(fd); // on disk before the final path exists
 		} catch (error) {
-			try { unlinkSync(path); } catch { /* already gone */ }
+			try { unlinkSync(tmp); } catch { /* already gone */ }
 			throw error instanceof BridgeStartError ? error : new BridgeStartError("unsafe_secret", `cannot create ${path}: the secret was not fully written`);
 		} finally {
 			closeSync(fd);
 		}
+		// Atomic install: the final path appears only complete, or not at all.
+		try {
+			linkSync(tmp, path);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			try { unlinkSync(tmp); } catch { /* already gone */ }
+			if (code !== "EEXIST" || finalCollisions > 0) throw new BridgeStartError("unsafe_secret", `cannot create ${path}${code === undefined ? "" : ` (${code})`}`);
+			finalCollisions += 1;
+			let stat;
+			try { stat = lstatSync(path); } catch { continue; } // gone already: link again
+			// Only ever our own crash leftover: a regular, user-owned, 0600 file of exactly 32 bytes.
+			if (!stat.isFile() || stat.uid !== currentUid() || (stat.mode & 0o777) !== 0o600 || stat.size !== MAC_BYTES) throw new BridgeStartError("unsafe_secret", `${path} exists and is not a secret file of this user; refusing to replace it`);
+			unlinkSync(path);
+			continue;
+		}
+		try { unlinkSync(tmp); } catch { /* best effort: the next start sweeps it */ }
+		const stat = lstatSync(path);
+		if (!stat.isFile() || stat.uid !== currentUid() || (stat.mode & 0o777) !== 0o600 || stat.size !== MAC_BYTES) {
+			throw new BridgeStartError("unsafe_secret", `${path} is not a private file of this user`);
+		}
+		return { secret, identity: { dev: stat.dev, ino: stat.ino } };
 	}
 };
 
-/** On stop: best effort — the next start replaces any leftover with a fresh secret anyway. */
-export const removeSessionSecret = (path: string): void => {
+/**
+ * On stop: removes the secret only when the file at `path` is still the very one this start created
+ * (the identity `writeSessionSecret` returned) — a file a successor put in its place is never
+ * unlinked. Without an identity, best effort.
+ */
+export const removeSessionSecret = (path: string, identity?: SecretFileIdentity): void => {
+	if (identity !== undefined) {
+		try {
+			const stat = lstatSync(path);
+			if (stat.dev !== identity.dev || stat.ino !== identity.ino) return; // not the file we created
+		} catch { return; } // already gone
+	}
 	try { unlinkSync(path); } catch { /* already gone */ }
 };
