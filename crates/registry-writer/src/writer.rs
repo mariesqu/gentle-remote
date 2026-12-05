@@ -1,7 +1,7 @@
 use crate::devices::canonical_allowlist;
 use crate::store::{
-    check_round_trip, encode_file, file_len, load_with_bytes, open_lock, read_registry, sync_dir,
-    try_lock, write_atomic,
+    Installed, check_round_trip, encode_file, file_len, load_with_bytes, open_lock, read_registry,
+    sync_dir, try_lock, write_atomic,
 };
 use crate::{Device, DeviceList, HARD_MAX_FILE_LEN, Loaded, MAX_FILE_LEN, WriterError, load};
 use gentle_remote_host_signer::{Signer, verify_rotation_pop};
@@ -170,8 +170,8 @@ impl<'s> RegistryWriter<'s> {
             limits: LIMITS,
         };
         match dir_sync {
-            None => Ok((writer, applied)),
-            Some(source) => Err(WriterError::DirSync {
+            Installed::Durable => Ok((writer, applied)),
+            Installed::NotDurable(source) => Err(WriterError::DirSync {
                 source,
                 applied: Box::new(applied),
             }),
@@ -241,7 +241,9 @@ impl<'s> RegistryWriter<'s> {
     /// the file this change was built on (those bytes were fully verified at the load, so equal
     /// bytes mean the same verified chain and list, which is at least as strong as comparing
     /// head digests, and needs no second verification); a file that is different, missing, not
-    /// regular, unreadable or corrupt is `Conflict`, and nothing is written.
+    /// regular or corrupt is `Conflict`, and nothing is written. A genuine I/O error on that
+    /// re-read (permission denied, EIO) is `Io`, and a file over the read limit is `TooLarge`;
+    /// neither is masked as `Conflict`, and nothing is written.
     ///
     /// `DirSync` means the change landed (the new registry is in place and this writer's state
     /// is updated) but the directory fsync failed; the error carries the [`Applied`] result.
@@ -309,12 +311,19 @@ impl<'s> RegistryWriter<'s> {
         check_round_trip(&bytes, &records, &devices)?;
 
         // Immediately before the install: the file must still be the bytes this change was built
-        // on (the owner may have taken a long time to answer the prompt). Any difference or any
-        // read failure is a conflict.
+        // on (the owner may have taken a long time to answer the prompt). A different, deleted,
+        // swapped, non-regular or corrupt file is a conflict; a genuine I/O error (permission
+        // denied, EIO) or a file over the read limit is reported as itself, not as a conflict.
         let path = self.path.clone();
         let unchanged = move |_: &Path| match read_registry(&path) {
             Ok(now) if now == built_on => Ok(()),
-            _ => Err(WriterError::Conflict),
+            Ok(_) => Err(WriterError::Conflict),
+            // Deleted between the metadata check and the open.
+            Err(WriterError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => {
+                Err(WriterError::Conflict)
+            }
+            Err(e @ (WriterError::Io(_) | WriterError::TooLarge)) => Err(e),
+            Err(_) => Err(WriterError::Conflict),
         };
         let dir_sync_failure = write_atomic(&self.path, &bytes, true, &*self.sync, &unchanged)?;
         let applied = Applied {
@@ -336,8 +345,8 @@ impl<'s> RegistryWriter<'s> {
             devices,
         };
         match dir_sync_failure {
-            None => Ok(applied),
-            Some(source) => Err(WriterError::DirSync {
+            Installed::Durable => Ok(applied),
+            Installed::NotDurable(source) => Err(WriterError::DirSync {
                 source,
                 applied: Box::new(applied),
             }),
@@ -358,7 +367,7 @@ fn extends(seen: &Loaded, new: &Loaded) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gentle_remote_host_signer::SoftwareSigner;
+    use gentle_remote_host_signer::{SignError, SoftwareSigner};
     use gentle_remote_pairing::{ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
     use gentle_remote_registry::RECORD_LEN;
     use std::cell::Cell;
@@ -376,6 +385,31 @@ mod tests {
             vec![],
         )
         .unwrap()
+    }
+
+    /// A software signer that counts how often it is asked to sign.
+    struct Counting {
+        inner: SoftwareSigner,
+        calls: Cell<usize>,
+    }
+
+    impl Counting {
+        fn new() -> Self {
+            Self {
+                inner: SoftwareSigner::generate(),
+                calls: Cell::new(0),
+            }
+        }
+    }
+
+    impl Signer for Counting {
+        fn public_key(&self) -> [u8; 65] {
+            self.inner.public_key()
+        }
+        fn sign(&self, msg: &[u8]) -> Result<[u8; 64], SignError> {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.sign(msg)
+        }
     }
 
     fn failing_sync(calls: Rc<Cell<usize>>) -> SyncDir {
@@ -477,10 +511,7 @@ mod tests {
 
     /// A writer with one device, its file length, and the length a revocation of that device
     /// would produce (one more record, an empty list).
-    fn one_device<'a>(
-        path: &Path,
-        signer: &'a SoftwareSigner,
-    ) -> (RegistryWriter<'a>, Device, u64, u64) {
+    fn one_device<'a>(path: &Path, signer: &'a Counting) -> (RegistryWriter<'a>, Device, u64, u64) {
         let d = phone("a");
         let list = DeviceList::new(vec![d.clone()]).unwrap();
         let w = RegistryWriter::create(path, signer, list.clone())
@@ -500,8 +531,10 @@ mod tests {
     fn a_revoke_that_would_pass_the_hard_ceiling_is_refused_before_signing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.bin");
-        let signer = SoftwareSigner::generate();
+        let signer = Counting::new();
         let (mut w, d, now, after) = one_device(&path, &signer);
+        let signed_at_creation = signer.calls.get();
+        assert_eq!(signed_at_creation, 1);
         let before = std::fs::read(&path).unwrap();
         // One byte under what the revocation needs: the ceiling is what a revoke is held to.
         w.set_limits(0, after - 1);
@@ -509,6 +542,7 @@ mod tests {
             .apply(Change::Revoke(d.device().approval_key.clone()))
             .unwrap_err();
         assert!(matches!(err, WriterError::TooLarge), "{err:?}");
+        assert_eq!(signer.calls.get(), signed_at_creation, "signer was called");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(w.head().counter(), 1);
         // Exactly at the ceiling it is accepted, although far over the (here zero) cap.
@@ -516,6 +550,7 @@ mod tests {
         let applied = w
             .apply(Change::Revoke(d.device().approval_key.clone()))
             .unwrap();
+        assert_eq!(signer.calls.get(), signed_at_creation + 1);
         assert_eq!(applied.head.counter(), 2);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), after);
         assert!(after > 0 && now > 0);
@@ -525,9 +560,10 @@ mod tests {
     fn a_rotation_is_refused_at_the_cap_before_signing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.bin");
-        let signer = SoftwareSigner::generate();
+        let signer = Counting::new();
         let new = SoftwareSigner::generate();
         let (mut w, _d, now, _) = one_device(&path, &signer);
+        let signed_at_creation = signer.calls.get();
         let next = file_len(2, w.devices());
         let before = std::fs::read(&path).unwrap();
         let proof =
@@ -542,8 +578,10 @@ mod tests {
         w.set_limits(next - 1, u64::MAX);
         let err = w.apply(rotate()).unwrap_err();
         assert!(matches!(err, WriterError::TooLarge), "{err:?}");
+        assert_eq!(signer.calls.get(), signed_at_creation, "signer was called");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         w.set_limits(next, u64::MAX);
         assert_eq!(w.apply(rotate()).unwrap().head.counter(), 2);
+        assert_eq!(signer.calls.get(), signed_at_creation + 1);
     }
 }

@@ -313,15 +313,15 @@ pub(crate) fn try_lock(
 /// after the temp file is durable and immediately before it is installed (a seam for a failing
 /// write, and the place the writer re-checks that the registry is unchanged); any error before
 /// the install removes the temp file and leaves `path` untouched. `sync` fsyncs the directory
-/// after the install: its failure is returned as `Ok(Some(error))`, and the new file IS in
-/// place (the caller turns it into `DirSync` with the result it holds).
+/// after the install: its failure is returned as `Installed::NotDurable`, and the new file IS
+/// in place (the caller turns it into `DirSync` with the result it holds).
 pub(crate) fn write_atomic(
     path: &Path,
     bytes: &[u8],
     replace: bool,
     sync: &dyn Fn(&Path) -> std::io::Result<()>,
     before_install: &dyn Fn(&Path) -> Result<(), WriterError>,
-) -> Result<Option<std::io::Error>, WriterError> {
+) -> Result<Installed, WriterError> {
     if bytes.len() as u64 > HARD_MAX_FILE_LEN {
         return Err(WriterError::TooLarge);
     }
@@ -371,7 +371,21 @@ pub(crate) fn write_atomic(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    Ok(sync(dir).err())
+    Ok(match sync(dir) {
+        Ok(()) => Installed::Durable,
+        Err(e) => Installed::NotDurable(e),
+    })
+}
+
+/// The file was installed. It cannot be silently dropped: the directory fsync outcome must be
+/// looked at.
+#[must_use]
+#[derive(Debug)]
+pub(crate) enum Installed {
+    /// Installed and the directory fsync succeeded.
+    Durable,
+    /// Installed, but the directory fsync failed: the change may not survive a crash.
+    NotDurable(std::io::Error),
 }
 
 #[cfg(test)]
@@ -393,6 +407,12 @@ mod tests {
 
     fn ok_check(_: &Path) -> Result<(), WriterError> {
         Ok(())
+    }
+
+    /// A write that must succeed with a durable directory.
+    fn put(path: &Path, bytes: &[u8], replace: bool) {
+        let r = write_atomic(path, bytes, replace, &ok_sync, &ok_check).unwrap();
+        assert!(matches!(r, Installed::Durable), "{r:?}");
     }
 
     /// Make a FIFO with the external `mkfifo` binary (std cannot, and this crate forbids
@@ -467,7 +487,7 @@ mod tests {
     fn a_failed_write_keeps_the_old_file_and_removes_the_temp() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.bin");
-        write_atomic(&path, b"old", true, &ok_sync, &ok_check).unwrap();
+        put(&path, b"old", true);
         let fail = |_: &Path| Err(WriterError::Io(std::io::Error::other("disk full")));
         let err = write_atomic(&path, b"new contents", true, &ok_sync, &fail).unwrap_err();
         assert!(matches!(err, WriterError::Io(_)), "{err:?}");
@@ -482,7 +502,7 @@ mod tests {
         let fail = |_: &Path| Err(WriterError::Io(std::io::Error::other("disk full")));
         write_atomic(&path, b"x", false, &ok_sync, &fail).unwrap_err();
         assert!(names(dir.path()).is_empty());
-        write_atomic(&path, b"first", false, &ok_sync, &ok_check).unwrap();
+        put(&path, b"first", false);
         let err = write_atomic(&path, b"second", false, &ok_sync, &ok_check).unwrap_err();
         assert!(matches!(err, WriterError::AlreadyExists), "{err:?}");
         assert_eq!(fs::read(&path).unwrap(), b"first");
@@ -493,7 +513,7 @@ mod tests {
     fn a_directory_sync_failure_means_the_new_file_is_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.bin");
-        write_atomic(&path, b"old", true, &ok_sync, &ok_check).unwrap();
+        put(&path, b"old", true);
         let fail = |_: &Path| Err(std::io::Error::other("injected fsync failure"));
         for replace in [true, false] {
             let target = if replace {
@@ -501,18 +521,97 @@ mod tests {
             } else {
                 dir.path().join("fresh.bin")
             };
-            let failure = write_atomic(&target, b"new", replace, &fail, &ok_check).unwrap();
-            assert_eq!(failure.unwrap().to_string(), "injected fsync failure");
+            let Installed::NotDurable(failure) =
+                write_atomic(&target, b"new", replace, &fail, &ok_check).unwrap()
+            else {
+                panic!("the directory sync failure was dropped");
+            };
+            assert_eq!(failure.to_string(), "injected fsync failure");
             assert_eq!(fs::read(&target).unwrap(), b"new");
         }
         assert_eq!(names(dir.path()), ["fresh.bin", "registry.bin"]);
+    }
+
+    /// A two-record registry's loaded state and its exact file bytes.
+    fn two_records() -> (Loaded, Vec<u8>) {
+        use crate::{Change, Device, RegistryWriter};
+        use gentle_remote_host_signer::{Signer, SoftwareSigner};
+        use gentle_remote_pairing::{
+            ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.bin");
+        let signer = SoftwareSigner::generate();
+        let mut w = RegistryWriter::create(&path, &signer, DeviceList::default())
+            .unwrap()
+            .0;
+        let key = SoftwareSigner::generate().public_key();
+        let device = Device::new(
+            TrustedDevice {
+                approval_key: ApprovalKey::from_sec1(&key).unwrap(),
+                claimed_level: ClaimedSecurityLevel::StrongBox,
+                label: DeviceLabel::new("a").unwrap(),
+                attestation_verified: true,
+            },
+            vec![],
+        )
+        .unwrap();
+        w.apply(Change::Pair(device)).unwrap();
+        let loaded = load(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        (loaded, bytes)
+    }
+
+    #[test]
+    fn the_round_trip_check_accepts_the_exact_encoding_and_refuses_each_deviation() {
+        let (l, good) = two_records();
+        let check = |b: &[u8]| check_round_trip(b, &l.records, &l.devices);
+        check(&good).unwrap();
+        let chain_end = HEADER_LEN + l.records.len() * RECORD_LEN;
+        let corrupt = |e: WriterError| {
+            assert!(
+                matches!(e, WriterError::Corrupt(m) if m.contains("round-trip")),
+                "{e:?}"
+            );
+        };
+
+        // Short buffer: the chain is cut off.
+        corrupt(check(&good[..chain_end - 1]).unwrap_err());
+        corrupt(check(&[]).unwrap_err());
+        // Bad magic.
+        let mut b = good.clone();
+        b[0] ^= 1;
+        corrupt(check(&b).unwrap_err());
+        // Bad version.
+        let mut b = good.clone();
+        b[4] = VERSION + 1;
+        corrupt(check(&b).unwrap_err());
+        // Bad count.
+        let mut b = good.clone();
+        b[8] ^= 1;
+        corrupt(check(&b).unwrap_err());
+        // A record's bytes differ (last byte of the last record, and first of the first).
+        for at in [chain_end - 1, HEADER_LEN] {
+            let mut b = good.clone();
+            b[at] ^= 1;
+            corrupt(check(&b).unwrap_err());
+        }
+        // The device list does not decode.
+        let mut b = good[..chain_end].to_vec();
+        b.push(0xff);
+        let e = check(&b).unwrap_err();
+        assert!(matches!(e, WriterError::BadList(_)), "{e:?}");
+        // The device list decodes but is not the one signed (the empty list).
+        let mut b = good[..chain_end].to_vec();
+        b.extend_from_slice(&DeviceList::default().encode());
+        corrupt(check(&b).unwrap_err());
     }
 
     #[test]
     fn the_check_before_install_runs_after_the_temp_is_durable_and_can_veto() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.bin");
-        write_atomic(&path, b"old", true, &ok_sync, &ok_check).unwrap();
+        put(&path, b"old", true);
         let veto = |tmp: &Path| {
             assert_eq!(fs::read(tmp).unwrap(), b"new", "temp file complete");
             Err(WriterError::Conflict)
