@@ -109,7 +109,7 @@ impl Error {
 }
 
 /// A chain that passed every T18 check; T19 evaluates `extension` and `leaf_spki_der`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Attested {
     /// The raw DER of the key attestation extension value (KeyDescription).
     pub extension: Vec<u8>,
@@ -117,6 +117,22 @@ pub struct Attested {
     /// (the attested key; the leaf in every genuine chain, but not assumed to be).
     /// Google: <https://developer.android.com/privacy-and-security/security-key-attestation>.
     pub leaf_spki_der: Vec<u8>,
+}
+
+/// Prints lengths only: the attestation bytes identify a device and never belong in logs.
+impl std::fmt::Debug for Attested {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attested")
+            .field(
+                "extension",
+                &format_args!("<{} bytes>", self.extension.len()),
+            )
+            .field(
+                "leaf_spki",
+                &format_args!("<{} bytes>", self.leaf_spki_der.len()),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// Chain verifier bound to a set of trusted roots and a revocation cache.
