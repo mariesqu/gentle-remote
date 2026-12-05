@@ -53,6 +53,8 @@ impl Ctx {
         h[34..].copy_from_slice(&self.counter.to_be_bytes());
         h
     }
+    /// `XSalsa20Poly1305` zeroizes its key on drop (crypto_secretbox `Drop`), and the salsa20
+    /// `zeroize` feature wipes the stream-cipher state, so this short-lived instance leaves nothing.
     fn cipher(&self) -> XSalsa20Poly1305 {
         XSalsa20Poly1305::new((&*self.key).into())
     }

@@ -49,29 +49,62 @@ pub struct Record {
     pub signature: [u8; 64],
 }
 
-/// The verified head of a chain: counter, record digest and the key current at that head.
+/// The verified head of a chain: counter, record digest, the key current at that head and, for
+/// a head the verify functions produced, the verified devices digest (so a host's start check
+/// can compare its device list against the last signed record). A head rebuilt from a stored
+/// pin has no devices digest: a phone pin does not store one.
 /// This is also the shape a phone pin stores.
 ///
 /// Fields are private: a value comes only from the verify functions or, for a stored pin,
 /// from [`VerifiedHead::from_pinned`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Equality compares counter, digest and key only. `devices` is extra verified context, not part
+/// of the head's identity, so a verified head equals the pin rebuilt from the same three values.
+#[derive(Debug, Clone)]
 pub struct VerifiedHead {
     counter: u64,
     digest: [u8; 32],
     key: VerifyingKey,
+    devices: Option<[u8; 32]>,
 }
+
+impl PartialEq for VerifiedHead {
+    fn eq(&self, other: &Self) -> bool {
+        self.counter == other.counter && self.digest == other.digest && self.key == other.key
+    }
+}
+
+impl Eq for VerifiedHead {}
 
 impl VerifiedHead {
     /// Rebuild a head from a stored pin.
     ///
     /// The caller vouches that these values came from a head returned by a previous successful
-    /// verification; nothing is checked here.
+    /// verification; nothing is checked here. The result carries no devices digest.
     pub fn from_pinned(counter: u64, digest: [u8; 32], key: VerifyingKey) -> Self {
         Self {
             counter,
             digest,
             key,
+            devices: None,
         }
+    }
+
+    /// The head a successful check of `rec` yields.
+    fn verified(rec: &Record) -> Self {
+        Self {
+            counter: rec.counter,
+            digest: rec.digest(),
+            key: rec.key,
+            devices: Some(rec.devices),
+        }
+    }
+
+    /// The devices digest of the head record, verified with the chain; `None` only for a head
+    /// rebuilt by [`VerifiedHead::from_pinned`]. A start check compares the device list's digest
+    /// against this.
+    pub fn devices(&self) -> Option<&[u8; 32]> {
+        self.devices.as_ref()
     }
 
     pub fn counter(&self) -> u64 {
@@ -198,11 +231,7 @@ fn verify_from(
     let mut head = start.cloned();
     for (index, rec) in records.iter().enumerate() {
         check(index, rec, head.as_ref())?;
-        head = Some(VerifiedHead::from_pinned(
-            rec.counter,
-            rec.digest(),
-            rec.key,
-        ));
+        head = Some(VerifiedHead::verified(rec));
     }
     head.ok_or(RegistryError::Empty)
 }
