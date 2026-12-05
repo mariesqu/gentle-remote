@@ -500,8 +500,9 @@ impl RevocationCache {
         let out = match fetched {
             // The list is stamped with the pre-fetch reading; it must still be fresh by the
             // post-fetch clock (a forward clock step during the fetch can age it past 24 h).
-            // A list already stale is neither returned nor stored: fail closed.
-            Ok(_) if !after.duration_since(before).is_ok_and(|age| age < MAX_AGE) => {
+            // A list already stale is neither returned nor stored: fail closed. A backward step
+            // during the fetch (after < before) means the list is not old: it is kept.
+            Ok(_) if after.duration_since(before).is_ok_and(|age| age >= MAX_AGE) => {
                 st.list = None;
                 st.failed_at = Some(after);
                 Err(no_fresh(
