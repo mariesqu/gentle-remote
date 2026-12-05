@@ -301,6 +301,23 @@ fn is_canonical_key(s: &str) -> bool {
             .is_ok_and(|d| d.len() == 32)
 }
 
+/// Exactly four decimal octets 0-255 without leading zeros: WHATWG leaves it unchanged.
+fn is_canonical_dotted_quad(host: &str) -> bool {
+    let mut n = 0;
+    for part in host.split('.') {
+        n += 1;
+        let ok = !part.is_empty()
+            && part.len() <= 3
+            && part.bytes().all(|c| c.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'))
+            && part.parse::<u16>().is_ok_and(|v| v <= 255);
+        if !ok {
+            return false;
+        }
+    }
+    n == 4
+}
+
 /// WHATWG "ends in a number": a last label of all digits or `0x` + hex is parsed as IPv4.
 fn ends_in_number(host: &str) -> bool {
     let last = host.rsplit('.').next().unwrap_or(host);
@@ -314,7 +331,8 @@ fn ends_in_number(host: &str) -> bool {
 /// `https:` origin that equals `new URL(v).origin` (`:19-32`). Deliberately narrower than
 /// a URL parser: lowercase ASCII host (no IPv6 literals), optional non-default port, and
 /// nothing after the authority. Anything WHATWG would rewrite is rejected, including every
-/// host whose last label is numeric (`1`, `127.0.0.1`, `example.1`, `0x7f`).
+/// host whose last label is numeric (`1`, `1.2.3`, `01.2.3.4`, `example.1`, `0x7f`),
+/// except a canonical dotted quad such as `127.0.0.1`, which WHATWG leaves unchanged.
 fn is_canonical_https_origin(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("https://") else {
         return false;
@@ -330,7 +348,7 @@ fn is_canonical_https_origin(s: &str) -> bool {
         && !host.starts_with(['.', '-'])
         && !host.ends_with(['.', '-'])
         && !host.contains("..")
-        && !ends_in_number(host)
+        && (is_canonical_dotted_quad(host) || !ends_in_number(host))
         && host
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-');

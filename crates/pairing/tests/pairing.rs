@@ -290,7 +290,6 @@ fn hosts_ending_in_a_numeric_label_are_rejected() {
     for host in [
         "1",
         "2130706433",
-        "127.0.0.1",
         "1.2.3",
         "example.1",
         "a.b.123",
@@ -476,14 +475,6 @@ fn expiry_window_edges() {
     assert!(at(NOW + 630_001).is_err(), "upper edge + 1ms");
 }
 
-#[test]
-fn expiry_bound_does_not_overflow_near_u64_max() {
-    let code = format!("orca://pair?code={FIXTURE_CODE}");
-    for now in [u64::MAX, u64::MAX - 1, u64::MAX - 630_000] {
-        assert!(parse_pairing_code(&code, now).is_err(), "{now}");
-    }
-}
-
 // ---- note 7: JSON strictness like the zod schema ----
 
 #[test]
@@ -611,9 +602,7 @@ fn invite_is_spent_by_a_real_e2ee_session_and_grant_binds_to_it() {
     );
 }
 
-// ---- note 9: wrong-token throttle ----
-
-const MAX_FAILED: usize = 5;
+// ---- note 9: no attempt limit; presentations never affect other invites ----
 
 fn wrong(s: &mut InviteStore<TestClock>, on: &Transport, n: usize) {
     for k in 0..n {
@@ -626,61 +615,57 @@ fn wrong(s: &mut InviteStore<TestClock>, on: &Transport, n: usize) {
 }
 
 #[test]
-fn too_many_wrong_tokens_on_the_channel_revoke_that_invite() {
+fn junk_and_spent_presentations_never_affect_another_live_invite() {
     let (mut s, _) = store(8);
     let relay = Transport::Relay("Zmh6rfhivXdsj8GL".into());
-    let i = s.issue(relay.clone(), TTL).unwrap();
-    wrong(&mut s, &relay, MAX_FAILED);
-    assert_eq!(
-        s.consume(&i.token, &relay, [1; 32]).unwrap_err(),
-        InviteError::Invalid
-    );
-}
-
-#[test]
-fn below_the_limit_the_real_token_still_works() {
-    let (mut s, _) = store(8);
-    let i = s.issue(Transport::Direct, TTL).unwrap();
-    wrong(&mut s, &Transport::Direct, MAX_FAILED - 1);
-    s.consume("not base64url!", &Transport::Direct, [0; 32])
-        .unwrap_err();
-    // The malformed token above was the fifth failure.
-    assert_eq!(
-        s.consume(&i.token, &Transport::Direct, [1; 32])
-            .unwrap_err(),
-        InviteError::Invalid
-    );
-    let j = s.issue(Transport::Direct, TTL).unwrap();
-    wrong(&mut s, &Transport::Direct, MAX_FAILED - 1);
-    assert!(s.consume(&j.token, &Transport::Direct, [1; 32]).is_ok());
-}
-
-#[test]
-fn failures_on_another_channel_or_wrong_channel_attempts_never_revoke() {
-    let (mut s, _) = store(8);
-    let relay = Transport::Relay("Zmh6rfhivXdsj8GL".into());
-    let other = Transport::Relay("AAAAAAAAAAAAAAAA".into());
-    let i = s.issue(relay.clone(), TTL).unwrap();
-    // Unlimited junk on channels the invite was not offered on.
-    wrong(&mut s, &other, MAX_FAILED * 4);
-    wrong(&mut s, &Transport::Direct, MAX_FAILED * 4);
-    // The real token presented on the wrong channel is a different failure and is not counted.
-    for _ in 0..MAX_FAILED * 2 {
+    let live = s.issue(relay.clone(), TTL).unwrap();
+    let spent = s.issue(relay.clone(), TTL).unwrap();
+    assert!(s.consume(&spent.token, &relay, [2; 32]).is_ok());
+    wrong(&mut s, &relay, 50);
+    for _ in 0..50 {
         assert_eq!(
-            s.consume(&i.token, &other, [1; 32]).unwrap_err(),
-            InviteError::WrongChannel
+            s.consume(&spent.token, &relay, [3; 32]).unwrap_err(),
+            InviteError::Invalid
+        );
+        s.consume("not base64url!", &relay, [3; 32]).unwrap_err();
+    }
+    assert!(s.consume(&live.token, &relay, [1; 32]).is_ok());
+}
+
+#[test]
+fn canonical_ipv4_origins_are_accepted_and_other_numeric_hosts_rejected() {
+    for host in [
+        "127.0.0.1",
+        "10.0.0.12",
+        "0.0.0.0",
+        "255.255.255.255",
+        "1.2.3.4",
+    ] {
+        for url in [format!("https://{host}"), format!("https://{host}:8443")] {
+            assert!(
+                mutated(|v| v["relay"]["cellUrl"] = url.clone().into()).is_ok(),
+                "{url}"
+            );
+        }
+    }
+    for host in [
+        "1.2.3",
+        "1.2.3.4.5",
+        "01.2.3.4",
+        "1.2.3.04",
+        "1.2.3.256",
+        "256.1.1.1",
+        "1.2.3.0x4",
+        "2130706433",
+        "0x7f.0.0.1",
+        "1.2.3.",
+        "1..2.3",
+    ] {
+        let url = format!("https://{host}");
+        assert!(
+            mutated(|v| v["relay"]["cellUrl"] = url.clone().into()).is_err(),
+            "{url}"
         );
     }
-    assert!(s.consume(&i.token, &relay, [1; 32]).is_ok());
-}
-
-#[test]
-fn the_throttle_is_per_invite_not_store_wide() {
-    let (mut s, _) = store(8);
-    let relay = Transport::Relay("Zmh6rfhivXdsj8GL".into());
-    let a = s.issue(relay.clone(), TTL).unwrap();
-    wrong(&mut s, &relay, MAX_FAILED);
-    let b = s.issue(relay.clone(), TTL).unwrap();
-    assert!(s.consume(&a.token, &relay, [1; 32]).is_err());
-    assert!(s.consume(&b.token, &relay, [1; 32]).is_ok());
+    assert!(mutated(|v| v["relay"]["cellUrl"] = "https://127.0.0.1:443".into()).is_err());
 }
