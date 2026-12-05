@@ -604,20 +604,9 @@ fn admission_is_bounded_and_one_per_session() {
     assert_eq!(p.admit(grant(2)), Err(ActivationError::Full));
 }
 
+// A verified request cannot be built here: `VerifiedKey` has no public constructor, by design.
+// The registration crate's tests cover verified=true reaching the prompt and the store.
 #[test]
-fn an_attested_request_reaches_the_prompt_and_the_store_as_verified() {
-    let mut p = PendingDevices::new(1);
-    p.admit(grant(1)).unwrap();
-    let req = RegistrationRequest::attested(
-        key(),
-        ClaimedSecurityLevel::TrustedEnvironment,
-        DeviceLabel::new(LABEL).unwrap(),
-    );
-    assert!(req.attestation_verified());
-    p.register(&[1; 32], req).unwrap();
-    let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
-    p.confirm(&[1; 32], &mut prompt, &mut store, &alive)
-        .unwrap();
-    assert!(prompt.shown[0].3);
-    assert!(store.saved[0].attestation_verified);
+fn an_unverified_request_is_never_marked_verified() {
+    assert!(!request(ClaimedSecurityLevel::StrongBox).attestation_verified());
 }

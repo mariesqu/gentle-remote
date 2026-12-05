@@ -10,8 +10,8 @@ use gentle_remote_attestation::{
 use gentle_remote_e2ee::Transport;
 use gentle_remote_pairing::{
     ActivationError, ApprovalKey, ClaimedSecurityLevel, ConfirmPrompt, DeviceState, Fingerprint,
-    Grant, METHOD_REGISTER_APPROVAL_KEY, PendingDevices, PromptFailed, StoreFailed, TrustStore,
-    TrustedDevice, gate,
+    Grant, METHOD_HOST_INFO, METHOD_REGISTER_APPROVAL_KEY, PendingDevices, PromptFailed,
+    StoreFailed, TrustStore, TrustedDevice, gate,
 };
 use gentle_remote_registration::provisional::{
     RegistrationCall, RegistrationReply, Reject, Unauthorized,
@@ -314,7 +314,7 @@ impl Env {
 
     async fn refused(&self, session: [u8; 32], channel: &str, call: RegistrationCall) -> Reject {
         let reason = self.call(session, channel, call).await.unwrap_err();
-        self.assert_no_trace(A);
+        self.assert_no_trace(session);
         reason
     }
 }
@@ -579,20 +579,138 @@ async fn a_second_registration_is_unauthorized_and_changes_nothing() {
 }
 
 #[tokio::test]
-async fn a_pending_device_keeps_only_host_info_and_registration() {
+async fn a_registered_but_unconfirmed_session_is_still_pending_and_gated() {
     let e = env();
     assert!(gate(DeviceState::Pending, METHOD_REGISTER_APPROVAL_KEY).is_ok());
-    assert_eq!(
-        gate(DeviceState::Pending, "session.list"),
-        Err(Unauthorized)
-    );
     e.register_ok(&p256_key()).await;
-    // Registered but not confirmed: still pending, still refused.
-    assert!(e.pending.lock().unwrap().is_pending(&A));
+    // Real state: registered, not confirmed, so still pending (never trusted).
+    {
+        let p = e.pending.lock().unwrap();
+        assert!(p.is_pending(&A) && p.is_registered(&A));
+    }
+    // A pending session is gated as `DeviceState::Pending`.
+    assert!(gate(DeviceState::Pending, METHOD_HOST_INFO).is_ok());
     assert_eq!(
         gate(DeviceState::Pending, "session.list"),
         Err(Unauthorized)
     );
+}
+
+#[tokio::test]
+async fn concurrent_registrations_for_one_session_store_exactly_one_key() {
+    // A session holds one challenge at a time (one per device on any channel), so two calls can
+    // never both carry a valid, unspent challenge: both present the one issued, the single-use
+    // consume lets exactly one through, and `PendingDevices::register` is the second line.
+    let e = env();
+    let (k1, k2) = (p256_key(), p256_key());
+    let c = e.challenge(A, CH).await;
+    let c1 = e.pki.chain(&k1, description(&c, 1, PKG));
+    let c2 = e.pki.chain(&k2, description(&c, 1, PKG));
+    let (r1, r2) = tokio::join!(
+        e.call(A, CH, register_call(&k1, c1)),
+        e.call(A, CH, register_call(&k2, c2)),
+    );
+    let (winner, loser) = match (r1, r2) {
+        (Ok(w), Err(l)) => ((w, &k1), l),
+        (Err(l), Ok(w)) => ((w, &k2), l),
+        other => panic!("expected exactly one success, got {other:?}"),
+    };
+    assert!(matches!(
+        loser,
+        Reject::Attestation(AttError::Challenge(ChallengeError::NotIssued))
+    ));
+    let expected = ApprovalKey::from_sec1(winner.1.public_key_raw()).unwrap();
+    assert_eq!(
+        winner.0,
+        RegistrationReply::Pending {
+            fingerprint: expected.fingerprint()
+        }
+    );
+    let mut p = e.pending.lock().unwrap();
+    let (mut prompt, mut store) = (Prompt::default(), Store::default());
+    p.confirm(&A, &mut prompt, &mut store, &|_| true).unwrap();
+    assert_eq!(store.0.len(), 1);
+    assert_eq!(store.0[0].approval_key, expected);
+}
+
+#[tokio::test]
+async fn a_repeat_challenge_replaces_the_previous_one() {
+    let e = env();
+    let key = p256_key();
+    let old = e.challenge(A, CH).await;
+    let new = e.challenge(A, CH).await;
+    assert_ne!(old, new);
+    let chain = e.pki.chain(&key, description(&old, 1, PKG));
+    let r = e.refused(A, CH, register_call(&key, chain)).await;
+    assert!(matches!(
+        r,
+        Reject::Attestation(AttError::Challenge(ChallengeError::Mismatch))
+    ));
+    // A challenge for another channel replaces it too: one challenge per device.
+    let other = e.challenge(A, "other").await;
+    let chain = e.pki.chain(&key, description(&new, 1, PKG));
+    let r = e.refused(A, CH, register_call(&key, chain)).await;
+    assert!(matches!(
+        r,
+        Reject::Attestation(AttError::Challenge(ChallengeError::NotIssued))
+    ));
+    let chain = e.pki.chain(&key, description(&other, 1, PKG));
+    e.call(A, "other", register_call(&key, chain))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_full_challenge_store_is_unauthorized_and_recovers_after_the_ttl() {
+    let e = env_with(1);
+    e.pending.lock().unwrap().admit(grant(B)).unwrap();
+    e.challenge(A, CH).await;
+    // The store is at capacity: B gets nothing, and nothing is stored for B.
+    assert_eq!(
+        e.reg.handle(&B, "ch-b", RegistrationCall::Challenge).await,
+        Err(Unauthorized)
+    );
+    assert_eq!(
+        e.call(B, "ch-b", RegistrationCall::Challenge).await,
+        Err(Reject::Challenge(ChallengeError::Full))
+    );
+    e.assert_no_trace(B);
+    *e.clock.0.lock().unwrap() += Duration::from_secs(301);
+    e.challenge(B, "ch-b").await;
+}
+
+/// Each size bound is inclusive: input exactly at the limit passes the size check and is
+/// refused later, for a different reason, without a panic.
+#[tokio::test]
+async fn inputs_exactly_at_the_size_bounds_pass_the_size_check() {
+    let e = env();
+    let key = p256_key();
+    let spki = key.subject_public_key_info();
+    let call = |spki: Vec<u8>, chain: Vec<Vec<u8>>| RegistrationCall::Register {
+        algorithm: ALGORITHM.into(),
+        spki_der: spki,
+        chain_der: chain,
+        label: "Pixel".into(),
+    };
+    let cases = [
+        (
+            "max certs",
+            call(spki.clone(), vec![vec![0; 8]; MAX_CHAIN_CERTS]),
+        ),
+        (
+            "max cert bytes",
+            call(spki.clone(), vec![vec![0; MAX_CERT_BYTES]]),
+        ),
+        ("empty chain", call(spki.clone(), Vec::new())),
+    ];
+    for (name, bad) in cases {
+        let r = e.refused(A, CH, bad).await;
+        assert!(matches!(r, Reject::Attestation(_)), "{name}: {r:?}");
+    }
+    let r = e
+        .refused(A, CH, call(vec![0x30; MAX_SPKI_BYTES], Vec::new()))
+        .await;
+    assert_eq!(r, Reject::BadKey, "max spki bytes");
 }
 
 #[test]

@@ -48,11 +48,43 @@ pub enum SecurityLevel {
     StrongBox,
 }
 
+/// Proof that an attestation was verified for exactly one key at one security level.
+///
+/// The fields are private and the only constructor is inside this module, so code outside the
+/// attestation crate cannot forge it, and it cannot be attached to a different key: the point is
+/// derived from the registration key that `check_key` proved equal to the attested one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedKey {
+    sec1: [u8; 65],
+    level: SecurityLevel,
+}
+
+impl VerifiedKey {
+    /// The 65-byte uncompressed SEC1 point of the attested P-256 key.
+    pub fn sec1(&self) -> &[u8; 65] {
+        &self.sec1
+    }
+
+    pub fn security_level(&self) -> SecurityLevel {
+        self.level
+    }
+}
+
+impl std::fmt::Debug for VerifiedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedKey")
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a verified attestation proved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyProperties {
     pub security_level: SecurityLevel,
     pub attestation_version: u32,
+    /// The unforgeable proof, carrying the exact key and level.
+    pub verified: VerifiedKey,
 }
 
 /// One variant per rule; every one means: register nothing.
@@ -169,10 +201,15 @@ pub fn verify_key_properties(
             .ok_or(AuthzError::PackageName)?,
     };
     check_app_id(app_id, expected)?;
-    check_key(&attested.leaf_spki_der, registration_spki)?;
+    let sec1 = check_key(&attested.leaf_spki_der, registration_spki)?;
+    let security_level = att.min(km);
     Ok(KeyProperties {
-        security_level: att.min(km),
+        security_level,
         attestation_version: u32::try_from(version).map_err(|_| Bad)?,
+        verified: VerifiedKey {
+            sec1,
+            level: security_level,
+        },
     })
 }
 
@@ -346,8 +383,8 @@ fn check_app_id(bytes: &[u8], expected: &ExpectedApp) -> Result<(), AuthzError> 
     }
 }
 
-/// Both keys must be P-256 SPKIs and equal as curve points.
-fn check_key(attested: &[u8], registered: &[u8]) -> Result<(), AuthzError> {
+/// Both keys must be P-256 SPKIs and equal as curve points; returns that point, uncompressed.
+fn check_key(attested: &[u8], registered: &[u8]) -> Result<[u8; 65], AuthzError> {
     let point = |der: &[u8]| -> Option<p256::PublicKey> {
         let spki = SubjectPublicKeyInfoOwned::from_der(der).ok()?;
         let curve = spki
@@ -363,7 +400,11 @@ fn check_key(attested: &[u8], registered: &[u8]) -> Result<(), AuthzError> {
         p256::PublicKey::from_sec1_bytes(spki.subject_public_key.as_bytes()?).ok()
     };
     match (point(attested), point(registered)) {
-        (Some(a), Some(b)) if a == b => Ok(()),
+        (Some(a), Some(b)) if a == b => b
+            .to_sec1_bytes()
+            .as_ref()
+            .try_into()
+            .map_err(|_| AuthzError::KeyMismatch),
         _ => Err(AuthzError::KeyMismatch),
     }
 }
