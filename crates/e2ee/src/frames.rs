@@ -90,9 +90,16 @@ impl Opener {
         Self(Ctx::new(key, sid, dir))
     }
 
-    /// Opens the frame carrying exactly the next expected counter. Any failure (gap, replay,
-    /// reflection, kind confusion, tampering) is `FrameRejected` and leaves the counter alone.
+    /// Opens the frame carrying exactly the next expected counter. A frame shorter than the
+    /// minimum is `FrameTruncated`; any other failure (gap, replay, reflection, kind confusion,
+    /// tampering) is `FrameRejected`; both leave the counter alone. A spent counter is
+    /// `CounterExhausted`, checked before decrypting so no plaintext is ever discarded.
     pub fn open(&mut self, kind: Kind, frame: &[u8]) -> Result<Vec<u8>, Error> {
+        let next = self
+            .0
+            .counter
+            .checked_add(1)
+            .ok_or(Error::CounterExhausted)?;
         if frame.len() < MIN_FRAME {
             return Err(Error::FrameTruncated);
         }
@@ -108,11 +115,7 @@ impl Opener {
         if !bool::from(buf[..HEADER].ct_eq(&self.0.header(kind))) {
             return Err(Error::FrameRejected);
         }
-        self.0.counter = self
-            .0
-            .counter
-            .checked_add(1)
-            .ok_or(Error::CounterExhausted)?;
+        self.0.counter = next;
         Ok(buf[HEADER..].to_vec())
     }
 }
@@ -136,4 +139,38 @@ pub fn host_channel(keys: &SessionKeys) -> (Sealer, Opener) {
         Sealer::new(keys.desktop_to_mobile(), sid, Direction::DesktopToMobile),
         Opener::new(keys.mobile_to_desktop(), sid, Direction::MobileToDesktop),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spent_counter_refuses_to_seal_and_to_open() {
+        let (key, sid) = ([3u8; 32], [4u8; 32]);
+        let mut tx = Sealer::new(&key, &sid, Direction::MobileToDesktop);
+        let mut rx = Opener::new(&key, &sid, Direction::MobileToDesktop);
+        tx.0.counter = u64::MAX;
+        assert_eq!(tx.seal(Kind::Text, b"x"), Err(Error::CounterExhausted));
+        assert_eq!(tx.0.counter, u64::MAX);
+        // Refused before decrypting: even a frame that would be rejected reports exhaustion.
+        rx.0.counter = u64::MAX;
+        assert_eq!(
+            rx.open(Kind::Text, &[0x55; 120]),
+            Err(Error::CounterExhausted)
+        );
+        assert_eq!(rx.open(Kind::Text, &[]), Err(Error::CounterExhausted));
+    }
+
+    #[test]
+    fn the_last_usable_frame_opens_and_then_the_stream_is_spent() {
+        let (key, sid) = ([3u8; 32], [4u8; 32]);
+        let mut tx = Sealer::new(&key, &sid, Direction::MobileToDesktop);
+        let mut rx = Opener::new(&key, &sid, Direction::MobileToDesktop);
+        (tx.0.counter, rx.0.counter) = (u64::MAX - 1, u64::MAX - 1);
+        let last = tx.seal(Kind::Text, b"last").unwrap();
+        assert_eq!(rx.open(Kind::Text, &last).unwrap(), b"last");
+        assert_eq!(tx.seal(Kind::Text, b"x"), Err(Error::CounterExhausted));
+        assert_eq!(rx.open(Kind::Text, &last), Err(Error::CounterExhausted));
+    }
 }
