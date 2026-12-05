@@ -262,6 +262,25 @@ test("a host proof with an extra key closes the connection without any frame", a
 	assert.equal(lines.lines.length, 0, "hello is never sent after a refused proof");
 });
 
+test("a frame whose version is not 1 is refused in both positions without any frame", async (t) => {
+	const { sock } = await open(t, { authDeadlineMs: 2000 });
+	const lines = new Lines(connect(sock));
+	t.after(() => lines.socket.destroy());
+	lines.write({ t: "auth.init", v: 2, nonce: b64(randomBytes(32)) });
+	await lines.waitClosed();
+	assert.equal(lines.lines.length, 0, "no frame was sent to the refused peer");
+	const secret = readFileSync(secretPathOf(sock));
+	const second = new Lines(connect(sock));
+	t.after(() => second.socket.destroy());
+	const hostNonce = randomBytes(32);
+	second.write({ t: "auth.init", v: 1, nonce: b64(hostNonce) });
+	const proof = await second.next("auth.proof");
+	const bridgeNonce = unb64(proof["nonce"])!;
+	second.write({ t: "auth.proof", v: 2, mac: b64(mac(secret, "host", hostNonce, bridgeNonce, basename(sock))) });
+	await second.waitClosed();
+	assert.equal(second.lines.length, 0, "hello is never sent after a refused proof");
+});
+
 test("the secret is written in full across short writes, so the file holds the very secret the MACs use", async (t) => {
 	const { sock } = await open(t, { secretWriter: (fd, data) => writeSync(fd, data.subarray(0, 10)) }); // 10 bytes at a time
 	assert.equal(lstatSync(secretPathOf(sock)).size, 32, "all 32 bytes reached the file");

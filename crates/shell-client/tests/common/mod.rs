@@ -268,14 +268,44 @@ impl Conn {
 
     /// Computes and sends this connection's bridge proof.
     async fn proof_with(&mut self, secret: &[u8; 32], host_nonce: &[u8; 32]) {
+        let frame = self.proof_frame(secret, host_nonce);
+        self.send(&frame).await;
+    }
+
+    /// Builds this connection's bridge proof — an honest MAC for `secret` — without sending
+    /// it, keeping the bridge nonce for the host's proof.
+    fn proof_frame(&mut self, secret: &[u8; 32], host_nonce: &[u8; 32]) -> Value {
         let mut bridge_nonce = [0u8; 32];
         getrandom::fill(&mut bridge_nonce).expect("os rng");
         let mac = compute_mac(secret, b"bridge", host_nonce, &bridge_nonce, &self.channel);
         self.auth_bridge_nonce = bridge_nonce;
-        self.send(
-            &json!({"t": "auth.proof", "v": 1, "nonce": b64s(&bridge_nonce), "mac": b64s(&mac)}),
-        )
-        .await;
+        json!({"t": "auth.proof", "v": 1, "nonce": b64s(&bridge_nonce), "mac": b64s(&mac)})
+    }
+
+    /// Replies with the honest proof plus one extra unrelated key: a verifying MAC must not
+    /// be enough, the client refuses the frame for its shape alone, exactly as the bridge does.
+    pub async fn auth_with_extra_key(&mut self) {
+        let init = self.expect_auth_init().await;
+        let host_nonce: [u8; 32] = b64(init["nonce"].as_str().expect("nonce"))
+            .try_into()
+            .expect("32 bytes");
+        let secret = self.secret;
+        let mut frame = self.proof_frame(&secret, &host_nonce);
+        frame["cmd"] = json!("hello");
+        self.send(&frame).await;
+    }
+
+    /// Replies with an honest MAC under the wrong version: only `"v":1` is the ADR-0018
+    /// exchange, the frame is refused however well it verifies.
+    pub async fn auth_with_wrong_version(&mut self) {
+        let init = self.expect_auth_init().await;
+        let host_nonce: [u8; 32] = b64(init["nonce"].as_str().expect("nonce"))
+            .try_into()
+            .expect("32 bytes");
+        let secret = self.secret;
+        let mut frame = self.proof_frame(&secret, &host_nonce);
+        frame["v"] = json!(2);
+        self.send(&frame).await;
     }
 
     /// Reads the client's replay command, asserts its content and returns its id.

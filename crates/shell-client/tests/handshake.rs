@@ -155,6 +155,42 @@ async fn a_bridge_with_a_corrupted_mac_is_refused_and_the_hello_flow_never_runs(
 }
 
 #[tokio::test]
+async fn a_bridge_proof_with_an_extra_key_is_refused() {
+    let (result, server) = start(Config::default(), |mut c| async move {
+        c.auth_with_extra_key().await; // an honest MAC plus one extra "cmd":"hello" key
+        assert!(
+            matches!(
+                c.recv_line_within(Duration::from_millis(200)).await,
+                Ok(None)
+            ),
+            "the client closed the connection instead of sending its proof or a hello"
+        );
+        c
+    })
+    .await;
+    expect_auth_failure(result);
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn a_bridge_proof_with_a_wrong_version_is_refused() {
+    let (result, server) = start(Config::default(), |mut c| async move {
+        c.auth_with_wrong_version().await; // an honest MAC under "v":2
+        assert!(
+            matches!(
+                c.recv_line_within(Duration::from_millis(200)).await,
+                Ok(None)
+            ),
+            "the client closed the connection instead of sending its proof or a hello"
+        );
+        c
+    })
+    .await;
+    expect_auth_failure(result);
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
 async fn the_auth_deadline_closes_a_stalled_exchange() {
     let config = Config {
         auth_timeout: Duration::from_millis(100),

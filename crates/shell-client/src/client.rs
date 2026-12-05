@@ -277,6 +277,9 @@ impl Client {
         // ADR-0018: the secret is read before the connect, as strictly as the socket is checked.
         let (secret_path, channel) = secret_and_channel(path)?;
         let secret = read_secret_file(&secret_path, config.expected_uid)?;
+        // ADR-0018: the auth budget runs from the instant just before the connect, so the
+        // connect time counts against it; `handshake_timeout` stays the connect bound.
+        let auth_deadline = deadline_after(config.auth_timeout);
         let stream = UnixStream::connect(path).await?;
         check_peer(&stream, config.expected_uid)?;
         connected.store(true, Ordering::Relaxed);
@@ -286,7 +289,6 @@ impl Client {
         // The ADR-0018 exchange: connect through the host proof, one attempt, one budget. The
         // deadline also goes into the exchange itself (a buffered proof at the deadline would
         // complete before this outer timeout fires); the outer timeout guards pending reads.
-        let auth_deadline = deadline_after(config.auth_timeout);
         timeout_at(
             auth_deadline,
             auth::host_exchange(
