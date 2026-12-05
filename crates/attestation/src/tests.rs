@@ -777,6 +777,26 @@ fn list_is_stamped_before_the_fetch_started() {
 }
 
 #[test]
+fn a_list_already_stale_after_the_fetch_is_refused_and_not_stored() {
+    // Codex P2 on PR #32: a forward clock step of 24 h or more during the fetch must not let the
+    // fetching caller (or its waiters) use a list that is already stale by the post-fetch clock.
+    let e = env();
+    let cache = RevocationCache::new(Box::new(e.src.clone()), e.clock.clone());
+    let clock = e.clock.clone();
+    *e.src.during.lock().unwrap() = Some(Box::new(move || clock.advance(24 * HOUR)));
+    assert!(matches!(
+        cache.current(),
+        Err(Error::NoFreshRevocationList { .. })
+    ));
+    *e.src.during.lock().unwrap() = None;
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 1);
+    // Nothing stale was stored; after the backoff a fresh fetch succeeds.
+    e.clock.advance(Duration::from_secs(6));
+    assert!(cache.current().is_ok());
+    assert_eq!(e.src.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn unparsable_pinned_roots_are_dropped() {
     let e = env();
     let v = Verifier::with_roots(
