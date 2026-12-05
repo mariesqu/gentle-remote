@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 pub use challenge::{ChallengeError, ChallengeStore};
-pub use revocation::{REVOCATION_URL, RevocationCache, RevocationList, RevocationSource};
+pub use revocation::{
+    HttpRevocationSource, REVOCATION_URL, RevocationCache, RevocationList, RevocationSource,
+};
 
 /// Injectable time source; production uses [`SystemClock`].
 pub trait Clock: Send + Sync {
@@ -83,6 +85,14 @@ pub enum Error {
     RevocationBackoff,
     #[error("the leaf has no well-formed key attestation extension")]
     NoAttestation,
+    #[error("the key attestation extension appears more than once in the chain")]
+    MultipleAttestation,
+    #[error(
+        "the key attestation extension is not in the certificate right after the provisioning information one"
+    )]
+    ProvisioningMismatch,
+    #[error("certificate {0} has a critical extension this verifier does not understand")]
+    UnknownCriticalExtension(usize),
     #[error("attestation challenge rejected: {0}")]
     Challenge(#[from] ChallengeError),
 }
@@ -102,7 +112,9 @@ impl Error {
 pub struct Attested {
     /// The raw DER of the key attestation extension value (KeyDescription).
     pub extension: Vec<u8>,
-    /// The leaf's DER SubjectPublicKeyInfo (the attested key).
+    /// The DER SubjectPublicKeyInfo of the certificate that carries the attestation extension
+    /// (the attested key; the leaf in every genuine chain, but not assumed to be).
+    /// Google: <https://developer.android.com/privacy-and-security/security-key-attestation>.
     pub leaf_spki_der: Vec<u8>,
 }
 
@@ -116,9 +128,12 @@ pub struct Verifier {
 impl Verifier {
     /// Production constructor: trusts only the pinned Google roots.
     pub fn new(source: Box<dyn RevocationSource>, clock: Arc<dyn Clock>) -> Self {
-        let roots = [roots::GOOGLE_RSA_ROOT_PEM, roots::GOOGLE_ECDSA_ROOT_PEM]
-            .map(chain::pem_to_der)
-            .to_vec();
+        // Only the RSA root (subject SERIALNUMBER=f92009e853b6b045) anchors factory-provisioned
+        // keys whose expired certificates Google says to keep trusting; the ECDSA root never does.
+        let roots = vec![
+            (chain::pem_to_der(roots::GOOGLE_RSA_ROOT_PEM), true),
+            (chain::pem_to_der(roots::GOOGLE_ECDSA_ROOT_PEM), false),
+        ];
         Self::from_roots(roots, source, clock)
     }
 
@@ -128,6 +143,15 @@ impl Verifier {
         self.roots.len()
     }
 
+    /// Test-only: the factory-legacy flag of each kept root.
+    #[cfg(test)]
+    pub(crate) fn legacy_flags(&self) -> Vec<bool> {
+        self.roots
+            .iter()
+            .map(chain::PinnedRoot::factory_legacy)
+            .collect()
+    }
+
     /// Test-only: trust arbitrary DER roots. Never compiled into production builds.
     #[cfg(test)]
     pub(crate) fn with_roots(
@@ -135,11 +159,23 @@ impl Verifier {
         source: Box<dyn RevocationSource>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let roots = roots.into_iter().map(|r| (r, false)).collect();
+        Self::from_roots(roots, source, clock)
+    }
+
+    /// Test-only: like `with_roots`, but every root is marked factory-legacy (G2).
+    #[cfg(test)]
+    pub(crate) fn with_legacy_roots(
+        roots: Vec<Vec<u8>>,
+        source: Box<dyn RevocationSource>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let roots = roots.into_iter().map(|r| (r, true)).collect();
         Self::from_roots(roots, source, clock)
     }
 
     fn from_roots(
-        roots: Vec<Vec<u8>>,
+        roots: Vec<(Vec<u8>, bool)>,
         source: Box<dyn RevocationSource>,
         clock: Arc<dyn Clock>,
     ) -> Self {
@@ -148,7 +184,7 @@ impl Verifier {
             // Parsed once here; an unparsable root is dropped, which can only reduce trust.
             roots: roots
                 .into_iter()
-                .filter_map(chain::PinnedRoot::new)
+                .filter_map(|(der, legacy)| chain::PinnedRoot::new(der, legacy))
                 .collect(),
             revocation,
             clock,

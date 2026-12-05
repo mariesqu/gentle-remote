@@ -26,8 +26,6 @@ const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 /// A waiter gives up on the fetch in flight after this long.
 const MAX_WAIT: Duration = Duration::from_secs(60);
-/// RFC 5280 serials are at most 20 octets (after the DER sign byte).
-const MAX_SERIAL_LEN: usize = 20;
 
 /// Serials listed by Google, mapped to their status string (for example `REVOKED`).
 #[derive(Debug, Clone, Default)]
@@ -45,42 +43,98 @@ impl RevocationList {
     }
 
     /// Policy: any listed serial (REVOKED, SUSPENDED or an unknown status) is rejected.
-    /// Google lists serials in lowercase hex or decimal, so a certificate is checked in both forms.
     ///
-    /// Leading zero (DER sign) bytes are stripped first; serials of up to 20 bytes are converted
-    /// to decimal exactly, longer ones are checked in hex only.
-    ///
-    /// Accepted ambiguity: a digits-only list key such as `1234` could be a hex serial or a decimal
-    /// one, so it may match a different certificate's other form. That can only cause a rejection
-    /// (fail closed), never an acceptance, and is accepted.
+    /// Google's rule (<https://developer.android.com/privacy-and-security/security-key-attestation#certificate_status>):
+    /// the key is the certificate's top-level X.509 `serialNumber` integer in lowercase base 16
+    /// with leading zeros stripped. "Some factory-provisioned attestation certificates have
+    /// hexadecimal serial numbers that contain only digits 0 through 9": a digits-only key is
+    /// therefore hex, never decimal, so matching is by hex only. Leading zero (DER sign) bytes
+    /// are stripped first.
     pub fn is_listed(&self, serial_be: &[u8]) -> bool {
         let start = serial_be.iter().take_while(|b| **b == 0).count();
-        let serial = &serial_be[start..];
-        let hex: String = serial.iter().map(|b| format!("{b:02x}")).collect();
-        if self.0.contains_key(&normalise(&hex)) {
-            return true;
+        let hex: String = serial_be[start..]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        self.0.contains_key(&normalise(&hex))
+    }
+
+    /// Parse Google's status document: `{"entries": {"<hex serial>": {"status": "REVOKED" |
+    /// "SUSPENDED", "expires"?, "reason"?, "comment"?}}}`. `entries` and every `status` are
+    /// required; anything else malformed is an error (the caller fails closed). A status string
+    /// other than the two documented ones is still listed (and so rejected).
+    pub fn parse(json: &[u8]) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        struct Document {
+            entries: HashMap<String, Entry>,
         }
-        serial.len() <= MAX_SERIAL_LEN && self.0.contains_key(&decimal(serial))
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            status: String,
+        }
+        let doc: Document = serde_json::from_slice(json)
+            .map_err(|e| format!("malformed revocation status list: {e}"))?;
+        Ok(Self::from_entries(
+            doc.entries
+                .into_iter()
+                .map(|(serial, e)| (serial, e.status)),
+        ))
     }
 }
 
-/// Big-endian bytes to decimal by repeated division of the byte array by 10 (plain arithmetic).
-fn decimal(be: &[u8]) -> String {
-    let mut n = be.to_vec();
-    let mut digits = Vec::new();
-    while n.iter().any(|b| *b != 0) {
-        let mut rem = 0u16;
-        for b in &mut n {
-            let cur = (rem << 8) | u16::from(*b);
-            *b = u8::try_from(cur / 10).unwrap_or(0); // cur <= 9 * 256 + 255, so cur / 10 <= 255
-            rem = cur % 10;
+/// Longest status document accepted (the real one is a few hundred KiB at most).
+const MAX_BODY: u64 = 16 * 1024 * 1024;
+/// Connect and total request timeout of [`HttpRevocationSource`].
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The production [`RevocationSource`]: an HTTPS GET of [`REVOCATION_URL`] (rustls; no redirects,
+/// plain HTTP refused), 10 s connect and 10 s total timeouts, body capped at 16 MiB, parsed with
+/// [`RevocationList::parse`]. Any transport, status, size or parse failure is an `Err`, which the
+/// cache turns into a fail-closed rejection.
+///
+/// It is a blocking client: from async code call it through `tokio::task::spawn_blocking`.
+/// Its network fetch is not exercised by the unit tests.
+pub struct HttpRevocationSource {
+    client: reqwest::blocking::Client,
+}
+
+impl HttpRevocationSource {
+    /// Build the client. Does no network I/O.
+    pub fn new() -> Result<Self, String> {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(HTTP_TIMEOUT)
+            .timeout(HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .build()
+            .map_err(|e| format!("cannot build the revocation HTTP client: {e}"))?;
+        Ok(Self { client })
+    }
+}
+
+impl RevocationSource for HttpRevocationSource {
+    fn fetch(&self) -> Result<RevocationList, String> {
+        use std::io::Read;
+        let resp = self
+            .client
+            .get(REVOCATION_URL)
+            .send()
+            .map_err(|e| format!("revocation list request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "revocation list request returned {}",
+                resp.status()
+            ));
         }
-        digits.push(char::from(b'0' + u8::try_from(rem).unwrap_or(0)));
+        let mut body = Vec::new();
+        resp.take(MAX_BODY + 1)
+            .read_to_end(&mut body)
+            .map_err(|e| format!("revocation list body failed: {e}"))?;
+        if body.len() as u64 > MAX_BODY {
+            return Err("revocation list is too large".into());
+        }
+        RevocationList::parse(&body)
     }
-    if digits.is_empty() {
-        return "0".into();
-    }
-    digits.iter().rev().collect()
 }
 
 fn normalise(serial: &str) -> String {
@@ -89,8 +143,7 @@ fn normalise(serial: &str) -> String {
     if t.is_empty() { "0".into() } else { t.into() }
 }
 
-/// Where a fresh list comes from. The real HTTPS fetcher of [`REVOCATION_URL`] is a follow-up
-/// (T20, registration exchange); this crate ships only the trait.
+/// Where a fresh list comes from. Production uses [`HttpRevocationSource`].
 ///
 /// Implementations MUST bound their own fetch time (connect and total timeouts): the cache does
 /// not hold its lock during `fetch`, but concurrent callers wait for the one fetch in flight, and

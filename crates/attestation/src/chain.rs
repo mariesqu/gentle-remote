@@ -1,9 +1,14 @@
 //! X.509 chain validation to a pinned root and key attestation extension extraction.
+//!
+//! Follows Google's verification rules:
+//! <https://developer.android.com/privacy-and-security/security-key-attestation>
+//! (revocation by lowercase-hex serial, the factory-key validity exception, and which
+//! attestation extension may be trusted).
 
 use std::time::SystemTime;
 
 use der::asn1::AnyRef;
-use der::{Decode, DecodePem, Encode, SliceReader, Tag, Tagged};
+use der::{Decode, DecodePem, Encode, Reader, SliceReader, Tag, Tagged};
 use x509_cert::Certificate;
 use x509_cert::ext::pkix::{BasicConstraints, KeyUsage};
 use x509_cert::spki::SubjectPublicKeyInfoOwned;
@@ -11,26 +16,46 @@ use x509_cert::spki::SubjectPublicKeyInfoOwned;
 use crate::{Attested, Error, RevocationList};
 
 pub(crate) const MAX_CHAIN: usize = 8;
+type Oid = der::oid::ObjectIdentifier;
 /// Android key attestation extension (KeyDescription), <https://source.android.com/docs/security/features/keystore/attestation>.
-const ATTESTATION_OID: der::oid::ObjectIdentifier =
-    der::oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11129.2.1.17");
-const ECDSA_SHA256: der::oid::ObjectIdentifier =
-    der::oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
-const ECDSA_SHA384: der::oid::ObjectIdentifier =
-    der::oid::ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
-const RSA_SHA256: der::oid::ObjectIdentifier =
-    der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+const ATTESTATION_OID: Oid = Oid::new_unwrap("1.3.6.1.4.1.11129.2.1.17");
+/// Provisioning information extension, present only in Remote Key Provisioning (RKP) chains.
+const PROVISIONING_OID: Oid = Oid::new_unwrap("1.3.6.1.4.1.11129.2.1.30");
+const ECDSA_SHA256: Oid = Oid::new_unwrap("1.2.840.10045.4.3.2");
+const ECDSA_SHA384: Oid = Oid::new_unwrap("1.2.840.10045.4.3.3");
+const RSA_SHA256: Oid = Oid::new_unwrap("1.2.840.113549.1.1.11");
+const EC_PUBLIC_KEY: Oid = Oid::new_unwrap("1.2.840.10045.2.1");
+const CURVE_P256: Oid = Oid::new_unwrap("1.2.840.10045.3.1.7");
+const CURVE_P384: Oid = Oid::new_unwrap("1.3.132.0.34");
+/// The only critical extensions this verifier processes (RFC 5280 4.2.1.3 and 4.2.1.9).
+const UNDERSTOOD_CRITICAL: [Oid; 2] = [
+    Oid::new_unwrap("2.5.29.19"), // basicConstraints
+    Oid::new_unwrap("2.5.29.15"), // keyUsage
+];
 
 /// A trusted root, parsed once at `Verifier` construction.
 pub(crate) struct PinnedRoot {
     der: Vec<u8>,
     cert: Certificate,
+    /// The factory-key exception (Google: "Expired factory keys: still trustworthy"): chains
+    /// that are not RKP and end at this root are not checked for validity periods. Only the
+    /// pinned RSA root (subject SERIALNUMBER=f92009e853b6b045) is marked in production.
+    factory_legacy: bool,
 }
 
 impl PinnedRoot {
-    pub(crate) fn new(der: Vec<u8>) -> Option<Self> {
+    pub(crate) fn new(der: Vec<u8>, factory_legacy: bool) -> Option<Self> {
         let cert = Certificate::from_der(&der).ok()?;
-        Some(Self { der, cert })
+        Some(Self {
+            der,
+            cert,
+            factory_legacy,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn factory_legacy(&self) -> bool {
+        self.factory_legacy
     }
 }
 
@@ -40,10 +65,43 @@ pub(crate) fn pem_to_der(pem: &str) -> Vec<u8> {
     cert.to_der().expect("pinned root re-encodes")
 }
 
-/// Verify `cert`'s signature with `issuer`'s public key (ECDSA P-256/SHA-256, P-384/SHA-384, RSA PKCS#1 v1.5/SHA-256).
-fn signed_by(cert: &Certificate, issuer: &SubjectPublicKeyInfoOwned) -> bool {
+/// The raw bytes of `tbsCertificate`, sliced out of the certificate's original DER: signatures
+/// are over these bytes, never over a re-encoding of the parsed structure.
+pub(crate) fn raw_tbs(der: &[u8]) -> Option<&[u8]> {
+    let outer = AnyRef::from_der(der).ok()?;
+    if outer.tag() != Tag::Sequence {
+        return None;
+    }
+    let body = outer.value();
+    let mut r = SliceReader::new(body).ok()?;
+    let tbs = AnyRef::decode(&mut r).ok()?;
+    if tbs.tag() != Tag::Sequence {
+        return None;
+    }
+    body.get(..usize::try_from(r.position()).ok()?)
+}
+
+/// An ECDSA issuer key must be an id-ecPublicKey key on exactly `curve`.
+fn ec_key_on(issuer: &SubjectPublicKeyInfoOwned, curve: Oid) -> bool {
+    issuer.algorithm.oid == EC_PUBLIC_KEY
+        && issuer
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|p| p.decode_as::<Oid>().ok())
+            == Some(curve)
+}
+
+/// Verify `cert` (whose original DER is `der`) with `issuer`'s public key: ECDSA P-256/SHA-256,
+/// P-384/SHA-384 (key curve checked against the signature algorithm), RSA PKCS#1 v1.5/SHA-256.
+/// The signed bytes are the raw TBS slice of `der`.
+pub(crate) fn signed_by(
+    cert: &Certificate,
+    der: &[u8],
+    issuer: &SubjectPublicKeyInfoOwned,
+) -> bool {
     let tbs = cert.tbs_certificate();
-    let (Ok(msg), Some(sig)) = (tbs.to_der(), cert.signature().as_bytes()) else {
+    let (Some(msg), Some(sig)) = (raw_tbs(der), cert.signature().as_bytes()) else {
         return false;
     };
     let alg = cert.signature_algorithm().oid;
@@ -52,19 +110,19 @@ fn signed_by(cert: &Certificate, issuer: &SubjectPublicKeyInfoOwned) -> bool {
     }
     let key = issuer.subject_public_key.raw_bytes();
     match alg {
-        ECDSA_SHA256 => {
+        ECDSA_SHA256 if ec_key_on(issuer, CURVE_P256) => {
             use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
             let ok = || -> Option<()> {
                 let k = VerifyingKey::from_sec1_bytes(key).ok()?;
-                k.verify(&msg, &Signature::from_der(sig).ok()?).ok()
+                k.verify(msg, &Signature::from_der(sig).ok()?).ok()
             };
             ok().is_some()
         }
-        ECDSA_SHA384 => {
+        ECDSA_SHA384 if ec_key_on(issuer, CURVE_P384) => {
             use p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
             let ok = || -> Option<()> {
                 let k = VerifyingKey::from_sec1_bytes(key).ok()?;
-                k.verify(&msg, &Signature::from_der(sig).ok()?).ok()
+                k.verify(msg, &Signature::from_der(sig).ok()?).ok()
             };
             ok().is_some()
         }
@@ -75,7 +133,7 @@ fn signed_by(cert: &Certificate, issuer: &SubjectPublicKeyInfoOwned) -> bool {
             let ok = || -> Option<()> {
                 let k = rsa::PublicKey::from_public_key_der(&issuer.to_der().ok()?).ok()?;
                 let sig = Signature::try_from(sig).ok()?;
-                VerifyingKey::<sha2::Sha256>::new(k).verify(&msg, &sig).ok()
+                VerifyingKey::<sha2::Sha256>::new(k).verify(msg, &sig).ok()
             };
             ok().is_some()
         }
@@ -87,7 +145,7 @@ fn signed_by(cert: &Certificate, issuer: &SubjectPublicKeyInfoOwned) -> bool {
 #[cfg(test)]
 pub(crate) fn self_signature_ok(der: &[u8]) -> Result<(), Error> {
     let c = Certificate::from_der(der).map_err(|_| Error::Parse(0))?;
-    signed_by(&c, c.tbs_certificate().subject_public_key_info())
+    signed_by(&c, der, c.tbs_certificate().subject_public_key_info())
         .then_some(())
         .ok_or(Error::BadSignature(0))
 }
@@ -96,12 +154,27 @@ fn is_valid_ca(cert: &Certificate, below: usize) -> bool {
     let tbs = cert.tbs_certificate();
     let bc = matches!(tbs.get_extension::<BasicConstraints>(),
         Ok(Some((_, b))) if b.ca && b.path_len_constraint.is_none_or(|p| usize::from(p) >= below));
+    // An absent keyUsage is unrestricted; one that does not decode is a rejection.
     let ku = match tbs.get_extension::<KeyUsage>() {
         Ok(None) => true,
         Ok(Some((_, k))) => k.key_cert_sign(),
         Err(_) => false,
     };
     bc && ku
+}
+
+/// RFC 5280 4.2: a critical extension this verifier does not process makes the certificate unusable.
+pub(crate) fn has_unknown_critical_extension(cert: &Certificate) -> bool {
+    cert.tbs_certificate().extensions().is_some_and(|exts| {
+        exts.iter()
+            .any(|e| e.critical && !UNDERSTOOD_CRITICAL.contains(&e.extn_id))
+    })
+}
+
+fn count_extension(cert: &Certificate, oid: Oid) -> usize {
+    cert.tbs_certificate()
+        .extensions()
+        .map_or(0, |exts| exts.iter().filter(|e| e.extn_id == oid).count())
 }
 
 /// Validate `chain_der` (leaf first) against `roots` (DER) at `now`, and every serial against `list`.
@@ -118,6 +191,14 @@ pub(crate) fn verify(
     for (i, d) in chain_der.iter().enumerate() {
         path.push(Certificate::from_der(d).map_err(|_| Error::Parse(i))?);
     }
+    // Each certificate's original DER (the signed bytes come from it); the pinned root's own
+    // DER replaces the presented one when the root is substituted below.
+    let mut ders: Vec<&[u8]> = chain_der.iter().map(Vec::as_slice).collect();
+    // RKP chains (any certificate carrying the provisioning information extension) always get
+    // their validity periods checked. Judged on what was presented.
+    let rkp = path
+        .iter()
+        .any(|c| count_extension(c, PROVISIONING_OID) > 0);
     // Anchor: the last certificate is a pinned root (exact bytes), or carries the subject and
     // public key of one (a re-issued or superseded root: replaced by the pinned root, whose own
     // validity then applies), or is issued and signed by one.
@@ -128,32 +209,52 @@ pub(crate) fn verify(
         t.subject() == tbs_last.subject()
             && t.subject_public_key_info() == tbs_last.subject_public_key_info()
     };
-    if roots.iter().any(|r| r.der == chain_der[last]) {
-        // Exactly a pinned root.
+    let anchor = if let Some(root) = roots.iter().find(|r| r.der == chain_der[last]) {
+        root // exactly a pinned root
     } else if let (true, Some(root)) = (last > 0, roots.iter().find(same_root)) {
+        // The presented certificate is dropped for the pinned one, so its own revocation
+        // status must be checked here.
+        if list.is_listed(tbs_last.serial_number().as_bytes()) {
+            return Err(Error::Revoked(last));
+        }
         path[last] = root.cert.clone();
+        ders[last] = &root.der;
+        root
     } else {
         let issued = |r: &&PinnedRoot| {
             r.cert.tbs_certificate().subject() == tbs_last.issuer()
                 && signed_by(
                     &path[last],
+                    ders[last],
                     r.cert.tbs_certificate().subject_public_key_info(),
                 )
         };
         let root = roots.iter().find(issued).ok_or(Error::UntrustedRoot)?;
         path.push(root.cert.clone());
-    }
+        ders.push(&root.der);
+        root
+    };
+    // Google: certificates chaining to the legacy factory root stay trusted whatever their
+    // validity period, unless the chain is RKP; revocation is always checked.
+    let check_validity = rkp || !anchor.factory_legacy;
     for (i, c) in path.iter().enumerate() {
         let tbs = c.tbs_certificate();
         let v = tbs.validity();
-        if now < v.not_before.to_system_time() || now > v.not_after.to_system_time() {
+        if check_validity
+            && (now < v.not_before.to_system_time() || now > v.not_after.to_system_time())
+        {
             return Err(Error::NotValid(i));
         }
         if list.is_listed(tbs.serial_number().as_bytes()) {
             return Err(Error::Revoked(i));
         }
-        if i > 0 && !is_valid_ca(c, i - 1) {
-            return Err(Error::NotCa(i));
+        if i > 0 {
+            if !is_valid_ca(c, i - 1) {
+                return Err(Error::NotCa(i));
+            }
+            if has_unknown_critical_extension(c) {
+                return Err(Error::UnknownCriticalExtension(i));
+            }
         }
     }
     for (i, pair) in path.windows(2).enumerate() {
@@ -162,23 +263,52 @@ pub(crate) fn verify(
         }
         if !signed_by(
             &pair[0],
+            ders[i],
             pair[1].tbs_certificate().subject_public_key_info(),
         ) {
             return Err(Error::BadSignature(i));
         }
     }
-    let leaf = path[0].tbs_certificate();
-    let extension = leaf
+    // Google: do not assume the leaf carries the extension; only the first occurrence (the one
+    // nearest the root) can be trusted, so more than one is refused outright, and with the
+    // provisioning extension present the attestation extension must be in the very next
+    // certificate (towards the leaf) from the provisioning one nearest the root.
+    // The anchor (always last) is a root: it never carries an attestation, so it is not searched.
+    let issued = &path[..path.len() - 1];
+    let total: usize = issued
+        .iter()
+        .map(|c| count_extension(c, ATTESTATION_OID))
+        .sum();
+    if total == 0 {
+        return Err(Error::NoAttestation);
+    }
+    if total > 1 {
+        return Err(Error::MultipleAttestation);
+    }
+    let carrier = issued
+        .iter()
+        .rposition(|c| count_extension(c, ATTESTATION_OID) > 0)
+        .ok_or(Error::NoAttestation)?;
+    if rkp {
+        let provisioning = issued
+            .iter()
+            .rposition(|c| count_extension(c, PROVISIONING_OID) > 0);
+        if provisioning != carrier.checked_add(1) {
+            return Err(Error::ProvisioningMismatch);
+        }
+    }
+    let tbs = path[carrier].tbs_certificate();
+    let extension = tbs
         .extensions()
         .and_then(|exts| exts.iter().find(|e| e.extn_id == ATTESTATION_OID))
         .ok_or(Error::NoAttestation)?
         .extn_value
         .as_bytes()
         .to_vec();
-    let leaf_spki_der = leaf
+    let leaf_spki_der = tbs
         .subject_public_key_info()
         .to_der()
-        .map_err(|_| Error::Parse(0))?;
+        .map_err(|_| Error::Parse(carrier))?;
     Ok(Attested {
         extension,
         leaf_spki_der,
