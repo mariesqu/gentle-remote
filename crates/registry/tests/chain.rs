@@ -274,6 +274,21 @@ fn verified_head_equals_from_pinned_with_same_counter_digest_and_key() {
     assert_eq!(pinned, h);
     let other = VerifiedHead::from_pinned(h.counter() + 1, *h.digest(), *h.key());
     assert_ne!(h, other);
+    // A differing digest or a differing key makes the heads unequal.
+    let mut digest = *h.digest();
+    digest[0] ^= 1;
+    assert_ne!(h, VerifiedHead::from_pinned(h.counter(), digest, *h.key()));
+    assert_ne!(VerifiedHead::from_pinned(h.counter(), digest, *h.key()), h);
+    let foreign = *sk(9).verifying_key();
+    assert_ne!(*h.key(), foreign);
+    assert_ne!(
+        h,
+        VerifiedHead::from_pinned(h.counter(), *h.digest(), foreign)
+    );
+    assert_ne!(
+        VerifiedHead::from_pinned(h.counter(), *h.digest(), foreign),
+        h
+    );
 }
 
 #[test]
