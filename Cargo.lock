@@ -811,6 +811,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fd-lock"
+version = "4.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce92ff622d6dadf7349484f42c93271a0d49b7cc4d466a936405bacbe10aa78"
+dependencies = [
+ "cfg-if",
+ "rustix",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1063,6 +1074,23 @@ dependencies = [
  "hex",
  "p256",
  "sha2 0.11.3",
+ "thiserror",
+]
+
+[[package]]
+name = "gentle-remote-registry-writer"
+version = "0.1.0"
+dependencies = [
+ "fd-lock",
+ "gentle-remote-host-signer",
+ "gentle-remote-pairing",
+ "gentle-remote-phone-pin",
+ "gentle-remote-registry",
+ "getrandom 0.4.3",
+ "p256",
+ "rustix",
+ "sha2 0.11.3",
+ "tempfile",
  "thiserror",
 ]
 
