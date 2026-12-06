@@ -18,6 +18,11 @@ if [ "${0##*/}" = adb ]; then
             if [ "$scenario" = switched ] && [ "$(grep -c '^devices ' "$calls")" -gt 1 ]; then
                 echo 'REPLACEMENT_SERIAL device usb:1-2 transport_id:2'
             else echo "$rows"; fi ;;
+        '-d get-serialno') case "$scenario" in
+            wireless*) echo "No USB device: $serial" >&2; exit 1 ;;
+            usb-mismatch) echo REPLACEMENT_SERIAL ;;
+            *) echo "${rows%% *}" ;;
+        esac ;;
         *getprop*) echo "$qemu" ;;
         *'pm path'*) case "$scenario" in
             installed) echo 'package:/data/app/probe/base.apk'; echo pm-exit:0 ;;
@@ -68,11 +73,15 @@ run() {
     local pinned="-s $target" install=' install ' launch=' shell am start ' log=' logcat ' uninstall=' uninstall '
     local refusal='Expected exactly one authorized USB Android device.' timeout='Timed out launching or collecting Gentle Key Probe.'
     case "$scenario" in
-        real|opt-in)
-            [ "$rc" = 0 ] && [[ "$trace" == *$'\nbuild\n'*"$pinned shell pm path "*"$pinned$install"*"$pinned$launch"*"$pinned$log"*"$pinned$uninstall"* && "$trace" != *' install -r '* ]] &&
+        real|libusb|opt-in)
+            [ "$rc" = 0 ] && [[ "$trace" == *$'\nbuild\n'*"$pinned shell pm path --user 0 "*"$pinned install -R --user 0 "*"$pinned${launch}--user 0 "*"$pinned$log"*"$pinned${uninstall}--user 0 "* ]] &&
                 [ "${#evidence[@]}" = 1 ] && [ -f "${evidence[0]}" ] && [ "$(< "${evidence[0]}")" = "$fixture" ] &&
-                [[ "$output" == "$fixture"$'\nRedacted JSON saved to '* ]] && ! grep '^-' "$calls" | grep -qv -- "^$pinned " ;;
-        ambiguous|emulator|property|wireless*|fake-emulator)
+                [[ "$output" == "$fixture"$'\nRedacted JSON saved to '* ]] &&
+                { [ "$scenario" = opt-in ] || [ "$(grep -Fxc -- '-d get-serialno' "$calls")" = 2 ]; } &&
+                ! grep '^-' "$calls" | grep -Fvx -- '-d get-serialno' | grep -qv -- "^$pinned " ;;
+        wireless*|usb-mismatch)
+            [ "$rc" = 1 ] && [[ "$trace" == $'devices -l\n-d get-serialno' && "$output" == "$refusal" ]] ;;
+        ambiguous|emulator|property|fake-emulator)
             [ "$rc" = 1 ] && [[ "$trace" == 'devices -l'* && "$trace" != *$'\nbuild'* && "$output" == "$refusal" ]] &&
                 { [ "$scenario" != property ] || [[ "$trace" == *'getprop ro.kernel.qemu' ]]; } ;;
         switched) [ "$rc" = 1 ] && [[ "$trace" == *$'\nbuild\ndevices -l' && "$output" == "$refusal" ]] ;;
@@ -99,6 +108,8 @@ run() {
 usb="$serial device usb:1-1 product:test transport_id:1"
 run ambiguous "$serial unauthorized usb:1-1"$'\nemulator-5554 device' 0
 run real "$usb" 0
+run libusb "$serial device product:test transport_id:1" 0
+run usb-mismatch "$usb" 0
 run switched "$usb" 0
 run emulator 'emulator-5554 device' 0
 run opt-in 'emulator-5554 device' 1 --allow-emulator
@@ -136,9 +147,18 @@ for stub in "$bt/"{aapt2,d8,zipalign,apksigner} "$fake_jdk/bin/"{javac,keytool};
     chmod +x "$stub"
 done
 rc=0
-output=$(ANDROID_HOME="$fake_sdk" JAVA_HOME="$fake_jdk" /bin/bash "$scratch/build.sh" 2>&1) || rc=$?
+output=$(ANDROID_HOME="$fake_sdk" JAVA_HOME="$fake_jdk" /bin/bash "$scratch/build.sh" --help 2>&1) || rc=$?
+if [ "$rc" = 1 ] && [ "$output" = 'Usage: build.sh' ] && [ ! -e "$scratch/build" ]; then
+    echo 'PASS build-arguments'
+else
+    echo "FAIL build-arguments (exit $rc): $output"; failed=1
+fi
+mkdir "$scratch/build-diagnostics"
+cp "$scratch/build.sh" "$scratch/build-diagnostics/build.sh"
+rc=0
+output=$(ANDROID_HOME="$fake_sdk" JAVA_HOME="$fake_jdk" /bin/bash "$scratch/build-diagnostics/build.sh" 2>&1) || rc=$?
 if [ "$rc" = 7 ] && [ "$output" = 'Build failed. See local log: spikes/06-samsung-keys/build/build.log (do not share raw logs).' ] &&
-    grep -Fxq "Tool failed under $fake_sdk" "$scratch/build/build.log"; then
+    grep -Fxq "Tool failed under $fake_sdk" "$scratch/build-diagnostics/build/build.log"; then
     echo 'PASS build-local-diagnostics'
 else
     echo "FAIL build-local-diagnostics (exit $rc): $output"; failed=1

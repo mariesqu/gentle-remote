@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+[ "$#" -eq 0 ] || { echo 'Usage: build.sh' >&2; exit 1; }
 cd "$(dirname "$0")"
 sdk=${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}
 jdk=${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}
