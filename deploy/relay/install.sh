@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-here=$(cd -- "$(dirname -- "$0")" && pwd)
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 pin=8e2fc8760f659832fbe5e1d948526348839034f4
 node=24.22.2
 pnpm=12.18.0
@@ -41,6 +41,66 @@ health() {
     echo "PASS: $origin/health, /ready and public ES256 JWKS. Confirm from outside the VPS."
 }
 
+# Sourcing defines functions only, so the regression test can supply temp state and shims.
+rollback_release() {
+    local previous unit
+    if [[ -e "$base/previous" || -L "$base/previous" ]]; then
+        if [[ -L "$base/previous" ]]; then
+            previous=$(readlink -e "$base/previous") # Legacy marker from the initial installer.
+        else
+            IFS= read -r previous < "$base/previous"
+        fi
+        [[ -d "$previous" ]] || die 'Previous release is missing.'
+        stop
+        activate "$previous"
+        health
+    else
+        for unit in "${units[@]}"; do
+            if systemctl cat "$unit" >/dev/null 2>&1; then systemctl disable --now "$unit"; fi
+        done
+        if [[ -L "$base/current" ]]; then unlink "$base/current"; fi
+        echo "No previous release: services disabled, firewall and data retained."
+    fi
+}
+
+package_release() (
+    local bundle built=$stage/release artifact unit
+    bundle=$(mktemp -d "$base/.release.XXXXXXXX")
+    trap 'rm -rf -- "$bundle"' EXIT
+    chown root:root "$stage"
+    chmod 0700 "$stage"
+    [[ -d "$built" && ! -L "$built" ]] || die 'Invalid build output directory.'
+    chown root:root "$built"
+    chmod 0700 "$built"
+    for artifact in node orca; do
+        [[ -d "$built/$artifact" && ! -L "$built/$artifact" ]] || die "Invalid $artifact build output."
+        mv -T "$built/$artifact" "$bundle/$artifact"
+    done
+    chown -hR root:root "$bundle"
+    chmod -R a+rX,go-w "$bundle"
+    install -m 0755 "$issuer" "$bundle/gentle-remote-issuer"
+    for unit in "${units[@]:0:2}"; do install -m 0644 "$here/$unit" "$bundle/$unit"; done
+    sed "s/@RELAY_HOST@/$host/g" "$here/Caddyfile.in" > "$bundle/Caddyfile"
+    sed "s/@RELAY_HOST@/$host/g" "$here/relay.env.in" > "$bundle/relay.env"
+    caddy validate --adapter caddyfile --config "$bundle/Caddyfile"
+    mv -T "$bundle" "$release"
+)
+
+switch_release() {
+    local current marker
+    current=$(readlink -e "$base/current" || true)
+    if [[ -n "$current" && $current != "$release" ]]; then
+        marker=$(mktemp "$base/.previous.XXXXXXXX")
+        echo "$current" > "$marker"
+        mv -Tf "$marker" "$base/previous"
+        stop
+    fi
+    activate "$release"
+    health
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+
 if [[ ${1:-} == --check && $# == 1 ]]; then
     for template in "${templates[@]}"; do [[ -s "$here/$template" ]] || die "Missing $template"; done
     echo "PASS: templates present; Orca $pin, Node $node, pnpm $pnpm (no changes made)."
@@ -55,17 +115,7 @@ exec 9>/run/lock/gentle-relay.lock
 flock -n 9 || die "Another relay install or rollback is running."
 
 if [[ $1 == --rollback ]]; then
-    if [[ -L "$base/previous" ]]; then
-        previous=$(readlink -e "$base/previous")
-        stop
-        activate "$previous"
-        health
-    else
-        for unit in "${units[@]}"; do
-            if systemctl cat "$unit" >/dev/null 2>&1; then systemctl disable --now "$unit"; fi
-        done
-        echo "No previous release: services disabled, firewall and data retained."
-    fi
+    rollback_release
     exit 0
 fi
 
@@ -147,15 +197,7 @@ if [[ ! -d "$release" ]]; then
         pnpm --filter @orca-cloud/relay build
         git diff --exit-code HEAD --
     ' _ "$pin" "$node" "$pnpm" "$arch"
-    bundle=$stage/release
-    chown -hR root:root "$bundle"
-    chmod -R a+rX,go-w "$bundle"
-    install -m 0755 "$issuer" "$bundle/gentle-remote-issuer"
-    for unit in "${units[@]:0:2}"; do install -m 0644 "$here/$unit" "$bundle/$unit"; done
-    sed "s/@RELAY_HOST@/$host/g" "$here/Caddyfile.in" > "$bundle/Caddyfile"
-    sed "s/@RELAY_HOST@/$host/g" "$here/relay.env.in" > "$bundle/relay.env"
-    caddy validate --adapter caddyfile --config "$bundle/Caddyfile"
-    mv -T "$bundle" "$release"
+    package_release
 fi
 
 if [[ ! -e "$keys" ]]; then
@@ -167,15 +209,4 @@ if [[ ! -s "$etc/assignment.env" ]]; then
     unset assignment
 fi
 
-current=$(readlink -e "$base/current" || true)
-if [[ $current != "$release" ]]; then
-    if [[ -n "$current" ]]; then
-        stop
-        ln -sfnT "$current" "$base/previous"
-    fi
-    activate "$release"
-else
-    # Reapply activation after an interrupted install without replacing the rollback pointer.
-    activate "$release"
-fi
-health
+switch_release

@@ -210,4 +210,4 @@ T29/T30 (S1, S7): both consumers read the same in-tree pin. Mobile removed the u
 
 Owner inputs (2026-12-06): server OS: "Ubuntu 24.04 LTS (Recommended)"; domain: "Yes, I have a domain".
 
-T3 (S8, S16, S17) delivered the Ubuntu deployment bundle and [runbook](../../deploy/relay/README.md). Bash syntax and the read-only check passed; ShellCheck was unavailable. Public TLS/WSS, issuer authorization and exposed ports are verified on the owner's VPS in T4, not by these static checks.
+T3 (S8, S16, S17) delivered the Ubuntu deployment bundle and [runbook](../../deploy/relay/README.md). Bash syntax and the read-only check passed; ShellCheck was unavailable. Temp-root regressions cover interrupted and first-install rollback and symlink-safe config rendering. Public TLS/WSS, issuer authorization and exposed ports are verified on the owner's VPS in T4, not by these local checks.
