@@ -1,5 +1,6 @@
 package dev.gentleremote.keyprobe;
 
+import android.security.KeyStoreException;
 import android.security.keystore.StrongBoxUnavailableException;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.NoSuchAlgorithmException;
@@ -20,11 +21,17 @@ public final class KeyStatusTest {
             new ProviderException(new InvalidAlgorithmParameterException())));
         expect("StrongBox", "unsupported", KeyStatus.statusFor(
             new ProviderException(new StrongBoxUnavailableException())));
+        expect("unimplemented Keystore operation", "unsupported", KeyStatus.statusFor(
+            new ProviderException(new KeyStoreException(KeyStoreException.ERROR_UNIMPLEMENTED))));
+        expect("Keystore failure", "failed", KeyStatus.statusFor(
+            new ProviderException(new KeyStoreException(KeyStoreException.ERROR_KEYSTORE_FAILURE))));
+        expect("ambiguous incorrect usage", "failed", KeyStatus.statusFor(
+            new ProviderException(new KeyStoreException(KeyStoreException.ERROR_INCORRECT_USAGE))));
         expect("bare provider", "failed", KeyStatus.statusFor(new ProviderException()));
         expect("indeterminate", "failed", KeyStatus.statusFor(new IllegalStateException()));
         expect("retain generated StrongBox result even if signing failed", false, KeyStatus.needsP256Fallback(true, true));
         expect("fallback after StrongBox generation failed", true, KeyStatus.needsP256Fallback(true, false));
         expect("no retry for default backend", false, KeyStatus.needsP256Fallback(false, false));
-        System.out.println("PASS JVM KeyStatus (10 assertions)");
+        System.out.println("PASS JVM KeyStatus (13 assertions)");
     }
 }
