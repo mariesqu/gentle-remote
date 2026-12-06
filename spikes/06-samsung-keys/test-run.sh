@@ -27,6 +27,7 @@ if [ "${0##*/}" = adb ]; then
         *' install '*) [ -f "${!#}" ] || exit 9; case "$scenario" in
             install-error|install-interrupted) echo "Install failed on $serial" >&2; exit 1 ;;
             install-race) echo 'Failure [INSTALL_FAILED_ALREADY_EXISTS]' >&2; exit 1 ;;
+            install-signal) kill -TERM "$(< "$scratch/runner.pid")"; sleep 1 ;;
         esac ;;
         *uninstall*) [ "$scenario" != install-interrupted ] || { echo "Disconnected: $serial" >&2; exit 1; }; echo Success ;;
         *date*) echo '01-01 00:00:00.000' ;;
@@ -48,7 +49,7 @@ mkdir "$scratch/platform-tools"
 cp "$(dirname "$0")/run.sh" "$scratch/run.sh"
 cp "$0" "$scratch/platform-tools/adb"
 chmod +x "$scratch/platform-tools/adb"
-export ANDROID_HOME="$scratch" PATH="$scratch/platform-tools:$PATH" calls="$scratch/calls" GENTLE_PROBE_DEADLINE=3
+export scratch ANDROID_HOME="$scratch" PATH="$scratch/platform-tools:$PATH" calls="$scratch/calls" GENTLE_PROBE_DEADLINE=3
 failed=0
 run() {
     export scenario=$1 rows=$2 qemu=$3
@@ -58,7 +59,10 @@ run() {
     mkdir "$home"
     cp "$scratch/run.sh" "$home/run.sh"
     cp "$0" "$home/build.sh"
-    output=$(/bin/bash "$home/run.sh" "$@" 2>&1) || rc=$?
+    /bin/bash "$home/run.sh" "$@" > "$home/out" 2>&1 &
+    echo "$!" > "$scratch/runner.pid"
+    wait "$!" || rc=$?
+    output=$(< "$home/out")
     local evidence=("$home"/evidence/result-*) trace target=${rows%% *}
     trace=$(< "$calls")
     local pinned="-s $target" install=' install ' launch=' shell am start ' log=' logcat ' uninstall=' uninstall '
@@ -87,6 +91,7 @@ run() {
                 [[ "$trace" == *"$install"*"$launch"*"$uninstall"* && "$output" == "$timeout" ]] &&
                 { [ "$scenario" = launch-stall ] || [[ "$trace" == *"$log"*"$uninstall"* ]]; } ;;
         install-error) [ "$rc" = 1 ] && [[ "$trace" == *"$install"*"$uninstall"* && "$output" == 'Could not install Gentle Key Probe.' ]] ;;
+        install-signal) [ "$rc" = 143 ] && [[ "$trace" == *"$pinned$install"*"$pinned$uninstall"* && "$trace" != *"$launch"* ]] ;;
         install-interrupted) [ "$rc" = 1 ] && [[ "$trace" == *"$install"*"$uninstall"* && "$output" == $'Could not install Gentle Key Probe.\nCould not confirm cleanup. Check Settings > Apps for "Gentle Key Probe" and uninstall it.' ]] ;;
     esac && [[ "$output" != *"$serial"* ]] && { echo "PASS $scenario"; return; }
     echo "FAIL $scenario (exit $rc, $((SECONDS - start))s): $output"; failed=1
@@ -110,6 +115,7 @@ run stall "$usb" 0
 run launch-stall "$usb" 0
 run install-error "$usb" 0
 run install-interrupted "$usb" 0
+run install-signal "$usb" 0
 run extra-field "$usb" 0
 run duplicate "$usb" 0
 cp "$(dirname "$0")/build.sh" "$scratch/build.sh"
