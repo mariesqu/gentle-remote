@@ -1,0 +1,14 @@
+{
+  "expo": {
+    "name": "Gentle Mobile",
+    "slug": "gentle-mobile",
+    "version": "0.1.0",
+    "platforms": ["android"],
+    "scheme": "gentle-mobile",
+    "android": {
+      "package": "dev.gentleremote.mobile",
+      "allowBackup": false
+    },
+    "plugins": ["expo-dev-client"]
+  }
+}
