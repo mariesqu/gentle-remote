@@ -1,3 +1,7 @@
+{
+	admin off
+}
+
 @RELAY_HOST@ {
 	handle /jwks.json {
 		reverse_proxy 127.0.0.1:18081
