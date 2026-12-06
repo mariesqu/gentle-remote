@@ -12,11 +12,15 @@
 
 Confirm that `apps/gentle-mobile/android/app/build/outputs/apk/debug/app-debug.apk` is the T1 build and the app's locked dependencies are already present before asking the owner to start. Stop if the APK is missing; prepare it using the [Gentle Mobile build instructions](../../apps/gentle-mobile/README.md#build-from-this-directory) before rescheduling.
 
-From the repository root, install the APK and forward the dev server over USB:
+From the repository root, install the APK only for the foreground Android user and forward the dev server over USB. Stop if the user cannot be determined or either command fails.
 
-```sh
-adb -d install -r apps/gentle-mobile/android/app/build/outputs/apk/debug/app-debug.apk
-adb -d reverse tcp:8081 tcp:8081
+```bash
+if android_user=$(adb -d shell am get-current-user) && [[ "$android_user" =~ ^[0-9]+$ ]]; then
+    adb -d install -r --user "$android_user" apps/gentle-mobile/android/app/build/outputs/apk/debug/app-debug.apk &&
+        adb -d reverse tcp:8081 tcp:8081
+else
+    echo 'Could not determine the active Android user. Stop here.' >&2
+fi
 ```
 
 In a dedicated terminal, run `cd apps/gentle-mobile && pnpm start --localhost`. In the dev launcher, open the local project; if needed press `a` in the Metro terminal to open the Android client. Stop the named Metro process with Ctrl+C on `FAIL`, timeout, or when the self-check is recorded. T20 does not need Metro or the dev client.
