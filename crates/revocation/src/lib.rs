@@ -3,7 +3,8 @@
 //! This gate consumes only snapshots verified by the registry-writer loader. It is not
 //! the host startup signer check, the per-connection `host-trust::check_phone_pin_fresh`
 //! check, or the pairing/activation gate. A valid chain alone does not establish freshness
-//! or trust in its signing key; the host must enforce those checks separately.
+//! or trust in its signing key; the host must enforce those checks separately. Reload
+//! does enforce continuity with the last head this running gate accepted.
 //!
 //! The host must serialize authorization and session registration with reload, and reload
 //! after each committed registry change before admitting more sessions. Reload compares
@@ -56,7 +57,7 @@ impl Removed {
     }
 }
 
-/// The gate denied all devices and closed their sessions because the load failed.
+/// The gate denied all devices and closed their sessions because the reload failed.
 #[derive(Debug, thiserror::Error)]
 #[error("registry reload failed; all devices denied: {source}")]
 pub struct ReloadError {
@@ -130,16 +131,45 @@ impl SessionRegistry for MemorySessions {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Head {
+    counter: u64,
+    digest: [u8; 32],
+}
+
 /// An unloaded (default) or empty gate denies every device.
 #[derive(Default)]
 pub struct RevocationGate {
     devices: BTreeMap<[u8; 32], DeviceRef>,
+    head: Option<Head>,
 }
 
 impl RevocationGate {
     pub fn open(path: &Path) -> Result<Self, WriterError> {
+        Self::load_snapshot(path, None)
+    }
+
+    fn load_snapshot(path: &Path, seen: Option<Head>) -> Result<Self, WriterError> {
+        let loaded = load(path)?;
+        if let Some(seen) = seen {
+            let extends = loaded.head.counter() >= seen.counter
+                && usize::try_from(seen.counter - 1)
+                    .ok()
+                    .and_then(|index| loaded.records.get(index))
+                    .is_some_and(|record| {
+                        record.counter == seen.counter && record.digest() == seen.digest
+                    });
+            if !extends {
+                return Err(WriterError::Rollback);
+            }
+        }
+        let head = Head {
+            counter: loaded.head.counter(),
+            digest: *loaded.head.digest(),
+        };
         Ok(Self {
-            devices: Self::allowed_devices(load(path)?)?,
+            devices: Self::allowed_devices(loaded)?,
+            head: Some(head),
         })
     }
 
@@ -156,15 +186,19 @@ impl RevocationGate {
     }
 
     /// Verify a fresh snapshot, replace the gate, and close removed devices' sessions.
-    /// A changed approval-key binding counts as a removal of the old identity. On load
-    /// failure the gate becomes deny-all before closing every previously allowed device.
+    /// The chain must contain the last accepted head at its original counter. A changed
+    /// approval-key binding counts as a removal of the old identity. On failure, including
+    /// rollback, the gate denies all and closes their sessions without forgetting the head.
     pub fn reload(
         &mut self,
         path: &Path,
         sessions: &mut dyn SessionRegistry,
     ) -> Result<Removed, ReloadError> {
-        let (next, error) = match load(path).and_then(Self::allowed_devices) {
-            Ok(devices) => (devices, None),
+        let (next, error) = match Self::load_snapshot(path, self.head) {
+            Ok(snapshot) => {
+                self.head = snapshot.head;
+                (snapshot.devices, None)
+            }
             Err(error) => (BTreeMap::new(), Some(error)),
         };
         let previous = std::mem::replace(&mut self.devices, next);
