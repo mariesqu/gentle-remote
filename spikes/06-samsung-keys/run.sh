@@ -14,23 +14,24 @@ for tool in jq perl; do command -v "$tool" >/dev/null || fail "Missing prerequis
 
 bounded_adb() { perl -e 'alarm shift; exec @ARGV or exit 127' "$1" "$adb" "${@:2}"; } 2>/dev/null
 refuse() { fail 'Expected exactly one authorized USB Android device.'; }
-devices=$(bounded_adb 5 devices -l) || fail 'Could not list Android devices.'
-count=0
-while read -r id state details; do
-    [ -n "$id" ] || continue
-    count=$((count + 1))
-    [ "$count" -eq 1 ] && [ "$state" = device ] || refuse
-    serial=$id
-    transport=$details
-done < <(echo "$devices" | tail -n +2)
-[ "$count" -eq 1 ] || refuse
-device() {
-    if $allow; then bounded_adb "$1" -s "$serial" "${@:2}"
-    else bounded_adb "$1" -d "${@:2}"
-    fi
+select_device() {
+    local devices id state details selected= count=0
+    devices=$(bounded_adb 5 devices -l) || fail 'Could not list Android devices.'
+    while read -r id state details; do
+        [ -n "$id" ] || continue
+        count=$((count + 1))
+        [ "$count" -eq 1 ] && [ "$state" = device ] || refuse
+        if ! $allow; then
+            [[ "$id" != emulator-* && "$details" =~ (^|[[:space:]])usb:[^[:space:]]+ ]] || refuse
+        fi
+        selected=$id
+    done < <(echo "$devices" | tail -n +2)
+    [ "$count" -eq 1 ] || refuse
+    echo "$selected"
 }
+serial=$(select_device) || exit 1
+device() { bounded_adb "$1" -s "$serial" "${@:2}"; }
 if ! $allow; then
-    [[ "$serial" != emulator-* && "$transport" =~ (^|[[:space:]])usb:[^[:space:]]+ ]] || refuse
     qemu=$(device 5 shell getprop ro.kernel.qemu) || fail 'Could not identify Android device type.'
     case "${qemu//$'\r'/}" in ''|0) ;; *) refuse ;; esac
 fi
@@ -51,6 +52,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 bash build.sh
+if ! $allow; then
+    current=$(select_device) || exit 1
+    [ "$current" = "$serial" ] || refuse
+fi
 # The device can commit installation before adb confirms it.
 install_attempted=true
 device 30 install -r build/probe.apk >/dev/null || fail 'Could not install Gentle Key Probe.'
