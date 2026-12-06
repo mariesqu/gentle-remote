@@ -1029,6 +1029,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-interop-host"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "gentle-remote-attestation",
+ "gentle-remote-e2ee",
+ "gentle-remote-host-signer",
+ "gentle-remote-pairing",
+ "gentle-remote-registration",
+ "gentle-remote-registry-writer",
+ "gentle-remote-revocation",
+ "getrandom 0.4.3",
+ "p256",
+ "serde_json",
+ "tempfile",
+ "tungstenite",
+]
+
+[[package]]
 name = "gentle-remote-issuer"
 version = "0.1.0"
 dependencies = [

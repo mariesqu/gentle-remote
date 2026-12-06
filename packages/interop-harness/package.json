@@ -1,0 +1,6 @@
+{
+  "name": "@gentle-remote/interop-harness",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.4.0" }
+}
