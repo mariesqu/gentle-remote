@@ -10,6 +10,8 @@
 | 6. Firewall | UFW status, external TCP scan and provider firewall rules. | Use the commands below and repeat the external verification for each published address. | Only TCP 22 (operator network), 80 (ACME/redirect) and 443 (HTTPS/WSS) are allowed; 18080/18081 and admin paths are not public. The Gentle Shell machine needs no inbound listener. |
 | 7. Rollback | The preceding release's health result, or disabled services on a first install. | If the switch started and activation or outside checks fail, follow rollback. If the installer stopped before the switch, leave the current release serving and correct the error; do not roll back. | The previous bundle serves the same origin again, or nothing serves the relay on a first installation. |
 
+Already running Traefik or Coolify on ports 80/443? Use the [Docker deployment](../relay-docker/) instead; do not install Caddy alongside it.
+
 Replace placeholders before running commands. Use a dedicated x86-64 or ARM64 Ubuntu 24.04 VPS without other workloads, exposed containers, pre-existing Caddy sites or custom firewall/forwarding rules. Use provider ingress rules to limit TCP 22 to the operator network and permit TCP 80/443 from the internet, for both IP families as applicable; deny all other ingress. Keep the provider console available; stop at any unexpected SSH prompt, DNS result, firewall rule or command failure. Do not run the installer on the Mac.
 
 ## DNS and login
