@@ -578,6 +578,7 @@ mod tests {
         let key = SoftwareSigner::generate().public_key();
         let device = Device::new(
             TrustedDevice {
+                device_key: [0x42; 32],
                 approval_key: ApprovalKey::from_sec1(&key).unwrap(),
                 claimed_level: ClaimedSecurityLevel::StrongBox,
                 label: DeviceLabel::new("a").unwrap(),

@@ -30,6 +30,7 @@ fn device(n: u32) -> Device {
     let key = SoftwareSigner::from_secret_bytes(&b).unwrap().public_key();
     Device::new(
         TrustedDevice {
+            device_key: b,
             approval_key: ApprovalKey::from_sec1(&key).unwrap(),
             claimed_level: ClaimedSecurityLevel::StrongBox,
             label: DeviceLabel::new("d").unwrap(),
@@ -57,9 +58,30 @@ fn max_devices_is_1024() {
 fn a_list_of_exactly_max_devices_round_trips_and_one_more_is_refused() {
     let list = DeviceList::new(devices(MAX_DEVICES)).unwrap();
     assert_eq!(list.devices().len(), MAX_DEVICES);
+    assert_eq!(list.encode().len(), LIST_TAG.len() + 4 + 104 * MAX_DEVICES);
     assert_eq!(DeviceList::decode(&list.encode()).unwrap(), list);
     let e = DeviceList::new(devices(MAX_DEVICES + 1)).unwrap_err();
     assert!(is_bad(&e), "{e:?}");
+}
+
+#[test]
+fn device_key_round_trips_and_changes_the_digest() {
+    let list = DeviceList::new(vec![device(1)]).unwrap();
+    let mut bytes = list.encode();
+    let decoded = DeviceList::decode(&bytes).unwrap();
+    assert_eq!(decoded, list);
+    assert_eq!(decoded.digest(), list.digest());
+
+    let mut truncated = bytes.clone();
+    truncated.pop();
+    assert!(is_bad(&DeviceList::decode(&truncated).unwrap_err()));
+    *bytes.last_mut().unwrap() ^= 1;
+    let changed = DeviceList::decode(&bytes).unwrap();
+    assert_eq!(
+        changed.devices()[0].device().approval_key,
+        list.devices()[0].device().approval_key
+    );
+    assert_ne!(changed.digest(), list.digest());
 }
 
 /// Hand-assembled canonical bytes for `count` devices (header count written to match):

@@ -383,6 +383,7 @@ mod tests {
         let key = SoftwareSigner::generate().public_key();
         Device::new(
             TrustedDevice {
+                device_key: Sha256::digest(label.as_bytes()).into(),
                 approval_key: ApprovalKey::from_sec1(&key).unwrap(),
                 claimed_level: ClaimedSecurityLevel::StrongBox,
                 label: DeviceLabel::new(label).unwrap(),

@@ -8,6 +8,7 @@
 //! Method names and the registration request are PROVISIONAL internal types (Q5, L5);
 //! EPIC-5 fixes the wire schema and replaces them. They are defined only here.
 use gentle_remote_attestation::{SecurityLevel, VerifiedKey};
+use gentle_remote_e2ee::{DeviceKey, authenticate_device};
 use sha2::{Digest, Sha256};
 
 use crate::invite::Grant;
@@ -350,8 +351,10 @@ impl RegistrationRequest {
 }
 
 /// What the trust store persists after a positive confirmation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TrustedDevice {
+    /// Ed25519 key authenticated by the granting session, not supplied by registration.
+    pub device_key: [u8; 32],
     pub approval_key: ApprovalKey,
     pub claimed_level: ClaimedSecurityLevel,
     /// The device's unverified self-chosen name, raw; show it only via `display()`.
@@ -359,6 +362,18 @@ pub struct TrustedDevice {
     /// True only when the registration exchange verified the attestation; otherwise
     /// `claimed_level` is only a claim.
     pub attestation_verified: bool,
+}
+
+impl std::fmt::Debug for TrustedDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedDevice")
+            .field("device_key", &"<redacted>")
+            .field("approval_key", &self.approval_key)
+            .field("claimed_level", &self.claimed_level)
+            .field("label", &self.label)
+            .field("attestation_verified", &self.attestation_verified)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,10 +424,17 @@ pub enum ActivationError {
     StoreFailed,
     #[error("the registration is not attestation-verified")]
     Unverified,
+    #[error("no authenticated device key for this session")]
+    MissingDeviceKey,
+    #[error("device proof invalid")]
+    BadDeviceProof,
+    #[error("device key already bound to this session")]
+    DeviceKeyAlreadyBound,
 }
 
 struct Pending {
     grant: Grant,
+    device_key: Option<DeviceKey>,
     request: Option<RegistrationRequest>,
 }
 
@@ -491,8 +513,28 @@ impl PendingDevices {
         }
         self.entries.push(Pending {
             grant,
+            device_key: None,
             request: None,
         });
+        Ok(())
+    }
+
+    /// Bind the connection's proof once, using the transcript from its invite grant.
+    /// This is a host-side connection operation, not a registration payload field.
+    pub fn bind_device(
+        &mut self,
+        session: &[u8; 32],
+        public_key: &[u8; 32],
+        proof: &[u8; 64],
+    ) -> Result<(), ActivationError> {
+        let i = self.position(session).ok_or(ActivationError::NotPending)?;
+        let entry = &mut self.entries[i];
+        if entry.device_key.is_some() {
+            return Err(ActivationError::DeviceKeyAlreadyBound);
+        }
+        let key = authenticate_device(&entry.grant.transcript_hash, public_key, proof)
+            .map_err(|_| ActivationError::BadDeviceProof)?;
+        entry.device_key = Some(key);
         Ok(())
     }
 
@@ -537,6 +579,9 @@ impl PendingDevices {
         if !registered.attestation_verified && !self.unverified_allowed() {
             return Err(ActivationError::Unverified);
         }
+        let device_key = self.entries[i]
+            .device_key
+            .ok_or(ActivationError::MissingDeviceKey)?;
         let entry = self.entries.swap_remove(i);
         let request = entry.request.ok_or(ActivationError::NotRegistered)?;
         if !live(session) {
@@ -559,6 +604,7 @@ impl PendingDevices {
         }
         store
             .persist(TrustedDevice {
+                device_key: *device_key.as_bytes(),
                 approval_key: request.approval_key,
                 claimed_level: request.claimed_level,
                 label: request.label,
