@@ -17,11 +17,11 @@ Use `pnpm start --localhost` for the debug client's JS bundle. With an ARM64 emu
 
 ## Orca source and attribution
 
-Interim T1 mechanism (not the T2 vendor/extract decision): Metro and TypeScript read Orca from a clean source checkout at `8e2fc8760f659832fbe5e1d948526348839034f4`. The lookup order matches T23: `GENTLE_REMOTE_ORCA_DIR`, then `spikes/.upstream/orca` in this worktree, then that path in the main worktree. Unlike the harness, the app does not archive the sources or install into Orca; its dependencies come from this app's lockfile. TypeScript gets the resolved path through an in-memory project config. The checked roots are listed in `src/self-check.ts`; UI and app-state endpoint orchestration aren't imported. This does not enable pairing or activate Orca's optional native gzip codec.
+Metro and TypeScript both read the [in-tree Orca snapshot](../../vendor/orca/8e2fc8760f659832fbe5e1d948526348839034f4/) at `8e2fc8760f659832fbe5e1d948526348839034f4`. The build commands above work without an upstream checkout; `GENTLE_REMOTE_ORCA_DIR` is no longer used. Dependencies resolve from this app’s lockfile, and TypeScript uses the vendored alias and explicit dependency types through its in-memory project config. The checked roots are listed in the app-local lazy entry `src/self-check-modules.ts`. This does not enable pairing or activate Orca’s optional native gzip codec.
 
 Orca's reused files are **MIT**, copyright © 2026 Lovecast Inc. (Orca's root `LICENSE` at the pin). Preserve that notice with redistributed builds. Expo **58.0.22**, React Native **0.88.1** and react-native-libsodium **1.7.0** match Orca's mobile lockfile versions. Orca's dependency patches are not applied here; its libsodium patch targets iOS only, and the React Native patch set (including WebSocket changes) must be evaluated before claiming transport behavior parity.
 
-The pinned snapshot and full MIT text are credited in the [third-party notices](../../THIRD_PARTY_NOTICES.md). T29 switches the app to the snapshot; the checkout lookup above still applies.
+Include the snapshot’s [MIT licence](../../vendor/orca/8e2fc8760f659832fbe5e1d948526348839034f4/LICENSE) and [third-party notices](../../THIRD_PARTY_NOTICES.md) with redistributed builds.
 
 Direct dependency licenses (package manifests):
 
