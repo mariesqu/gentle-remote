@@ -13,6 +13,7 @@ case "${1:-serve}" in
         exec gentle-remote-issuer serve --bind 0.0.0.0:18081
         ;;
     thumbprints)
+        [ "$#" -eq 1 ] || { echo 'thumbprints takes no arguments' >&2; exit 1; }
         # Output only public IDs of currently published keys, never the private file.
         exec jq -er --argjson now "$(date +%s)" '
             [.keys[] | select(.retire_after == null or .retire_after > $now) | .kid]

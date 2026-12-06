@@ -7,13 +7,24 @@ case ${0##*/} in
             'network inspect '*) ;;
             *' config --format json')
                 interval=$(awk '/interval:/ {print $2; exit}' compose.yaml)
-                jq -n --arg origin "https://${TEST_HOST:-relay.example.invalid}" --arg interval "$interval" '
+                jq -n --arg origin "https://${TEST_HOST:-relay.example.invalid}" --arg interval "$interval" --arg tag "$BUILD_TAG" '
                     {name:"test-relay",networks:{traefik:{name:"test-network"}},services:{
-                    issuer:{environment:{ISSUER_ORIGIN:$origin},healthcheck:{interval:$interval}},
+                    issuer:{image:("fixture-issuer:"+$tag),environment:{ISSUER_ORIGIN:$origin},healthcheck:{interval:$interval}},
                     relay:{environment:{ORCA_RELAY_ASSIGNMENT_SIGNING_KEY:("0"*64)}}}}' ;;
             *' config --environment') echo 'VPS_PUBLIC_IPS=192.0.2.1' ;;
             *' build') ;;
-            *' up -d '*) exit "${TEST_UP_STATUS:-0}" ;;
+            *' up -d '*)
+                while [[ $1 != -f ]]; do shift; done
+                if [[ $2 == *.json ]]; then
+                    interval=$(jq -er '.services.issuer.healthcheck.interval' "$2")
+                    image=$(jq -er '.services.issuer.image' "$2")
+                else
+                    interval=$(awk '/interval:/ {print $2; exit}' "$2")
+                    image="fixture-issuer:$BUILD_TAG"
+                fi
+                echo "up interval=$interval image=$image" >>"$calls"
+                [[ $interval != "${TEST_FAIL_HEALTH:-never}" ]] || exit 12
+                exit "${TEST_UP_STATUS:-0}" ;;
             *' down') ;;
             *' thumbprints'|*' exec -T relay node '*) echo fixture-kid ;;
             *) exit 99 ;;
@@ -77,14 +88,42 @@ if [[ $rc != 12 ]]; then echo "Failed to establish interrupted first install (ex
 TEST_EMPTY_DNS=1 run rollback
 if [[ $rc == 0 ]] && grep -q ' down$' "$calls" && ! grep -Eq 'network inspect|^dns$|^curl$|--volumes| down .* -v' "$calls"; then report pass 'rollback without DNS leaves volumes'; else report fail 'rollback without DNS leaves volumes'; fi
 
+setup snapshot 0700
+cp "$src/compose.yaml" compose.yaml
+run deploy
+[[ $rc == 0 ]] || { echo 'Failed to establish first verified release'; exit 1; }
+verified_up=$(grep '^up interval=5s image=fixture-issuer:' "$calls")
+awk '{sub(/interval: 5s/, "interval: 6s"); print}' "$src/compose.yaml" >compose.yaml
+TEST_FAIL_HEALTH=6s run deploy
+[[ $rc == 12 ]] || { echo 'Candidate did not fail its new healthcheck'; exit 1; }
+: >"$calls"
+TEST_EMPTY_DNS=1 TEST_FAIL_HEALTH=6s run rollback
+if [[ $rc == 0 ]] && grep -Fxq "$verified_up" "$calls" && ! grep -Eq 'interval=6s|^dns$|^curl$' "$calls"; then
+    report pass 'failed upgrade rolls back to verified Compose healthcheck'
+else
+    report fail "failed upgrade rolls back to verified Compose healthcheck (exit $rc)"
+fi
+
 : >"$calls"
 rc=0
 GENTLE_REMOTE_ISSUER_KEY_FILE="$root/key" ISSUER_ORIGIN=https://relay.example.invalid \
     sh issuer-entrypoint.sh serve --bind 127.0.0.1:18081 >"$root/out" 2>"$root/err" || rc=$?
 if [[ $rc == 1 && ! -s $calls && ! -s $root/out ]] && grep -q 'serve takes no arguments' "$root/err"; then report pass 'issuer rejects conflicting bind'; else report fail 'issuer rejects conflicting bind'; fi
-echo '{"issuer":"https://relay.example.invalid"}' >"$root/key"
+echo '{"issuer":"https://relay.example.invalid","keys":[{"kid":"fixture-kid"}]}' >"$root/key"
 rc=0
 GENTLE_REMOTE_ISSUER_KEY_FILE="$root/key" ISSUER_ORIGIN=https://relay.example.invalid \
     sh issuer-entrypoint.sh serve >"$root/out" 2>"$root/err" || rc=$?
 if [[ $rc == 0 && $(<"$calls") == 'issuer serve --bind 0.0.0.0:18081' ]]; then report pass 'issuer still serves on the fixed bind'; else report fail 'issuer still serves on the fixed bind'; fi
+for extra in --help unexpected; do
+    rc=0
+    GENTLE_REMOTE_ISSUER_KEY_FILE="$root/key" sh issuer-entrypoint.sh thumbprints "$extra" >"$root/out" 2>"$root/err" || rc=$?
+    if [[ $rc == 1 && ! -s $root/out ]] && grep -q 'thumbprints takes no arguments' "$root/err"; then
+        report pass "thumbprints rejects $extra without printing IDs"
+    else
+        report fail "thumbprints rejects $extra without printing IDs (exit $rc)"
+    fi
+done
+rc=0
+GENTLE_REMOTE_ISSUER_KEY_FILE="$root/key" sh issuer-entrypoint.sh thumbprints >"$root/out" 2>"$root/err" || rc=$?
+if [[ $rc == 0 && $(<"$root/out") == fixture-kid && ! -s $root/err ]]; then report pass 'thumbprints still reports IDs with no extra arguments'; else report fail 'thumbprints still reports IDs with no extra arguments'; fi
 [[ $failures == 0 ]]

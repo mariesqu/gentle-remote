@@ -63,8 +63,16 @@ project=$(model -er '.name')
 key=$(model -er '.services.relay.environment.ORCA_RELAY_ASSIGNMENT_SIGNING_KEY')
 [[ $key =~ ^[a-f0-9]{64}$ ]] || fail 'Assignment key must be 64 lowercase hex digits'
 vars=$("${compose[@]}" config --environment)
-value() { printf '%s\n' "$vars" | grep -m1 "^$1=" | cut -d= -f2-; }
-resolver=$(value TRAEFIK_CERTRESOLVER || true)
+value() {
+    local lines=$'\n'$vars$'\n' field=$'\n'$1=
+    if [[ $lines == *"$field"* ]]; then
+        lines=${lines#*"$field"}
+        printf '%s\n' "${lines%%$'\n'*}"
+    else
+        echo
+    fi
+}
+resolver=$(value TRAEFIK_CERTRESOLVER)
 settings=$(printf '%s\0' "$origin" "$network" "$project" "${resolver:-letsencrypt}" "$key" | sha256sum)
 settings=${settings%% *}
 unset config key
@@ -77,8 +85,8 @@ flock -n 9 || fail 'Another deployment is running'
 deploy_preflight() {
     local expected_ips proxied a aaaa resolved
     docker network inspect "$network" >/dev/null || fail 'Traefik network does not exist'
-    read -r -a expected_ips < <(value VPS_PUBLIC_IPS || echo)
-    proxied=$(value DNS_PROXIED || true)
+    read -r -a expected_ips < <(value VPS_PUBLIC_IPS)
+    proxied=$(value DNS_PROXIED)
     a=$(dig +time=3 +tries=1 +short "$host" A)
     aaaa=$(dig +time=3 +tries=1 +short "$host" AAAA)
     resolved=$(printf '%s\n' "$a" "$aaaa" |
@@ -144,17 +152,28 @@ if [[ -f $state ]]; then
     done
 fi
 save() { printf '%s %s %s %s\n' "$settings" "$1" "$2" "$3" >"$state.next" && mv -- "$state.next" "$state"; }
+use_snapshot() {
+    local snapshot="$state.$1.json"
+    [[ -f $snapshot && ! -L $snapshot && $(mode_owner "$snapshot") == "600:$(id -u)" ]] ||
+        fail 'Release Compose snapshot is missing or insecure; no recovery attempted'
+    compose=(docker compose --project-directory "$PWD" --env-file "$settings_file" -f "$snapshot")
+}
 if [[ $operation == rollback ]]; then
     [[ $pending != - || $current != - ]] || fail 'No switch to roll back'
     target=$previous
     if [[ $pending != - ]]; then target=$current; fi
+    snapshot_tag=$target
+    if [[ $target == - ]]; then
+        snapshot_tag=$pending
+        if [[ $pending == - ]]; then snapshot_tag=$current; fi
+    fi
+    use_snapshot "$snapshot_tag"
     # Record the rollback in flight so interruption does not erase the recovery target.
     if [[ $pending == - ]]; then save "$target" - "$current"; fi
     if [[ $target == - ]]; then
         "${compose[@]}" down # Leave named volumes and images intact.
     else
-        export BUILD_TAG=$target
-        "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 90
+        "${compose[@]}" up -d --no-build --pull never --remove-orphans --wait --wait-timeout 90
         verify_jwks || fail 'Rollback internal JWKS verification failed'
     fi
     exposure
@@ -171,7 +190,13 @@ digest=$(cd "$repo"; {
 export BUILD_TAG=${digest%% *}
 if [[ $BUILD_TAG == "$current" ]]; then verify && exposure; exit; fi
 # Build before recording a switch; an unsuccessful build cannot change the live release.
+snapshot="$state.$BUILD_TAG.json"
+[[ ! -L $snapshot && ( ! -e $snapshot || -f $snapshot ) ]] || fail 'Invalid release Compose snapshot path'
 "${compose[@]}" build
+# Re-escape literal dollars: Compose interpolates values again when loading a rendered model.
+"${compose[@]}" config --format json | jq 'walk(if type == "string" then gsub("[$]"; "$$") else . end)' >"$state.next"
+mv -- "$state.next" "$snapshot"
+use_snapshot "$BUILD_TAG"
 save "$current" "$previous" "$BUILD_TAG"
 trap 'echo "Switch started; if it did not pass, run rollback." >&2' EXIT
 "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 90
