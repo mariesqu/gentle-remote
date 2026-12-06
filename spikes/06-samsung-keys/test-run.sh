@@ -19,7 +19,15 @@ if [ "${0##*/}" = adb ]; then
                 echo 'REPLACEMENT_SERIAL device usb:1-2 transport_id:2'
             else echo "$rows"; fi ;;
         *getprop*) echo "$qemu" ;;
-        *install\ -r*) [ -f "${!#}" ] || exit 9; case "$scenario" in install-error|install-interrupted) echo "Install failed on $serial" >&2; exit 1 ;; esac ;;
+        *'pm path'*) case "$scenario" in
+            installed) echo 'package:/data/app/probe/base.apk'; echo pm-exit:0 ;;
+            path-error) echo "Disconnected: $serial" >&2; exit 1 ;;
+            *) echo pm-exit:1 ;;
+        esac ;;
+        *' install '*) [ -f "${!#}" ] || exit 9; case "$scenario" in
+            install-error|install-interrupted) echo "Install failed on $serial" >&2; exit 1 ;;
+            install-race) echo 'Failure [INSTALL_FAILED_ALREADY_EXISTS]' >&2; exit 1 ;;
+        esac ;;
         *uninstall*) [ "$scenario" != install-interrupted ] || { echo "Disconnected: $serial" >&2; exit 1; }; echo Success ;;
         *date*) echo '01-01 00:00:00.000' ;;
         *'am start'*) if [ "$scenario" = launch-stall ]; then echo "$serial" >&2; exec sleep 5; fi ;;
@@ -53,17 +61,24 @@ run() {
     output=$(/bin/bash "$home/run.sh" "$@" 2>&1) || rc=$?
     local evidence=("$home"/evidence/result-*) trace target=${rows%% *}
     trace=$(< "$calls")
-    local pinned="-s $target" install=' install -r ' launch=' shell am start ' log=' logcat ' uninstall=' uninstall '
+    local pinned="-s $target" install=' install ' launch=' shell am start ' log=' logcat ' uninstall=' uninstall '
     local refusal='Expected exactly one authorized USB Android device.' timeout='Timed out launching or collecting Gentle Key Probe.'
     case "$scenario" in
         real|opt-in)
-            [ "$rc" = 0 ] && [[ "$trace" == *$'\nbuild\n'*"$pinned$install"*"$pinned$launch"*"$pinned$log"*"$pinned$uninstall"* ]] &&
+            [ "$rc" = 0 ] && [[ "$trace" == *$'\nbuild\n'*"$pinned shell pm path "*"$pinned$install"*"$pinned$launch"*"$pinned$log"*"$pinned$uninstall"* && "$trace" != *' install -r '* ]] &&
                 [ "${#evidence[@]}" = 1 ] && [ -f "${evidence[0]}" ] && [ "$(< "${evidence[0]}")" = "$fixture" ] &&
                 [[ "$output" == "$fixture"$'\nRedacted JSON saved to '* ]] && ! grep '^-' "$calls" | grep -qv -- "^$pinned " ;;
-        ambiguous|emulator|property|wireless|wireless-ip)
+        ambiguous|emulator|property|wireless*|fake-emulator)
             [ "$rc" = 1 ] && [[ "$trace" == 'devices -l'* && "$trace" != *$'\nbuild'* && "$output" == "$refusal" ]] &&
                 { [ "$scenario" != property ] || [[ "$trace" == *'getprop ro.kernel.qemu' ]]; } ;;
         switched) [ "$rc" = 1 ] && [[ "$trace" == *$'\nbuild\ndevices -l' && "$output" == "$refusal" ]] ;;
+        installed|path-error|install-race)
+            [ "$rc" = 1 ] && [[ "$trace" == *"$pinned shell pm path "* && "$trace" != *"$uninstall"* ]] &&
+                case "$scenario" in
+                    installed) [[ "$trace" != *"$install"* && "$output" == 'Gentle Key Probe is already installed. Remove it in Settings > Apps first.' ]] ;;
+                    path-error) [[ "$trace" != *"$install"* && "$output" == 'Could not confirm Gentle Key Probe is absent.' ]] ;;
+                    install-race) [[ "$trace" == *"$install"* && "$output" == 'Gentle Key Probe is already installed. Remove it in Settings > Apps first.' ]] ;;
+                esac ;;
         extra-field|duplicate)
             [ "$rc" = 1 ] && [ ! -e "${evidence[0]}" ] &&
                 [[ "$trace" == *"$install"*"$launch"*"$log"*"$uninstall"* && "$output" == "$timeout" ]] ;;
@@ -85,6 +100,12 @@ run opt-in 'emulator-5554 device' 1 --allow-emulator
 run property "$usb" 1
 run wireless 'adb-TEST.local device product:test transport_id:2' 0
 run wireless-ip '192.0.2.1:5555 device product:test transport_id:2' 0
+run wireless-opt 'adb-TEST.local device product:test transport_id:2' 0 --allow-emulator
+run wireless-ip-opt '192.0.2.1:5555 device product:test transport_id:2' 0 --allow-emulator
+run fake-emulator 'emulator-5554 device' 0 --allow-emulator
+run installed "$usb" 0
+run path-error "$usb" 0
+run install-race "$usb" 0
 run stall "$usb" 0
 run launch-stall "$usb" 0
 run install-error "$usb" 0
