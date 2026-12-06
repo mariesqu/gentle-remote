@@ -30,6 +30,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -222,14 +223,16 @@ fn write_via_temp(
     sync(dir).map_err(BlobError::DirSync)
 }
 
-/// Read a blob.
+/// Read a blob. The returned allocation is [`Zeroizing`]: it is wiped when the value drops.
+/// Only that returned allocation is covered: no guarantee is made for any intermediate
+/// buffer used while reading, nor for the bytes of a read that fails.
 ///
 /// Unix: refuses anything but a regular, non-symlink file owned by the effective user with
 /// mode no wider than 0600; the file is opened with `O_NOFOLLOW | O_NONBLOCK`, so a symlink or
 /// a FIFO swapped in at the path cannot be followed or block the open.
 /// Windows: refuses a symlink or reparse point and anything that is not a regular file; mode
 /// and owner are not checked (see the module documentation).
-pub fn read_blob(path: &Path) -> Result<Vec<u8>, BlobError> {
+pub fn read_blob(path: &Path) -> Result<Zeroizing<Vec<u8>>, BlobError> {
     let before = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(BlobError::Missing),
@@ -241,7 +244,7 @@ pub fn read_blob(path: &Path) -> Result<Vec<u8>, BlobError> {
     if !before.file_type().is_file() || is_reparse_point(&before) {
         return Err(BlobError::NotRegular);
     }
-    open_and_read(path, &before)
+    open_and_read(path, &before).map(Zeroizing::new)
 }
 
 #[cfg(windows)]
@@ -420,7 +423,7 @@ mod tests {
         let failing = |_: &Path| Err(std::io::Error::other("injected fsync failure"));
         let r = write_blob_with(&p, b"new", &failing);
         assert!(matches!(r, Err(BlobError::DirSync(_))), "{r:?}");
-        assert_eq!(read_blob(&p).unwrap(), b"new");
+        assert_eq!(read_blob(&p).unwrap().as_slice(), b"new");
         // No temp file is left behind.
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }

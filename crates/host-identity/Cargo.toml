@@ -1,0 +1,27 @@
+[package]
+name = "gentle-remote-host-identity"
+version = "0.1.0"
+description = "Host identity key storage and rotation: the static X25519 host key in a private 0600 file and its registry-signed handover (ADR-0019, EPIC-3 T22)."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gentle-remote-e2ee = { path = "../e2ee" }
+gentle-remote-host-signer = { path = "../host-signer" }
+gentle-remote-registry = { path = "../registry" }
+getrandom = "0.4.3"
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+thiserror = "2.0.21"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+# `SoftwareSigner` (no presence check) is for tests only; never move this to [dependencies].
+gentle-remote-host-signer = { path = "../host-signer", features = ["test-support" ] }
+gentle-remote-pairing = { path = "../pairing" }
+gentle-remote-registry-writer = { path = "../registry-writer" }
+tempfile = { version = "3.27.0", default-features = false }

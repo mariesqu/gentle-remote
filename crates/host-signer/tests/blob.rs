@@ -15,7 +15,7 @@ fn written_blob_is_0600_and_round_trips() {
     let p = d.path().join("se.blob");
     write_blob(&p, b"blob-bytes").unwrap();
     assert_eq!(mode(&p), 0o600);
-    assert_eq!(read_blob(&p).unwrap(), b"blob-bytes");
+    assert_eq!(read_blob(&p).unwrap().as_slice(), b"blob-bytes");
 }
 
 #[test]
@@ -39,7 +39,7 @@ fn replace_is_atomic_and_resets_a_wide_mode() {
     let inode_before = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&p).unwrap());
     write_blob(&p, b"new").unwrap();
     assert_eq!(mode(&p), 0o600);
-    assert_eq!(read_blob(&p).unwrap(), b"new");
+    assert_eq!(read_blob(&p).unwrap().as_slice(), b"new");
     // A rename installs a new file; an in-place rewrite would keep the inode.
     let inode_after = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&p).unwrap());
     assert_ne!(inode_before, inode_after);
@@ -54,7 +54,7 @@ fn failed_write_leaves_the_old_blob_and_no_temp_file() {
     let q = d.path().join("dir");
     fs::create_dir(&q).unwrap();
     assert!(write_blob(&q, b"new").is_err());
-    assert_eq!(read_blob(&p).unwrap(), b"old");
+    assert_eq!(read_blob(&p).unwrap().as_slice(), b"old");
     let mut names: Vec<_> = fs::read_dir(d.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -69,10 +69,10 @@ fn write_blob_new_creates_0600_and_refuses_an_existing_file_untouched() {
     let p = d.path().join("se.blob");
     write_blob_new(&p, b"first").unwrap();
     assert_eq!(mode(&p), 0o600);
-    assert_eq!(read_blob(&p).unwrap(), b"first");
+    assert_eq!(read_blob(&p).unwrap().as_slice(), b"first");
     let r = write_blob_new(&p, b"second");
     assert!(matches!(r, Err(BlobError::AlreadyExists)), "{r:?}");
-    assert_eq!(read_blob(&p).unwrap(), b"first");
+    assert_eq!(read_blob(&p).unwrap().as_slice(), b"first");
     // No temp file is left behind.
     assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
 }
@@ -127,7 +127,7 @@ fn narrower_mode_is_accepted() {
     let p = d.path().join("se.blob");
     write_blob(&p, b"x").unwrap();
     fs::set_permissions(&p, fs::Permissions::from_mode(0o400)).unwrap();
-    assert_eq!(read_blob(&p).unwrap(), b"x");
+    assert_eq!(read_blob(&p).unwrap().as_slice(), b"x");
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn oversized_write_is_refused_and_leaves_the_old_blob_and_directory_untouched() 
         write_blob(&p, &vec![0u8; MAX_BLOB_LEN as usize + 1]),
         Err(BlobError::TooLarge)
     ));
-    assert_eq!(read_blob(&p).unwrap(), b"old");
+    assert_eq!(read_blob(&p).unwrap().as_slice(), b"old");
     let names: Vec<_> = fs::read_dir(d.path()).unwrap().collect();
     assert_eq!(names.len(), 1);
 }
@@ -207,7 +207,7 @@ fn own_file_passes_the_owner_check() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("se.blob");
     write_blob(&p, b"mine").unwrap();
-    assert_eq!(read_blob(&p).unwrap(), b"mine");
+    assert_eq!(read_blob(&p).unwrap().as_slice(), b"mine");
 }
 
 #[test]
@@ -219,5 +219,5 @@ fn writing_over_a_symlink_replaces_the_link_not_its_target() {
     symlink(&target, &link).unwrap();
     write_blob(&link, b"new").unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"keep");
-    assert_eq!(read_blob(&link).unwrap(), b"new");
+    assert_eq!(read_blob(&link).unwrap().as_slice(), b"new");
 }
