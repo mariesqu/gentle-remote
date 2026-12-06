@@ -1,0 +1,29 @@
+# Gentle Mobile
+
+Android Expo **development client**, not Expo Go. The placeholder opens no network connection and uses no stored credentials. It checks that the Orca transport, E2EE, credential, pairing and reconnect modules load, then encrypts and decrypts a local fixture through the native libsodium API. The screen shows `PASS` or `FAIL`; Android logs `Gentle Mobile self-check PASS` or `Gentle Mobile self-check FAIL`.
+
+## Build from this directory
+
+Use Node 24, pnpm, a JDK and the Android SDK (including the NDK and CMake for native libraries). Set `ANDROID_HOME` and `JAVA_HOME` to your toolchain paths.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm typecheck
+npx expo prebuild --platform android
+(cd android && ./gradlew assembleDebug -PreactNativeArchitectures=arm64-v8a)
+```
+
+Use `pnpm start --localhost` for the debug client's JS bundle. With an ARM64 emulator running and selected in adb, install `android/app/build/outputs/apk/debug/app-debug.apk`, run `adb reverse tcp:8081 tcp:8081`, and open the local Metro project from the dev launcher. Read the result with `adb logcat -d -s ReactNativeJS`. The debug client is not the offline distribution build. Generated `android/` is ignored because Expo prebuild regenerates it from the app config.
+
+## Orca source and attribution
+
+Interim T1 mechanism (not the T2 vendor/extract decision): Metro and TypeScript read Orca from a clean source checkout at `8e2fc8760f659832fbe5e1d948526348839034f4`. The lookup order matches T23: `GENTLE_REMOTE_ORCA_DIR`, then `spikes/.upstream/orca` in this worktree, then that path in the main worktree. Unlike the harness, the app does not archive the sources or install into Orca; its dependencies come from this app's lockfile. TypeScript gets the resolved path through an in-memory project config. The checked roots are listed in `src/self-check.ts`; UI and app-state endpoint orchestration aren't imported. This does not enable pairing or activate Orca's optional native gzip codec.
+
+Orca's reused files are **MIT**, copyright © 2026 Lovecast Inc. (Orca's root `LICENSE` at the pin). Preserve that notice with redistributed builds. Expo **58.0.22**, React Native **0.88.1** and react-native-libsodium **1.7.0** match Orca's mobile lockfile versions. Orca's dependency patches are not applied here; its libsodium patch targets iOS only, and the React Native patch set (including WebSocket changes) must be evaluated before claiming transport behavior parity.
+
+Direct dependency licenses (package manifests):
+
+- MIT: `@noble/hashes`, `@react-native-async-storage/async-storage`, `expo`, `expo-crypto`, `expo-dev-client`, `expo-modules-core`, `expo-secure-store`, `fflate`, `i18next`, `react`, `react-native`, `react-native-libsodium`, `zod`, `@types/node`, `@types/react`, `@types/ws`, `@xterm/xterm`.
+- Unlicense: `tweetnacl`.
+- BSD-3-Clause: `smol-toml`.
+- Apache-2.0: `typescript`.
