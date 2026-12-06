@@ -192,3 +192,4 @@ Owner instructions (2026-12-06):
 - "remember that since we are copying files, check the license, since if it MIT then we need to reference ORCA to avoid issues, and remember we planning to build our own app, so for testing is okay, but the final objective is have something unique and original"
 - "perfect it is clear now that code is plumbing, so Im okay to that, I thought we were copying the full mobile app. We can get inspire from orca mobile app and T3 code mobile app (if avaialble as opensource), but the design should follow gentle-shell and gentle-desktop taste"
 - Replacement timing: "After v1 (Recommended)" for replacing the vendored phone plumbing with our own implementation.
+- T27 follow-up: re-vendoring records the same credential-free HTTPS URL for equivalent SSH and HTTPS origins, avoiding false snapshot drift.
