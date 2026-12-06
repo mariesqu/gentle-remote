@@ -1,6 +1,6 @@
 # ADR-0020: Device authentication and revocation
 
-Status: Proposed
+Status: Proposed (owner accepts at merge)
 
 ## Owner decisions (2026-12-05)
 
@@ -10,9 +10,11 @@ Status: Proposed
 
 ## Design
 
-This is the proposed design; implementation and verification remain pending.
+This PR implements the host libraries. `authenticate_device` verifies the Ed25519 device proof over the purpose and session transcript hash. Registration binds the device key authenticated by that session to the approval key; it never trusts a device key supplied in the registration payload. The signed device list stores the device key and refuses duplicate device keys on write and load. `RevocationGate` denies absent devices, refuses rollback against its retained head, and closes sessions for removed devices (or all previously allowed devices when reload fails). The pre-activation allowlist remains unchanged.
 
-The host verifies an Ed25519 device proof over the purpose and session transcript hash on each connection. Registration binds the device key authenticated by that session to the approval key; it must never trust a device key supplied in the registration payload. An absent device is denied, and removal closes its live sessions. Resume tickets are deferred to EPIC-5. The pre-activation allowlist remains unchanged.
+**Caller contract:** Serialize authorization and session registration together with reload. Reload after every committed registry change, and admit no new sessions between the commit and its reload. The transport adapter must close real connections before `close_device` returns. The startup signer check and the per-connection phone pin remain separate checks.
+
+Production transport integration is deferred to the EPIC-5 host daemon; the end-to-end transport test remains in T23. The phone key storage choice and resume tickets are deferred to EPIC-5.
 
 Gentle Mobile reuses Orca's transport, encryption and pairing modules and passes its device key into the reused handshake; no host-side divergence is intended. No device-token exchange is introduced.
 
