@@ -35,6 +35,7 @@ if [ "${0##*/}" = adb ]; then
             install-signal) kill -TERM "$(< "$scratch/runner.pid")"; sleep 1 ;;
         esac ;;
         *uninstall*) [ "$scenario" != install-interrupted ] || { echo "Disconnected: $serial" >&2; exit 1; }; echo Success ;;
+        *get-current-user*) if [ "$scenario" = secondary-user ]; then echo 10; else echo 0; fi ;;
         *date*) echo '01-01 00:00:00.000' ;;
         *'am start'*) if [ "$scenario" = launch-stall ]; then echo "$serial" >&2; exec sleep 5; fi ;;
         *pidof*) echo 123 ;;
@@ -100,6 +101,7 @@ run() {
                 [[ "$trace" == *"$install"*"$launch"*"$uninstall"* && "$output" == "$timeout" ]] &&
                 { [ "$scenario" = launch-stall ] || [[ "$trace" == *"$log"*"$uninstall"* ]]; } ;;
         install-error) [ "$rc" = 1 ] && [[ "$trace" == *"$install"*"$uninstall"* && "$output" == 'Could not install Gentle Key Probe.' ]] ;;
+        secondary-user) [ "$rc" = 0 ] && [[ "$trace" == *"pm path --user 10 "*"install -R --user 10 "*"am start --user 10 "*"uninstall --user 10 "* && "$trace" != *'--user 0 '* ]] ;;
         install-signal) [ "$rc" = 143 ] && [[ "$trace" == *"$pinned$install"*"$pinned$uninstall"* && "$trace" != *"$launch"* ]] ;;
         install-interrupted) [ "$rc" = 1 ] && [[ "$trace" == *"$install"*"$uninstall"* && "$output" == $'Could not install Gentle Key Probe.\nCould not confirm cleanup. Check Settings > Apps for "Gentle Key Probe" and uninstall it.' ]] ;;
     esac && [[ "$output" != *"$serial"* ]] && { echo "PASS $scenario"; return; }
@@ -127,6 +129,7 @@ run launch-stall "$usb" 0
 run install-error "$usb" 0
 run install-interrupted "$usb" 0
 run install-signal "$usb" 0
+run secondary-user "$usb" 0
 run extra-field "$usb" 0
 run duplicate "$usb" 0
 cp "$(dirname "$0")/build.sh" "$scratch/build.sh"
