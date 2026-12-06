@@ -1,18 +1,22 @@
 //! Rust client of the Gentle Shell session bridge (EPIC-1 M1 read path).
 //!
-//! [`Client::connect`] checks the socket file and the peer uid, performs `hello`, and then
-//! [`Client::next`] yields the ordered event stream: revisions are validated per epoch, gaps are
-//! repaired with `replay` and a refused or failed repair is an error, never a success. When the
-//! bridge's replay ring no longer holds the missing range the caller gets [`Item::Resync`] with a
-//! fresh snapshot to rebuild from.
+//! [`Client::connect`] checks the socket file and the peer uid, proves the ADR-0018
+//! shared-secret handshake, performs `hello`, and then [`Client::next`] yields the ordered
+//! event stream: revisions are validated per epoch, gaps are repaired with `replay` and a
+//! refused or failed repair is an error, never a success. When the bridge's replay ring no
+//! longer holds the missing range the caller gets [`Item::Resync`] with a fresh snapshot to
+//! rebuild from.
 //!
-//! The peer check is defence in depth only: it cannot tell the bridge from another process of the
-//! same user. The bridge, not this client, authenticates anything that changes a session (M2).
+//! The peer check and the handshake are defence in depth only: they cannot tell the bridge
+//! from another process of the same user. The bridge, not this client, authenticates anything
+//! that changes a session (M2).
 
+mod auth;
 mod client;
 mod error;
 mod guard;
 
+pub use auth::{DOMAIN, MAC_BYTES, compute_mac};
 pub use client::{Client, Config, Item};
 pub use error::Error;
-pub use guard::{check_peer, check_socket_file, current_uid};
+pub use guard::{check_peer, check_socket_file, current_uid, read_secret, secret_and_channel};
