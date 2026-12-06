@@ -4,14 +4,15 @@ trap ':' INT
 umask 077
 cd -- "$(dirname -- "$0")/../.." || exit 1
 
-mode=${1:-}
-if [[ $# -gt 1 || ( -n $mode && $mode != --self-check ) ]]; then
+if [[ $# -ne 0 && ( $# -ne 1 || ${1:-} != --self-check ) ]]; then
     echo 'Usage: bash scripts/attended/t24.sh [--self-check]' >&2
     exit 2
 fi
+mode=${1:-}
 
+manifest=$PWD/Cargo.toml
 runner() {
-    cargo run --quiet --offline -p gentle-remote-attended-run --example gentle-remote-attended-run -- "$@"
+    cargo run --quiet --offline --manifest-path "$manifest" -p gentle-remote-attended-run --example gentle-remote-attended-run -- "$@"
 }
 
 flags=()
@@ -23,6 +24,10 @@ failed=0
 observe() {
     local id=$1 title=$2
     shift 2
+    if (( failed )); then
+        summary+=("$id SKIPPED")
+        return
+    fi
     echo
     echo "=== $id $title ==="
     if "$@"; then
@@ -48,9 +53,23 @@ refuse_change() {
         cmp -s "$state/before.bin" "$victim/registry.bin"
 }
 
+refuse_rotation() {
+    local expected=$1 output rc=0
+    shift
+    cp -- "$victim/registry.bin" "$state/before.bin" || return 1
+    output=$(step "$@" rotate) || rc=$?
+    echo "Refused rotation exit: $rc (expected $expected)"
+    [[ $rc == "$expected" && -z $output && ! -e $victim/next-key.bin ]] &&
+        cmp -s "$state/before.bin" "$victim/registry.bin"
+}
+
 rotate_check() {
     local before rotated after prefix='Fingerprint: '
     before=$(step start-check) || return 1
+    if [[ $mode == --self-check ]]; then
+        refuse_rotation 23 --test-generation 1 &&
+            refuse_rotation 20 --cancel-prompt || return 1
+    fi
     rotated=$(step rotate) || return 1
     after=$(step start-check) || return 1
     echo "$rotated"
@@ -63,18 +82,19 @@ rotate_check() {
 refuse_old_passphrase() {
     local output rc=0
     cp -- "$victim/registry.bin" "$state/before.bin" || return 1
-    output=$(step revoke phoneA 2> "$state/old-passphrase.err") || rc=$?
+    output=$(step revoke phoneA) || rc=$?
     echo "Old-passphrase revoke exit: $rc"
-    [[ $rc == 20 && -z $output ]] &&
-        cmp -s "$state/old-passphrase.err" <(echo 'REFUSED: signing failed: user presence not given') &&
+    [[ $rc == 23 && -z $output ]] &&
         cmp -s "$state/before.bin" "$victim/registry.bin"
 }
 
 re_pair() {
-    local rotated=()
-    [[ $mode != --self-check ]] || rotated=(--test-generation 1)
-    step ${rotated[@]+"${rotated[@]}"} revoke phoneA &&
-        step ${rotated[@]+"${rotated[@]}"} pair phoneA
+    if [[ $mode == --self-check ]]; then
+        (cd -- "$state" && victim=host step --test-generation 1 revoke phoneA) &&
+            step --test-generation 1 pair phoneA
+    else
+        step revoke phoneA && step pair phoneA
+    fi
 }
 
 rogue_setup() {
@@ -116,18 +136,16 @@ ceremony() {
 
     echo "State: $state"
     observe AT1 'Setup: type a new passphrase twice; press Return after each entry.' step setup
-    if (( ! failed )); then
-        observe AT2 'Pair phoneA: type the current passphrase and press Return.' step pair phoneA
-        observe AT2b 'Save phoneA-pin (no prompt).' step pin-save phoneA-pin
-        observe AT3 'Refuse phoneB: press Ctrl-C at the passphrase prompt.' refuse_change
-        observe AT4 'Rotate: type the old passphrase, then a new one twice. Start and pin checks need no input.' rotate_check
-        if [[ $mode == --self-check ]]; then
-            observe AT5a 'Refuse the old passphrase without changing the registry.' refuse_old_passphrase
-        fi
-        observe AT5 'Revoke and re-pair phoneA: enter the new passphrase for each change.' re_pair
-        observe AT6 'Swap in an unrelated registry; the original pin must refuse it (no prompt).' rogue_setup
-        observe AT7 'Wipe registry and key; start must fail closed (no prompt).' wipe_check
+    observe AT2 'Pair phoneA: type the current passphrase and press Return.' step pair phoneA
+    observe AT2b 'Save phoneA-pin (no prompt).' step pin-save phoneA-pin
+    observe AT3 'Refuse phoneB: press Ctrl-C at the passphrase prompt.' refuse_change
+    observe AT4 'Rotate: type the old passphrase, then a new one twice. Start and pin checks need no input.' rotate_check
+    if [[ $mode == --self-check ]]; then
+        observe AT5a 'Refuse the old passphrase without changing the registry.' refuse_old_passphrase
     fi
+    observe AT5 'Revoke and re-pair phoneA: enter the new passphrase for each change.' re_pair
+    observe AT6 'Swap in an unrelated registry; the original pin must refuse it (no prompt).' rogue_setup
+    observe AT7 'Wipe registry and key; start must fail closed (no prompt).' wipe_check
     echo
     echo OBSERVED
     for result in "${summary[@]}"; do echo "$result"; done

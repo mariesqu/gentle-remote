@@ -146,13 +146,15 @@ impl Ceremony<'_> {
                 println!("Fingerprint: {}", writer.apply(change)?.fingerprint);
             }
             ["rotate"] => {
-                let old = PassphraseSigner::open(
-                    &key,
+                let prompt = if cancel {
+                    answers([])
+                } else {
                     answers([self.ask(
                         "authorize rotation with the old signing key",
                         self.test_generation,
-                    )?]),
-                )?;
+                    )?])
+                };
+                let old = PassphraseSigner::open(&key, prompt)?;
                 let mut writer = RegistryWriter::open(&registry, &old)?;
                 let staged = self.dir.join("next-key.bin");
                 let next_generation = match self.test_generation {
@@ -164,14 +166,20 @@ impl Ceremony<'_> {
                     None => None,
                 };
                 let new = self.create_key(&staged, next_generation)?;
-                let proof = prove_rotation(&new, &old.public_key(), writer.next_counter())?;
-                let result = writer.apply(Change::Rotate {
-                    new_key: new.public_key(),
-                    proof: Some(proof),
-                });
-                // Even a directory sync error may mean the registry was already installed.
+                let result = prove_rotation(&new, &old.public_key(), writer.next_counter())
+                    .map_err(WriterError::Sign)
+                    .and_then(|proof| {
+                        writer.apply(Change::Rotate {
+                            new_key: new.public_key(),
+                            proof: Some(proof),
+                        })
+                    });
+                // DirSync means the registry was already installed. Other failures
+                // preceded installation, so this invocation's staged key is not live.
                 if result.is_ok() || matches!(result, Err(WriterError::DirSync { .. })) {
                     fs::rename(staged, key)?;
+                } else {
+                    fs::remove_file(staged)?;
                 }
                 println!("Fingerprint: {}", result?.fingerprint);
             }
@@ -259,7 +267,7 @@ fn run(args: &[String]) -> Result<ExitCode> {
     let cancel = test && rest.first().is_some_and(|arg| arg == "--cancel-prompt");
     if cancel {
         rest = &rest[1..];
-        if !matches!(rest, [cmd, _] if cmd == "pair") {
+        if !matches!(rest, [cmd, _] if cmd == "pair") && !matches!(rest, [cmd] if cmd == "rotate") {
             return Err(USAGE.into());
         }
     }
@@ -267,8 +275,9 @@ fn run(args: &[String]) -> Result<ExitCode> {
     if !dir.symlink_metadata()?.is_dir() {
         return Err("--dir must point to an existing state directory, not a symlink".into());
     }
+    let dir = dir.canonicalize()?;
     Ceremony {
-        dir,
+        dir: &dir,
         test_generation,
     }
     .run(rest, cancel)?;
@@ -281,17 +290,18 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("REFUSED: {err}");
+            let sign_error = match err.downcast_ref::<WriterError>() {
+                Some(WriterError::Sign(err)) => Some(err),
+                _ => err.downcast_ref::<SignError>(),
+            };
             ExitCode::from(
                 match (
-                    err.downcast_ref::<WriterError>(),
+                    sign_error,
                     err.downcast_ref::<PhoneCheckError>(),
                     err.downcast_ref::<StartError>(),
                 ) {
-                    (
-                        Some(WriterError::Sign(SignError::Cancelled | SignError::PresenceNotGiven)),
-                        _,
-                        _,
-                    ) => 20,
+                    (Some(SignError::Cancelled), _, _) => 20,
+                    (Some(SignError::PresenceNotGiven), _, _) => 23,
                     (
                         _,
                         Some(PhoneCheckError::Refused(
