@@ -17,16 +17,44 @@ die() { echo "$*" >&2; exit 1; }
 usage() { die "Usage: bash install.sh --check | --rollback | <domain> <linux-issuer-binary>"; }
 stop() { systemctl stop "${units[@]}"; }
 
+finish_install() {
+    local status=$1
+    if [[ -n ${stage:-} ]]; then rm -rf -- "$stage"; fi
+    if [[ ${caddy_masked:-0} == 1 ]]; then
+        systemctl disable caddy.service || true
+        systemctl unmask --runtime caddy.service || true
+    fi
+    if (( status != 0 )); then
+        if [[ ${switching:-0} == 1 ]]; then
+            echo 'Switch started but did not complete. Follow the rollback section.' >&2
+        else
+            echo 'Stopped before switch. Do not roll back; check the current release and correct the error.' >&2
+        fi
+    fi
+}
+
 activate() {
-    local release=$1 unit
+    local release=$1 unit config=$1/Caddyfile secured=
     ln -sfnT "$release" "$base/current"
     for unit in "${units[@]:0:2}"; do
         install -m 0644 "$release/$unit" "/etc/systemd/system/$unit"
     done
-    install -m 0644 "$release/Caddyfile" /etc/caddy/Caddyfile
+    if ! grep -Eq '^[[:space:]]*admin off$' "$config"; then
+        # Legacy bundles had no global options. Never re-enable their admin listener.
+        secured=$(mktemp "$base/.caddy.XXXXXXXX")
+        { echo '{'; echo '    admin off'; echo '}'; cat "$config"; } > "$secured"
+        config=$secured
+    fi
+    install -m 0644 "$config" /etc/caddy/Caddyfile
+    if [[ -n $secured ]]; then unlink "$secured"; fi
+    if [[ ${caddy_masked:-0} == 1 ]]; then
+        systemctl unmask --runtime caddy.service
+        caddy_masked=0
+    fi
     systemctl daemon-reload
-    systemctl enable --now "${units[@]}"
-    systemctl reload caddy.service
+    systemctl enable --now "${units[@]:0:2}"
+    systemctl enable caddy.service
+    systemctl restart caddy.service
 }
 
 health() {
@@ -64,7 +92,7 @@ rollback_release() {
 }
 
 package_release() (
-    local bundle built=$stage/release artifact unit
+    local built=$stage/release artifact unit
     bundle=$(mktemp -d "$base/.release.XXXXXXXX")
     trap 'rm -rf -- "$bundle"' EXIT
     chown root:root "$stage"
@@ -82,7 +110,8 @@ package_release() (
     for unit in "${units[@]:0:2}"; do install -m 0644 "$here/$unit" "$bundle/$unit"; done
     sed "s/@RELAY_HOST@/$host/g" "$here/Caddyfile.in" > "$bundle/Caddyfile"
     sed "s/@RELAY_HOST@/$host/g" "$here/relay.env.in" > "$bundle/relay.env"
-    caddy validate --adapter caddyfile --config "$bundle/Caddyfile"
+    caddy validate --adapter caddyfile --config "$bundle/Caddyfile" ||
+        die 'Candidate Caddy config rejected before switch. Do not roll back.'
     mv -T "$bundle" "$release"
 )
 
@@ -93,8 +122,10 @@ switch_release() {
         marker=$(mktemp "$base/.previous.XXXXXXXX")
         echo "$current" > "$marker"
         mv -Tf "$marker" "$base/previous"
+        switching=1
         stop
     fi
+    switching=1
     activate "$release"
     health
 }
@@ -119,6 +150,7 @@ if [[ $1 == --rollback ]]; then
     exit 0
 fi
 
+trap 'finish_install "$?"' EXIT
 host=relay.$1
 label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
 [[ ${#host} -le 253 && $1 =~ ^$label(\.$label)+$ ]] || die "Use a lowercase DNS domain without a scheme or trailing dot."
@@ -136,7 +168,7 @@ fi
 
 # The owner has verified SSH on TCP 22 and that this dedicated host has no other allow rules.
 apt-get update
-apt-get install -y ca-certificates curl git jq openssl ufw xz-utils
+apt-get install -y ca-certificates curl git iproute2 jq openssl ufw xz-utils
 grep -qx 'IPV6=yes' /etc/default/ufw || die "Enable IPv6 filtering in /etc/default/ufw before deployment."
 LC_ALL=C ufw show added | while IFS= read -r rule; do
     case "$rule" in
@@ -145,14 +177,6 @@ LC_ALL=C ufw show added | while IFS= read -r rule; do
         *) die "Unexpected UFW configuration; stop and verify the dedicated VPS." ;;
     esac
 done
-ufw default deny incoming
-ufw default allow outgoing
-ufw allow 22/tcp
-ufw allow 80/tcp
-ufw allow 443/tcp
-ufw --force enable
-apt-get install -y caddy
-
 for account in gentle-orca-relay gentle-relay-issuer gentle-relay-build; do
     if ! id "$account" >/dev/null 2>&1; then
         useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$account"
@@ -161,7 +185,6 @@ done
 install -d -m 0755 "$base/releases"
 install -d -m 0700 "$etc"
 install -d -m 0700 -o gentle-relay-issuer -g gentle-relay-issuer "$(dirname "$keys")"
-echo "$origin" > "$etc/origin"
 
 inputs=("$issuer" "$here/install.sh")
 for template in "${templates[@]}"; do inputs+=("$here/$template"); done
@@ -169,7 +192,8 @@ release_id=$({ sha256sum -- "${inputs[@]}" | cut -c1-64; echo "$origin"; } | sha
 release=$base/releases/$release_id
 if [[ ! -d "$release" ]]; then
     stage=$(mktemp -d "$base/.build.XXXXXXXX")
-    trap 'rm -rf -- "$stage"' EXIT
+    admin_listener=$(ss -H -ltn 'sport = :2019')
+    [[ -z $admin_listener ]] || die 'A listener on TCP 2019 must be disabled before running the build.'
     chown gentle-relay-build:gentle-relay-build "$stage"
     # Fetch and build as an unprivileged account, never as root or a runtime user.
     runuser -u gentle-relay-build -- env HOME="$stage" bash -ceu '
@@ -197,9 +221,16 @@ if [[ ! -d "$release" ]]; then
         pnpm --filter @orca-cloud/relay build
         git diff --exit-code HEAD --
     ' _ "$pin" "$node" "$pnpm" "$arch"
+    if ! command -v caddy >/dev/null; then
+        # Prevent the package from starting a stock Caddyfile with admin enabled.
+        systemctl mask --runtime caddy.service
+        caddy_masked=1
+        apt-get install -y caddy
+    fi
     package_release
 fi
 
+[[ -e "$etc/origin" ]] || echo "$origin" > "$etc/origin"
 if [[ ! -e "$keys" ]]; then
     runuser -u gentle-relay-issuer -- "$release/gentle-remote-issuer" --key-file "$keys" keygen --issuer "$origin" >/dev/null
 fi
@@ -209,4 +240,10 @@ if [[ ! -s "$etc/assignment.env" ]]; then
     unset assignment
 fi
 
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow 22/tcp
+ufw allow 80/tcp
+ufw allow 443/tcp
+ufw --force enable
 switch_release

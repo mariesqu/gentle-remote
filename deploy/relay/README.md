@@ -8,7 +8,7 @@
 | 4. TLS certificate | Caddy provisioning a publicly trusted certificate; an HTTP-to-HTTPS redirect. | Check the redirect and health commands from a separate network. Stop if certificate validation fails; never bypass TLS verification. | HTTP redirects to the same hostname over HTTPS; the HTTPS request validates the hostname and chain. |
 | 5. Public health and WSS | JSON for health, readiness and JWKS; an unauthenticated WebSocket upgrade is rejected. | Run the outside checks below. Have the verifier exercise one authenticated assignment and control handshake against this origin. | Health and non-degraded readiness return 200, JWKS has only public P-256 keys, the no-token upgrade returns 401, and authorized assignment returns the exact origin and the host proof succeeds. |
 | 6. Firewall | UFW status, external TCP scan and provider firewall rules. | Use the commands below and repeat the external verification for each published address. | Only TCP 22 (operator network), 80 (ACME/redirect) and 443 (HTTPS/WSS) are allowed; 18080/18081 and admin paths are not public. The Gentle Shell machine needs no inbound listener. |
-| 7. Rollback | The preceding release's health result, or disabled services on a first install. | If activation or validation fails, stop and follow the rollback section. Do not regenerate the keys or reopen ports. | The previous bundle serves the same origin again, or nothing serves the relay on a first installation. |
+| 7. Rollback | The preceding release's health result, or disabled services on a first install. | If the switch started and activation or outside checks fail, follow rollback. If the installer stopped before the switch, leave the current release serving and correct the error; do not roll back. | The previous bundle serves the same origin again, or nothing serves the relay on a first installation. |
 
 Replace placeholders before running commands. Use a dedicated x86-64 or ARM64 Ubuntu 24.04 VPS without other workloads, exposed containers, pre-existing Caddy sites or custom firewall/forwarding rules. Use provider ingress rules to limit TCP 22 to the operator network and permit TCP 80/443 from the internet, for both IP families as applicable; deny all other ingress. Keep the provider console available; stop at any unexpected SSH prompt, DNS result, firewall rule or command failure. Do not run the installer on the Mac.
 
@@ -80,7 +80,7 @@ On the VPS, stream the following command's stdout directly to the verifier's pri
 
 `sudo -u gentle-relay-issuer /opt/gentle-relay/current/gentle-remote-issuer --key-file /var/lib/gentle-relay-issuer/key.json mint --sub '<test-subject>' --prof '<test-profile>' --host-id '<relay-host-id>'`
 
-In the verifier, use that token in memory: call `assign(origin, token, hostKey.relayHostId)` and require HTTP 200 with `cellUrl === origin` before dialing. Call `connectControl` with the same `origin`, `token`, `hostKey` and the response's `assignmentEpoch` as `epoch` and `lease`. Pass only if the helper verifies the challenge transcript and receives `host-hello-ack` within 15 seconds; then close the socket. Stop on a mismatch or timeout; record only pass/fail and status, not tokens, leases or frames.
+In the verifier, use that token in memory: call `assign(origin, token, hostKey.relayHostId)` and require HTTP 200 with `cellUrl === origin` before dialing. Call `connectControl` with the same `origin`, `token`, `hostKey` and `epoch: response.body.assignmentEpoch` and `lease: response.body.lease` (where `response` is the object returned by `assign`). The lease is a separate credential: keep it in memory and never log it. Pass only if the helper verifies the challenge transcript and receives `host-hello-ack` within 15 seconds; then close the socket. Stop on a mismatch or timeout; record only pass/fail and status, not tokens, leases or frames.
 
 ## Rotate and roll back
 
@@ -92,7 +92,9 @@ sudo -u gentle-relay-issuer /opt/gentle-relay/current/gentle-remote-issuer --key
 
 Verify the public JWKS again. The new key is published immediately and starts signing after the default 900 seconds. The previous key remains published past the lifetime of its tokens, expiry grace and relay cache. Do not shorten the delay or roll back the key file.
 
-To stop the services and restore the previous installed bundle on the same VPS, from the deployment checkout:
+Caddy runs with `admin off` and is restarted for config changes; there is no unauthenticated local API for build code to reach. The build runs before a fresh Caddy package can start. If the installer reports an existing TCP 2019 listener, stop and have the VPS operator disable it before retrying. For a legacy Caddy install, use `sudoedit /etc/caddy/Caddyfile` to add `admin off` to the global options, validate with `sudo caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile`, then run `sudo systemctl restart caddy.service` and recheck health before retrying.
+
+If the installer says **Stopped before switch**, do **not** roll back: check the current release using the outside health checks (skip if this is the first install), fix the error and retry. Use rollback only once a switch has started and activation or outside verification fails. From the deployment checkout:
 
 ```bash
 sudo bash deploy/relay/install.sh --rollback
