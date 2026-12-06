@@ -130,30 +130,31 @@ fn revocation_closes_only_the_removed_devices_sessions_and_repair_needs_a_pair_r
 }
 
 #[test]
-fn duplicate_connection_key_is_denied_until_the_binding_is_unambiguous() {
+fn duplicate_connection_key_is_refused_and_revocation_leaves_the_proof_denied() {
     let (_dir, path, signer) = fixture();
     let mut writer = create(&path, &signer);
-    let (original, duplicate) = (Phone::new(1), Phone::new(1));
+    let original = Phone::new(1);
     original.pair(&mut writer);
     let mut gate = RevocationGate::open(&path).unwrap();
     let old = original.authorize(&gate).unwrap();
     let mut sessions = MemorySessions::default();
     sessions.register(old.device_key(), 1);
 
-    duplicate.pair(&mut writer);
+    let mut duplicate = writer.devices().devices()[0].device().clone();
+    duplicate.approval_key = Phone::new(1).approval;
+    let duplicate = Device::new(duplicate, vec![]).unwrap();
+    assert!(matches!(
+        writer.apply(Change::Pair(duplicate)),
+        Err(WriterError::DuplicateDevice)
+    ));
+    writer
+        .apply(Change::Revoke(original.approval.clone()))
+        .unwrap();
     let removed = gate.reload(&path, &mut sessions).unwrap();
     assert_eq!(removed.devices(), std::slice::from_ref(&old));
     assert_eq!(removed.closed_count(), 1);
     assert!(!sessions.contains(old.device_key(), 1));
     assert_eq!(original.authorize(&gate), Err(Denied));
-
-    writer.apply(Change::Revoke(original.approval)).unwrap();
-    let removed = gate.reload(&path, &mut sessions).unwrap();
-    assert!(removed.devices().is_empty());
-    assert_eq!(removed.closed_count(), 0);
-    let current = duplicate.authorize(&gate).unwrap();
-    assert!(current.approval_key() == &duplicate.approval);
-    assert!(!sessions.contains(current.device_key(), 1));
 }
 
 #[test]

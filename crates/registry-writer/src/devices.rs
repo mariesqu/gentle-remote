@@ -17,6 +17,7 @@ use crate::WriterError;
 use gentle_remote_e2ee::DeviceKey;
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 /// Domain-separation tag, the first bytes of the digest preimage.
 pub const LIST_TAG: &[u8] = b"gentle-remote/v1/devices-list";
@@ -129,7 +130,7 @@ impl Device {
 pub struct DeviceList(Vec<Device>);
 
 impl DeviceList {
-    /// Validates every device, sorts them; two devices with the same approval key are refused.
+    /// Validates and sorts devices; duplicate approval or connection keys are refused.
     pub fn new(mut devices: Vec<Device>) -> Result<Self, WriterError> {
         if devices.len() > MAX_DEVICES {
             return Err(WriterError::BadList("too many devices"));
@@ -142,6 +143,14 @@ impl DeviceList {
             .windows(2)
             .any(|w| w[0].sort_key() == w[1].sort_key())
         {
+            return Err(WriterError::DuplicateDevice);
+        }
+        Self::with_unique_connection_keys(devices)
+    }
+
+    fn with_unique_connection_keys(devices: Vec<Device>) -> Result<Self, WriterError> {
+        let mut keys = BTreeSet::new();
+        if devices.iter().any(|d| !keys.insert(d.device().device_key)) {
             return Err(WriterError::DuplicateDevice);
         }
         Ok(Self(devices))
@@ -240,7 +249,7 @@ impl DeviceList {
         if !r.0.is_empty() {
             return Err(BAD);
         }
-        Ok(Self(devices))
+        Self::with_unique_connection_keys(devices)
     }
 }
 

@@ -47,7 +47,7 @@ impl Signer for Gate {
 fn trusted(label: &str, level: ClaimedSecurityLevel, verified: bool) -> TrustedDevice {
     let key = SoftwareSigner::generate().public_key();
     TrustedDevice {
-        device_key: [0x42; 32],
+        device_key: Sha256::digest(label.as_bytes()).into(),
         approval_key: ApprovalKey::from_sec1(&key).unwrap(),
         claimed_level: level,
         label: DeviceLabel::new(label).unwrap(),
@@ -637,6 +637,36 @@ fn the_device_list_encoding_matches_the_documented_bytes() {
     let mut empty = LIST_TAG.to_vec();
     empty.extend_from_slice(&0u32.to_be_bytes());
     assert_eq!(DeviceList::default().encode(), empty);
+}
+
+#[test]
+fn duplicate_connection_keys_are_refused_without_signing_or_writing() {
+    let a = phone("a");
+    let mut duplicate = phone("b").device().clone();
+    duplicate.device_key = a.device().device_key;
+    let b = Device::new(duplicate, vec![]).unwrap();
+
+    let mut entries = [a.device(), b.device()];
+    entries.sort_by_key(|d| Sha256::digest(d.approval_key.as_bytes()));
+    let mut bytes = [LIST_TAG, &2u32.to_be_bytes()].concat();
+    bytes.extend(entries.into_iter().flat_map(|d| entry(d, &[])));
+    let decoded = DeviceList::decode(&bytes).err();
+    let constructed = DeviceList::new(vec![a.clone(), b.clone()]).err();
+
+    let (_dir, path) = paths();
+    let signer = Gate::new();
+    let mut writer = genesis(&signer, &path);
+    writer.apply(Change::Pair(a)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let counter = writer.head().counter();
+    signer.calls.set(0);
+    let paired = writer.apply(Change::Pair(b)).err();
+    for error in [constructed, decoded, paired] {
+        assert!(matches!(error, Some(WriterError::DuplicateDevice)));
+    }
+    assert_eq!(signer.calls.get(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(writer.head().counter(), counter);
 }
 
 #[test]
