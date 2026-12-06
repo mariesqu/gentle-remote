@@ -152,6 +152,7 @@ impl RevocationGate {
     fn load_snapshot(path: &Path, seen: Option<Head>) -> Result<Self, WriterError> {
         let loaded = load(path)?;
         if let Some(seen) = seen {
+            // Defence in depth: the indexed record and digest check already imply this counter bound.
             let extends = loaded.head.counter() >= seen.counter
                 && usize::try_from(seen.counter - 1)
                     .ok()
@@ -215,8 +216,6 @@ impl RevocationGate {
         }
     }
 
-    // `load` guarantees unique connection keys; refuse the entire snapshot if that
-    // invariant is ever broken, rather than selecting an approval key.
     fn allowed_devices(loaded: Loaded) -> Result<BTreeMap<[u8; 32], DeviceRef>, WriterError> {
         let mut devices = BTreeMap::new();
         for entry in loaded.devices.devices() {
@@ -225,6 +224,7 @@ impl RevocationGate {
                 device_key: DeviceKey::from_trusted_bytes(device.device_key),
                 approval_key: device.approval_key.clone(),
             };
+            // Defence in depth: the loader already refuses duplicate device keys.
             if devices.insert(device.device_key, reference).is_some() {
                 return Err(WriterError::DuplicateDevice);
             }

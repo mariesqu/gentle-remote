@@ -306,3 +306,82 @@ fn reload_refuses_a_fork_at_the_same_counter() {
     assert_eq!(a.authorize(&gate), Err(Denied));
     assert_eq!(b.authorize(&gate), Err(Denied));
 }
+
+#[test]
+fn edited_device_key_bytes_fail_closed_without_rewriting_the_registry() {
+    let (_dir, path, signer) = fixture();
+    let mut writer = create(&path, &signer);
+    let (a, b) = (Phone::new(1), Phone::new(2));
+    a.pair(&mut writer);
+    b.pair(&mut writer);
+    let original = std::fs::read(&path).unwrap();
+    // Both entries use the same label and an empty allowlist, hence equal widths.
+    let end = original.len();
+    let entry = 104 + "phone".len() - 1;
+    let first_key = original[end - entry - 32..end - entry].to_vec();
+    for duplicate in [false, true] {
+        let mut gate = RevocationGate::open(&path).unwrap();
+        let mut sessions = MemorySessions::default();
+        let ak = a.authorize(&gate).unwrap().device_key();
+        let bk = b.authorize(&gate).unwrap().device_key();
+        sessions.register(ak, 1);
+        sessions.register(bk, 2);
+        let mut edited = original.clone();
+        if duplicate {
+            edited[end - 32..].copy_from_slice(&first_key);
+        } else {
+            edited[end - 1] ^= 1;
+        }
+        std::fs::write(&path, &edited).unwrap();
+        let error = gate.reload(&path, &mut sessions).unwrap_err();
+        if duplicate {
+            assert!(matches!(error.source_error(), WriterError::DuplicateDevice));
+        } else {
+            assert!(matches!(
+                error.source_error(),
+                WriterError::DevicesDigestMismatch
+            ));
+        }
+        assert_eq!(error.removed().closed_count(), 2);
+        assert!(!sessions.contains(ak, 1));
+        assert!(!sessions.contains(bk, 2));
+        assert_eq!(a.authorize(&gate).unwrap_err().to_string(), "unauthorized");
+        assert_eq!(b.authorize(&gate), Err(Denied));
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
+        std::fs::write(&path, &original).unwrap();
+    }
+}
+
+#[test]
+fn missing_file_then_higher_fork_cannot_replace_a_retained_head() {
+    let (dir, path, signer) = fixture();
+    let mut writer = create(&path, &signer);
+    let fork_path = dir.path().join("fork.bin");
+    std::fs::copy(&path, &fork_path).unwrap();
+    let mut fork = RegistryWriter::open(&fork_path, &signer).unwrap();
+    let (a, b, c) = (Phone::new(1), Phone::new(2), Phone::new(3));
+    a.pair(&mut writer);
+    b.pair(&mut fork);
+    c.pair(&mut fork);
+    assert!(load(&fork_path).unwrap().head.counter() > load(&path).unwrap().head.counter());
+    let mut gate = RevocationGate::open(&path).unwrap();
+    let mut sessions = MemorySessions::default();
+    let key = a.authorize(&gate).unwrap().device_key();
+    sessions.register(key, 1);
+    let missing = dir.path().join("missing.bin");
+    let err = gate.reload(&missing, &mut sessions).unwrap_err();
+    assert!(matches!(err.source_error(), WriterError::Missing));
+    assert!(!missing.exists());
+    assert_eq!(err.removed().closed_count(), 1);
+    assert!(!sessions.contains(key, 1));
+    let before = std::fs::read(&fork_path).unwrap();
+    for _ in 0..2 {
+        let err = gate.reload(&fork_path, &mut sessions).unwrap_err();
+        assert!(matches!(err.source_error(), WriterError::Rollback));
+        assert_eq!(a.authorize(&gate), Err(Denied));
+        assert_eq!(b.authorize(&gate), Err(Denied));
+        assert_eq!(std::fs::read(&fork_path).unwrap(), before);
+    }
+    gate.reload(&path, &mut sessions).unwrap();
+    assert_eq!(a.authorize(&gate).unwrap().device_key(), key);
+}

@@ -14,7 +14,6 @@
 //! list has exactly one encoding. A revoked device is simply absent.
 
 use crate::WriterError;
-use gentle_remote_e2ee::DeviceKey;
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -189,7 +188,7 @@ impl DeviceList {
             return Err(BAD);
         }
         let count = u32::from_be_bytes(r.array()?) as usize;
-        // No entry is smaller than `MIN_ENTRY`, so the input length bounds what is possible.
+        // Defence in depth: the count cap and exact reads enforce the bounds.
         let possible = r.0.len() / MIN_ENTRY;
         if count > MAX_DEVICES || count > possible {
             return Err(BAD);
@@ -226,10 +225,10 @@ impl DeviceList {
                 names.push(String::from_utf8(r.take(l)?.to_vec()).map_err(|_| BAD)?);
             }
             // Structural decode only: registry loading verifies the signed digest before use.
-            let device_key = DeviceKey::from_trusted_bytes(r.array()?);
+            let device_key = r.array::<32>()?;
             let device = Device::new(
                 TrustedDevice {
-                    device_key: *device_key.as_bytes(),
+                    device_key,
                     approval_key: key,
                     claimed_level,
                     label,
