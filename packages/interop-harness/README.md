@@ -13,9 +13,14 @@ cargo test -p gentle-remote-interop-host --test interop -- --ignored --nocapture
 ```
 
 The setup verifies Orca HEAD and archives commit `8e2fc876` into system temp.
-The read-only Orca checkout defaults to `spikes/.upstream/orca` in the script's
-Git worktree, falling back to the same path in the main worktree if absent.
-Set `GENTLE_REMOTE_ORCA_DIR` to override both locations.
+The script uses `GENTLE_REMOTE_ORCA_DIR` if set. Otherwise it looks for the
+read-only Orca checkout at `spikes/.upstream/orca` in the script's Git worktree,
+then at the same path in the main worktree. It determines the main worktree
+from `core.worktree` in the common Git directory when configured, or from the
+parent of that directory in the standard `.git` layout. If the selected path
+is missing or does not have the pinned HEAD, the script exits with an error.
+For a separate Git directory without `core.worktree`, set
+`GENTLE_REMOTE_ORCA_DIR` to the pinned checkout's path.
 pnpm installs from Orca's independent `mobile/pnpm-lock.yaml` with a frozen
 lockfile and lifecycle scripts disabled. Reuse the printed scratch path for
 subsequent runs; remove that scratch directory when finished. A normal
