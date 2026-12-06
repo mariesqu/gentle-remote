@@ -56,7 +56,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T27 | S1, S7 | Build and test the deterministic re-vendor script: resolve runtime, platform and type dependencies from declared roots, copy pinned Git blobs and the MIT licence unchanged, and emit the path/checksum manifest. Reject missing or unexpected inputs. | writer | ~130–200 | — | T2 | done (this PR) |
 | T28 | S1, S7 | Add required integrity and upstream-provenance CI, including pass and drift-rejection tests. Verify the exact path set and bytes against the pin; keep upstream fetching out of builds and test setup. | writer | ~70–110 | — | T27 | done (this PR), CI wiring pending owner |
 | T29 | S1, S7 | Switch the mobile resolver, Metro and TypeScript to the in-tree pin. Preserve the app-local lazy entry, locked dependency resolution and explicit types; update build instructions and release notices. | writer | ~50–90 | — | T28 | pending |
-| T30 | S1, S7 | Switch the EPIC-3 T23 Node harness to the same pin, preserving scratch staging, the frozen Orca lockfile and scripts-disabled install, the test-only secure-random shim, and Rust interop assertions. | writer | ~70–120 | — | T28 | pending |
+| T30 | S1, S7 | Switch the EPIC-3 T23 Node harness to the same pin with its own pinned lockfile and a frozen, scripts-disabled install; preserve the test-only secure-random shim and Rust interop assertions. | writer | ~70–120 | — | T28 | pending |
 | T31 | S1, S7 | Verify Android typecheck, Metro export, dev-client build and emulator self-check from a clean clone, and run EPIC-3 T23 against the Rust host in CI. Add live Android relay binary-frame correctness and performance parity checks for stock versus patched WebSocket receive. | writer | ~100–160 | — | T29, T30, T8 | pending |
 
 **T28:** `node scripts/vendor/orca.mjs verify` checks the snapshot without an upstream checkout. CI wiring pending owner decision.
@@ -193,3 +193,13 @@ Owner instructions (2026-12-06):
 - "perfect it is clear now that code is plumbing, so Im okay to that, I thought we were copying the full mobile app. We can get inspire from orca mobile app and T3 code mobile app (if avaialble as opensource), but the design should follow gentle-shell and gentle-desktop taste"
 - Replacement timing: "After v1 (Recommended)" for replacing the vendored phone plumbing with our own implementation.
 - T27 follow-up: re-vendoring records the same credential-free HTTPS URL for equivalent SSH and HTTPS origins, avoiding false snapshot drift.
+
+### L8
+Owner decision (2026-12-06, T30): "Give the test its own version list (Recommended)". Option description: "Like the app already does: the test lists only the libraries the copied plumbing needs, at Orca's exact versions, in its own lockfile. Small, no extra Orca files, matches the app's setup."
+
+T29/T30 (S1, S7): both consumers read the same in-tree pin. Mobile removed the upstream override; Metro, explicit TypeScript types and the app-local lazy entry still use the app’s locked dependencies. T23 needs only `@noble/hashes` 1.8.0, `tweetnacl` 1.0.3 and `zod` 4.6.7 from Orca’s mobile lockfile. The imported pairing schema, crypto primitives and shared handshake use none of the 12 patched packages; the fixture uses Node’s WebSocket and the test-only `expo-crypto` shim. Scratch staging for Orca sources and dependencies is no longer needed.
+
+- Working tree: `cd apps/gentle-mobile && pnpm typecheck` with the override unset exited 0. `npx expo export --platform android --output-dir "$scratch"` from the app exited 0 (780 modules, 2.6 MB Hermes bundle; existing `@noble/hashes/crypto.js` export warning).
+- `bash packages/interop-harness/scripts/prepare-orca.sh` exited 0 (`--frozen-lockfile --ignore-scripts`, three dependencies). After `. "$HOME/.cargo/env"`, `cargo test -p gentle-remote-interop-host --test interop -- --ignored --nocapture` exited 0 (one Rust test passed, all four T23 PASS lines).
+- `node scripts/vendor/orca.mjs verify` exited 0. The snapshot, Rust assertions and shim were not edited.
+- Clean-clone verification is pending: `git clone --no-local` does not include this uncommitted diff. T29 and T30 stay pending until the candidate can be verified from a clean clone without `spikes/.upstream`.
