@@ -5,6 +5,10 @@ Native Rust remote access and mobile companion for Gentle Shell (CLI/TUI session
 ## North star
 Continue the exact same Gentle Shell terminal session from a trusted phone over cellular. Reuse upstream infrastructure and domain logic; implement permanent native Rust host components from day one. No shortcuts requiring later replacement.
 
+## Third-party code
+
+See [Third-party notices](THIRD_PARTY_NOTICES.md) for Orca attribution and dependency licences.
+
 ## Documentation
 - [AGENTS.md](AGENTS.md)
 - [docs/VISION.md](docs/VISION.md)
