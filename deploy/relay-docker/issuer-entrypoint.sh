@@ -4,6 +4,7 @@ umask 077
 key=${GENTLE_REMOTE_ISSUER_KEY_FILE:?}
 case "${1:-serve}" in
     serve)
+        [ "$#" -le 1 ] || { echo 'serve takes no arguments; its bind is fixed by Compose' >&2; exit 1; }
         if [ ! -e "$key" ]; then
             # Keep the key and the keygen output inside the container.
             gentle-remote-issuer keygen --issuer "${ISSUER_ORIGIN:?}" >/dev/null

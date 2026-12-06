@@ -17,14 +17,14 @@ The Docker provider must use the selected shared network and expose entrypoints 
 
 ```bash
 umask 077
-mkdir -p "$HOME/.config/gentle-relay"
+mkdir -p -m 700 "$HOME/.config/gentle-relay"
 settings="$HOME/.config/gentle-relay/relay-settings"
 if [ ! -e "$settings" ] && [ ! -L "$settings" ]; then
   install -m 600 deploy/relay-docker/relay-settings.example "$settings"
 fi
 ```
 
-Edit that file privately. Do not source it or print the resolved Compose config (the assignment key is in the relay's container environment; Docker access is privileged). Avoid shell/Compose overrides of these settings; the script manages `BUILD_TAG`.
+Use one settings file per caller-owned directory (mode `0700`, not a symlink); the deploy lock and release state live alongside it. Edit that file privately. Do not source it or print the resolved Compose config (the assignment key is in the relay's container environment; Docker access is privileged). Avoid shell/Compose overrides of these settings; the script manages `BUILD_TAG`.
 
 | Setting | Value |
 |---|---|
@@ -66,4 +66,4 @@ To rotate, use the same Compose `exec -T issuer gentle-remote-issuer` command wi
 bash deploy/relay-docker/deploy.sh --settings "$HOME/.config/gentle-relay/relay-settings" rollback
 ```
 
-Build failures before the switch leave the current release alone; do not roll back those. After a failed or interrupted switch, rollback starts the last verified images without a build/pull. After a successful switch with failed outside checks it starts the prior images. With no previous images it stops the stack without removing volumes. Keep the deployment environment and private release files in place, and do not prune retained images. Rollback is image-only; establish SQLite compatibility and secure volume backups before advancing the upstream pin. A failed rollback or unexpected listener requires operator investigation, not repeated rollback commands.
+Build failures before the switch leave the current release alone; do not roll back those. After a failed or interrupted switch, rollback starts the last verified images without a build/pull or public DNS checks. Verify public ingress separately once DNS is healthy. After a successful switch with failed outside checks it starts the prior images. With no previous images it stops the stack without removing volumes. Keep the deployment environment and private release files in place, and do not prune retained images. Rollback is image-only; establish SQLite compatibility and secure volume backups before advancing the upstream pin. A failed rollback or unexpected listener requires operator investigation, not repeated rollback commands.
