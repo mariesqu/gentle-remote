@@ -72,6 +72,16 @@ nmap -6 -n -Pn -sT -p- --open --host-timeout 5m <vps-ipv6>
 
 Skip the IPv6 scan only if no public IPv6 is configured. For dual stack, repeat the HTTPS checks with `curl -4` and `curl -6` (place the switch after `-q`, which must stay first). Expect 308 with the canonical HTTPS location, three successful JSON checks, 401 for no-token upgrade, and 404 for the admin path. A timed-out scan is inconclusive. TCP 22 should appear only from the approved operator network; verify also from a network outside that allowlist. From the VPS, `sudo ufw status verbose` should show active, default deny incoming and only allows for 22/80/443 TCP on both families. Record only statuses, redacted rule summaries and the authenticated check result; the 401 alone does not prove a successful WSS session.
 
+### Authenticated WSS verifier check
+
+Use the [host-proof helper](../../spikes/01-relay-identity/src/host-client.mjs) from a verifier checkout with its spike dependencies already prepared. Use `loadHostKey` with a fresh path in a private temp directory; give only its derived `relayHostId` to the VPS operator. Do not use the spike's issuer or run its `t1-register.mjs`: that script mints with the wrong key and logs part of the lease.
+
+On the VPS, stream the following command's stdout directly to the verifier's private stdin over approved SSH (no terminal output, shell tracing or recording). Use dedicated test subject/profile values:
+
+`sudo -u gentle-relay-issuer /opt/gentle-relay/current/gentle-remote-issuer --key-file /var/lib/gentle-relay-issuer/key.json mint --sub '<test-subject>' --prof '<test-profile>' --host-id '<relay-host-id>'`
+
+In the verifier, use that token in memory: call `assign(origin, token, hostKey.relayHostId)` and require HTTP 200 with `cellUrl === origin` before dialing. Call `connectControl` with the same `origin`, `token`, `hostKey` and the response's `assignmentEpoch` as `epoch` and `lease`. Pass only if the helper verifies the challenge transcript and receives `host-hello-ack` within 15 seconds; then close the socket. Stop on a mismatch or timeout; record only pass/fail and status, not tokens, leases or frames.
+
 ## Rotate and roll back
 
 The issuer creates its own `0600` key under a private directory on the VPS. Do not print, export or copy it; retain it in place across releases. To rotate on the VPS:
@@ -90,11 +100,13 @@ sudo bash deploy/relay/install.sh --rollback
 
 This restores the previous relay, Node, issuer and service/proxy configuration when available, then reruns health. With no previous release it disables the three services. It keeps the firewall, canonical origin, keys and SQLite files; a live rollback drops current sockets and clients must reconnect. Before a future version that changes SQLite schema or issuer key format, arrange a compatible VPS-local recovery plan; this script does not roll back data. After rollback, repeat the external checks, or confirm HTTP/HTTPS relay service is gone if no previous rollout existed.
 
-Local static checks, no network or installation:
+Local checks, no network or installation. The regression script sources installer functions without running the CLI and uses only a fresh temp root and service/network stubs:
 
 ```bash
 bash -n deploy/relay/install.sh
+bash -n deploy/relay/test-rollback.sh
 bash deploy/relay/install.sh --check
+bash deploy/relay/test-rollback.sh
 shellcheck deploy/relay/install.sh
 ```
 
