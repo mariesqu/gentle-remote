@@ -21,6 +21,8 @@ Interim T1 mechanism (not the T2 vendor/extract decision): Metro and TypeScript 
 
 Orca's reused files are **MIT**, copyright © 2026 Lovecast Inc. (Orca's root `LICENSE` at the pin). Preserve that notice with redistributed builds. Expo **58.0.22**, React Native **0.88.1** and react-native-libsodium **1.7.0** match Orca's mobile lockfile versions. Orca's dependency patches are not applied here; its libsodium patch targets iOS only, and the React Native patch set (including WebSocket changes) must be evaluated before claiming transport behavior parity.
 
+The pinned snapshot and full MIT text are credited in the [third-party notices](../../THIRD_PARTY_NOTICES.md). T29 switches the app to the snapshot; the checkout lookup above still applies.
+
 Direct dependency licenses (package manifests):
 
 - MIT: `@noble/hashes`, `@react-native-async-storage/async-storage`, `expo`, `expo-crypto`, `expo-dev-client`, `expo-modules-core`, `expo-secure-store`, `fflate`, `i18next`, `react`, `react-native`, `react-native-libsodium`, `zod`, `@types/node`, `@types/react`, `@types/ws`, `@xterm/xterm`.
