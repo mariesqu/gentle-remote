@@ -27,7 +27,7 @@ All pending. Each implementation row is a separate batch targeting up to about 4
 
 | Task | Specs | Scope | Role | Lines | Days | Depends on | Status |
 |---|---|---|---|---:|---:|---|---|
-| T1 | S1, S7 | Build and typecheck a standalone Android Expo dev client for the pinned Orca transport, E2EE, credential, pairing and reconnect closure; verify build/runtime imports, licenses and sodium loading in an emulator, not just the spike-5 import report. | writer | ~350 | 1–1.5 | Phase 0 | pending |
+| T1 | S1, S7 | Build and typecheck a standalone Android Expo dev client for the pinned Orca transport, E2EE, credential, pairing and reconnect closure; verify build/runtime imports, licenses and sodium loading in an emulator, not just the spike-5 import report. | writer | ~350 | 1–1.5 | none (EPIC-3 T23 harness) | pending |
 | T2 | S1, S7 | Present vendor vs extract with build evidence, update path, attribution and divergence; record the owner-reviewed decision in proposed ADR-0021 (next free number at planning time). | writer | ~100 | 0.5–1 | T1, owner ADR review | pending |
 | T3 | S8, S16, S17 | Write reproducible deployment scripts and runbook for pinned unmodified Orca relay and `crates/issuer` on Linux; cover TLS/WSS, canonical origin, JWKS, private issuer key, firewall and rollback. | writer | ~350 | 0.75–1 | EPIC-2 | pending |
 | T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3 | pending |
