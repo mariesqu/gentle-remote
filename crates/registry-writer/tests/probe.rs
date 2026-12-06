@@ -42,6 +42,7 @@ impl Signer for Count {
 fn dev(label: &str, names: &[&str], level: ClaimedSecurityLevel, att: bool) -> Device {
     Device::new(
         TrustedDevice {
+            device_key: Sha256::digest(label.as_bytes()).into(),
             approval_key: ApprovalKey::from_sec1(&SoftwareSigner::generate().public_key()).unwrap(),
             claimed_level: level,
             label: DeviceLabel::new(label).unwrap(),
@@ -76,6 +77,7 @@ fn adr_encoding(devs: &[Device]) -> Vec<u8> {
             out.push(n.len() as u8);
             out.extend_from_slice(n.as_bytes());
         }
+        out.extend_from_slice(&t.device_key);
     }
     out
 }
@@ -577,6 +579,7 @@ fn fixed_device(secret: u8, label: &str, names: Vec<String>) -> Device {
     let key = SoftwareSigner::from_secret_bytes(&b).unwrap().public_key();
     Device::new(
         TrustedDevice {
+            device_key: b,
             approval_key: ApprovalKey::from_sec1(&key).unwrap(),
             claimed_level: ClaimedSecurityLevel::StrongBox,
             label: DeviceLabel::new(label).unwrap(),
@@ -634,6 +637,7 @@ fn list_at_cap(extra: usize) -> DeviceList {
         let key = SoftwareSigner::from_secret_bytes(&b).unwrap().public_key();
         Device::new(
             TrustedDevice {
+                device_key: b,
                 approval_key: ApprovalKey::from_sec1(&key).unwrap(),
                 claimed_level: ClaimedSecurityLevel::StrongBox,
                 label: DeviceLabel::new(label).unwrap(),
@@ -651,8 +655,8 @@ fn list_at_cap(extra: usize) -> DeviceList {
         }
         devs = probe;
     }
-    // Fill the rest with one device: base entry with a 1-byte label is 72 bytes.
-    let rest = target - file(&DeviceList::new(devs.clone()).unwrap()) - 72;
+    // Fill the rest with one device: the base entry includes the 32-byte device key.
+    let rest = target - file(&DeviceList::new(devs.clone()).unwrap()) - 104;
     let mut names: Vec<String> = Vec::new();
     let mut left = rest;
     let mut i = 0;

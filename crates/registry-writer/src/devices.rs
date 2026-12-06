@@ -6,6 +6,7 @@
 //! entry = approval key (65, SEC1) || level u8 (1 TrustedEnvironment, 2 StrongBox)
 //!       || attestation_verified u8 (0 or 1) || label len u16 BE || label UTF-8 (<= 256 bytes)
 //!       || allowlist count u16 BE || { name len u8 || name ASCII [a-z0-9._-], 1..=64 }
+//!       || Ed25519 device key (32 bytes)
 //! ```
 //!
 //! Entries are sorted ascending by SHA-256 of the approval key and keys are unique; allowlist
@@ -15,6 +16,7 @@
 use crate::WriterError;
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 /// Domain-separation tag, the first bytes of the digest preimage.
 pub const LIST_TAG: &[u8] = b"gentle-remote/v1/devices-list";
@@ -29,8 +31,8 @@ pub const MAX_DEVICES: usize = 1024;
 /// Longest stored label (64 characters of at most 4 bytes).
 pub const MAX_LABEL_BYTES: usize = 256;
 const MAX_NAME_BYTES: usize = 64;
-/// Smallest possible entry: key, level, flag, label length, one label byte, allowlist count.
-const MIN_ENTRY: usize = 65 + 1 + 1 + 2 + 1 + 2;
+/// Smallest entry has a one-byte label and no allowlist names.
+const MIN_ENTRY: usize = 65 + 1 + 1 + 2 + 1 + 2 + 32;
 
 /// One paired device and the methods it may call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,7 @@ impl Device {
             out.push(u8::try_from(name.len()).expect("name length validated"));
             out.extend_from_slice(name.as_bytes());
         }
+        out.extend_from_slice(&d.device_key);
     }
 }
 
@@ -126,7 +129,7 @@ impl Device {
 pub struct DeviceList(Vec<Device>);
 
 impl DeviceList {
-    /// Validates every device, sorts them; two devices with the same approval key are refused.
+    /// Validates and sorts devices; duplicate approval or connection keys are refused.
     pub fn new(mut devices: Vec<Device>) -> Result<Self, WriterError> {
         if devices.len() > MAX_DEVICES {
             return Err(WriterError::BadList("too many devices"));
@@ -139,6 +142,14 @@ impl DeviceList {
             .windows(2)
             .any(|w| w[0].sort_key() == w[1].sort_key())
         {
+            return Err(WriterError::DuplicateDevice);
+        }
+        Self::with_unique_connection_keys(devices)
+    }
+
+    fn with_unique_connection_keys(devices: Vec<Device>) -> Result<Self, WriterError> {
+        let mut keys = BTreeSet::new();
+        if devices.iter().any(|d| !keys.insert(d.device().device_key)) {
             return Err(WriterError::DuplicateDevice);
         }
         Ok(Self(devices))
@@ -177,7 +188,7 @@ impl DeviceList {
             return Err(BAD);
         }
         let count = u32::from_be_bytes(r.array()?) as usize;
-        // No entry is smaller than `MIN_ENTRY`, so the input length bounds what is possible.
+        // Defence in depth: the count cap and exact reads enforce the bounds.
         let possible = r.0.len() / MIN_ENTRY;
         if count > MAX_DEVICES || count > possible {
             return Err(BAD);
@@ -213,8 +224,11 @@ impl DeviceList {
                 let l = usize::from(r.byte()?);
                 names.push(String::from_utf8(r.take(l)?.to_vec()).map_err(|_| BAD)?);
             }
+            // Structural decode only: registry loading verifies the signed digest before use.
+            let device_key = r.array::<32>()?;
             let device = Device::new(
                 TrustedDevice {
+                    device_key,
                     approval_key: key,
                     claimed_level,
                     label,
@@ -234,7 +248,7 @@ impl DeviceList {
         if !r.0.is_empty() {
             return Err(BAD);
         }
-        Ok(Self(devices))
+        Self::with_unique_connection_keys(devices)
     }
 }
 

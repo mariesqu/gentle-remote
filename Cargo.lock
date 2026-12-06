@@ -1111,6 +1111,7 @@ name = "gentle-remote-registry-writer"
 version = "0.1.0"
 dependencies = [
  "fd-lock",
+ "gentle-remote-e2ee",
  "gentle-remote-host-signer",
  "gentle-remote-pairing",
  "gentle-remote-phone-pin",
@@ -1157,6 +1158,19 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+]
+
+[[package]]
+name = "gentle-remote-revocation"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek 2.2.0",
+ "gentle-remote-e2ee",
+ "gentle-remote-host-signer",
+ "gentle-remote-pairing",
+ "gentle-remote-registry-writer",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
