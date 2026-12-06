@@ -82,6 +82,9 @@ pub trait SessionRegistry {
     /// Register a live session for an authorized device.
     fn register(&mut self, device_key: DeviceKey, session_id: SessionId);
 
+    /// Forget a disconnected session. Unknown devices and sessions are ignored.
+    fn unregister(&mut self, device_key: DeviceKey, session_id: SessionId);
+
     /// Close or invalidate all live sessions for the device before returning their count.
     fn close_device(&mut self, device_key: DeviceKey) -> usize;
 }
@@ -106,6 +109,18 @@ impl SessionRegistry for MemorySessions {
             .entry(*device_key.as_bytes())
             .or_default()
             .insert(session_id);
+    }
+
+    fn unregister(&mut self, device_key: DeviceKey, session_id: SessionId) {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) =
+            self.sessions.entry(*device_key.as_bytes())
+        {
+            let ids = entry.get_mut();
+            ids.remove(&session_id);
+            if ids.is_empty() {
+                entry.remove();
+            }
+        }
     }
 
     fn close_device(&mut self, device_key: DeviceKey) -> usize {
