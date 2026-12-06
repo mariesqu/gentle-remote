@@ -4,9 +4,9 @@ Test-only; neither the Node package nor the Rust fixture ships. Requires Node 24
 (tested on 24.22.3), Cargo, Bash and pnpm. Run from the Gentle Remote repository root:
 
 ```sh
-. "$HOME/.cargo/env"
-bash packages/interop-harness/scripts/prepare-orca.sh
-cargo test -p gentle-remote-interop-host --test interop -- --ignored --nocapture
+. "$HOME/.cargo/env" &&
+  bash packages/interop-harness/scripts/prepare-orca.sh &&
+  cargo test -p gentle-remote-interop-host --test interop -- --ignored --nocapture
 ```
 
 Setup installs from the harness’s own pinned lockfile with `--frozen-lockfile`
