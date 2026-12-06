@@ -1,0 +1,21 @@
+[Unit]
+Description=Gentle Remote routing issuer (public keys only)
+
+[Service]
+User=gentle-relay-issuer
+ExecStart=/opt/gentle-relay/current/gentle-remote-issuer --key-file /var/lib/gentle-relay-issuer/key.json serve --bind 127.0.0.1:18081
+Restart=on-failure
+TimeoutStopSec=10s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

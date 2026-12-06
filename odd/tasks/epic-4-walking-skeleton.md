@@ -29,7 +29,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 |---|---|---|---|---:|---:|---|---|
 | T1 | S1, S7 | Build and typecheck a standalone Android Expo dev client for the pinned Orca transport, E2EE, credential, pairing and reconnect closure; verify build/runtime imports, licenses and sodium loading in an emulator, not just the spike-5 import report. | writer | ~350 | 1–1.5 | none (EPIC-3 T23 harness) | done (this PR) |
 | T2 | S1, S7 | Present vendor vs extract with build evidence, update path, attribution and divergence; record the owner decision in ADR-0021. | writer | ~100 | 0.5–1 | T1, owner ADR review | done (this PR) |
-| T3 | S8, S16, S17 | Write reproducible deployment scripts and runbook for pinned unmodified Orca relay and `crates/issuer` on Linux; cover TLS/WSS, canonical origin, JWKS, private issuer key, firewall and rollback. | writer | ~350 | 0.75–1 | EPIC-2 | pending |
+| T3 | S8, S16, S17 | Write reproducible deployment scripts and runbook for pinned unmodified Orca relay and `crates/issuer` on Linux; cover TLS/WSS, canonical origin, JWKS, private issuer key, firewall and rollback. | writer | ~350 | 0.75–1 | EPIC-2 | done (this PR) |
 | T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3 | pending |
 | T5 | S1, S7 | Enable USB debugging on the Samsung and authorize the Mac; install and launch the T1 dev client with the owner. | owner | ~0 | 0.25 | T1 | pending |
 | T6 | S2, S4, S10, S14 | Add native `gentle-remote pair`: terminal offer v2 QR, expiring single-use invite, real registration and attestation, local approval-key fingerprint/security-level confirmation and passphrase before signing trust; test refusal and cancellation. | writer | ~400 | 0.75–1 | EPIC-3 exit | pending |
@@ -78,11 +78,13 @@ Before each run, the writer or verifier gives the owner the exact commands or ta
 
 ### T4 — Provision the Linux VPS
 
+Follow the [owner-run table and exact commands](../../deploy/relay/README.md) before acting. T3 is statically checked; real deployment evidence remains pending here.
+
 | Step | What you will see | What you do | What a pass looks like |
 |---|---|---|---|
-| 1. Provision | Provider console with a Linux instance, public endpoint and access settings; supported image, sizing and DNS requirements filled in before the run. | Create or designate the VPS and arrange deployment access by the approved private channel; do not paste credentials into chat or logs. | Authorized operator can reach the Linux instance and control the relay DNS record. |
-| 2. Deploy | Runbook and exact reviewed deployment commands filled in before the run, with a service health check. | Authorize the install and DNS/TLS setup; follow the runbook with the verifier. Stop on certificate, issuer or service errors. | Pinned relay and issuer pass health checks; public HTTPS/WSS certificate verifies for the canonical relay origin; relay validates the issuer via JWKS. |
-| 3. Check exposure | Expected ports and external verification commands filled in before the run. | Confirm the firewall rules and check from outside the VPS with the verifier. | Only documented relay/TLS and restricted administration ingress is reachable, issuer-private functionality stays private, and the Gentle Shell host has no inbound listener. |
+| 1. Provision and connect | Ubuntu 24.04 LTS VPS, DNS and SSH fingerprint. | Follow [DNS and login](../../deploy/relay/README.md#dns-and-login); arrange access privately. | All published addresses reach this VPS; verified SSH works. |
+| 2. Deploy and verify | Installer health result, trusted TLS and WSS checks. | Follow [install](../../deploy/relay/README.md#build-the-issuer-and-install-vps-only) and [outside checks](../../deploy/relay/README.md#outside-checks-t4-evidence) with the verifier; stop at any failure. | Public health, readiness and JWKS pass; the authorized assignment and host proof succeed over the canonical origin. |
+| 3. Check exposure and recovery | UFW and external scan results; rollback instructions. | Complete the [outside checks](../../deploy/relay/README.md#outside-checks-t4-evidence) and follow [rollback](../../deploy/relay/README.md#rotate-and-roll-back) on failed activation. | Only documented ingress is reachable; issuer signing and minting stay private, the Gentle Shell host has no inbound listener, and rollback outcome is recorded if used. |
 
 ### T5 — Enable USB debugging and install the dev client
 
@@ -203,3 +205,9 @@ T29/T30 (S1, S7): both consumers read the same in-tree pin. Mobile removed the u
 - `bash packages/interop-harness/scripts/prepare-orca.sh` exited 0 (`--frozen-lockfile --ignore-scripts`, three dependencies). After `. "$HOME/.cargo/env"`, `cargo test -p gentle-remote-interop-host --test interop -- --ignored --nocapture` exited 0 (one Rust test passed, all four T23 PASS lines).
 - `node scripts/vendor/orca.mjs verify` exited 0. The snapshot, Rust assertions and shim were not edited.
 - Clean clone of the committed candidate `d184884` (`git clone --no-local`, `spikes/.upstream` absent, `GENTLE_REMOTE_ORCA_DIR` unset): mobile `pnpm install --frozen-lockfile` exit 0, `pnpm typecheck` exit 0; `prepare-orca.sh` exit 0; `cargo test -p gentle-remote-interop-host --test interop -- --ignored --nocapture` exit 0 with all four PASS lines (pair, encrypted messages both ways, signed revoke, legacy handshake rejected); `node scripts/vendor/orca.mjs verify` exit 0. T29 and T30 done.
+
+### L9
+
+Owner inputs (2026-12-06): server OS: "Ubuntu 24.04 LTS (Recommended)"; domain: "Yes, I have a domain".
+
+T3 (S8, S16, S17) delivered the Ubuntu deployment bundle and [runbook](../../deploy/relay/README.md). Bash syntax and the read-only check passed; ShellCheck was unavailable. Temp-root regressions cover interrupted and first-install rollback and symlink-safe config rendering. Public TLS/WSS, issuer authorization and exposed ports are verified on the owner's VPS in T4, not by these local checks.

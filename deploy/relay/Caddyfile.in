@@ -1,0 +1,18 @@
+{
+	admin off
+}
+
+@RELAY_HOST@ {
+	handle /jwks.json {
+		reverse_proxy 127.0.0.1:18081
+	}
+
+	@relay path /health /ready /v1/assign /v1/regions /v1/host/control /v1/host/data/* /v1/connect/*
+	handle @relay {
+		reverse_proxy 127.0.0.1:18080
+	}
+
+	handle {
+		respond 404
+	}
+}

@@ -1,0 +1,30 @@
+[Unit]
+Description=Orca relay (combined)
+After=network.target gentle-relay-issuer.service
+Requires=gentle-relay-issuer.service
+
+[Service]
+User=gentle-orca-relay
+WorkingDirectory=/opt/gentle-relay/current/orca/cloud
+EnvironmentFile=/opt/gentle-relay/current/relay.env
+EnvironmentFile=/etc/gentle-relay/assignment.env
+ReadWritePaths=/var/lib/gentle-orca-relay
+ExecStart=/opt/gentle-relay/current/node/bin/node apps/relay/dist/index.js
+Restart=on-failure
+TimeoutStopSec=15s
+StateDirectory=gentle-orca-relay
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Upstream binds a wildcard address; reject all non-loopback traffic at the service boundary.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
