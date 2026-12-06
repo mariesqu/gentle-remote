@@ -1161,6 +1161,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-revocation"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek 2.2.0",
+ "gentle-remote-e2ee",
+ "gentle-remote-host-signer",
+ "gentle-remote-pairing",
+ "gentle-remote-registry-writer",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "gentle-remote-shell-client"
 version = "0.1.0"
 dependencies = [
