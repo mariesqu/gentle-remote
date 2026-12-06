@@ -5,11 +5,21 @@ sdk=${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}
 jdk=${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}
 bt="$sdk/build-tools/35.0.0"
 jar="$sdk/platforms/android-35/android.jar"
-for required in "$jar" "$bt/aapt2" "$bt/d8" "$bt/zipalign" "$bt/apksigner" "$jdk/bin/javac"; do
-    [ -f "$required" ] || { echo "Missing prerequisite: $required (nothing installed)." >&2; exit 1; }
+missing() { echo "Missing prerequisite: $1." >&2; exit 1; }
+[ -f "$jar" ] || missing 'Android platform 35 (android.jar)'
+for tool in aapt2 d8 zipalign apksigner; do
+    [ -x "$bt/$tool" ] || missing "Android Build Tools 35.0.0 ($tool)"
+done
+for tool in javac keytool; do
+    [ -x "$jdk/bin/$tool" ] || missing "JDK 17 ($tool)"
 done
 export JAVA_HOME="$jdk"
 export PATH="$jdk/bin:$PATH"
+umask 077
+mkdir -p build 2>/dev/null || { echo 'Could not create the local build directory.' >&2; exit 1; }
+exec 3>&2
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "Build failed. See local log: spikes/06-samsung-keys/build/build.log (do not share raw logs)." >&3; fi' EXIT
+exec 2>/dev/null >build/build.log 2>&1
 mkdir -p build/classes build/dex
 "$bt/aapt2" link --manifest AndroidManifest.xml -I "$jar" --min-sdk-version 34 --target-sdk-version 34 -o build/base.apk
 javac --release 8 -cp "$jar" -d build/classes ProbeActivity.java

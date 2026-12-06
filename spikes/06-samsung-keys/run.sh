@@ -13,29 +13,36 @@ for tool in jq perl; do command -v "$tool" >/dev/null || fail "Missing prerequis
 [ -x "$adb" ] || fail 'Missing prerequisite: adb.'
 
 bounded_adb() { perl -e 'alarm shift; exec @ARGV or exit 127' "$1" "$adb" "${@:2}"; } 2>/dev/null
-refuse() { fail 'Expected exactly one authorized physical Android device.'; }
-devices=$(bounded_adb 5 devices) || fail 'Could not list Android devices.'
+refuse() { fail 'Expected exactly one authorized USB Android device.'; }
+devices=$(bounded_adb 5 devices -l) || fail 'Could not list Android devices.'
 count=0
-while read -r id state _; do
+while read -r id state details; do
     [ -n "$id" ] || continue
     count=$((count + 1))
     [ "$count" -eq 1 ] && [ "$state" = device ] || refuse
     serial=$id
+    transport=$details
 done < <(echo "$devices" | tail -n +2)
 [ "$count" -eq 1 ] || refuse
-device() { bounded_adb "$1" -s "$serial" "${@:2}"; }
+device() {
+    if $allow; then bounded_adb "$1" -s "$serial" "${@:2}"
+    else bounded_adb "$1" -d "${@:2}"
+    fi
+}
 if ! $allow; then
-    [[ "$serial" != emulator-* ]] || refuse
+    [[ "$serial" != emulator-* && "$transport" =~ (^|[[:space:]])usb:[^[:space:]]+ ]] || refuse
     qemu=$(device 5 shell getprop ro.kernel.qemu) || fail 'Could not identify Android device type.'
     case "${qemu//$'\r'/}" in ''|0) ;; *) refuse ;; esac
 fi
 package=dev.gentleremote.keyprobe
-installed=false
+install_attempted=false
 cleanup() {
-    local status=$?
-    if $installed && ! device 5 uninstall "$package" >/dev/null; then
-        echo 'Could not uninstall Gentle Key Probe; remove it from Settings > Apps.' >&2
-        [ "$status" -ne 0 ] || status=1
+    local status=$? result
+    if $install_attempted; then
+        if ! result=$(device 5 uninstall "$package") || [ "${result//$'\r'/}" != Success ]; then
+            echo 'Could not confirm cleanup. Check Settings > Apps for "Gentle Key Probe" and uninstall it.' >&2
+            [ "$status" -ne 0 ] || status=1
+        fi
     fi
     exit "$status"
 }
@@ -44,8 +51,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 bash build.sh
+# The device can commit installation before adb confirms it.
+install_attempted=true
 device 30 install -r build/probe.apk >/dev/null || fail 'Could not install Gentle Key Probe.'
-installed=true
 deadline=$((SECONDS + limit))
 timed_out() { fail 'Timed out launching or collecting Gentle Key Probe.'; }
 remaining() {
