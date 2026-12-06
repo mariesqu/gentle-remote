@@ -60,7 +60,22 @@ rotate_check() {
         ${rotated#"$prefix"} == "${after#"$prefix"}" ]] && step pin-check phoneA-pin
 }
 
-re_pair() { step revoke phoneA && step pair phoneA; }
+refuse_old_passphrase() {
+    local output rc=0
+    cp -- "$victim/registry.bin" "$state/before.bin" || return 1
+    output=$(step revoke phoneA 2> "$state/old-passphrase.err") || rc=$?
+    echo "Old-passphrase revoke exit: $rc"
+    [[ $rc == 20 && -z $output ]] &&
+        cmp -s "$state/old-passphrase.err" <(echo 'REFUSED: signing failed: user presence not given') &&
+        cmp -s "$state/before.bin" "$victim/registry.bin"
+}
+
+re_pair() {
+    local rotated=()
+    [[ $mode != --self-check ]] || rotated=(--test-generation 1)
+    step ${rotated[@]+"${rotated[@]}"} revoke phoneA &&
+        step ${rotated[@]+"${rotated[@]}"} pair phoneA
+}
 
 rogue_setup() {
     local rc=0
@@ -106,6 +121,9 @@ ceremony() {
         observe AT2b 'Save phoneA-pin (no prompt).' step pin-save phoneA-pin
         observe AT3 'Refuse phoneB: press Ctrl-C at the passphrase prompt.' refuse_change
         observe AT4 'Rotate: type the old passphrase, then a new one twice. Start and pin checks need no input.' rotate_check
+        if [[ $mode == --self-check ]]; then
+            observe AT5a 'Refuse the old passphrase without changing the registry.' refuse_old_passphrase
+        fi
         observe AT5 'Revoke and re-pair phoneA: enter the new passphrase for each change.' re_pair
         observe AT6 'Swap in an unrelated registry; the original pin must refuse it (no prompt).' rogue_setup
         observe AT7 'Wipe registry and key; start must fail closed (no prompt).' wipe_check
