@@ -1,0 +1,8 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!deploy/
+!deploy/relay-docker/
+!deploy/relay-docker/issuer-entrypoint.sh

@@ -30,7 +30,8 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T1 | S1, S7 | Build and typecheck a standalone Android Expo dev client for the pinned Orca transport, E2EE, credential, pairing and reconnect closure; verify build/runtime imports, licenses and sodium loading in an emulator, not just the spike-5 import report. | writer | ~350 | 1–1.5 | none (EPIC-3 T23 harness) | done (this PR) |
 | T2 | S1, S7 | Present vendor vs extract with build evidence, update path, attribution and divergence; record the owner decision in ADR-0021. | writer | ~100 | 0.5–1 | T1, owner ADR review | done (this PR) |
 | T3 | S8, S16, S17 | Write reproducible deployment scripts and runbook for pinned unmodified Orca relay and `crates/issuer` on Linux; cover TLS/WSS, canonical origin, JWKS, private issuer key, firewall and rollback. | writer | ~350 | 0.75–1 | EPIC-2 | done (this PR) |
-| T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3 | pending |
+| T3b | S8, S16, S17 | Docker Compose deployment behind an existing Traefik (owner VPS path) | writer | ~400 | — | T3 | partly done (static checks pass; verify Compose render and image builds on the VPS in T4) |
+| T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3b (existing Traefik), otherwise T3 | pending |
 | T5 | S1, S7 | Enable USB debugging on the Samsung and authorize the Mac; install and launch the T1 dev client with the owner. | owner | ~0 | 0.25 | T1 | pending |
 | T6 | S2, S4, S10, S14 | Add native `gentle-remote pair`: terminal offer v2 QR, expiring single-use invite, real registration and attestation, local approval-key fingerprint/security-level confirmation and passphrase before signing trust; test refusal and cancellation. | writer | ~400 | 0.75–1 | EPIC-3 exit | pending |
 | T7 | S3, S4, S10, S13 | Implement `gentle-remote allow <workspace> [--device <name>]` over the signed per-phone registry schema (T18). Select the sole paired phone automatically; require a unique name when multiple phones are paired. Refuse zero phones, unknown or ambiguous names, and invalid workspaces without changing trust; test isolation and persistence. | writer | ~350 | 0.5–0.75 | T6, T18 | pending |
@@ -78,7 +79,7 @@ Before each run, the writer or verifier gives the owner the exact commands or ta
 
 ### T4 — Provision the Linux VPS
 
-Follow the [owner-run table and exact commands](../../deploy/relay/README.md) before acting. T3 is statically checked; real deployment evidence remains pending here.
+On a VPS with existing Traefik/Coolify, use T3b's [Docker owner-run table and commands](../../deploy/relay-docker/README.md) and verify the Compose render and both image builds there. Keep the firewall unchanged; confirm public TLS/WSS, private issuer JWKS, and unchanged ingress. The table below is for the T3 [dedicated-host alternative](../../deploy/relay/README.md). Real deployment evidence remains pending for both.
 
 | Step | What you will see | What you do | What a pass looks like |
 |---|---|---|---|
@@ -211,3 +212,12 @@ T29/T30 (S1, S7): both consumers read the same in-tree pin. Mobile removed the u
 Owner inputs (2026-12-06): server OS: "Ubuntu 24.04 LTS (Recommended)"; domain: "Yes, I have a domain".
 
 T3 (S8, S16, S17) delivered the Ubuntu deployment bundle and [runbook](../../deploy/relay/README.md). Bash syntax and the read-only check passed; ShellCheck was unavailable. Temp-root regressions cover interrupted and first-install rollback and symlink-safe config rendering. Public TLS/WSS, issuer authorization and exposed ports are verified on the owner's VPS in T4, not by these local checks.
+
+### L10
+
+Owner decisions (2026-12-06, T3b):
+- "Docker behind Traefik, plus keep #52 (Recommended)".
+- "Merge #52 as the 'own server' option for other people, and add a Docker Compose setup that joins your coolify network: Traefik gives the certificate, no ports published, firewall untouched. Your VPS uses the Docker one."
+- Domain instruction (owner hostname omitted): "but dont hardcode the url in the repo, the idea is that whoever is going to deploy this, they can set the relay url they want".
+
+T3b is partly done. The placeholder settings template is checked against the Compose variable set, and the offline script checks pass. Docker is unavailable locally; verify the real Compose render and both image builds on the VPS in T4.

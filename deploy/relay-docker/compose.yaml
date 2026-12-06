@@ -1,0 +1,87 @@
+name: "${ROUTER_PREFIX:-gentle-relay}"
+# Consumed by deploy.sh preflight, not passed into either container.
+x-relay-deploy:
+  public_ips: "${VPS_PUBLIC_IPS:-}"
+  dns_proxied: "${DNS_PROXIED:-false}"
+services:
+  issuer:
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    image: "gentle-issuer-${ROUTER_PREFIX:-gentle-relay}:${BUILD_TAG:-local}"
+    build:
+      context: ../..
+      dockerfile: deploy/relay-docker/issuer.Dockerfile
+    environment:
+      ISSUER_ORIGIN: "https://${RELAY_HOST:?set RELAY_HOST}"
+      GENTLE_REMOTE_ISSUER_KEY_FILE: /var/lib/gentle-relay-issuer/key.json
+    volumes:
+      - issuer-keys:/var/lib/gentle-relay-issuer
+    networks: [private]
+    labels: ["traefik.enable=false"]
+    healthcheck:
+      test: ["CMD", "curl", "-qfsS", "--max-time", "3", "-o", "/dev/null", "http://127.0.0.1:18081/jwks.json"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+  relay:
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    image: "gentle-orca-${ROUTER_PREFIX:-gentle-relay}:${BUILD_TAG:-local}"
+    build:
+      context: .
+      dockerfile: relay.Dockerfile
+    depends_on:
+      issuer:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "18080"
+      ORCA_RELAY_ROLE: combined
+      ORCA_RELAY_PUBLIC_URL: "https://${RELAY_HOST:?set RELAY_HOST}"
+      ORCA_RELAY_CELL_URL: "https://${RELAY_HOST:?set RELAY_HOST}"
+      ORCA_RELAY_AUTH_ISSUER: "https://${RELAY_HOST:?set RELAY_HOST}"
+      ORCA_RELAY_AUTH_AUDIENCE: orca-relay
+      ORCA_RELAY_JWKS_URL: http://issuer:18081/jwks.json
+      ORCA_RELAY_ADMIN_AUDIENCE: "https://${RELAY_HOST:?set RELAY_HOST}/v1/admin/disabled"
+      ORCA_RELAY_DEPLOY_SERVICE_ACCOUNT: disabled@example.invalid
+      ORCA_RELAY_ADMIN_JWKS_URL: http://issuer:18081/admin-disabled
+      ORCA_RELAY_DATA_DIR: /var/lib/gentle-orca-relay
+      ORCA_RELAY_ASSIGNMENT_SIGNING_KEY: "${ORCA_RELAY_ASSIGNMENT_SIGNING_KEY:?set assignment key}"
+    volumes:
+      - relay-data:/var/lib/gentle-orca-relay
+    networks: [private, traefik]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:18080/ready',{signal:AbortSignal.timeout(3000)}).then(async r=>{const j=await r.json();if(!r.ok||j.ok!==true||j.degraded===true)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NETWORK:-coolify}"
+      - "traefik.http.middlewares.${ROUTER_PREFIX:-gentle-relay}-https.redirectscheme.scheme=https"
+      - "traefik.http.middlewares.${ROUTER_PREFIX:-gentle-relay}-https.redirectscheme.permanent=true"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-http.rule=Host(`${RELAY_HOST:?set RELAY_HOST}`)"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-http.entrypoints=http"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-http.middlewares=${ROUTER_PREFIX:-gentle-relay}-https"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-http.service=noop@internal"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-https.rule=Host(`${RELAY_HOST:?set RELAY_HOST}`) && (Path(`/health`) || Path(`/ready`) || Path(`/v1/assign`) || Path(`/v1/regions`) || Path(`/v1/host/control`) || PathPrefix(`/v1/host/data/`) || PathPrefix(`/v1/connect/`))"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-https.entrypoints=https"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-https.tls=true"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-https.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-https.service=${ROUTER_PREFIX:-gentle-relay}"
+      - "traefik.http.services.${ROUTER_PREFIX:-gentle-relay}.loadbalancer.server.port=18080"
+
+networks:
+  private:
+    driver: bridge
+    internal: true
+  traefik:
+    external: true
+    name: "${TRAEFIK_NETWORK:-coolify}"
+volumes:
+  issuer-keys:
+  relay-data:
