@@ -45,3 +45,7 @@ Evidence, all in [04-bridge/keychain/RESULT.md](04-bridge/keychain/RESULT.md):
 - No real TUI session was driven (faux-model harness with the real Gentle AI extension); the owner steps are in [04-bridge/RESULT.md](04-bridge/RESULT.md) section 6.
 - No Docker/compose, TLS or Postgres run (spike 1, 2); no standalone Expo build; a single Android device.
 - Developer ID behaviour is derived, not run (not used, owner L7).
+
+## EPIC-4 follow-up (not part of the EPIC-0B gate)
+
+- [Samsung connection-key capability probe](06-samsung-keys/README.md) (T19/T20): standalone, throwaway Android Keystore probe. API 34 emulator smoke test passed; physical Samsung results and the connection-proof decision remain pending.
