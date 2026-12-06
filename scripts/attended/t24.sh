@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -uo pipefail
+trap ':' INT
+umask 077
+cd -- "$(dirname -- "$0")/../.." || exit 1
+
+mode=${1:-}
+if [[ $# -gt 1 || ( -n $mode && $mode != --self-check ) ]]; then
+    echo 'Usage: bash scripts/attended/t24.sh [--self-check]' >&2
+    exit 2
+fi
+
+runner() {
+    cargo run --quiet --offline -p gentle-remote-attended-run --example gentle-remote-attended-run -- "$@"
+}
+
+if [[ -z ${T24_STATE_DIR:-} ]]; then
+    evidence="scripts/attended/evidence/t24-$(date -u +%Y%m%dT%H%M%SZ)-$$.txt"
+    (set -o noclobber; : > "$evidence") || exit 1
+    { echo "Evidence: $evidence"; runner with-temp scripts/attended/t24.sh ${mode:+"$mode"}; } 2>&1 | tee -ia "$evidence"
+    exit $?
+fi
+
+state=$T24_STATE_DIR
+victim=$state/host
+rogue=$state/rogue
+mkdir -- "$victim" "$rogue" || exit 1
+flags=()
+[[ $mode != --self-check ]] || flags=(--test-signer)
+
+step() { runner --dir "$victim" "${flags[@]}" "$@"; }
+summary=()
+failed=0
+observe() {
+    local id=$1 title=$2
+    shift 2
+    echo
+    echo "=== $id $title ==="
+    if "$@"; then
+        summary+=("$id PASS")
+    else
+        summary+=("$id FAIL")
+        failed=1
+    fi
+}
+
+refuse_change() {
+    local before after rc=0
+    local cancel=()
+    [[ $mode != --self-check ]] || cancel=(--cancel-prompt)
+    before=$(shasum -a 256 "$victim/registry.bin") || return 1
+    echo "SHA-256 before: ${before%% *}"
+    cp -- "$victim/registry.bin" "$state/before.bin" || return 1
+    step "${cancel[@]}" pair phoneB || rc=$?
+    after=$(shasum -a 256 "$victim/registry.bin") || return 1
+    echo "SHA-256 after:  ${after%% *}"
+    [[ $rc == 20 ]] && cmp -s "$state/before.bin" "$victim/registry.bin"
+}
+
+rotate_check() {
+    local before after
+    before=$(step start-check) || return 1
+    step rotate || return 1
+    after=$(step start-check) || return 1
+    echo "$after"
+    [[ $before != "$after" ]] && step pin-check phoneA-pin
+}
+
+re_pair() { step revoke phoneA && step pair phoneA; }
+
+rogue_setup() {
+    local rc=0
+    # Genesis alone is shorter than the pin. Extend the rogue chain to the same
+    # counter so the check exercises KeyLineage/Fork, not PinAhead.
+    runner --dir "$rogue" --test-signer setup &&
+        runner --dir "$rogue" --test-signer pair roguePhone &&
+        cp -- "$rogue/registry.bin" "$victim/registry.bin" || return 1
+    step pin-check phoneA-pin || rc=$?
+    [[ $rc == 21 ]]
+}
+
+wipe_check() {
+    local rc=0
+    step wipe || return 1
+    step start-check || rc=$?
+    [[ $rc == 22 && ! -e $victim/registry.bin && ! -e $victim/host-key.bin ]]
+}
+
+echo "State: $state"
+observe AT1 'Setup: type a new passphrase twice; press Return after each entry.' step setup
+observe AT2 'Pair phoneA: type the current passphrase and press Return.' step pair phoneA
+observe AT2b 'Save phoneA-pin (no prompt).' step pin-save phoneA-pin
+observe AT3 'Refuse phoneB: press Ctrl-C at the passphrase prompt.' refuse_change
+observe AT4 'Rotate: type the old passphrase, then a new one twice. Start and pin checks need no input.' rotate_check
+observe AT5 'Revoke and re-pair phoneA: enter the new passphrase for each change.' re_pair
+observe AT6 'Swap in an unrelated registry; the original pin must refuse it (no prompt).' rogue_setup
+observe AT7 'Wipe registry and key; start must fail closed (no prompt).' wipe_check
+echo
+echo OBSERVED
+for result in "${summary[@]}"; do echo "$result"; done
+exit "$failed"

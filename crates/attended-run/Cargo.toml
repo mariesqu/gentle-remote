@@ -1,0 +1,28 @@
+[package]
+name = "gentle-remote-attended-run"
+version = "0.1.0"
+description = "Test-only T24 registry ceremony harness"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# An example is a runnable binary without exposing test-support in normal builds.
+[[example]]
+name = "gentle-remote-attended-run"
+path = "examples/attended.rs"
+test = false
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.2", features = ["zeroize"] }
+gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
+gentle-remote-host-trust = { path = "../host-trust" }
+gentle-remote-pairing = { path = "../pairing" }
+gentle-remote-phone-pin = { path = "../phone-pin" }
+gentle-remote-registry-writer = { path = "../registry-writer" }
+getrandom = "0.4.3"
+tempfile = { version = "3.27.0", default-features = false }
+zeroize = "1.9.2"
