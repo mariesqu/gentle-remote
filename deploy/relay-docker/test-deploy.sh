@@ -31,7 +31,7 @@ case ${0##*/} in
         esac
         exit 0 ;;
     dig) echo dns >>"$calls"; if [[ ${TEST_EMPTY_DNS:-0} == 0 && ${*: -1} == A ]]; then echo '192.0.2.1'; fi; exit 0 ;;
-    curl) echo curl >>"$calls"; echo '{"ok":true}'; exit 0 ;;
+    curl) echo curl >>"$calls"; echo "{\"ok\":${TEST_PUBLIC_OK:-true}}"; exit 0 ;;
     flock|ss) exit 0 ;;
     gentle-remote-issuer) echo "issuer $*" >>"$calls"; exit 0 ;;
 esac
@@ -93,6 +93,19 @@ cp "$src/compose.yaml" compose.yaml
 run deploy
 [[ $rc == 0 ]] || { echo 'Failed to establish first verified release'; exit 1; }
 verified_up=$(grep '^up interval=5s image=fixture-issuer:' "$calls")
+legacy_tag=${verified_up##*:}
+setup backfill 0700
+cp "$root/snapshot/.relay.release" "$root/backfill/"
+backfilled="$root/backfill/.relay.release.$legacy_tag.json"
+TEST_PUBLIC_OK=false run deploy
+if [[ $rc == 1 && ! -e $backfilled ]]; then report pass 'failed health check does not backfill'; else report fail 'failed health check does not backfill'; fi
+run deploy
+if [[ $rc == 0 && -f $backfilled ]] && jq -e --arg tag "$legacy_tag" '.services.issuer.image == ("fixture-issuer:"+$tag)' "$backfilled" >/dev/null && ! grep -Eq ' build$| up -d ' "$calls"; then
+    report pass 'unchanged verified release backfills its missing snapshot without rebuilding'
+else
+    report fail "unchanged verified release backfills its missing snapshot without rebuilding (exit $rc)"
+fi
+settings="$root/snapshot/settings"
 awk '{sub(/interval: 5s/, "interval: 6s"); print}' "$src/compose.yaml" >compose.yaml
 TEST_FAIL_HEALTH=6s run deploy
 [[ $rc == 12 ]] || { echo 'Candidate did not fail its new healthcheck'; exit 1; }
@@ -102,6 +115,18 @@ if [[ $rc == 0 ]] && grep -Fxq "$verified_up" "$calls" && ! grep -Eq 'interval=6
     report pass 'failed upgrade rolls back to verified Compose healthcheck'
 else
     report fail "failed upgrade rolls back to verified Compose healthcheck (exit $rc)"
+fi
+
+setup legacy 0700
+cp "$root/snapshot/.relay.release" "$root/legacy/"
+TEST_UP_STATUS=12 run deploy
+[[ $rc == 12 ]] || { echo 'Legacy upgrade did not reach failing activation'; exit 1; }
+: >"$calls"
+TEST_EMPTY_DNS=1 run rollback
+if [[ $rc == 0 ]] && grep -Fxq "up interval=6s image=fixture-issuer:$legacy_tag" "$calls" && grep -q 'WARNING:.*missing.*current Compose definition' "$root/err" && ! grep -Eq '^dns$|^curl$' "$calls"; then
+    report pass 'legacy rollback warns and attempts recovery with the recorded tag'
+else
+    report fail "legacy rollback warns and attempts recovery with the recorded tag (exit $rc)"
 fi
 
 : >"$calls"

@@ -158,6 +158,14 @@ use_snapshot() {
         fail 'Release Compose snapshot is missing or insecure; no recovery attempted'
     compose=(docker compose --project-directory "$PWD" --env-file "$settings_file" -f "$snapshot")
 }
+snapshot_missing() { [[ ! -e $state.$1.json && ! -L $state.$1.json ]]; }
+write_snapshot() {
+    local snapshot="$state.$BUILD_TAG.json"
+    [[ ! -L $snapshot && ( ! -e $snapshot || -f $snapshot ) ]] || fail 'Invalid release Compose snapshot path'
+    # Re-escape literal dollars: Compose interpolates values again when loading a rendered model.
+    "${compose[@]}" config --format json | jq 'walk(if type == "string" then gsub("[$]"; "$$") else . end)' >"$state.next"
+    mv -- "$state.next" "$snapshot"
+}
 if [[ $operation == rollback ]]; then
     [[ $pending != - || $current != - ]] || fail 'No switch to roll back'
     target=$previous
@@ -167,7 +175,12 @@ if [[ $operation == rollback ]]; then
         snapshot_tag=$pending
         if [[ $pending == - ]]; then snapshot_tag=$current; fi
     fi
-    use_snapshot "$snapshot_tag"
+    if snapshot_missing "$snapshot_tag"; then
+        echo 'WARNING: Release Compose snapshot missing; attempting recovery with recorded image tags and the current Compose definition.' >&2
+        export BUILD_TAG=$snapshot_tag
+    else
+        use_snapshot "$snapshot_tag"
+    fi
     # Record the rollback in flight so interruption does not erase the recovery target.
     if [[ $pending == - ]]; then save "$target" - "$current"; fi
     if [[ $target == - ]]; then
@@ -188,14 +201,14 @@ digest=$(cd "$repo"; {
     printf '%s\0' deploy/relay-docker/{compose.yaml,deploy.sh,*Dockerfile,*Dockerfile.dockerignore,issuer-entrypoint.sh}
 } | sort -zu | xargs -0 sha256sum | sha256sum)
 export BUILD_TAG=${digest%% *}
-if [[ $BUILD_TAG == "$current" ]]; then verify && exposure; exit; fi
+if [[ $BUILD_TAG == "$current" ]]; then
+    verify && exposure || exit 1
+    if snapshot_missing "$current"; then write_snapshot; fi
+    exit 0
+fi
 # Build before recording a switch; an unsuccessful build cannot change the live release.
-snapshot="$state.$BUILD_TAG.json"
-[[ ! -L $snapshot && ( ! -e $snapshot || -f $snapshot ) ]] || fail 'Invalid release Compose snapshot path'
 "${compose[@]}" build
-# Re-escape literal dollars: Compose interpolates values again when loading a rendered model.
-"${compose[@]}" config --format json | jq 'walk(if type == "string" then gsub("[$]"; "$$") else . end)' >"$state.next"
-mv -- "$state.next" "$snapshot"
+write_snapshot
 use_snapshot "$BUILD_TAG"
 save "$current" "$previous" "$BUILD_TAG"
 trap 'echo "Switch started; if it did not pass, run rollback." >&2' EXIT
