@@ -1,0 +1,31 @@
+[package]
+name = "gentle-remote-interop-host"
+version = "0.1.0"
+description = "Test-only Orca mobile interoperability fixture"
+edition.workspace = true
+license.workspace = true
+publish = false
+rust-version.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[[test]]
+name = "interop"
+path = "tests/interop.rs"
+
+[dev-dependencies]
+base64 = "0.23.1"
+gentle-remote-attestation = { path = "../attestation" }
+gentle-remote-e2ee = { path = "../e2ee" }
+gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
+gentle-remote-pairing = { path = "../pairing", features = ["test-support"] }
+gentle-remote-registration = { path = "../registration" }
+gentle-remote-registry-writer = { path = "../registry-writer" }
+gentle-remote-revocation = { path = "../revocation" }
+getrandom = "0.4.3"
+p256 = "0.14.0"
+serde_json = "1.0.154"
+tempfile = { version = "3.27.0", default-features = false }
+tungstenite = "0.30.0"
