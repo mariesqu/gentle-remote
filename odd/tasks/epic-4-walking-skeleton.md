@@ -220,4 +220,4 @@ Owner decisions (2026-12-06, T3b):
 - "Merge #52 as the 'own server' option for other people, and add a Docker Compose setup that joins your coolify network: Traefik gives the certificate, no ports published, firewall untouched. Your VPS uses the Docker one."
 - Domain instruction (owner hostname omitted): "but dont hardcode the url in the repo, the idea is that whoever is going to deploy this, they can set the relay url they want".
 
-T3b is partly done. The placeholder settings template is checked against the Compose variable set, and the offline script checks pass. Docker is unavailable locally; verify the real Compose render and both image builds on the VPS in T4.
+T3b is partly done. The placeholder settings template is checked against the Compose variable set, and the offline script checks pass. Offline regressions also cover private release state, rollback without DNS, single-build activation, compose-only upgrades, and fixed issuer binding. Docker is unavailable locally; verify the real Compose render and both image builds on the VPS in T4.

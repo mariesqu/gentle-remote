@@ -34,12 +34,14 @@ settings_file=$2
 [[ -f $settings_file && ! -L $settings_file ]] || fail 'Settings path must be a regular file, not a symlink'
 repo=$(git rev-parse --show-toplevel)
 repo=$(cd -- "$repo" && pwd -P)
-config_dir=$(cd -- "$(dirname -- "$settings_file")" && pwd -P)
+mode_owner() { stat -c '%a:%u' "$1" 2>/dev/null || stat -f '%Lp:%u' "$1" 2>/dev/null; }
+config_dir=$(dirname -- "$settings_file")
+[[ ! -L $config_dir ]] || fail 'State directory must not be a symlink'
+config_dir=$(cd -- "$config_dir" && pwd -P)
 [[ $config_dir != "$repo" && $config_dir != "$repo/"* ]] || fail 'Keep the settings file outside the source tree'
+[[ $(mode_owner "$config_dir") == "700:$(id -u)" ]] || fail 'State directory must be owned by the caller and mode 700'
 settings_file=$config_dir/$(basename -- "$settings_file")
-metadata=$(stat -c '%a:%u' "$settings_file" 2>/dev/null || stat -f '%Lp:%u' "$settings_file" 2>/dev/null) ||
-    fail 'Could not read settings file permissions'
-[[ $metadata == "600:$(id -u)" ]] || fail 'Settings file must be owned by the caller and mode 600'
+[[ $(mode_owner "$settings_file") == "600:$(id -u)" ]] || fail 'Settings file must be owned by the caller and mode 600'
 if [[ $operation == --check ]]; then
     static_check
     exit 0
@@ -60,32 +62,37 @@ project=$(model -er '.name')
 [[ $host =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])?$ ]] || fail 'RELAY_HOST must be a bare lowercase DNS name'
 key=$(model -er '.services.relay.environment.ORCA_RELAY_ASSIGNMENT_SIGNING_KEY')
 [[ $key =~ ^[a-f0-9]{64}$ ]] || fail 'Assignment key must be 64 lowercase hex digits'
-unset key
-settings=$(printf '%s' "$config" | jq -cS 'del(.services[].build)' | sha256sum)
-settings=${settings%% *}
-unset config
-state="$config_dir/.$project.release"
-exec 9>"$state.lock"
-flock -n 9 || fail 'Another deployment is running'
-docker network inspect "$network" >/dev/null || fail 'Traefik network does not exist'
 vars=$("${compose[@]}" config --environment)
 value() { printf '%s\n' "$vars" | grep -m1 "^$1=" | cut -d= -f2-; }
-read -r -a expected_ips < <(value VPS_PUBLIC_IPS || echo)
-proxied=$(value DNS_PROXIED || true)
-unset vars
-a=$(dig +time=3 +tries=1 +short "$host" A)
-aaaa=$(dig +time=3 +tries=1 +short "$host" AAAA)
-resolved=$(printf '%s\n' "$a" "$aaaa" |
-    grep -E '^[0-9]+(\.[0-9]+){3}$|^[[:xdigit:]:]+:[[:xdigit:]:]+$' | sort -u) || fail 'No public DNS addresses returned'
-[[ -n $resolved ]] || fail 'No public DNS addresses returned'
-case ${proxied:-false} in
-    true) echo 'WARNING: proxied DNS; verify the actual origin IPs in the DNS provider console' >&2 ;;
-    false)
-        [[ ${#expected_ips[@]} -gt 0 && $resolved == "$(printf '%s\n' "${expected_ips[@]}" | sort -u)" ]] ||
-            fail 'DNS does not match VPS_PUBLIC_IPS (check both A and AAAA)'
-        ;;
-    *) fail 'DNS_PROXIED must be true or false' ;;
-esac
+resolver=$(value TRAEFIK_CERTRESOLVER || true)
+settings=$(printf '%s\0' "$origin" "$network" "$project" "${resolver:-letsencrypt}" "$key" | sha256sum)
+settings=${settings%% *}
+unset config key
+state="$config_dir/.relay.release"
+for path in "$state" "$state.lock" "$state.next"; do
+    [[ ! -L $path && ( ! -e $path || -f $path ) ]] || fail 'Release state paths must be regular files, not symlinks'
+done
+exec 9>>"$state.lock"
+flock -n 9 || fail 'Another deployment is running'
+deploy_preflight() {
+    local expected_ips proxied a aaaa resolved
+    docker network inspect "$network" >/dev/null || fail 'Traefik network does not exist'
+    read -r -a expected_ips < <(value VPS_PUBLIC_IPS || echo)
+    proxied=$(value DNS_PROXIED || true)
+    a=$(dig +time=3 +tries=1 +short "$host" A)
+    aaaa=$(dig +time=3 +tries=1 +short "$host" AAAA)
+    resolved=$(printf '%s\n' "$a" "$aaaa" |
+        grep -E '^[0-9]+(\.[0-9]+){3}$|^[[:xdigit:]:]+:[[:xdigit:]:]+$' | sort -u) || fail 'No public DNS addresses returned'
+    [[ -n $resolved ]] || fail 'No public DNS addresses returned'
+    case ${proxied:-false} in
+        true) echo 'WARNING: proxied DNS; verify the actual origin IPs in the DNS provider console' >&2 ;;
+        false)
+            [[ ${#expected_ips[@]} -gt 0 && $resolved == "$(printf '%s\n' "${expected_ips[@]}" | sort -u)" ]] ||
+                fail 'DNS does not match VPS_PUBLIC_IPS (check both A and AAAA)'
+            ;;
+        *) fail 'DNS_PROXIED must be true or false' ;;
+    esac
+}
 
 listeners() { ss -H -lntu | awk '$5 ~ /^(0\.0\.0\.0|\[::\]|\*):/ { print $1, $5 }' | sort -u; }
 before=$(listeners)
@@ -97,11 +104,16 @@ exposure() {
     echo 'PASS: no new wildcard TCP or UDP listeners'
 }
 verify() {
-    local path expected actual
+    local path
     for path in health ready; do
         curl -qfsS --max-time 8 --retry 6 --retry-all-errors --retry-max-time 60 "$origin/$path" |
             jq -e '.ok == true and .degraded != true' >/dev/null || return 1
     done
+    verify_jwks || return 1
+    echo 'PASS: public health/readiness and authenticated internal issuer JWKS'
+}
+verify_jwks() {
+    local expected actual
     expected=$("${compose[@]}" run --rm --no-deps -T issuer thumbprints) || return 1
     actual=$("${compose[@]}" exec -T relay node --input-type=module -e '
         import {createHash} from "node:crypto";
@@ -120,8 +132,7 @@ verify() {
         });
         console.log(ids.sort().join("\n"));
     ') || return 1
-    [[ -n $expected && $expected == "$actual" ]] || return 1
-    echo 'PASS: public health/readiness and authenticated internal issuer JWKS'
+    [[ -n $expected && $expected == "$actual" ]]
 }
 
 current=- previous=- pending=-
@@ -144,13 +155,15 @@ if [[ $operation == rollback ]]; then
     else
         export BUILD_TAG=$target
         "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 90
-        verify || fail 'Rollback verification failed'
+        verify_jwks || fail 'Rollback internal JWKS verification failed'
     fi
     exposure
     if [[ $pending != - ]]; then save "$current" "$previous" -; else save "$target" - -; fi
     exit 0
 fi
 [[ $pending == - ]] || fail 'Interrupted or failed switch; run rollback before another deployment'
+deploy_preflight
+unset vars
 digest=$(cd "$repo"; {
     git ls-files -z --cached --others --exclude-standard -- Cargo.toml Cargo.lock crates
     printf '%s\0' deploy/relay-docker/{compose.yaml,deploy.sh,*Dockerfile,*Dockerfile.dockerignore,issuer-entrypoint.sh}
@@ -161,7 +174,7 @@ if [[ $BUILD_TAG == "$current" ]]; then verify && exposure; exit; fi
 "${compose[@]}" build
 save "$current" "$previous" "$BUILD_TAG"
 trap 'echo "Switch started; if it did not pass, run rollback." >&2' EXIT
-"${compose[@]}" up -d --build --wait --wait-timeout 90
+"${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 90
 verify && exposure || fail 'Activation verification failed'
 save "$BUILD_TAG" "$current" -
 trap - EXIT
