@@ -59,6 +59,7 @@ if [ "${0##*/}" = adb ]; then
     esac
     exit 0
 fi
+bash "$(dirname "$0")/test-classify.sh"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/platform-tools"

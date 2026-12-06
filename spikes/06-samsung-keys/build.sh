@@ -23,7 +23,7 @@ trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "Build failed. See local log: spikes/
 exec 2>/dev/null >build/build.log 2>&1
 mkdir -p build/classes build/dex
 "$bt/aapt2" link --manifest AndroidManifest.xml -I "$jar" --min-sdk-version 34 --target-sdk-version 34 -o build/base.apk
-javac --release 8 -cp "$jar" -d build/classes ProbeActivity.java
+javac --release 8 -cp "$jar" -d build/classes ProbeActivity.java KeyStatus.java
 "$bt/d8" --lib "$jar" --min-api 34 --output build/dex build/classes/dev/gentleremote/keyprobe/*.class
 (cd build/dex && zip -q -j ../base.apk classes.dex)
 "$bt/zipalign" -f 4 build/base.apk build/aligned.apk

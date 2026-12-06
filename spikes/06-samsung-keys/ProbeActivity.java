@@ -8,7 +8,6 @@ import android.os.Bundle;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyProperties;
-import android.security.keystore.StrongBoxUnavailableException;
 import android.security.keystore.UserNotAuthenticatedException;
 import android.util.Log;
 import android.widget.TextView;
@@ -16,9 +15,6 @@ import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
-import java.security.InvalidAlgorithmParameterException;
-import java.security.NoSuchAlgorithmException;
-import java.security.ProviderException;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.SignatureException;
@@ -82,9 +78,12 @@ public final class ProbeActivity extends Activity {
             JSONObject ed = signing("ed25519", false);
             JSONObject aes = wrap(strongBox);
             if (strongBox && !aes.getString("status").equals("supported")) aes = fallback(aes, wrap(false));
-            JSONObject p = signing("secp256r1", strongBox);
-            if (strongBox && !p.getString("status").equals("supported")) p = fallback(p, signing("secp256r1", false));
-            boolean pStrongBox = "strongbox".equals(p.getString("level"));
+            boolean pStrongBox = strongBox;
+            JSONObject p = signing("secp256r1", pStrongBox);
+            if (KeyStatus.needsP256Fallback(pStrongBox, p.getBoolean("generated"))) {
+                pStrongBox = false;
+                p = fallback(p, signing("secp256r1", pStrongBox));
+            }
             p.put("perUseAuth", p.getBoolean("generated") && authPolicy(pStrongBox, p.getString("level")));
             p.put("attestation", p.getBoolean("generated") ? attest(pStrongBox) : emptyChain());
             return new JSONObject().put("model", Build.MODEL).put("android", Build.VERSION.RELEASE)
@@ -119,16 +118,6 @@ public final class ProbeActivity extends Activity {
             return generator.generateKeyPair();
         }
 
-        private static String failureStatus(Throwable error, boolean strongBox) {
-            for (int depth = 0; error != null && depth < 8; depth++, error = error.getCause()) {
-                if (error instanceof StrongBoxUnavailableException) return strongBox ? "unsupported" : "failed";
-                if (error instanceof NoSuchAlgorithmException || error instanceof InvalidAlgorithmParameterException
-                    || error instanceof UnsupportedOperationException) return "unsupported";
-                if (!(error instanceof ProviderException)) break;
-            }
-            return "failed";
-        }
-
         private static JSONObject fallback(JSONObject first, JSONObject second) throws Exception {
             // A failed StrongBox test plus an unsupported fallback is still indeterminate.
             if (first.getString("status").equals("failed") && second.getString("status").equals("unsupported")) return first;
@@ -152,7 +141,7 @@ public final class ProbeActivity extends Activity {
                 signed = signature.sign().length > 0;
                 if (signed) status = "supported";
             } catch (Exception unavailable) {
-                status = failureStatus(unavailable, strongBox);
+                status = KeyStatus.statusFor(unavailable);
             } finally {
                 store.deleteEntry(alias);
             }
@@ -189,7 +178,7 @@ public final class ProbeActivity extends Activity {
                 if (roundTrip) status = "supported";
                 Arrays.fill(unwrapped, (byte) 0);
             } catch (Exception unavailable) {
-                status = failureStatus(unavailable, strongBox);
+                status = KeyStatus.statusFor(unavailable);
             } finally {
                 Arrays.fill(fixture, (byte) 0);
                 store.deleteEntry(alias);
