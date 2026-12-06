@@ -177,6 +177,13 @@ LC_ALL=C ufw show added | while IFS= read -r rule; do
         *) die "Unexpected UFW configuration; stop and verify the dedicated VPS." ;;
     esac
 done
+# Deny-by-default inbound before any third-party build code runs.
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow 22/tcp
+ufw allow 80/tcp
+ufw allow 443/tcp
+ufw --force enable
 for account in gentle-orca-relay gentle-relay-issuer gentle-relay-build; do
     if ! id "$account" >/dev/null 2>&1; then
         useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$account"
@@ -240,10 +247,4 @@ if [[ ! -s "$etc/assignment.env" ]]; then
     unset assignment
 fi
 
-ufw default deny incoming
-ufw default allow outgoing
-ufw allow 22/tcp
-ufw allow 80/tcp
-ufw allow 443/tcp
-ufw --force enable
 switch_release
