@@ -102,6 +102,7 @@ fn revocation_closes_only_the_removed_devices_sessions_and_repair_needs_a_pair_r
     sessions.register(a_ref.device_key(), 2);
     sessions.register(b_ref.device_key(), 3);
 
+    let before_revoke = std::fs::read(&path).unwrap();
     let revoke = writer.apply(Change::Revoke(a.approval.clone())).unwrap();
     let removed = gate.reload(&path, &mut sessions).unwrap();
     assert_eq!(removed.devices(), std::slice::from_ref(&a_ref));
@@ -116,6 +117,27 @@ fn revocation_closes_only_the_removed_devices_sessions_and_repair_needs_a_pair_r
     assert!(unchanged.devices().is_empty());
     assert_eq!(unchanged.closed_count(), 0);
     assert_eq!(a.authorize(&gate), Err(Denied));
+    let after_revoke = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &before_revoke).unwrap();
+    let failure = gate.reload(&path, &mut sessions).unwrap_err();
+    assert!(matches!(failure.source_error(), WriterError::Rollback));
+    assert_eq!(failure.removed().devices(), std::slice::from_ref(&b_ref));
+    assert_eq!(failure.removed().closed_count(), 1);
+    assert_eq!(a.authorize(&gate), Err(Denied));
+    assert_eq!(b.authorize(&gate), Err(Denied));
+    assert!(!sessions.contains(a_ref.device_key(), 1));
+    assert!(!sessions.contains(a_ref.device_key(), 2));
+    assert!(!sessions.contains(b_ref.device_key(), 3));
+    assert_eq!(std::fs::read(&path).unwrap(), before_revoke);
+
+    std::fs::write(&path, after_revoke).unwrap();
+    let recovered = gate.reload(&path, &mut sessions).unwrap();
+    assert!(recovered.devices().is_empty());
+    assert_eq!(recovered.closed_count(), 0);
+    assert_eq!(a.authorize(&gate), Err(Denied));
+    assert_eq!(b.authorize(&gate), Ok(b_ref.clone()));
+    sessions.register(b_ref.device_key(), 3);
+
     a.pair(&mut writer);
     assert_eq!(
         load(&path).unwrap().head.counter(),
@@ -192,6 +214,7 @@ fn failed_reload_reports_every_device_and_closes_all_sessions() {
     let mut writer = create(&path, &signer);
     let (a, b) = (Phone::new(1), Phone::new(2));
     a.pair(&mut writer);
+    let older = std::fs::read(&path).unwrap();
     b.pair(&mut writer);
     let mut gate = RevocationGate::open(&path).unwrap();
     let (a_ref, b_ref) = (a.authorize(&gate).unwrap(), b.authorize(&gate).unwrap());
@@ -217,4 +240,69 @@ fn failed_reload_reports_every_device_and_closes_all_sessions() {
     assert!(failure.removed().devices().is_empty());
     assert_eq!(failure.removed().closed_count(), 0);
     assert_eq!(a.authorize(&gate), Err(Denied));
+
+    std::fs::write(&path, &older).unwrap();
+    let failure = gate.reload(&path, &mut sessions).unwrap_err();
+    assert!(matches!(failure.source_error(), WriterError::Rollback));
+    assert!(failure.removed().devices().is_empty());
+    assert_eq!(failure.removed().closed_count(), 0);
+    assert_eq!(a.authorize(&gate), Err(Denied));
+    assert_eq!(b.authorize(&gate), Err(Denied));
+    assert!(!sessions.contains(a_ref.device_key(), 1));
+    assert!(!sessions.contains(b_ref.device_key(), 1));
+    assert_eq!(std::fs::read(&path).unwrap(), older);
+}
+
+#[test]
+fn changed_approval_key_closes_sessions_for_the_old_binding() {
+    let (_dir, path, signer) = fixture();
+    let mut writer = create(&path, &signer);
+    let original = Phone::new(1);
+    original.pair(&mut writer);
+    let mut gate = RevocationGate::open(&path).unwrap();
+    let old = original.authorize(&gate).unwrap();
+    let mut sessions = MemorySessions::default();
+    sessions.register(old.device_key(), 1);
+
+    writer
+        .apply(Change::Revoke(original.approval.clone()))
+        .unwrap();
+    let replacement = Phone::new(1);
+    assert!(replacement.approval != original.approval);
+    replacement.pair(&mut writer);
+    let removed = gate.reload(&path, &mut sessions).unwrap();
+    assert_eq!(removed.devices(), std::slice::from_ref(&old));
+    assert_eq!(removed.closed_count(), 1);
+    assert!(!sessions.contains(old.device_key(), 1));
+    let current = original.authorize(&gate).unwrap();
+    assert_eq!(current.device_key(), old.device_key());
+    assert!(current.approval_key() == &replacement.approval);
+}
+
+#[test]
+fn reload_refuses_a_fork_at_the_same_counter() {
+    let (dir, path, signer) = fixture();
+    let mut writer = create(&path, &signer);
+    let fork_path = dir.path().join("fork.bin");
+    std::fs::copy(&path, &fork_path).unwrap();
+    let mut fork = RegistryWriter::open(&fork_path, &signer).unwrap();
+    let (a, b) = (Phone::new(1), Phone::new(2));
+    a.pair(&mut writer);
+    b.pair(&mut fork);
+    let original_head = load(&path).unwrap().head;
+    let fork_head = load(&fork_path).unwrap().head;
+    assert_eq!(fork_head.counter(), original_head.counter());
+    assert_ne!(fork_head, original_head);
+
+    let mut gate = RevocationGate::open(&path).unwrap();
+    let identity = a.authorize(&gate).unwrap();
+    let mut sessions = MemorySessions::default();
+    sessions.register(identity.device_key(), 1);
+    let failure = gate.reload(&fork_path, &mut sessions).unwrap_err();
+    assert!(matches!(failure.source_error(), WriterError::Rollback));
+    assert_eq!(failure.removed().devices(), std::slice::from_ref(&identity));
+    assert_eq!(failure.removed().closed_count(), 1);
+    assert!(!sessions.contains(identity.device_key(), 1));
+    assert_eq!(a.authorize(&gate), Err(Denied));
+    assert_eq!(b.authorize(&gate), Err(Denied));
 }
