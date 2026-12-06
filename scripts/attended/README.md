@@ -17,7 +17,7 @@ input, not a system dialog.
 | AT1 | Type a new passphrase, press Return, then type it again and press Return. Setup prints the registry key fingerprint. |
 | AT2 | Type the AT1 passphrase and press Return to pair synthetic `phoneA`. |
 | AT2b | No input. Save the pin as of the pairing record. |
-| AT3 | At the passphrase prompt for `phoneB`, press **Ctrl-C** instead of typing a passphrase. The two SHA-256 values must match; the script also compares the bytes. |
+| AT3 | At the passphrase prompt for `phoneB`, press **Ctrl-C** instead of typing a passphrase. The pairing stops, the two SHA-256 values match, and the script compares the bytes before proceeding to AT4. |
 | AT4 | Type the old passphrase and press Return. Type a different new passphrase and press Return, then repeat the new passphrase and press Return. The start check must report the new fingerprint, and the pre-rotation pin must still be accepted. Neither check prompts. |
 | AT5 | Type the new AT4 passphrase and press Return to revoke `phoneA`. Enter it again and press Return to re-pair `phoneA` with new synthetic keys. |
 | AT6 | No input. A second, independent fixture registry is swapped in; the original pin must refuse the other lineage or a fork. |
@@ -26,8 +26,9 @@ input, not a system dialog.
 Read the final `OBSERVED` summary. A failed step makes the script exit nonzero;
 use a fresh run for a retry. The transcript is under
 `scripts/attended/evidence/t24-<UTC date>-<pid>.txt` (git-ignored). The script
-prints the temp state path and removes it at exit unless you run with
-`KEEP=1`, which is for debugging disposable fixtures only.
+prints `Removed state:` at exit unless you run with `KEEP=1`, which is for
+debugging disposable fixtures only. To keep the transcript outside the
+worktree, set `T24_EVIDENCE_DIR` to an existing directory.
 
 The binary is a Cargo example of the non-publishable test-only
 `gentle-remote-attended-run` crate. This run uses no keychain, real phone,
