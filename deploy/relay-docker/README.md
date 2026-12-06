@@ -42,6 +42,8 @@ bash deploy/relay-docker/deploy.sh --settings "$settings" --check
 bash deploy/relay-docker/deploy.sh --settings "$settings" deploy
 ```
 
+On a Docker host, `bash deploy/relay-docker/verify-issuer-image.sh` builds the issuer image from a umask 077 copy of the tree and checks, as the image's default user, that its entrypoint and binary are executable (offline tests: `bash deploy/relay-docker/test-deploy.sh`).
+
 Both checks are offline. The first compares the template and Compose variable names; the second also checks the actual settings file's location, ownership, and mode without reading its contents. On the VPS in T4, record the rendered-config preflight and both image builds from the deploy run; do not print the resolved settings.
 
 Use exactly `https://<relay-host>` for the phone and host, both Orca URLs, and the JWT issuer. Orca combined mode stores `orca-relay.sqlite` and its WAL in a named volume. The non-root issuer generates its `0600` file on first start in a separate named volume. Both files survive replacement. Docker publishes no ports; the issuer is on the private bridge only. Traefik only forwards the relay paths allowed by the dedicated-host deployment; do not attach unrelated apps to the private network.
