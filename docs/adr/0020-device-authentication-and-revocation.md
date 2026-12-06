@@ -16,6 +16,10 @@ The host verifies an Ed25519 device proof over the purpose and session transcrip
 
 Gentle Mobile reuses Orca's transport, encryption and pairing modules and passes its device key into the reused handshake; no host-side divergence is intended. No device-token exchange is introduced.
 
+### Duplicate device keys
+
+Asked "The review stopped T21 on one point: when the host loads a trusted-phones list that already contains two phones with the same device key, it now refuses the whole list (every phone denied, all sessions closed) instead of denying only those two. Such a list can't actually exist: the format is new in this unmerged branch, and the writer now refuses to create one, so it could only come from a corrupted or hand-edited file. How should the host treat it?" The owner chose "Refuse the whole list (Recommended)": "Keep the fix as is: a list that breaks a rule the writer enforces is treated as corrupt and the host fails closed, the same as for any other damaged list (ADR-0017). I close this review as an operator decision and start a fresh one on the corrected code." Duplicate device keys are refused when writing and when loading. Loading such a file fails closed: the host denies every device and closes all live E2EE sessions.
+
 ## Open item: phone key storage
 
 The reused proof uses Ed25519, but the test device's Android Keystore has no hardware Ed25519. EPIC-5 must decide between an Ed25519 private key wrapped by a hardware Keystore AES key and a P-256 Keystore device key with a matching proof change. The owner's desired non-exportability is not a claim that Ed25519 itself is hardware non-exportable on that device. T21 is host-side only.

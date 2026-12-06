@@ -1,7 +1,7 @@
 //! T4 (S2, S11, S22): pending state, pre-activation gate, local confirmation, trust persistence.
 use std::cell::Cell;
 
-use gentle_remote_e2ee::{Purpose, Transport, Zeroizing, sign_device_proof};
+use gentle_remote_e2ee::{Purpose, Transport, Zeroizing, authenticate_device, sign_device_proof};
 use gentle_remote_pairing::{
     ActivationError, ApprovalKey, ApprovalKeyError, ClaimedSecurityLevel, ConfirmPrompt,
     DeviceLabel, DeviceState, Fingerprint, Grant, LabelError, MAX_LABEL_CHARS, METHOD_HOST_INFO,
@@ -101,6 +101,42 @@ fn registered_with_capacity(capacity: usize, n: u8) -> PendingDevices {
     p.register(&[n; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
     p
+}
+
+#[test]
+fn second_authenticated_device_key_cannot_replace_the_first() {
+    // RFC 8032 test vector 2 (public test fixture).
+    let second_seed = Zeroizing::new([
+        0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda, 0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e,
+        0x0f, 0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24, 0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8,
+        0xa6, 0xfb,
+    ]);
+    let second_public = [
+        0x3d, 0x40, 0x17, 0xc3, 0xe8, 0x43, 0x89, 0x5a, 0x92, 0xb7, 0x0a, 0xa7, 0x4d, 0x1b, 0x7e,
+        0xbc, 0x9c, 0x98, 0x2c, 0xcf, 0x2e, 0xc4, 0x96, 0x8c, 0xc0, 0xcd, 0x55, 0xf1, 0x2a, 0xf4,
+        0x66, 0x0c,
+    ];
+    let transcript = [1; 32];
+    let second_proof = sign_device_proof(&second_seed, Purpose::Auth, &transcript);
+    assert_ne!(second_public, DEVICE_PUBLIC);
+    assert!(authenticate_device(&transcript, &second_public, &second_proof).is_ok());
+
+    let mut p = PendingDevices::new(1);
+    p.allow_unverified_for_tests();
+    p.admit(grant(1)).unwrap();
+    p.bind_device(&transcript, &DEVICE_PUBLIC, &device_proof(&transcript))
+        .unwrap();
+    assert_eq!(
+        p.bind_device(&transcript, &second_public, &second_proof),
+        Err(ActivationError::DeviceKeyAlreadyBound)
+    );
+    p.register(&transcript, request(ClaimedSecurityLevel::StrongBox))
+        .unwrap();
+    let mut store = FakeStore::default();
+    p.confirm(&transcript, &mut FakePrompt::default(), &mut store, &alive)
+        .unwrap();
+    assert_eq!(store.saved.len(), 1);
+    assert_eq!(store.saved[0].device_key, DEVICE_PUBLIC);
 }
 
 #[test]

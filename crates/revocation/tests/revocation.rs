@@ -130,6 +130,35 @@ fn revocation_closes_only_the_removed_devices_sessions_and_repair_needs_a_pair_r
 }
 
 #[test]
+fn disconnected_session_is_not_counted_when_the_device_is_revoked() {
+    let (_dir, path, signer) = fixture();
+    let mut writer = create(&path, &signer);
+    let phone = Phone::new(1);
+    phone.pair(&mut writer);
+    let mut gate = RevocationGate::open(&path).unwrap();
+    let identity = phone.authorize(&gate).unwrap();
+    let key = identity.device_key();
+    let mut sessions = MemorySessions::default();
+    sessions.register(key, 1);
+    sessions.register(key, 2);
+
+    let registry: &mut dyn SessionRegistry = &mut sessions;
+    registry.unregister(key, 1);
+    assert!(!sessions.contains(key, 1));
+    assert!(sessions.contains(key, 2));
+    assert_eq!(phone.authorize(&gate), Ok(identity.clone()));
+
+    writer
+        .apply(Change::Revoke(phone.approval.clone()))
+        .unwrap();
+    let removed = gate.reload(&path, &mut sessions).unwrap();
+    assert_eq!(removed.devices(), std::slice::from_ref(&identity));
+    assert_eq!(removed.closed_count(), 1);
+    assert!(!sessions.contains(key, 2));
+    assert_eq!(phone.authorize(&gate), Err(Denied));
+}
+
+#[test]
 fn duplicate_connection_key_is_refused_and_revocation_leaves_the_proof_denied() {
     let (_dir, path, signer) = fixture();
     let mut writer = create(&path, &signer);
