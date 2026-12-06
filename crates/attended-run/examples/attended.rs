@@ -13,9 +13,10 @@ use gentle_remote_registry_writer::{
 use std::{
     collections::VecDeque,
     error::Error,
-    fs, io,
+    fs,
+    io::{self, IsTerminal},
     path::Path,
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
 use zeroize::Zeroizing;
 
@@ -49,8 +50,12 @@ impl Ceremony<'_> {
                 "synthetic fixture: {}",
                 self.dir.display()
             )))
-        } else {
+        } else if io::stdin().is_terminal() {
             TerminalPrompt.passphrase(purpose)
+        } else {
+            // The terminal backend opens /dev/tty, not redirected stdin.
+            eprintln!("Passphrase to {purpose}:");
+            Err(SignError::Cancelled)
         }
     }
 
@@ -212,23 +217,6 @@ impl Ceremony<'_> {
 }
 
 fn run(args: &[String]) -> Result<ExitCode> {
-    if let [cmd, script, rest @ ..] = args
-        && cmd == "with-temp"
-        && script == "scripts/attended/t24.sh"
-    {
-        let temp = tempfile::Builder::new().prefix("gentle-t24-").tempdir()?;
-        let status = Command::new("bash")
-            .arg(script)
-            .args(rest)
-            .env("T24_STATE_DIR", temp.path())
-            .status();
-        if std::env::var_os("KEEP").is_some_and(|v| v == "1") {
-            println!("Kept state: {}", temp.keep().display());
-        } else {
-            temp.close()?;
-        }
-        return Ok(ExitCode::from(status?.code().unwrap_or(1) as u8));
-    }
     let [dir_flag, dir, rest @ ..] = args else {
         return Err(USAGE.into());
     };
