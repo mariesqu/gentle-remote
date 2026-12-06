@@ -1,7 +1,9 @@
 #!/bin/bash
 set -eu
 serial=PRIVATE_TEST_SERIAL
-fixture='{"model":"fixture","android":"14","securityPatch":"2024-01-01","strongBoxFeature":false,"hardwareKeystoreVersion":300,"ed25519":{"generated":false,"level":"unknown","nonExportable":false,"signs":false},"aes256Gcm":{"level":"software","roundTrip":true},"p256":{"generated":false,"level":"unknown","nonExportable":false,"signs":false,"perUseAuth":false,"attestation":{"chainLength":0,"rootSubject":""}}}'
+status_fixture='{"model":"fixture","android":"14","securityPatch":"2024-01-01","strongBoxFeature":false,"hardwareKeystoreVersion":300,"ed25519":{"generated":false,"level":"unknown","nonExportable":false,"signs":false,"status":"unsupported"},"aes256Gcm":{"level":"software","roundTrip":true,"status":"supported"},"p256":{"generated":false,"level":"unknown","nonExportable":false,"signs":false,"perUseAuth":false,"attestation":{"chainLength":0,"rootSubject":""},"status":"failed"}}'
+collision="An app with the probe's package name is already installed for this user. Stop here and tell the verifier; do not remove it unless you know it is a leftover Gentle Key Probe."
+lost='Lost the connection to the phone while waiting for Gentle Key Probe.'
 if [ "${0##*/}" = aapt2 ]; then
     echo "Tool failed under $ANDROID_HOME" >&2
     exit 7
@@ -38,14 +40,22 @@ if [ "${0##*/}" = adb ]; then
         *get-current-user*) if [ "$scenario" = secondary-user ]; then echo 10; else echo 0; fi ;;
         *date*) echo '01-01 00:00:00.000' ;;
         *'am start'*) if [ "$scenario" = launch-stall ]; then echo "$serial" >&2; exec sleep 5; fi ;;
-        *pidof*) echo 123 ;;
+        *pidof*)
+            if [ "$scenario" = pid-disconnect ]; then echo "Disconnected: $serial" >&2; exit 1; fi
+            if [[ "$*" == *'pid-exit:'* ]]; then
+                if [ "$scenario" = pid-pending ] && [ "$(grep -c pidof "$calls")" = 1 ]; then echo pid-exit:1; exit; fi
+                echo 123; echo pid-exit:0
+            else echo 123; fi ;;
         *logcat*)
             case "$scenario" in
                 stall) if [ "$(grep -c logcat "$calls")" = 1 ]; then echo "$serial" >&2; exec sleep 5; fi ;;
-                extra-field) echo "{\"identifier\":\"$serial\",${fixture#\{}"; exit ;;
-                duplicate) echo "$fixture" ;;
+                extra-field) echo "{\"identifier\":\"$serial\",${status_fixture#\{}"; exit ;;
+                duplicate) echo "$status_fixture"; echo "$status_fixture"; exit ;;
+                unsupported|pid-pending) echo "$status_fixture"; exit ;;
+                failed) echo "${status_fixture/unsupported/failed}"; exit ;;
+                unknown-status) echo "${status_fixture/unsupported/maybe}"; exit ;;
             esac
-            echo "$fixture" ;;
+            echo "$status_fixture" ;;
     esac
     exit 0
 fi
@@ -73,12 +83,15 @@ run() {
     trace=$(< "$calls")
     local pinned="-s $target" install=' install ' launch=' shell am start ' log=' logcat ' uninstall=' uninstall '
     local refusal='Expected exactly one authorized USB Android device.' timeout='Timed out launching or collecting Gentle Key Probe.'
+    local expected=$status_fixture
+    [ "$scenario" != failed ] || expected=${status_fixture/unsupported/failed}
     case "$scenario" in
-        real|libusb|opt-in)
+        real|libusb|opt-in|unsupported|failed|pid-pending)
             [ "$rc" = 0 ] && [[ "$trace" == *$'\nbuild\n'*"$pinned shell pm path --user 0 "*"$pinned install -R --user 0 "*"$pinned${launch}--user 0 "*"$pinned$log"*"$pinned${uninstall}--user 0 "* ]] &&
-                [ "${#evidence[@]}" = 1 ] && [ -f "${evidence[0]}" ] && [ "$(< "${evidence[0]}")" = "$fixture" ] &&
-                [[ "$output" == "$fixture"$'\nRedacted JSON saved to '* ]] &&
+                [ "${#evidence[@]}" = 1 ] && [ -f "${evidence[0]}" ] && [ "$(< "${evidence[0]}")" = "$expected" ] &&
+                [[ "$output" == "$expected"$'\nRedacted JSON saved to '* ]] &&
                 { [ "$scenario" = opt-in ] || [ "$(grep -Fxc -- '-d get-serialno' "$calls")" = 2 ]; } &&
+                { [ "$scenario" != pid-pending ] || [ "$(grep -c pidof "$calls")" -ge 2 ]; } &&
                 ! grep '^-' "$calls" | grep -Fvx -- '-d get-serialno' | grep -qv -- "^$pinned " ;;
         wireless*|usb-mismatch)
             [ "$rc" = 1 ] && [[ "$trace" == $'devices -l\n-d get-serialno' && "$output" == "$refusal" ]] ;;
@@ -89,11 +102,14 @@ run() {
         installed|path-error|install-race)
             [ "$rc" = 1 ] && [[ "$trace" == *"$pinned shell pm path "* && "$trace" != *"$uninstall"* ]] &&
                 case "$scenario" in
-                    installed) [[ "$trace" != *"$install"* && "$output" == 'Gentle Key Probe is already installed. Remove it in Settings > Apps first.' ]] ;;
+                    installed) [[ "$trace" != *"$install"* && "$output" == "$collision" ]] ;;
                     path-error) [[ "$trace" != *"$install"* && "$output" == 'Could not confirm Gentle Key Probe is absent.' ]] ;;
-                    install-race) [[ "$trace" == *"$install"* && "$output" == 'Gentle Key Probe is already installed. Remove it in Settings > Apps first.' ]] ;;
+                    install-race) [[ "$trace" == *"$install"* && "$output" == "$collision" ]] ;;
                 esac ;;
-        extra-field|duplicate)
+        pid-disconnect)
+            [ "$rc" = 1 ] && [ ! -e "${evidence[0]}" ] &&
+                [[ "$trace" == *"$launch"*' pidof '*"$uninstall"* && "$trace" != *"$log"* && "$output" == "$lost" ]] ;;
+        extra-field|duplicate|unknown-status)
             [ "$rc" = 1 ] && [ ! -e "${evidence[0]}" ] &&
                 [[ "$trace" == *"$install"*"$launch"*"$log"*"$uninstall"* && "$output" == "$timeout" ]] ;;
         stall|launch-stall)
@@ -132,6 +148,11 @@ run install-signal "$usb" 0
 run secondary-user "$usb" 0
 run extra-field "$usb" 0
 run duplicate "$usb" 0
+run unsupported "$usb" 0
+run failed "$usb" 0
+run unknown-status "$usb" 0
+run pid-disconnect "$usb" 0
+run pid-pending "$usb" 0
 cp "$(dirname "$0")/build.sh" "$scratch/build.sh"
 fake_sdk="$scratch/Users/test-account/sdk"
 fake_jdk="$scratch/Users/test-account/jdk"

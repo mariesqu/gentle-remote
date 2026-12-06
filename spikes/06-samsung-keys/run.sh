@@ -66,7 +66,7 @@ select_device "$serial" >/dev/null
 user=$(device 5 shell am get-current-user) || fail 'Could not determine the active Android user.'
 user=${user//$'\r'/}
 [[ "$user" =~ ^[0-9]+$ ]] || fail 'Could not determine the active Android user.'
-already_installed() { fail 'Gentle Key Probe is already installed. Remove it in Settings > Apps first.'; }
+already_installed() { fail "An app with the probe's package name is already installed for this user. Stop here and tell the verifier; do not remove it unless you know it is a leftover Gentle Key Probe."; }
 # A remote status marker distinguishes an absent package from a failed adb call.
 path_result=$(device 5 shell "pm path --user $user $package 2>&1; echo pm-exit:\$?") || fail 'Could not confirm Gentle Key Probe is absent.'
 [[ "$path_result" != package:* ]] || already_installed
@@ -96,8 +96,16 @@ since=$(remaining shell "date '+%m-%d %H:%M:%S.000'") || failed_step "$?" 'Could
 remaining shell am start --user "$user" -W -S -n "$package/.ProbeActivity" >/dev/null || failed_step "$?" 'Could not launch Gentle Key Probe.'
 
 while [ "$SECONDS" -lt "$deadline" ]; do
-    pid=$(remaining shell pidof "$package") || { [ "$?" -ne 142 ] || timed_out; pid=; }
-    pid=${pid//$'\r'/}
+    reply=$(remaining shell "pidof $package 2>&1; echo pid-exit:\$?") || {
+        [ "$?" -ne 142 ] || timed_out
+        fail 'Lost the connection to the phone while waiting for Gentle Key Probe.'
+    }
+    reply=${reply//$'\r'/}
+    case "$reply" in
+        pid-exit:1) pid= ;;
+        *$'\npid-exit:0') pid=${reply%$'\npid-exit:0'} ;;
+        *) fail 'Could not query the Gentle Key Probe process.' ;;
+    esac
     if [[ "$pid" =~ ^[0-9]+$ ]]; then
         lines=$(remaining logcat -d -T "${since//$'\r'/}" --pid="$pid" -v raw -s GentleKeyProbe:I) ||
             failed_step "$?" 'Could not read Gentle Key Probe logs.'
@@ -105,16 +113,17 @@ while [ "$SECONDS" -lt "$deadline" ]; do
         if json=$(echo "$lines" | jq -Rcse '
             def level: . == "unknown" or . == "software" or . == "tee" or . == "strongbox";
             def boolean: type == "boolean";
+            def status: . == "supported" or . == "unsupported" or . == "failed";
             def version: type == "number" and . >= 0 and floor == .;
             def safe_text: type == "string" and length <= 256 and (explode | all(. >= 32 and . != 127));
-            def signing: (.generated | boolean) and (.nonExportable | boolean) and (.signs | boolean) and (.level | level);
+            def signing: (.generated | boolean) and (.nonExportable | boolean) and (.signs | boolean) and (.level | level) and (.status | status);
             split("\n") | map(select(startswith("{"))) | if length == 1 then .[0] | fromjson else empty end
             | select(keys == ["aes256Gcm","android","ed25519","hardwareKeystoreVersion","model","p256","securityPatch","strongBoxFeature"])
             | select((.model | safe_text) and (.android | safe_text) and (.securityPatch | safe_text)
                 and (.strongBoxFeature | boolean) and (.hardwareKeystoreVersion | version))
-            | select(.ed25519 | keys == ["generated","level","nonExportable","signs"] and signing)
-            | select(.aes256Gcm | keys == ["level","roundTrip"] and (.level | level) and (.roundTrip | boolean))
-            | select(.p256 | keys == ["attestation","generated","level","nonExportable","perUseAuth","signs"]
+            | select(.ed25519 | keys == ["generated","level","nonExportable","signs","status"] and signing)
+            | select(.aes256Gcm | keys == ["level","roundTrip","status"] and (.level | level) and (.roundTrip | boolean) and (.status | status))
+            | select(.p256 | keys == ["attestation","generated","level","nonExportable","perUseAuth","signs","status"]
                 and signing and (.perUseAuth | boolean)
                 and (.attestation | keys == ["chainLength","rootSubject"] and (.chainLength | version) and (.rootSubject | safe_text)))
         ' 2>/dev/null); then

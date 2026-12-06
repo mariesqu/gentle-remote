@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyProperties;
+import android.security.keystore.StrongBoxUnavailableException;
 import android.security.keystore.UserNotAuthenticatedException;
 import android.util.Log;
 import android.widget.TextView;
@@ -15,6 +16,9 @@ import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
+import java.security.InvalidAlgorithmParameterException;
+import java.security.NoSuchAlgorithmException;
+import java.security.ProviderException;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.SignatureException;
@@ -76,10 +80,10 @@ public final class ProbeActivity extends Activity {
             }
             boolean strongBox = packages.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE);
             JSONObject ed = signing("ed25519", false);
-            JSONObject aes = strongBox ? wrap(true) : wrap(false);
-            if (strongBox && !aes.getBoolean("roundTrip")) aes = wrap(false);
-            JSONObject p = strongBox ? signing("secp256r1", true) : signing("secp256r1", false);
-            if (strongBox && !p.getBoolean("generated")) p = signing("secp256r1", false);
+            JSONObject aes = wrap(strongBox);
+            if (strongBox && !aes.getString("status").equals("supported")) aes = fallback(aes, wrap(false));
+            JSONObject p = signing("secp256r1", strongBox);
+            if (strongBox && !p.getString("status").equals("supported")) p = fallback(p, signing("secp256r1", false));
             boolean pStrongBox = "strongbox".equals(p.getString("level"));
             p.put("perUseAuth", p.getBoolean("generated") && authPolicy(pStrongBox, p.getString("level")));
             p.put("attestation", p.getBoolean("generated") ? attest(pStrongBox) : emptyChain());
@@ -115,32 +119,44 @@ public final class ProbeActivity extends Activity {
             return generator.generateKeyPair();
         }
 
+        private static String failureStatus(Throwable error, boolean strongBox) {
+            for (int depth = 0; error != null && depth < 8; depth++, error = error.getCause()) {
+                if (error instanceof StrongBoxUnavailableException) return strongBox ? "unsupported" : "failed";
+                if (error instanceof NoSuchAlgorithmException || error instanceof InvalidAlgorithmParameterException
+                    || error instanceof UnsupportedOperationException) return "unsupported";
+                if (!(error instanceof ProviderException)) break;
+            }
+            return "failed";
+        }
+
+        private static JSONObject fallback(JSONObject first, JSONObject second) throws Exception {
+            // A failed StrongBox test plus an unsupported fallback is still indeterminate.
+            if (first.getString("status").equals("failed") && second.getString("status").equals("unsupported")) return first;
+            return second;
+        }
+
         private JSONObject signing(String curve, boolean strongBox) throws Exception {
             String alias = UUID.randomUUID().toString();
             boolean ed = curve.equals("ed25519");
             KeyPair pair = null;
             String backing = "unknown";
             boolean signed = false;
+            String status = "failed";
             try {
                 pair = generate(ec(alias, curve, strongBox));
-                backing = level(info(pair));
+                try { backing = level(info(pair)); }
+                catch (Exception unavailable) { /* Metadata failure does not prevent signing. */ }
+                Signature signature = Signature.getInstance(ed ? "Ed25519" : ECDSA);
+                signature.initSign(pair.getPrivate());
+                signature.update((byte) 42);
+                signed = signature.sign().length > 0;
+                if (signed) status = "supported";
             } catch (Exception unavailable) {
-                // If only KeyInfo failed, still report generation and exercise signing.
+                status = failureStatus(unavailable, strongBox);
             } finally {
-                try {
-                    if (pair != null) {
-                        Signature signature = Signature.getInstance(ed ? "Ed25519" : ECDSA);
-                        signature.initSign(pair.getPrivate());
-                        signature.update((byte) 42);
-                        signed = signature.sign().length > 0;
-                    }
-                } catch (Exception unavailable) {
-                    // No usable signature from the Android Keystore provider.
-                } finally {
-                    store.deleteEntry(alias);
-                }
+                store.deleteEntry(alias);
             }
-            return new JSONObject().put("generated", pair != null).put("level", backing)
+            return new JSONObject().put("status", status).put("generated", pair != null).put("level", backing)
                 .put("nonExportable", pair != null && pair.getPrivate().getEncoded() == null)
                 .put("signs", signed);
         }
@@ -149,6 +165,7 @@ public final class ProbeActivity extends Activity {
             String alias = UUID.randomUUID().toString();
             String backing = "unknown";
             boolean roundTrip = false;
+            String status = "failed";
             byte[] fixture = new byte[32];
             new SecureRandom().nextBytes(fixture);
             try {
@@ -169,14 +186,15 @@ public final class ProbeActivity extends Activity {
                 decrypt.init(Cipher.DECRYPT_MODE, key, encrypt.getParameters());
                 byte[] unwrapped = decrypt.doFinal(wrapped);
                 roundTrip = Arrays.equals(fixture, unwrapped);
+                if (roundTrip) status = "supported";
                 Arrays.fill(unwrapped, (byte) 0);
             } catch (Exception unavailable) {
-                // No provider messages in evidence.
+                status = failureStatus(unavailable, strongBox);
             } finally {
                 Arrays.fill(fixture, (byte) 0);
                 store.deleteEntry(alias);
             }
-            return new JSONObject().put("level", backing).put("roundTrip", roundTrip);
+            return new JSONObject().put("status", status).put("level", backing).put("roundTrip", roundTrip);
         }
 
         private boolean authPolicy(boolean strongBox, String expectedLevel) throws Exception {
