@@ -46,9 +46,13 @@ try {
   const paired = await connect('v2')
   const rpc = async (value) => {
     const { channel } = paired.handshake
-    const ciphertext = await paired.exchange(channel.sealText(JSON.stringify(value)))
-    assert.notEqual(ciphertext, JSON.stringify(value))
-    return JSON.parse(channel.openText(ciphertext))
+    const plaintext = JSON.stringify(value)
+    const sealed = channel.sealText(plaintext)
+    assert.ok(sealed !== plaintext, 'outbound frame matches its plaintext')
+    const ciphertext = await paired.exchange(sealed)
+    const opened = channel.openText(ciphertext)
+    assert.ok(ciphertext !== opened, 'inbound frame matches its plaintext')
+    return JSON.parse(opened)
   }
   assert.deepEqual(await authenticate(paired), { kind: 'authenticated' })
   const method = 'device.registerApprovalKey'

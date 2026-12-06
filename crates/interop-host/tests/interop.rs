@@ -272,5 +272,23 @@ fn orca_mobile_interop() {
         Err(Error::Legacy)
     ));
     close(&mut socket, "legacy handshake");
-    assert!(node.wait().unwrap().success(), "Orca scenario failed");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = node.try_wait().unwrap() {
+            assert!(status.success(), "Orca scenario failed: {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            // The child can exit between try_wait and kill.
+            if let Err(err) = node.kill() {
+                assert!(
+                    node.try_wait().unwrap().is_some(),
+                    "could not kill Node: {err}"
+                );
+            }
+            node.wait().unwrap();
+            panic!("Node did not exit within 30 seconds");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
