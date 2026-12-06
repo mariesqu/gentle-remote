@@ -10,7 +10,9 @@ Allow about **2–5 minutes** once the Rust toolchain and locked dependencies ar
 available locally. A first build can take longer. Use two throwaway
 passphrases of at least 12 characters; don't reuse a real password. Passphrase
 input is not echoed. **Press Return after each passphrase**: this is terminal
-input, not a system dialog.
+input, not a system dialog. On macOS and Linux the prompt uses the controlling
+terminal, not stdin. Redirecting stdin does not prevent prompting; without a
+controlling terminal, signing is cancelled.
 
 | Step | What to do and what to expect |
 | --- | --- |
@@ -38,5 +40,10 @@ a sequential test ceremony, not a crash-recoverable deployment procedure.
 
 For the same assertions without prompts, run
 `bash scripts/attended/t24.sh --self-check`. It uses the passphrase signer
-with test-only KDF parameters and scripted responses, including a fake
-cancelled prompt for AT3. It does not validate Terminal input or owner presence.
+with test-only KDF parameters and scripted responses, including a simulated
+cancellation for AT3. Self-check-only AT5a verifies that the old passphrase
+cannot revoke `phoneA` and leaves the registry byte-for-byte unchanged. AT5
+then uses the new passphrase to revoke and re-pair. The example's `--test-signer`
+flag defaults to generation 0; `--test-generation N` selects the fixture
+passphrase for generation N, and rotation creates the key for generation N+1.
+The self-check does not validate Terminal input or owner presence.

@@ -10,17 +10,10 @@ use gentle_remote_phone_pin::Pin;
 use gentle_remote_registry_writer::{
     Change, Device, DeviceList, RegistryWriter, WriterError, load,
 };
-use std::{
-    collections::VecDeque,
-    error::Error,
-    fs,
-    io::{self, IsTerminal},
-    path::Path,
-    process::ExitCode,
-};
+use std::{collections::VecDeque, error::Error, fs, io, path::Path, process::ExitCode};
 use zeroize::Zeroizing;
 
-const USAGE: &str = "Usage: --dir DIR [--test-signer [--cancel-prompt]] {setup|pair LABEL|revoke LABEL|rotate|start-check|pin-save NAME|pin-check NAME|wipe}";
+const USAGE: &str = "Usage: --dir DIR [--test-signer [--test-generation N] [--cancel-prompt]] {setup|pair LABEL|revoke LABEL|rotate|start-check|pin-save NAME|pin-check NAME|wipe}";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Secret = Zeroizing<String>;
 type Prompt = Box<dyn PassphrasePrompt + Send>;
@@ -37,46 +30,59 @@ fn answers(values: impl IntoIterator<Item = Secret>) -> Prompt {
     Box::new(Answers(values.into_iter().collect()))
 }
 
+struct AttendedPrompt;
+impl PassphrasePrompt for AttendedPrompt {
+    fn passphrase(&mut self, purpose: &str) -> std::result::Result<Secret, SignError> {
+        // The terminal backend opens /dev/tty on Unix, regardless of stdin.
+        // A terminal I/O failure (including no controlling terminal) gives no consent.
+        TerminalPrompt.passphrase(purpose).map_err(|err| match err {
+            SignError::Io(_) => SignError::Cancelled,
+            err => err,
+        })
+    }
+}
+
 struct Ceremony<'a> {
     dir: &'a Path,
-    test: bool,
+    test_generation: Option<u64>,
 }
 
 impl Ceremony<'_> {
-    fn ask(&self, purpose: &str) -> std::result::Result<Secret, SignError> {
-        if self.test {
-            // Distinct disposable fixture directories use different fake passphrases.
-            Ok(Zeroizing::new(format!(
-                "synthetic fixture: {}",
-                self.dir.display()
-            )))
-        } else if io::stdin().is_terminal() {
-            TerminalPrompt.passphrase(purpose)
-        } else {
-            // The terminal backend opens /dev/tty, not redirected stdin.
-            eprintln!("Passphrase to {purpose}:");
-            Err(SignError::Cancelled)
+    fn fixture_passphrase(&self, generation: u64) -> Secret {
+        Zeroizing::new(format!(
+            "synthetic fixture generation {generation}: {}",
+            self.dir.display()
+        ))
+    }
+
+    fn ask(
+        &self,
+        purpose: &str,
+        generation: Option<u64>,
+    ) -> std::result::Result<Secret, SignError> {
+        match generation {
+            Some(generation) => Ok(self.fixture_passphrase(generation)),
+            None => AttendedPrompt.passphrase(purpose),
         }
     }
 
     fn open_prompt(&self, cancel: bool) -> Prompt {
         if cancel {
             answers([])
-        } else if self.test {
-            // Fixture input is infallible. Normal commands still use the real signer.
-            answers(self.ask("authorize a registry change"))
+        } else if let Some(generation) = self.test_generation {
+            answers([self.fixture_passphrase(generation)])
         } else {
-            Box::new(TerminalPrompt)
+            Box::new(AttendedPrompt)
         }
     }
 
-    fn create_key(&self, path: &Path) -> Result<PassphraseSigner> {
-        let first = self.ask("protect the new host signing key")?;
-        let second = self.ask("confirm the new host signing key")?;
+    fn create_key(&self, path: &Path, generation: Option<u64>) -> Result<PassphraseSigner> {
+        let first = self.ask("protect the new host signing key", generation)?;
+        let second = self.ask("confirm the new host signing key", generation)?;
         // The first two responses are checked by create. Use the just-confirmed
         // passphrase once more for genesis or the rotation proof, without retyping it.
         let prompt = answers([first.clone(), second, first]);
-        Ok(if self.test {
+        Ok(if generation.is_some() {
             PassphraseSigner::create_with_params(path, prompt, KdfParams::TEST)?
         } else {
             PassphraseSigner::create(path, prompt)?
@@ -89,7 +95,7 @@ impl Ceremony<'_> {
         let cmd: Vec<_> = args.iter().map(String::as_str).collect();
         match cmd.as_slice() {
             ["setup"] => {
-                let signer = self.create_key(&key)?;
+                let signer = self.create_key(&key, self.test_generation)?;
                 let (_, applied) =
                     RegistryWriter::create(&registry, &signer, DeviceList::new(vec![])?)?;
                 println!("Fingerprint: {}", applied.fingerprint);
@@ -142,11 +148,22 @@ impl Ceremony<'_> {
             ["rotate"] => {
                 let old = PassphraseSigner::open(
                     &key,
-                    answers([self.ask("authorize rotation with the old signing key")?]),
+                    answers([self.ask(
+                        "authorize rotation with the old signing key",
+                        self.test_generation,
+                    )?]),
                 )?;
                 let mut writer = RegistryWriter::open(&registry, &old)?;
                 let staged = self.dir.join("next-key.bin");
-                let new = self.create_key(&staged)?;
+                let next_generation = match self.test_generation {
+                    Some(generation) => Some(
+                        generation
+                            .checked_add(1)
+                            .ok_or("test generation overflow")?,
+                    ),
+                    None => None,
+                };
+                let new = self.create_key(&staged, next_generation)?;
                 let proof = prove_rotation(&new, &old.public_key(), writer.next_counter())?;
                 let result = writer.apply(Change::Rotate {
                     new_key: new.public_key(),
@@ -225,9 +242,20 @@ fn run(args: &[String]) -> Result<ExitCode> {
         return Err(USAGE.into());
     }
     let test = rest.first().is_some_and(|arg| arg == "--test-signer");
-    if test {
+    let test_generation = if test {
         rest = &rest[1..];
-    }
+        if rest.first().is_some_and(|arg| arg == "--test-generation") {
+            let [_, generation, tail @ ..] = rest else {
+                return Err(USAGE.into());
+            };
+            rest = tail;
+            Some(generation.parse().map_err(|_| USAGE)?)
+        } else {
+            Some(0)
+        }
+    } else {
+        None
+    };
     let cancel = test && rest.first().is_some_and(|arg| arg == "--cancel-prompt");
     if cancel {
         rest = &rest[1..];
@@ -239,7 +267,11 @@ fn run(args: &[String]) -> Result<ExitCode> {
     if !dir.symlink_metadata()?.is_dir() {
         return Err("--dir must point to an existing state directory, not a symlink".into());
     }
-    Ceremony { dir, test }.run(rest, cancel)?;
+    Ceremony {
+        dir,
+        test_generation,
+    }
+    .run(rest, cancel)?;
     Ok(ExitCode::SUCCESS)
 }
 
