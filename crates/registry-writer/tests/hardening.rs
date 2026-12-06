@@ -49,6 +49,7 @@ impl Signer for Hook {
 fn trusted(label: &str) -> TrustedDevice {
     let key = SoftwareSigner::generate().public_key();
     TrustedDevice {
+        device_key: [0x42; 32],
         approval_key: ApprovalKey::from_sec1(&key).unwrap(),
         claimed_level: ClaimedSecurityLevel::StrongBox,
         label: DeviceLabel::new(label).unwrap(),
@@ -608,6 +609,7 @@ fn raw_list(key: &ApprovalKey, r: &Raw) -> Vec<u8> {
         out.push(n.len() as u8);
         out.extend_from_slice(n);
     }
+    out.extend_from_slice(&[0x42; 32]);
     out
 }
 

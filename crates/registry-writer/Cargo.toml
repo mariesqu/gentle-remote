@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 fd-lock = "4.0.4"
+gentle-remote-e2ee = { path = "../e2ee" }
 gentle-remote-host-signer = { path = "../host-signer" }
 gentle-remote-pairing = { path = "../pairing" }
 gentle-remote-registry = { path = "../registry" }

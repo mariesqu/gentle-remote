@@ -47,6 +47,43 @@ pub fn verify_device_proof(
         .map_err(|_| Error::BadDeviceProof)
 }
 
+/// A device's Ed25519 public key, authenticated for a connection by `authenticate_device`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DeviceKey([u8; 32]);
+
+impl DeviceKey {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Reconstruct the identity from registry bytes. These bytes are trustworthy only
+    /// after the signed device-list digest has been verified. This is not a session proof.
+    pub fn from_trusted_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl std::fmt::Debug for DeviceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceKey(<redacted>)")
+    }
+}
+
+/// Verify Orca's existing connection authentication proof against the host's own transcript.
+pub fn authenticate_device(
+    session_transcript_hash: &[u8; 32],
+    device_public_key: &[u8; 32],
+    proof: &[u8; 64],
+) -> Result<DeviceKey, Error> {
+    verify_device_proof(
+        device_public_key,
+        Purpose::Auth,
+        session_transcript_hash,
+        proof,
+    )?;
+    Ok(DeviceKey(*device_public_key))
+}
+
 /// Milliseconds since the Unix epoch; injectable so skew checks never need sleeps.
 pub trait Clock {
     fn now_ms(&self) -> u64;

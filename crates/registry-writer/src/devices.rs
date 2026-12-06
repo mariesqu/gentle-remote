@@ -6,6 +6,7 @@
 //! entry = approval key (65, SEC1) || level u8 (1 TrustedEnvironment, 2 StrongBox)
 //!       || attestation_verified u8 (0 or 1) || label len u16 BE || label UTF-8 (<= 256 bytes)
 //!       || allowlist count u16 BE || { name len u8 || name ASCII [a-z0-9._-], 1..=64 }
+//!       || Ed25519 device key (32 bytes)
 //! ```
 //!
 //! Entries are sorted ascending by SHA-256 of the approval key and keys are unique; allowlist
@@ -13,6 +14,7 @@
 //! list has exactly one encoding. A revoked device is simply absent.
 
 use crate::WriterError;
+use gentle_remote_e2ee::DeviceKey;
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use sha2::{Digest, Sha256};
 
@@ -29,8 +31,8 @@ pub const MAX_DEVICES: usize = 1024;
 /// Longest stored label (64 characters of at most 4 bytes).
 pub const MAX_LABEL_BYTES: usize = 256;
 const MAX_NAME_BYTES: usize = 64;
-/// Smallest possible entry: key, level, flag, label length, one label byte, allowlist count.
-const MIN_ENTRY: usize = 65 + 1 + 1 + 2 + 1 + 2;
+/// Smallest entry has a one-byte label and no allowlist names.
+const MIN_ENTRY: usize = 65 + 1 + 1 + 2 + 1 + 2 + 32;
 
 /// One paired device and the methods it may call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,7 @@ impl Device {
             out.push(u8::try_from(name.len()).expect("name length validated"));
             out.extend_from_slice(name.as_bytes());
         }
+        out.extend_from_slice(&d.device_key);
     }
 }
 
@@ -213,8 +216,11 @@ impl DeviceList {
                 let l = usize::from(r.byte()?);
                 names.push(String::from_utf8(r.take(l)?.to_vec()).map_err(|_| BAD)?);
             }
+            // Structural decode only: registry loading verifies the signed digest before use.
+            let device_key = DeviceKey::from_trusted_bytes(r.array()?);
             let device = Device::new(
                 TrustedDevice {
+                    device_key: *device_key.as_bytes(),
                     approval_key: key,
                     claimed_level,
                     label,

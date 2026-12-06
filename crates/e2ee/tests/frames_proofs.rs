@@ -317,6 +317,33 @@ fn device_proofs_reproduce_the_vectors_and_bind_purpose_hash_and_signature() {
     }
 }
 
+#[test]
+fn authentication_accepts_only_the_auth_proof_for_this_transcript() {
+    use gentle_remote_e2ee::authenticate_device;
+
+    let v = vector("device-proofs.json");
+    let public = h(&v["inputs"]["devicePublicKeyHex"]);
+    let session_a = h(&v["inputs"]["transcriptHashHex"]);
+    let auth_proof = h(&v["proofs"][0]["signatureHex"]);
+    let redeem_proof = h(&v["proofs"][1]["signatureHex"]);
+    let mut session_b = session_a;
+    session_b[0] ^= 1;
+    assert_eq!(
+        authenticate_device(&session_a, &public, &auth_proof)
+            .unwrap()
+            .as_bytes(),
+        &public
+    );
+    assert_eq!(
+        authenticate_device(&session_b, &public, &auth_proof),
+        Err(Error::BadDeviceProof)
+    );
+    assert_eq!(
+        authenticate_device(&session_a, &public, &redeem_proof),
+        Err(Error::BadDeviceProof)
+    );
+}
+
 struct FixedClock(u64);
 impl Clock for FixedClock {
     fn now_ms(&self) -> u64 {

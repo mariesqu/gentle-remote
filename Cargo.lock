@@ -1111,6 +1111,7 @@ name = "gentle-remote-registry-writer"
 version = "0.1.0"
 dependencies = [
  "fd-lock",
+ "gentle-remote-e2ee",
  "gentle-remote-host-signer",
  "gentle-remote-pairing",
  "gentle-remote-phone-pin",

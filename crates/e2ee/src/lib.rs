@@ -10,8 +10,8 @@ mod wire;
 pub use frames::{Direction, Kind, Opener, Sealer, host_channel};
 pub use keys::{HostKeys, SessionKeys, SharedKey, StaticHostKey, derive_session_keys};
 pub use proofs::{
-    Clock, Purpose, RelayChallenge, RelayHostContext, SystemClock, answer_relay_host_challenge,
-    sign_device_proof, verify_device_proof,
+    Clock, DeviceKey, Purpose, RelayChallenge, RelayHostContext, SystemClock,
+    answer_relay_host_challenge, authenticate_device, sign_device_proof, verify_device_proof,
 };
 pub use wire::{Hello, Ready, Transport, relay_host_id, transcript};
 pub use zeroize::Zeroizing;

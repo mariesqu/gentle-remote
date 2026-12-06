@@ -1,7 +1,7 @@
 //! T4 (S2, S11, S22): pending state, pre-activation gate, local confirmation, trust persistence.
 use std::cell::Cell;
 
-use gentle_remote_e2ee::Transport;
+use gentle_remote_e2ee::{Purpose, Transport, Zeroizing, sign_device_proof};
 use gentle_remote_pairing::{
     ActivationError, ApprovalKey, ApprovalKeyError, ClaimedSecurityLevel, ConfirmPrompt,
     DeviceLabel, DeviceState, Fingerprint, Grant, LabelError, MAX_LABEL_CHARS, METHOD_HOST_INFO,
@@ -16,6 +16,21 @@ fn key() -> ApprovalKey {
     let mut b = vec![0x04];
     b.extend([0x11u8; 64]);
     ApprovalKey::from_sec1(&b).unwrap()
+}
+
+// RFC 8032 test vector 1 (public test fixture).
+const DEVICE_PUBLIC: [u8; 32] = [
+    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+];
+
+fn device_proof(session: &[u8; 32]) -> [u8; 64] {
+    let seed = Zeroizing::new([
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
+        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
+        0x7f, 0x60,
+    ]);
+    sign_device_proof(&seed, Purpose::Auth, session)
 }
 
 fn grant(n: u8) -> Grant {
@@ -81,9 +96,32 @@ fn registered_with_capacity(capacity: usize, n: u8) -> PendingDevices {
     let mut p = PendingDevices::new(capacity);
     p.allow_unverified_for_tests();
     p.admit(grant(n)).unwrap();
+    p.bind_device(&[n; 32], &DEVICE_PUBLIC, &device_proof(&[n; 32]))
+        .unwrap();
     p.register(&[n; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
     p
+}
+
+#[test]
+fn confirmation_without_authenticated_device_key_fails_closed() {
+    let mut p = PendingDevices::new(1);
+    p.allow_unverified_for_tests();
+    p.admit(grant(1)).unwrap();
+    p.register(&[1; 32], request(ClaimedSecurityLevel::StrongBox))
+        .unwrap();
+    assert_eq!(
+        p.bind_device(&[1; 32], &DEVICE_PUBLIC, &device_proof(&[2; 32])),
+        Err(ActivationError::BadDeviceProof)
+    );
+    let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
+    assert_eq!(
+        p.confirm(&[1; 32], &mut prompt, &mut store, &alive),
+        Err(ActivationError::MissingDeviceKey)
+    );
+    assert!(p.is_registered(&[1; 32]));
+    assert!(prompt.shown.is_empty());
+    assert!(store.saved.is_empty());
 }
 
 #[test]
@@ -254,6 +292,8 @@ fn prompt_receives_the_display_form_and_store_the_raw_label() {
     let mut p = PendingDevices::new(1);
     p.allow_unverified_for_tests();
     p.admit(grant(1)).unwrap();
+    p.bind_device(&[1; 32], &DEVICE_PUBLIC, &device_proof(&[1; 32]))
+        .unwrap();
     p.register(
         &[1; 32],
         RegistrationRequest::unverified(
@@ -619,6 +659,8 @@ fn admission_is_bounded_and_one_per_session() {
 fn confirm_refuses_an_unverified_request_before_the_prompt_unless_allowed() {
     let mut p = PendingDevices::new(1);
     p.admit(grant(1)).unwrap();
+    p.bind_device(&[1; 32], &DEVICE_PUBLIC, &device_proof(&[1; 32]))
+        .unwrap();
     p.register(&[1; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
     let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
