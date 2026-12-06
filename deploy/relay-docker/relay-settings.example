@@ -1,0 +1,18 @@
+# Bare lowercase public DNS hostname; replace before deploying.
+RELAY_HOST=relay.example.invalid
+# Existing external network shared with Traefik.
+TRAEFIK_NETWORK=coolify
+# Existing Traefik ACME certificate resolver.
+TRAEFIK_CERTRESOLVER=letsencrypt
+# Unique Compose project and Traefik router prefix on this VPS.
+ROUTER_PREFIX=gentle-relay
+# Space-separated public A/AAAA addresses; fill in for direct DNS.
+VPS_PUBLIC_IPS=""
+# Set true only after checking proxied origin addresses with the DNS provider.
+DNS_PROXIED=false
+# Generate once using openssl rand -hex 32; leave out of Git.
+ORCA_RELAY_ASSIGNMENT_SIGNING_KEY=
+# Placeholder for direct Compose checks; deploy.sh manages actual image tags.
+BUILD_TAG=local
+# Placeholder for Compose config; deploy.sh provides the staged issuer build context.
+ISSUER_BUILD_CONTEXT=.
