@@ -14,3 +14,5 @@ DNS_PROXIED=false
 ORCA_RELAY_ASSIGNMENT_SIGNING_KEY=
 # Placeholder for direct Compose checks; deploy.sh manages actual image tags.
 BUILD_TAG=local
+# Placeholder for Compose config; deploy.sh provides the staged issuer build context.
+ISSUER_BUILD_CONTEXT=.

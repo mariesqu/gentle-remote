@@ -50,6 +50,7 @@ for tool in docker jq dig ss flock sha256sum curl; do command -v "$tool" >/dev/n
 umask 077
 export BUILD_TAG=local
 compose=(docker compose --env-file "$settings_file" -f compose.yaml)
+load_checkout() {
 config=$("${compose[@]}" config --format json)
 model() { printf '%s' "$config" | jq "$@"; }
 model -e 'all(.services[]; ((.ports // []) | length == 0) and .network_mode != "host")' >/dev/null ||
@@ -76,6 +77,8 @@ resolver=$(value TRAEFIK_CERTRESOLVER)
 settings=$(printf '%s\0' "$origin" "$network" "$project" "${resolver:-letsencrypt}" "$key" | sha256sum)
 settings=${settings%% *}
 unset config key
+[[ ${saved:-$settings} == "$settings" ]] || fail 'Deployment settings changed; restore the original settings before continuing'
+}
 state="$config_dir/.relay.release"
 for path in "$state" "$state.lock" "$state.next"; do
     [[ ! -L $path && ( ! -e $path || -f $path ) ]] || fail 'Release state paths must be regular files, not symlinks'
@@ -146,7 +149,7 @@ verify_jwks() {
 current=- previous=- pending=-
 if [[ -f $state ]]; then
     read -r saved current previous pending <"$state"
-    [[ $saved == "$settings" ]] || fail 'Deployment settings changed; restore the original settings before continuing'
+    [[ $saved =~ ^[a-f0-9]{64}$ ]] || fail 'Invalid release settings identity'
     for tag in "$current" "$previous" "$pending"; do
         [[ $tag == - || $tag =~ ^[a-f0-9]{64}$ ]] || fail 'Invalid release state'
     done
@@ -178,8 +181,10 @@ if [[ $operation == rollback ]]; then
     if snapshot_missing "$snapshot_tag"; then
         echo 'WARNING: Release Compose snapshot missing; attempting recovery with recorded image tags and the current Compose definition.' >&2
         export BUILD_TAG=$snapshot_tag
+        load_checkout
     else
         use_snapshot "$snapshot_tag"
+        settings=$saved
     fi
     # Record the rollback in flight so interruption does not erase the recovery target.
     if [[ $pending == - ]]; then save "$target" - "$current"; fi
@@ -194,12 +199,20 @@ if [[ $operation == rollback ]]; then
     exit 0
 fi
 [[ $pending == - ]] || fail 'Interrupted or failed switch; run rollback before another deployment'
+load_checkout
 deploy_preflight
 unset vars
-digest=$(cd "$repo"; {
+context=$(mktemp -d)
+switch_started=false
+trap 'if $switch_started; then echo "Switch started; if it did not pass, run rollback." >&2; fi; rm -rf -- "$context"' EXIT
+# Stage once: hash the same Git-visible files the issuer can consume, never ignored crate files.
+(cd "$repo"; {
     git ls-files -z --cached --others --exclude-standard -- Cargo.toml Cargo.lock crates
     printf '%s\0' deploy/relay-docker/{compose.yaml,deploy.sh,*Dockerfile,*Dockerfile.dockerignore,issuer-entrypoint.sh}
-} | sort -zu | xargs -0 sha256sum | sha256sum)
+} | sort -zu | tar -cf - --no-recursion --null -T -) | tar -xf - -C "$context"
+digest=$(cd "$context";
+    [[ -z $(find . ! -type d ! -type f -print -quit) ]] || fail 'Build inputs must be regular files'
+    find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
 export BUILD_TAG=${digest%% *}
 if [[ $BUILD_TAG == "$current" ]]; then
     verify && exposure || exit 1
@@ -207,12 +220,12 @@ if [[ $BUILD_TAG == "$current" ]]; then
     exit 0
 fi
 # Build before recording a switch; an unsuccessful build cannot change the live release.
-"${compose[@]}" build
+ISSUER_BUILD_CONTEXT=$context "${compose[@]}" build
 write_snapshot
 use_snapshot "$BUILD_TAG"
 save "$current" "$previous" "$BUILD_TAG"
-trap 'echo "Switch started; if it did not pass, run rollback." >&2' EXIT
+switch_started=true
 "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 90
 verify && exposure || fail 'Activation verification failed'
 save "$BUILD_TAG" "$current" -
-trap - EXIT
+switch_started=false

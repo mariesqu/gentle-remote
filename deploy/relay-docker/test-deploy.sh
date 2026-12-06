@@ -6,13 +6,18 @@ case ${0##*/} in
         case "$*" in
             'network inspect '*) ;;
             *' config --format json')
+                if grep -Fxq '[' compose.yaml; then exit 65; fi
                 interval=$(awk '/interval:/ {print $2; exit}' compose.yaml)
                 jq -n --arg origin "https://${TEST_HOST:-relay.example.invalid}" --arg interval "$interval" --arg tag "$BUILD_TAG" '
                     {name:"test-relay",networks:{traefik:{name:"test-network"}},services:{
                     issuer:{image:("fixture-issuer:"+$tag),environment:{ISSUER_ORIGIN:$origin},healthcheck:{interval:$interval}},
                     relay:{environment:{ORCA_RELAY_ASSIGNMENT_SIGNING_KEY:("0"*64)}}}}' ;;
             *' config --environment') echo 'VPS_PUBLIC_IPS=192.0.2.1' ;;
-            *' build') ;;
+            *' build')
+                if grep -Fq '${ISSUER_BUILD_CONTEXT:-.}' compose.yaml &&
+                    [[ -f ${ISSUER_BUILD_CONTEXT:-../..}/crates/visible.rs && ! -e ${ISSUER_BUILD_CONTEXT:-../..}/crates/ignored.rs ]]; then
+                    echo filtered-context >>"$calls"
+                fi ;;
             *' up -d '*)
                 while [[ $1 != -f ]]; do shift; done
                 if [[ $2 == *.json ]]; then
@@ -67,8 +72,12 @@ ln -s "$root/target" "$root/linked-lock/.relay.release.lock"
 run deploy
 if [[ $rc == 1 && $(<"$root/target") == sentinel ]] && grep -q 'Release state paths must be regular files' "$root/err"; then report pass 'reject a symlinked lock without touching its target'; else report fail 'reject a symlinked lock without touching its target'; fi
 
+mkdir -p ../../crates
+echo 'crates/ignored.rs' >>../../.git/info/exclude
+touch ../../crates/{visible,ignored}.rs
 setup activation 0700
 run deploy
+if [[ $rc == 0 ]] && grep -qx filtered-context "$calls"; then report pass 'issuer build excludes ignored crate files'; else report fail 'issuer build excludes ignored crate files'; fi
 if [[ $rc == 0 && -f $root/activation/.relay.release.lock && ! -e $root/shared/.relay.release.lock ]]; then report pass 'lock only in private state directory'; else report fail 'lock only in private state directory'; fi
 if [[ $(grep -c ' build$' "$calls") == 1 ]] && grep -q ' up -d --no-build --pull never ' "$calls"; then report pass 'activation builds once and never pulls on up'; else report fail 'activation builds once and never pulls on up'; fi
 echo sentinel >"$root/activation/.relay.release.lock"
@@ -110,15 +119,17 @@ awk '{sub(/interval: 5s/, "interval: 6s"); print}' "$src/compose.yaml" >compose.
 TEST_FAIL_HEALTH=6s run deploy
 [[ $rc == 12 ]] || { echo 'Candidate did not fail its new healthcheck'; exit 1; }
 : >"$calls"
+echo '[' >compose.yaml
 TEST_EMPTY_DNS=1 TEST_FAIL_HEALTH=6s run rollback
-if [[ $rc == 0 ]] && grep -Fxq "$verified_up" "$calls" && ! grep -Eq 'interval=6s|^dns$|^curl$' "$calls"; then
-    report pass 'failed upgrade rolls back to verified Compose healthcheck'
+if [[ $rc == 0 ]] && grep -Fxq "$verified_up" "$calls" && ! grep -Eq ' config |interval=6s|^dns$|^curl$' "$calls"; then
+    report pass 'verified snapshot rolls back despite malformed checkout Compose'
 else
-    report fail "failed upgrade rolls back to verified Compose healthcheck (exit $rc)"
+    report fail "verified snapshot rolls back despite malformed checkout Compose (exit $rc)"
 fi
+awk '{sub(/interval: 5s/, "interval: 6s"); print}' "$src/compose.yaml" >compose.yaml
 
 setup legacy 0700
-cp "$root/snapshot/.relay.release" "$root/legacy/"
+cp "$root/backfill/.relay.release" "$root/legacy/"
 TEST_UP_STATUS=12 run deploy
 [[ $rc == 12 ]] || { echo 'Legacy upgrade did not reach failing activation'; exit 1; }
 : >"$calls"

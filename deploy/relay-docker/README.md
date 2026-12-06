@@ -13,7 +13,7 @@ For a dedicated host without Traefik, use the [Ubuntu/Caddy deployment](../relay
 
 ## Prepare and deploy on the VPS
 
-The Docker provider must use the selected shared network and expose entrypoints named `http` and `https`, with the chosen ACME resolver configured. Use a current Compose v2 supporting JSON config and `up --wait`, plus Bash, Git, curl, jq, dig, `ss`, `flock` and GNU coreutils. From the repo root, create a private config directory per deployment:
+The Docker provider must use the selected shared network and expose entrypoints named `http` and `https`, with the chosen ACME resolver configured. Use a current Compose v2 supporting JSON config and `up --wait`, plus Bash, Git, tar, curl, jq, dig, `ss`, `flock` and GNU coreutils. From the repo root, create a private config directory per deployment:
 
 ```bash
 umask 077
@@ -24,7 +24,7 @@ if [ ! -e "$settings" ] && [ ! -L "$settings" ]; then
 fi
 ```
 
-Use one settings file per caller-owned directory (mode `0700`, not a symlink); the deploy lock and release state live alongside it. Edit that file privately. Do not source it or print the resolved Compose config (the assignment key is in the relay's container environment; Docker access is privileged). Avoid shell/Compose overrides of these settings; the script manages `BUILD_TAG`.
+Use one settings file per caller-owned directory (mode `0700`, not a symlink); the deploy lock and release state live alongside it. Edit that file privately. Do not source it or print the resolved Compose config (the assignment key is in the relay's container environment; Docker access is privileged). Avoid shell/Compose overrides of these settings; the script manages `BUILD_TAG` and `ISSUER_BUILD_CONTEXT`. It stages and hashes the Git-visible issuer files before building; do not build the Compose images directly.
 
 | Setting | Value |
 |---|---|
@@ -66,4 +66,4 @@ To rotate, use the same Compose `exec -T issuer gentle-remote-issuer` command wi
 bash deploy/relay-docker/deploy.sh --settings "$HOME/.config/gentle-relay/relay-settings" rollback
 ```
 
-Build failures before the switch leave the current release alone; do not roll back those. After a failed or interrupted switch, rollback starts the last verified images without a build/pull or public DNS checks. Verify public ingress separately once DNS is healthy. After a successful switch with failed outside checks it starts the prior images. With no previous images it stops the stack without removing volumes. Keep the deployment environment, private release files, and retained images. Rollback restores the saved Compose definition as well as its image tags; if a legacy release has no snapshot, it warns and tries those tags with the current definition. A healthy redeploy of an unchanged tag backfills its missing snapshot. The mode-600 snapshots contain resolved settings and must not be copied into the checkout or shared. Rollback does not revert volumes; establish SQLite compatibility and secure volume backups before advancing the upstream pin. A failed rollback or unexpected listener requires operator investigation, not repeated rollback commands.
+Build failures before the switch leave the current release alone; do not roll back those. After a failed or interrupted switch, rollback starts the last verified images without a build/pull or public DNS checks. Verify public ingress separately once DNS is healthy. After a successful switch with failed outside checks it starts the prior images. With no previous images it stops the stack without removing volumes. Keep the deployment environment, private release files, and retained images. Rollback restores the saved Compose definition and image tags without rendering the checkout; if a legacy release has no snapshot, it warns and tries those tags with the current definition. A healthy redeploy of an unchanged tag backfills its missing snapshot. The mode-600 snapshots contain resolved settings and must not be copied into the checkout or shared. Rollback does not revert volumes; establish SQLite compatibility and secure volume backups before advancing the upstream pin. A failed rollback or unexpected listener requires operator investigation, not repeated rollback commands.

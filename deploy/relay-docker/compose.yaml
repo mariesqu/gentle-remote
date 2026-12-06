@@ -11,7 +11,7 @@ services:
     read_only: true
     image: "gentle-issuer-${ROUTER_PREFIX:-gentle-relay}:${BUILD_TAG:-local}"
     build:
-      context: ../..
+      context: "${ISSUER_BUILD_CONTEXT:-.}"
       dockerfile: deploy/relay-docker/issuer.Dockerfile
     environment:
       ISSUER_ORIGIN: "https://${RELAY_HOST:?set RELAY_HOST}"
