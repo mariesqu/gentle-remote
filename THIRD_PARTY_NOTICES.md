@@ -2,7 +2,7 @@
 
 ## Orca
 
-[Orca](https://github.com/stablyai/orca.git) is pinned at `8e2fc8760f659832fbe5e1d948526348839034f4`. The unmodified phone transport, E2EE, pairing and reconnect modules and their source closure are in [vendor/orca/](vendor/orca/). Gentle Remote also uses the unmodified Orca relay server, deployed as described in [ADR-0002](docs/adr/0002-reuse-orca-relay.md).
+[Orca](https://github.com/stablyai/orca.git) is pinned at `8e2fc8760f659832fbe5e1d948526348839034f4`. The unmodified phone transport, E2EE, pairing and reconnect modules and their source closure are in [vendor/orca/](vendor/orca/). Gentle Remote also uses the unmodified Orca relay server, deployed with [deploy/relay/](deploy/relay/) as described in [ADR-0002](docs/adr/0002-reuse-orca-relay.md).
 
 The following is Orca's full MIT licence, also shipped as `LICENSE` with the snapshot.
 
