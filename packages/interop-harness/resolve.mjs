@@ -1,9 +1,9 @@
 import { registerHooks } from 'node:module'
+import { sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { realpathSync } from 'node:fs'
+import vendor from '../../scripts/vendor/orca-path.cjs'
 
-export const orca = pathToFileURL(realpathSync(process.env.GENTLE_REMOTE_ORCA_COPY) + '/')
-const mobile = new URL('mobile/package.json', orca).href
+export const orca = pathToFileURL(vendor.locateOrca() + sep)
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -11,13 +11,15 @@ registerHooks({
     if (specifier === 'expo-crypto') {
       return next(new URL('./secure-random.mjs', import.meta.url).href, context)
     }
+    if (!/^(?:\.|\/|[a-z][a-z\d+.-]*:)/i.test(specifier)) {
+      // Resolve bare imports against the harness lockfile, never from the vendor tree.
+      return next(specifier, { ...context, parentURL: import.meta.url })
+    }
     try {
       return next(specifier, context)
     } catch (error) {
-      if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error
-      if (/^\.{1,2}\//.test(specifier)) return next(specifier + '.ts', context)
-      // Shared sources sit above the independent mobile lockfile's node_modules.
-      return next(specifier, { ...context, parentURL: mobile })
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !/^\.{1,2}\//.test(specifier)) throw error
+      return next(specifier + '.ts', context)
     }
   }
 })
