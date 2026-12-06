@@ -6,12 +6,20 @@ if [ "${0##*/}" = aapt2 ]; then
     echo "Tool failed under $ANDROID_HOME" >&2
     exit 7
 fi
+if [ "${0##*/}" = build.sh ]; then
+    echo build >> "$calls"
+    mkdir build && : > build/probe.apk; exit
+fi
 if [ "${0##*/}" = adb ]; then
     echo "$*" >> "$calls"
     case "$*" in
-        devices*) echo 'List of devices attached'; echo "$rows" ;;
+        devices*)
+            echo 'List of devices attached'
+            if [ "$scenario" = switched ] && [ "$(grep -c '^devices ' "$calls")" -gt 1 ]; then
+                echo 'REPLACEMENT_SERIAL device usb:1-2 transport_id:2'
+            else echo "$rows"; fi ;;
         *getprop*) echo "$qemu" ;;
-        *install\ -r*) case "$scenario" in install-error|install-interrupted) echo "Install failed on $serial" >&2; exit 1 ;; esac ;;
+        *install\ -r*) [ -f "${!#}" ] || exit 9; case "$scenario" in install-error|install-interrupted) echo "Install failed on $serial" >&2; exit 1 ;; esac ;;
         *uninstall*) [ "$scenario" != install-interrupted ] || { echo "Disconnected: $serial" >&2; exit 1; }; echo Success ;;
         *date*) echo '01-01 00:00:00.000' ;;
         *'am start'*) if [ "$scenario" = launch-stall ]; then echo "$serial" >&2; exec sleep 5; fi ;;
@@ -33,8 +41,6 @@ cp "$(dirname "$0")/run.sh" "$scratch/run.sh"
 cp "$0" "$scratch/platform-tools/adb"
 chmod +x "$scratch/platform-tools/adb"
 export ANDROID_HOME="$scratch" PATH="$scratch/platform-tools:$PATH" calls="$scratch/calls" GENTLE_PROBE_DEADLINE=3
-bash() { [ "$*" = build.sh ]; }
-export -f bash
 failed=0
 run() {
     export scenario=$1 rows=$2 qemu=$3
@@ -43,25 +49,37 @@ run() {
     local rc=0 start=$SECONDS output home="$scratch/$scenario"
     mkdir "$home"
     cp "$scratch/run.sh" "$home/run.sh"
+    cp "$0" "$home/build.sh"
     output=$(/bin/bash "$home/run.sh" "$@" 2>&1) || rc=$?
-    local evidence=("$home"/evidence/result-*)
+    local evidence=("$home"/evidence/result-*) trace target=${rows%% *}
+    trace=$(< "$calls")
+    local pinned="-s $target" install=' install -r ' launch=' shell am start ' log=' logcat ' uninstall=' uninstall '
+    local refusal='Expected exactly one authorized USB Android device.' timeout='Timed out launching or collecting Gentle Key Probe.'
     case "$scenario" in
         real|opt-in)
-            [ "$rc" = 0 ] && grep -q 'install -r' "$calls" && grep -q 'uninstall' "$calls" &&
+            [ "$rc" = 0 ] && [[ "$trace" == *$'\nbuild\n'*"$pinned$install"*"$pinned$launch"*"$pinned$log"*"$pinned$uninstall"* ]] &&
                 [ "${#evidence[@]}" = 1 ] && [ -f "${evidence[0]}" ] && [ "$(< "${evidence[0]}")" = "$fixture" ] &&
-                [[ "$output" == "$fixture"$'\nRedacted JSON saved to '* ]] &&
-                { [ "$scenario" = opt-in ] || { [ "$(head -n 1 "$calls")" = 'devices -l' ] && ! tail -n +2 "$calls" | grep -qv '^-d '; }; } ;;
-        ambiguous|emulator|property|wireless|wireless-ip) [ "$rc" = 1 ] && ! grep -q 'install -r' "$calls" && [[ "$output" == 'Expected exactly one authorized USB Android device.' ]] ;;
-        extra-field|duplicate) [ "$rc" = 1 ] && [ ! -e "${evidence[0]}" ] && grep -q 'uninstall' "$calls" && [[ "$output" == 'Timed out launching or collecting Gentle Key Probe.' ]] ;;
-        stall|launch-stall) [ "$rc" = 1 ] && [ "$((SECONDS - start))" -le 4 ] && grep -q 'uninstall' "$calls" && [[ "$output" == 'Timed out launching or collecting Gentle Key Probe.' ]] ;;
-        install-error) [ "$rc" = 1 ] && grep -q 'uninstall' "$calls" && [[ "$output" == 'Could not install Gentle Key Probe.' ]] ;;
-        install-interrupted) [ "$rc" = 1 ] && grep -q 'uninstall' "$calls" && [[ "$output" == $'Could not install Gentle Key Probe.\nCould not confirm cleanup. Check Settings > Apps for "Gentle Key Probe" and uninstall it.' ]] ;;
+                [[ "$output" == "$fixture"$'\nRedacted JSON saved to '* ]] && ! grep '^-' "$calls" | grep -qv -- "^$pinned " ;;
+        ambiguous|emulator|property|wireless|wireless-ip)
+            [ "$rc" = 1 ] && [[ "$trace" == 'devices -l'* && "$trace" != *$'\nbuild'* && "$output" == "$refusal" ]] &&
+                { [ "$scenario" != property ] || [[ "$trace" == *'getprop ro.kernel.qemu' ]]; } ;;
+        switched) [ "$rc" = 1 ] && [[ "$trace" == *$'\nbuild\ndevices -l' && "$output" == "$refusal" ]] ;;
+        extra-field|duplicate)
+            [ "$rc" = 1 ] && [ ! -e "${evidence[0]}" ] &&
+                [[ "$trace" == *"$install"*"$launch"*"$log"*"$uninstall"* && "$output" == "$timeout" ]] ;;
+        stall|launch-stall)
+            [ "$rc" = 1 ] && [ "$((SECONDS - start))" -le 4 ] &&
+                [[ "$trace" == *"$install"*"$launch"*"$uninstall"* && "$output" == "$timeout" ]] &&
+                { [ "$scenario" = launch-stall ] || [[ "$trace" == *"$log"*"$uninstall"* ]]; } ;;
+        install-error) [ "$rc" = 1 ] && [[ "$trace" == *"$install"*"$uninstall"* && "$output" == 'Could not install Gentle Key Probe.' ]] ;;
+        install-interrupted) [ "$rc" = 1 ] && [[ "$trace" == *"$install"*"$uninstall"* && "$output" == $'Could not install Gentle Key Probe.\nCould not confirm cleanup. Check Settings > Apps for "Gentle Key Probe" and uninstall it.' ]] ;;
     esac && [[ "$output" != *"$serial"* ]] && { echo "PASS $scenario"; return; }
     echo "FAIL $scenario (exit $rc, $((SECONDS - start))s): $output"; failed=1
 }
 usb="$serial device usb:1-1 product:test transport_id:1"
 run ambiguous "$serial unauthorized usb:1-1"$'\nemulator-5554 device' 0
 run real "$usb" 0
+run switched "$usb" 0
 run emulator 'emulator-5554 device' 0
 run opt-in 'emulator-5554 device' 1 --allow-emulator
 run property "$usb" 1
