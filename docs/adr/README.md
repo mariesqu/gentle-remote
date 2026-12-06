@@ -20,3 +20,4 @@ Target decisions (ADR-0004, 0005 and 0006 are superseded by ADR-0015); implement
 - [Local channel authentication and Windows transport](0018-local-channel-handshake.md) (Proposed 2026-12-05; answers the Windows open items of ADR-0017 for the local channel)
 - [Host identity key storage and rotation](0019-host-identity-key-storage-and-rotation.md) (Proposed 2026-12-05; owner accepts at merge; answers T22)
 - [Device authentication and revocation](0020-device-authentication-and-revocation.md) (Proposed; owner accepts at merge; host libraries implemented in this PR)
+- [Orca module reuse for Gentle Mobile and interop CI](0021-orca-module-reuse.md) (Accepted 2026-12-06; effective at merge; EPIC-4 T2)
