@@ -30,7 +30,7 @@ fn device(n: u32) -> Device {
     let key = SoftwareSigner::from_secret_bytes(&b).unwrap().public_key();
     Device::new(
         TrustedDevice {
-            device_key: [0x42; 32],
+            device_key: b,
             approval_key: ApprovalKey::from_sec1(&key).unwrap(),
             claimed_level: ClaimedSecurityLevel::StrongBox,
             label: DeviceLabel::new("d").unwrap(),
@@ -69,7 +69,7 @@ fn device_key_round_trips_and_changes_the_digest() {
     let list = DeviceList::new(vec![device(1)]).unwrap();
     let mut bytes = list.encode();
     let decoded = DeviceList::decode(&bytes).unwrap();
-    assert_eq!(decoded.devices()[0].device().device_key, [0x42; 32]);
+    assert_eq!(decoded, list);
     assert_eq!(decoded.digest(), list.digest());
 
     let mut truncated = bytes.clone();

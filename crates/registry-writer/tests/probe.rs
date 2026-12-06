@@ -42,7 +42,7 @@ impl Signer for Count {
 fn dev(label: &str, names: &[&str], level: ClaimedSecurityLevel, att: bool) -> Device {
     Device::new(
         TrustedDevice {
-            device_key: [0x42; 32],
+            device_key: Sha256::digest(label.as_bytes()).into(),
             approval_key: ApprovalKey::from_sec1(&SoftwareSigner::generate().public_key()).unwrap(),
             claimed_level: level,
             label: DeviceLabel::new(label).unwrap(),
@@ -579,7 +579,7 @@ fn fixed_device(secret: u8, label: &str, names: Vec<String>) -> Device {
     let key = SoftwareSigner::from_secret_bytes(&b).unwrap().public_key();
     Device::new(
         TrustedDevice {
-            device_key: [0x42; 32],
+            device_key: b,
             approval_key: ApprovalKey::from_sec1(&key).unwrap(),
             claimed_level: ClaimedSecurityLevel::StrongBox,
             label: DeviceLabel::new(label).unwrap(),
@@ -637,7 +637,7 @@ fn list_at_cap(extra: usize) -> DeviceList {
         let key = SoftwareSigner::from_secret_bytes(&b).unwrap().public_key();
         Device::new(
             TrustedDevice {
-                device_key: [0x42; 32],
+                device_key: b,
                 approval_key: ApprovalKey::from_sec1(&key).unwrap(),
                 claimed_level: ClaimedSecurityLevel::StrongBox,
                 label: DeviceLabel::new(label).unwrap(),

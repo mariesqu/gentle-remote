@@ -124,7 +124,7 @@ pub struct RevocationGate {
 impl RevocationGate {
     pub fn open(path: &Path) -> Result<Self, WriterError> {
         Ok(Self {
-            devices: Self::allowed_devices(load(path)?),
+            devices: Self::allowed_devices(load(path)?)?,
         })
     }
 
@@ -148,8 +148,8 @@ impl RevocationGate {
         path: &Path,
         sessions: &mut dyn SessionRegistry,
     ) -> Result<Removed, ReloadError> {
-        let (next, error) = match load(path) {
-            Ok(loaded) => (Self::allowed_devices(loaded), None),
+        let (next, error) = match load(path).and_then(Self::allowed_devices) {
+            Ok(devices) => (devices, None),
             Err(error) => (BTreeMap::new(), Some(error)),
         };
         let previous = std::mem::replace(&mut self.devices, next);
@@ -166,26 +166,20 @@ impl RevocationGate {
         }
     }
 
-    // Called only with the result of `load`: `Loaded` itself has public fields. The
-    // writer guarantees unique approval keys, not unique connection keys. If multiple
-    // entries claim one connection key, deny it rather than selecting an approval key.
-    fn allowed_devices(loaded: Loaded) -> BTreeMap<[u8; 32], DeviceRef> {
+    // `load` guarantees unique connection keys; refuse the entire snapshot if that
+    // invariant is ever broken, rather than selecting an approval key.
+    fn allowed_devices(loaded: Loaded) -> Result<BTreeMap<[u8; 32], DeviceRef>, WriterError> {
         let mut devices = BTreeMap::new();
         for entry in loaded.devices.devices() {
             let device = entry.device();
-            devices
-                .entry(device.device_key)
-                .and_modify(|reference| *reference = None)
-                .or_insert_with(|| {
-                    Some(DeviceRef {
-                        device_key: DeviceKey::from_trusted_bytes(device.device_key),
-                        approval_key: device.approval_key.clone(),
-                    })
-                });
+            let reference = DeviceRef {
+                device_key: DeviceKey::from_trusted_bytes(device.device_key),
+                approval_key: device.approval_key.clone(),
+            };
+            if devices.insert(device.device_key, reference).is_some() {
+                return Err(WriterError::DuplicateDevice);
+            }
         }
-        devices
-            .into_iter()
-            .filter_map(|(key, device)| device.map(|device| (key, device)))
-            .collect()
+        Ok(devices)
     }
 }
