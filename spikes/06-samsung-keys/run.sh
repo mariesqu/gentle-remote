@@ -12,29 +12,36 @@ limit=${GENTLE_PROBE_DEADLINE:-60}
 for tool in jq perl; do command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool."; done
 [ -x "$adb" ] || fail 'Missing prerequisite: adb.'
 
-bounded_adb() { perl -e 'alarm shift; exec @ARGV or exit 127' "$1" "$adb" "${@:2}"; } 2>/dev/null
+adb_exec() { perl -e 'alarm shift; exec @ARGV or exit 127' "$1" "$adb" "${@:2}"; }
+bounded_adb() { adb_exec "$@"; } 2>/dev/null
 refuse() { fail 'Expected exactly one authorized USB Android device.'; }
 select_device() {
-    local devices id state details selected= count=0
+    local devices id state details qemu selected= count=0
     devices=$(bounded_adb 5 devices -l) || fail 'Could not list Android devices.'
     while read -r id state details; do
         [ -n "$id" ] || continue
         count=$((count + 1))
         [ "$count" -eq 1 ] && [ "$state" = device ] || refuse
-        if ! $allow; then
-            [[ "$id" != emulator-* && "$details" =~ (^|[[:space:]])usb:[^[:space:]]+ ]] || refuse
+        if [[ "$id" == emulator-* ]]; then
+            $allow || refuse
+        else
+            [[ "$details" =~ (^|[[:space:]])usb:[^[:space:]]+ ]] || refuse
         fi
         selected=$id
     done < <(echo "$devices" | tail -n +2)
     [ "$count" -eq 1 ] || refuse
+    [ "$#" -eq 0 ] || [ "$selected" = "$1" ] || refuse
+    qemu=$(bounded_adb 5 -s "$selected" shell getprop ro.kernel.qemu) || fail 'Could not identify Android device type.'
+    qemu=${qemu//$'\r'/}
+    if [[ "$selected" == emulator-* ]]; then
+        [ "$qemu" = 1 ] || refuse
+    else
+        case "$qemu" in ''|0) ;; *) refuse ;; esac
+    fi
     echo "$selected"
 }
 serial=$(select_device) || exit 1
 device() { bounded_adb "$1" -s "$serial" "${@:2}"; }
-if ! $allow; then
-    qemu=$(device 5 shell getprop ro.kernel.qemu) || fail 'Could not identify Android device type.'
-    case "${qemu//$'\r'/}" in ''|0) ;; *) refuse ;; esac
-fi
 package=dev.gentleremote.keyprobe
 install_attempted=false
 cleanup() {
@@ -52,13 +59,19 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 bash build.sh
-if ! $allow; then
-    current=$(select_device) || exit 1
-    [ "$current" = "$serial" ] || refuse
-fi
-# The device can commit installation before adb confirms it.
+select_device "$serial" >/dev/null
+already_installed() { fail 'Gentle Key Probe is already installed. Remove it in Settings > Apps first.'; }
+# A remote status marker distinguishes an absent package from a failed adb call.
+path_result=$(device 5 shell "pm path $package 2>&1; echo pm-exit:\$?") || fail 'Could not confirm Gentle Key Probe is absent.'
+[[ "$path_result" != package:* ]] || already_installed
+[ "${path_result//$'\r'/}" = pm-exit:1 ] || fail 'Could not confirm Gentle Key Probe is absent.'
+install_status=0
+# -R explicitly disables Package Manager replacement; keep raw diagnostics private.
+install_result=$(adb_exec 30 -s "$serial" install -R build/probe.apk 2>&1) || install_status=$?
+case "$install_result" in *INSTALL_FAILED_ALREADY_EXISTS*|*INSTALL_FAILED_UPDATE_INCOMPATIBLE*) already_installed ;; esac
+# Even a failed adb call may have committed this run's install.
 install_attempted=true
-device 30 install -r build/probe.apk >/dev/null || fail 'Could not install Gentle Key Probe.'
+[ "$install_status" -eq 0 ] || fail 'Could not install Gentle Key Probe.'
 deadline=$((SECONDS + limit))
 timed_out() { fail 'Timed out launching or collecting Gentle Key Probe.'; }
 remaining() {
