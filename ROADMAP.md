@@ -15,6 +15,8 @@ Planning estimate for v1: 98–121 developer-days (sum of the epic ranges below,
 - [ ] EPIC-8 Hardening and release (12–15d)
 - [ ] Post-v1 backlog: see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#post-v1-backlog-not-estimated-in-v1) (Gentle Desktop is not planned)
 
+**Proposed, pending owner confirmation (EPIC-4 rebaseline).** EPIC-4: 14–21 developer-days (current 5); EPIC-5: 4 developer-days (current 8); EPIC-6: 15–20 developer-days (current 18–25). Transfers of 4d from EPIC-5 and 3–5d from EPIC-6 are neutral; the remaining EPIC-4 estimate adds 2–7d. Proposed v1 **100–128 developer-days** (current 98–121) and serial critical path **85–109 days** (current 83–102), excluding owner time and the separate Windows addition. See the [estimate and arithmetic](odd/tasks/epic-4-walking-skeleton.md#estimate-proposed-pending-owner-confirmation).
+
 ## Epic numbering: original to current
 | Original (roadmap at commit b06eb94, EPIC-00..08) | Current |
 |---|---|
@@ -29,6 +31,7 @@ Planning estimate for v1: 98–121 developer-days (sum of the epic ranges below,
 | EPIC-08 Production hardening | EPIC-8 |
 
 ## Decision log
+- 2026-12-05 — [EPIC-4 owner decisions (L2)](odd/tasks/epic-4-walking-skeleton.md#l2): build the Android Keystore P-256 approval-key module in EPIC-4 and exercise real Samsung attestation without changing activation rules. Move only the minimum read-only transport, device authentication, revocation and pin integration from EPIC-5; resume tickets, steer, abort and approvals remain there. Recover from a network switch with a full authenticated reconnect and a fresh snapshot plus revision/epoch. Sign folder access per phone; `allow <workspace>` selects the sole paired phone or requires `--device <name>` when multiple phones are paired. Scope is decided; the numerical rebaseline above is pending owner confirmation.
 - 2026-12-01 — Plan owned by this team; revised after independent review.
 - 2026-12-01 — v1 is the lean core; everything else is post-v1.
 - 2026-12-01 — Android ships first; iOS post-v1.
