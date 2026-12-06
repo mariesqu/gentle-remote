@@ -47,6 +47,10 @@ Assign a maintainer to monitor Orca advisories and changes touching the closure,
 
 **Orca patches.** Do not apply the twelve patches from [L4](../../odd/tasks/epic-4-walking-skeleton.md#l4) to Gentle Mobile by default. The React Native WebSocket opt-in `orcaBinaryAsBase64` yields `{base64}` in Orca's patched runtime, but `websocketPayloadToUint8` also handles stock React Native `ArrayBuffer`. This is source-level compatibility, not proof of Android relay parity. Before confirming omission, check live binary E2EE frames through stock RN and compare against the patched path for correctness and performance (throughput, latency and allocations). If needed, propose the smallest WebSocket-only dependency patch outside the snapshot with owner review, upstream provenance and regression evidence. Do not inherit the unrelated Fabric changes; revisit the iOS-only sodium patch if iOS enters scope. Independently check dependency security advisories; lack of a transport dependency on patched behavior is not evidence a vulnerable dependency is safe.
 
+## Attribution and originality
+
+The MIT notice ships with every copy: the snapshot's `LICENSE`, [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md), and an in-app open-source licences screen planned for EPIC-6. Gentle Mobile uses no Orca UI, names, icons, screens or text. After v1, as the owner chose, replace the vendored phone plumbing with our own implementation using the Rust host E2EE v2 implementation and golden vectors as the reference.
+
 ## Consequences
 
 Implementation follows in [EPIC-4 T27–T31](../../odd/tasks/epic-4-walking-skeleton.md#tasks). Estimates are authored lines, excluding unchanged upstream files and generated manifests:
@@ -58,6 +62,12 @@ Implementation follows in [EPIC-4 T27–T31](../../odd/tasks/epic-4-walking-skel
 | Switch `resolve-orca.cjs`, Metro watch/alias and the TypeScript project wrapper to the same in-tree pin. Keep app-local lazy entry, Gentle's locked Node dependency resolution and explicit dependency types. Update app instructions and release notices. | ~50–90 |
 | Switch EPIC-3 T23 `prepare-orca.sh` and `resolve.mjs` to the same snapshot, staging only needed inputs in system temp. Preserve the owner-approved frozen Orca mobile lockfile/install with scripts disabled: carry its unchanged install metadata and referenced patches separately, or seek owner approval before changing dependency policy. Keep the Node secure-random shim test-only and preserve TS resolution and the Rust interop assertions. | ~70–120 |
 | From a clean clone, run Android typecheck, Metro export, dev-client build and emulator check, and run T23 with the Rust host in CI; add live Android relay binary frame/parity coverage. T23 uses direct loopback and cannot replace the latter. | ~100–160 |
+
+### Snapshot maintenance
+
+From the repository root, re-vendor with `node scripts/vendor/orca.mjs vendor "$ORCA_CHECKOUT" 8e2fc8760f659832fbe5e1d948526348839034f4`, where `ORCA_CHECKOUT` points to the clean upstream checkout. An identical snapshot is left untouched; a drifted snapshot is refused, not overwritten. Provenance uses the upstream commit date for repeatability.
+
+Run `node scripts/vendor/orca.mjs verify` to check integrity without the upstream checkout. This is suitable for a CI step but does not independently prove upstream provenance. CI wiring pending owner decision.
 
 ## Pinned closure
 

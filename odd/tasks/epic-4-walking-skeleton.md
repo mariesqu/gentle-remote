@@ -39,7 +39,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T10 | S5, S9, S11, S13–S15 | Add read-only `session.list` using existing session discovery/feed and explicit DTOs; filter by verified workspace allowlist and hide unlisted metadata. | writer | ~300 | 0.5–0.75 | EPIC-1 M1, T7, T9 | pending |
 | T11 | S5, S9, S11, S13–S15 | Bridge `session.subscribe` through the authenticated `shell-client` stream; check workspace before any snapshot or event, carry epoch and revision, clean up on unsubscribe/disconnect, and test denied subscriptions. | writer | ~400 | 0.75–1 | T10 | pending |
 | T12 | S1, S2, S7, S10, S12, S14 | Build mobile scan-and-pair using the chosen connection-key storage, real attested approval-key registration and initial registry pin; show waiting, refused and confirmed states without granting access from the phone. | writer | ~400 | 0.75–1 | T2, T5, T9, T22, T25, Q5 | pending |
-| T13 | S5, S13, S15 | Build Gentle Mobile's session list and live read-only view from the wire DTOs; no controls or duplicate raw event mapping. | writer | ~350 | 0.75–1 | T11, T12 | pending |
+| T13 | S5, S13, S15 | Build Gentle Mobile's session list and live read-only view from the wire DTOs; no controls or duplicate raw event mapping. The skeleton screens already follow the Gentle Shell look; the read-only design reference is Gentle Desktop (`Gentleman-Programming/gentle-shell-gpui` at `6809785a2ac1a139e18f8f8eebaa76e4eefbeaa6`): `docs/design-system.md` (principles, colour tokens, typography, spacing, motion, brand and icons), `docs/design-tokens.svg`, and `crates/app/themes` (`Gentle.json` and other themes). | writer | ~350 | 0.75–1 | T11, T12 | pending |
 | T14 | S6, S10, S12, S13, S15 | On network switch, do a new E2EE v2 handshake; re-prove device identity and recheck the pin, revocation and per-phone workspace access before receiving a fresh snapshot and revision/epoch. Discard stale data; no resume ticket. | writer | ~400 | 0.75–1 | T13, T25 | pending |
 | T15 | S1–S17 | Verify the deployed slice and rehearse positive/negative cases, including per-phone isolation; publish exact prompts, timeouts, stop points and redacted evidence checklist before the exit run. | verify | ~200 | 0.5–0.75 | T4, T5, T14, T24, T26 | pending |
 | T16 | S2–S6, S8, S13–S15 | Run the attended cellular and network-switch exit checklist on the owner's Samsung. | owner | ~0 | 0.5 | T15 | pending |
@@ -53,11 +53,13 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T24 | S2, S10, S14 | Verify genuine Samsung attestation through the production registrar, terminal fingerprint/security-level prompt, fail-closed negatives and per-use authentication; record sanitized evidence. | verify | ~200 | 0.5–1 | T12, T22, T23, T26 | pending |
 | T25 | S10, S12, S14–S15 | Wire the minimum read-only registry pin exchange and storage using `host-trust` and the `phone-pin` reference: bind initial pin to the confirmed head, and refuse a non-extending chain on reconnect; retain S14 before activation. | writer | ~400 | 0.75–1.25 | T8, T9 | pending |
 | T26 | S2, S10, S14 | Attend the early real-attestation and per-use-authentication check on the Samsung; terminal confirmation remains local. | owner | ~0 | 0.25 | T12, T22, T23 | pending |
-| T27 | S1, S7 | Build and test the deterministic re-vendor script: resolve runtime, platform and type dependencies from declared roots, copy pinned Git blobs and the MIT licence unchanged, and emit the path/checksum manifest. Reject missing or unexpected inputs. | writer | ~130–200 | — | T2 | pending |
-| T28 | S1, S7 | Add required integrity and upstream-provenance CI, including pass and drift-rejection tests. Verify the exact path set and bytes against the pin; keep upstream fetching out of builds and test setup. | writer | ~70–110 | — | T27 | pending |
+| T27 | S1, S7 | Build and test the deterministic re-vendor script: resolve runtime, platform and type dependencies from declared roots, copy pinned Git blobs and the MIT licence unchanged, and emit the path/checksum manifest. Reject missing or unexpected inputs. | writer | ~130–200 | — | T2 | done (this PR) |
+| T28 | S1, S7 | Add required integrity and upstream-provenance CI, including pass and drift-rejection tests. Verify the exact path set and bytes against the pin; keep upstream fetching out of builds and test setup. | writer | ~70–110 | — | T27 | done (this PR), CI wiring pending owner |
 | T29 | S1, S7 | Switch the mobile resolver, Metro and TypeScript to the in-tree pin. Preserve the app-local lazy entry, locked dependency resolution and explicit types; update build instructions and release notices. | writer | ~50–90 | — | T28 | pending |
 | T30 | S1, S7 | Switch the EPIC-3 T23 Node harness to the same pin, preserving scratch staging, the frozen Orca lockfile and scripts-disabled install, the test-only secure-random shim, and Rust interop assertions. | writer | ~70–120 | — | T28 | pending |
 | T31 | S1, S7 | Verify Android typecheck, Metro export, dev-client build and emulator self-check from a clean clone, and run EPIC-3 T23 against the Rust host in CI. Add live Android relay binary-frame correctness and performance parity checks for stock versus patched WebSocket receive. | writer | ~100–160 | — | T29, T30, T8 | pending |
+
+**T28:** `node scripts/vendor/orca.mjs verify` checks the snapshot without an upstream checkout. CI wiring pending owner decision.
 
 **ADR-0021 implementation batches** (upper estimates, authored lines only): snapshot tooling and verification (T27–T28, ~310 lines); consumer switches and validation (T29–T31, ~370 lines). These estimates do not change the day baseline.
 
@@ -184,3 +186,10 @@ T2 (S1, S7): [ADR-0021](../../docs/adr/0021-orca-module-reuse.md) is drafted (Pr
 
 ### L6
 Owner decision (2026-12-06, T2): "Copy Orca's files in, unchanged (Recommended)". [ADR-0021](../../docs/adr/0021-orca-module-reuse.md) is Accepted effective at merge; implementation and validation are pending in T27–T31.
+
+### L7
+Owner instructions (2026-12-06):
+- "remember that since we are copying files, check the license, since if it MIT then we need to reference ORCA to avoid issues, and remember we planning to build our own app, so for testing is okay, but the final objective is have something unique and original"
+- "perfect it is clear now that code is plumbing, so Im okay to that, I thought we were copying the full mobile app. We can get inspire from orca mobile app and T3 code mobile app (if avaialble as opensource), but the design should follow gentle-shell and gentle-desktop taste"
+- Replacement timing: "After v1 (Recommended)" for replacing the vendored phone plumbing with our own implementation.
+- T27 follow-up: re-vendoring records the same credential-free HTTPS URL for equivalent SSH and HTTPS origins, avoiding false snapshot drift.
