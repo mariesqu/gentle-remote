@@ -1,0 +1,34 @@
+{
+  "name": "@gentle-remote/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start --dev-client",
+    "typecheck": "bash ./typecheck.sh"
+  },
+  "dependencies": {
+    "@noble/hashes": "1.8.0",
+    "@react-native-async-storage/async-storage": "2.2.0",
+    "expo": "58.0.22",
+    "expo-crypto": "58.0.7",
+    "expo-dev-client": "58.0.18",
+    "expo-modules-core": "58.0.29",
+    "expo-secure-store": "58.0.2",
+    "fflate": "0.8.3",
+    "i18next": "26.7.2",
+    "react": "19.3.0",
+    "react-native": "0.88.1",
+    "react-native-libsodium": "1.7.0",
+    "tweetnacl": "1.0.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.2",
+    "@types/react": "19.2.18",
+    "@types/ws": "8.18.2",
+    "@xterm/xterm": "6.1.0-beta.336",
+    "smol-toml": "1.9.1",
+    "typescript": "7.0.2"
+  }
+}

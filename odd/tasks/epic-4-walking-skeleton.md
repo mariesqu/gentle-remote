@@ -23,11 +23,11 @@ Quoted verbatim from the implementation plan and governing ADR and protocol rule
 - S17 (plan, EPIC-2): “Linux-only production token issuer in the form chosen at 0B spike 1 (ES256 signing, JWKS, token minting), deployed alongside the self-hosted relay, with signing key in secure storage and a documented rotation procedure. The 0B spike issuer is not reused.”
 
 ## Tasks
-All pending. Each implementation row is a separate batch targeting up to about 400 authored lines including tests; split rather than defer a security check if a batch grows. T1 starts first; VPS and phone preparation can run in parallel. Later-numbered prerequisites are linked by task ID. Q5 and Q6 below still gate implementation; do not ship a stub in place of a blocked gate.
+Each implementation row is a separate batch targeting up to about 400 authored lines including tests; split rather than defer a security check if a batch grows. T1 starts first; VPS and phone preparation can run in parallel. Later-numbered prerequisites are linked by task ID. Q5 and Q6 below still gate implementation; do not ship a stub in place of a blocked gate.
 
 | Task | Specs | Scope | Role | Lines | Days | Depends on | Status |
 |---|---|---|---|---:|---:|---|---|
-| T1 | S1, S7 | Build and typecheck a standalone Android Expo dev client for the pinned Orca transport, E2EE, credential, pairing and reconnect closure; verify build/runtime imports, licenses and sodium loading in an emulator, not just the spike-5 import report. | writer | ~350 | 1–1.5 | none (EPIC-3 T23 harness) | pending |
+| T1 | S1, S7 | Build and typecheck a standalone Android Expo dev client for the pinned Orca transport, E2EE, credential, pairing and reconnect closure; verify build/runtime imports, licenses and sodium loading in an emulator, not just the spike-5 import report. | writer | ~350 | 1–1.5 | none (EPIC-3 T23 harness) | done (this PR) |
 | T2 | S1, S7 | Present vendor vs extract with build evidence, update path, attribution and divergence; record the owner-reviewed decision in proposed ADR-0021 (next free number at planning time). | writer | ~100 | 0.5–1 | T1, owner ADR review | pending |
 | T3 | S8, S16, S17 | Write reproducible deployment scripts and runbook for pinned unmodified Orca relay and `crates/issuer` on Linux; cover TLS/WSS, canonical origin, JWKS, private issuer key, firewall and rollback. | writer | ~350 | 0.75–1 | EPIC-2 | pending |
 | T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3 | pending |
@@ -141,3 +141,33 @@ Owner decisions (2026-12-05):
 
 ### L3
 Owner decision (2026-12-05) on the proposed rebaseline (EPIC-4 5 → 14–21, EPIC-5 8 → 4, EPIC-6 18–25 → 15–20, v1 98–121 → 100–128, critical path 83–102 → 85–109): "Keep the old figures for now" ("The new ones stay marked as proposed until EPIC-4 is partly built and better measured."). The current figures remain authoritative; the proposal is re-measured after part of EPIC-4 is built. The scope decisions in L2 stand.
+
+### L4
+T1 build evidence (S1, S7; commands run from `apps/gentle-mobile/` unless specified). Node 24.22.3, pnpm 12.23.0, Expo 58.0.22, React Native 0.88.1, react-native-libsodium 1.7.0, Expo dev client 58.0.18, TypeScript 7.0.2 and Homebrew JDK 17. Interim read-only checkout reference at `8e2fc8760f659832fbe5e1d948526348839034f4` uses the T23 lookup order. No Orca files vendored or modified. Direct dependency licensing and Orca MIT attribution: [app README](../../apps/gentle-mobile/README.md).
+
+- `pnpm install`: exit 0 after allowing only the sodium postinstall to unpack native libraries (initial exit 1: `ERR_PNPM_IGNORED_BUILDS`). `pnpm install --frozen-lockfile`: exit 0. `pnpm typecheck` (`tsc --noEmit` via the checkout-aware project wrapper): exit 0 for the app and Orca source closure.
+- `ANDROID_HOME=/opt/homebrew/share/android-commandlinetools npx expo prebuild --platform android`: exit 0. Generated `android/` is ignored. `EXPO_NO_TELEMETRY=1 npx expo export --platform android --output-dir android/metro-check`: exit 0; 779 modules, 2.6 MB Hermes bundle, with a Metro file-resolution fallback warning for `@noble/hashes/crypto.js`.
+- From `apps/gentle-mobile/android/`: `ANDROID_HOME=/opt/homebrew/share/android-commandlinetools JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home GRADLE_USER_HOME="$PWD/.gradle-user" ./gradlew --no-daemon assembleDebug -PreactNativeArchitectures=arm64-v8a -Pandroid.builder.sdkDownload=false`: exit 1 at project configuration (`NDK not configured`). Expo reports compile SDK 37, build-tools 37.0.0 and NDK 27.1.12297006; the Android Gradle plugin's diagnostic suggests its preferred NDK 28.2.13676358. NDK/CMake provisioning is outside this run's authorized SDK package list.
+- No SDK packages installed during the initial run. After the owner provisioned the listed SDK packages, rerunning the exact `assembleDebug` command above exited **1** after 1m 35s at `:expo:compileDebugJavaWithJavac`: `Failed to find Build Tools revision 36.0.0`. The SDK has Build Tools 35.0.0 and 37.0.0; 37.0.0 did not satisfy this Expo task. No additional packages were installed. Expected APK: `apps/gentle-mobile/android/app/build/outputs/apk/debug/app-debug.apk`; not produced, so no size. Planned AVD `gentle-mobile-api34` was not created or booted, and no PASS/FAIL line was collected. `adb devices` showed no devices; the ADB server started by that check was stopped and no emulator, Metro or Gradle daemon remained. Owner follow-up: provision Build Tools 36.0.0, then build and use the debug client with local Metro via `adb reverse` for the API 34 run.
+
+**T1 follow-up — Orca mobile patch inventory** (pin's `mobile/pnpm-workspace.yaml` and `mobile/patches/`; none applied):
+
+| Patch | Change | Dependency in reused transport |
+|---|---|---|
+| `react-native@0.88.1` | iOS Fabric text recycle/dictation/composition fixes; WebSocket opt-in `orcaBinaryAsBase64` emits `{base64}` instead of eagerly decoded `ArrayBuffer`. | Text changes: no. Relay E2EE opts into the WebSocket fast path, but `websocketPayloadToUint8` also handles stock RN `ArrayBuffer`; not a source-level requirement for binary receive. Verify live binary E2EE frame parity and performance before adopting or dropping the patch; T1's local self-check does not open a socket. |
+| `react-native-libsodium@1.7.0` | Uses the bridgeless proxy runtime to install libsodium JSI on iOS. | No for Android; revisit for iOS. |
+| `react-native-webview@14.0.1` | Requires main-frame string messages (including Apple history bridge) and loosens WebView prop typing. | No; no WebView in this transport subset. |
+| `react-native-gesture-handler@3.4.0` | Handles web pointer releases outside a removed capture target. | No; web UI only. |
+| `@xterm/addon-webgl@0.20.0-beta.329` | Fixes shader fallback and atlas clearing/rebuild; adds rasterized font diagnostics. | No; terminal rendering only. |
+| `sprintf-js@1.1.3` | Clamps floating-point formatting precision. | No transport dependency on the patched behavior. |
+| `braces@3.0.3` | Caps brace parsing/expansion/compilation/stringification nesting. | No transport dependency on the patched behavior. |
+| `deepmerge@4.3.1` | Keeps own `__proto__` keys as data without changing the merged object's prototype. | No transport dependency on the patched behavior. |
+| `glob@13.0.6` | Fixes abort callback flow and changes JS entry points. | No transport dependency on the patched behavior. |
+| `minimatch@10.2.5` | Bounds globstar-parent expansion and skips quadratic deduplication for large pattern sets. | No transport dependency on the patched behavior. |
+| `picomatch@2.3.2`, `picomatch@4.0.7` | Simplifies or guards potentially expensive repeated extglob patterns. | No transport dependency on the patched behavior. |
+
+**T1 completion:** The owner installed `build-tools;36.0.0` (188 MB as reported) and reported `assembleDebug` passed. Verified the resulting APK at `apps/gentle-mobile/android/app/build/outputs/apk/debug/app-debug.apk` is **63,929,558 bytes**. Reused the owner's `bash /tmp/t1-emu/run.sh` driver with `gentle-mobile-api34` (Android 14, ARM64): boot complete, APK installed, and the dev-client deep link loaded local Metro via `adb reverse`. Each driver invocation exited 0; the logcat line, not the driver's exit code, determines self-check success.
+
+- Baseline with error logging: `Gentle Mobile self-check FAIL`; Metro failed to resolve a lazy bundle entry outside the app root (`mobile-relay-e2ee-link`). The later sodium install log was a separate parallel import, not a readiness race. The fix uses one app-local lazy entry with static imports of the same pinned Orca modules and libsodium. The Android sodium entry installs JSI during module evaluation (`ready` is a no-op). Failures log the first line of the error message separately, not the error object or fixture data.
+- Mutation check: after requiring the decrypted byte count to be one too high, logcat emitted `12-06 00:09:41.313  3151  3577 E ReactNativeJS: Gentle Mobile self-check FAIL` and `Native libsodium round trip mismatch`. The mutation was reverted.
+- Final rerun after reverting: `12-06 00:10:19.531  3346  3711 I ReactNativeJS: Gentle Mobile self-check PASS`. `pnpm typecheck`: exit 0. The AVD was retained; the emulator, Metro and ADB were shut down. No SDK packages were installed in this run.

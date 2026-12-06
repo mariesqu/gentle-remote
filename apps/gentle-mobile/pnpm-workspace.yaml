@@ -1,0 +1,3 @@
+allowBuilds:
+  # The package postinstall unpacks the Android native libraries.
+  react-native-libsodium: true
