@@ -1,0 +1,140 @@
+# EPIC-4: Walking skeleton
+Plan for a permanent, read-only Gentle Remote slice: an existing Gentle Shell terminal session streams over an outbound E2EE v2 relay connection to Gentle Mobile on a physical Android phone. Based on the [implementation plan](../../docs/IMPLEMENTATION_PLAN.md#epic-4--walking-skeleton-5d) (5 developer-days), EPIC-1 M1 and the EPIC-3 exit, using the EPIC-2 relay and issuer. No Gentle Desktop, replacement session runtime, or test-only pairing path. EPIC-1 M2 can run in parallel; EPIC-5 still depends on full EPIC-1 and EPIC-4. The attended run is on a Mac host; it does not qualify Windows or WSL.
+
+## Specs
+Quoted verbatim from the implementation plan and governing ADR and protocol rules. ADR-0018 and ADR-0020 are marked Proposed in-tree; their recorded constraints are not permission to move work across epic boundaries.
+
+- S1 (plan, EPIC-4): “A minimal Android Expo build using the reused Orca transport. First task: a real standalone Expo build and typecheck of the reused module subset (spike 5 ran only an import-closure analysis; `react-native-libsodium` needs a dev client) and the vendor-or-extract decision ([ADR-0008](../../docs/adr/0008-orca-mobile.md)).”
+- S2 (plan, EPIC-4): “Pairing through the EPIC-3 flow, started by `gentle-remote pair` (host CLI), which prints the QR in the terminal and requires local confirmation.”
+- S3 (plan, EPIC-4): “`gentle-remote allow <workspace>`, which manages the deny-by-default allowlist.”
+- S4 (plan, EPIC-4): “Both commands are delivered and tested here as a minimal, permanent, documented feature, not a debug bypass. EPIC-7 adds the remaining CLI (enable, disable, status, relay, devices, revoke, deny, audit) and polish.”
+- S5 (plan, EPIC-4): “Read-only `session.list` and `session.subscribe` streaming a live Gentle Shell terminal session over cellular, with deny-by-default workspace allowlist checks already enforced.”
+- S6 (plan, EPIC-4): “on a physical Android device on cellular, a session started in a terminal streams to the phone, survives a network switch and resyncs after reconnect; pairing without local confirmation and subscribing to a non-allowlisted workspace are both rejected. Everything here is permanent code; there is no debug-only pairing path.”
+- S7 ([ADR-0008](../../docs/adr/0008-orca-mobile.md)): “Vendoring versus an extracted package is decided in EPIC-4. The spike ran an import-closure analysis, not a standalone Expo build; EPIC-4 starts with that build. `react-native-libsodium` needs a dev client, not Expo Go.” And: “Reused modules keep attribution and are pinned; interop CI exercises them against the Rust host.”
+- S8 ([ADR-0012](../../docs/adr/0012-outbound-only.md)): “No VPN, tunnel or inbound host port.”
+- S9 ([ADR-0015](../../docs/adr/0015-attach-to-gentle-shell-cli.md)): “Existing feed (snapshot, inbox, outbox) plus our own extension package `gentle-remote-bridge` loaded in each TUI session for the live event stream and remote approvals.”
+- S10 ([ADR-0017](../../docs/adr/0017-platform-agnostic-host-signing-key.md)): “Presence means typing the passphrase at the local terminal for each pairing, revocation or rotation; nothing signs without it.” “The passphrase is never read from the phone-facing channel.” And: “The host refuses remote access when a connecting phone has seen a newer head or a different key.”
+- S11 ([ADR-0018](../../docs/adr/0018-local-channel-handshake.md)): “On Unix the existing checks still run in their existing order (socket file, connect, peer uid) and the handshake follows them.” And: “Until W8 passes, Windows remote access stays disabled by default.”
+- S12 ([ADR-0020](../../docs/adr/0020-device-authentication-and-revocation.md)): “Serialize authorization and session registration together with reload. Reload after every committed registry change, and admit no new sessions between the commit and its reload. The transport adapter must close real connections before `close_device` returns.” And: “Production transport integration is deferred to the EPIC-5 host daemon; the end-to-end transport test remains in T23. The phone key storage choice and resume tickets are deferred to EPIC-5.”
+- S13 ([PROTOCOL, authorization](../../docs/PROTOCOL.md#v1-methods-and-authorization)): “Every method checks pairing state and revocation before dispatch; every method except `host.info` also checks the workspace allowlist.” The `session.list` row requires “paired, not revoked; allowlisted workspaces only”; `session.subscribe` / `unsubscribe` requires “paired, not revoked; workspace allowlisted”.
+- S14 (PROTOCOL, pre-activation allowlist; EPIC-3 S22): “A device that is paired but not yet activated (no local terminal confirmation of its approval key) may call exactly two methods: `host.info` and the approval-key registration method (see [Approval-key registration](../../docs/PROTOCOL.md#approval-key-registration)). Every other method, including `session.list`, returns `unauthorized` and has no side effect.”
+- S15 (PROTOCOL, state sync): “Snapshot at revision N followed by ordered deltas N+1. Subscribe with last revision and session epoch; replay bounded history or send fresh snapshot. The bridge extension produces the revisions and the session epoch. The epoch changes when the Gentle Shell process restarts or whenever the extension cannot guarantee delta continuity. Atomic snapshot/subscription boundary; detect gaps, duplicates and epoch changes. No raw Pi event mapping is duplicated on mobile. Serialize only explicit remote DTOs; exclude secrets.”
+- S16 ([ADR-0002](../../docs/adr/0002-reuse-orca-relay.md)): “Option 1: unmodified relay plus our own minimal ES256 issuer.” “The issuer authorizes routing only and is never part of E2EE trust.”
+- S17 (plan, EPIC-2): “Linux-only production token issuer in the form chosen at 0B spike 1 (ES256 signing, JWKS, token minting), deployed alongside the self-hosted relay, with signing key in secure storage and a documented rotation procedure. The 0B spike issuer is not reused.”
+
+## Tasks
+All pending. Each implementation row is a separate batch targeting up to about 400 authored lines including tests; split rather than defer a security check if a batch grows. T1 starts first; VPS and phone preparation can run in parallel. Later-numbered prerequisites are linked by task ID. Q5 and Q6 below still gate implementation; do not ship a stub in place of a blocked gate.
+
+| Task | Specs | Scope | Role | Lines | Days | Depends on | Status |
+|---|---|---|---|---:|---:|---|---|
+| T1 | S1, S7 | Build and typecheck a standalone Android Expo dev client for the pinned Orca transport, E2EE, credential, pairing and reconnect closure; verify build/runtime imports, licenses and sodium loading in an emulator, not just the spike-5 import report. | writer | ~350 | 1–1.5 | Phase 0 | pending |
+| T2 | S1, S7 | Present vendor vs extract with build evidence, update path, attribution and divergence; record the owner-reviewed decision in proposed ADR-0021 (next free number at planning time). | writer | ~100 | 0.5–1 | T1, owner ADR review | pending |
+| T3 | S8, S16, S17 | Write reproducible deployment scripts and runbook for pinned unmodified Orca relay and `crates/issuer` on Linux; cover TLS/WSS, canonical origin, JWKS, private issuer key, firewall and rollback. | writer | ~350 | 0.75–1 | EPIC-2 | pending |
+| T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3 | pending |
+| T5 | S1, S7 | Enable USB debugging on the Samsung and authorize the Mac; install and launch the T1 dev client with the owner. | owner | ~0 | 0.25 | T1 | pending |
+| T6 | S2, S4, S10, S14 | Add native `gentle-remote pair`: terminal offer v2 QR, expiring single-use invite, real registration and attestation, local approval-key fingerprint/security-level confirmation and passphrase before signing trust; test refusal and cancellation. | writer | ~400 | 0.75–1 | EPIC-3 exit | pending |
+| T7 | S3, S4, S10, S13 | Implement `gentle-remote allow <workspace> [--device <name>]` over the signed per-phone registry schema (T18). Select the sole paired phone automatically; require a unique name when multiple phones are paired. Refuse zero phones, unknown or ambiguous names, and invalid workspaces without changing trust; test isolation and persistence. | writer | ~350 | 0.5–0.75 | T6, T18 | pending |
+| T8 | S2, S8, S10, S12 | Wire outbound relay control and data attach to `relay`, `host-identity`, `host-trust` and `e2ee`; exercise E2EE v2 only over the pinned relay, with no inbound listener. | writer | ~400 | 0.75–1 | T3, T6 | pending |
+| T9 | S2, S10, S12, S14 | Wire transcript-bound connection-device proof (distinct from the approval key) to real revocation and connection closure; serialize admission and registry reload, and test invalid proof, live closure and denied reconnect. | writer | ~400 | 0.75–1 | T7, T8, Q5 | pending |
+| T10 | S5, S9, S11, S13–S15 | Add read-only `session.list` using existing session discovery/feed and explicit DTOs; filter by verified workspace allowlist and hide unlisted metadata. | writer | ~300 | 0.5–0.75 | EPIC-1 M1, T7, T9 | pending |
+| T11 | S5, S9, S11, S13–S15 | Bridge `session.subscribe` through the authenticated `shell-client` stream; check workspace before any snapshot or event, carry epoch and revision, clean up on unsubscribe/disconnect, and test denied subscriptions. | writer | ~400 | 0.75–1 | T10 | pending |
+| T12 | S1, S2, S7, S10, S12, S14 | Build mobile scan-and-pair using the chosen connection-key storage, real attested approval-key registration and initial registry pin; show waiting, refused and confirmed states without granting access from the phone. | writer | ~400 | 0.75–1 | T2, T5, T9, T22, T25, Q5 | pending |
+| T13 | S5, S13, S15 | Build Gentle Mobile's session list and live read-only view from the wire DTOs; no controls or duplicate raw event mapping. | writer | ~350 | 0.75–1 | T11, T12 | pending |
+| T14 | S6, S10, S12, S13, S15 | On network switch, do a new E2EE v2 handshake; re-prove device identity and recheck the pin, revocation and per-phone workspace access before receiving a fresh snapshot and revision/epoch. Discard stale data; no resume ticket. | writer | ~400 | 0.75–1 | T13, T25 | pending |
+| T15 | S1–S17 | Verify the deployed slice and rehearse positive/negative cases, including per-phone isolation; publish exact prompts, timeouts, stop points and redacted evidence checklist before the exit run. | verify | ~200 | 0.5–0.75 | T4, T5, T14, T24, T26 | pending |
+| T16 | S2–S6, S8, S13–S15 | Run the attended cellular and network-switch exit checklist on the owner's Samsung. | owner | ~0 | 0.5 | T15 | pending |
+| T17 | S1–S17 | Finish `pair`/`allow` and deployment docs; link redacted evidence by exit criterion, leave unsupported claims pending, and record any approved epic-scope changes. | writer | ~200 | 0.25–0.5 | T16 | pending |
+| T18 | S3, S4, S10, S13 | Specify canonical workspace IDs and signed per-phone workspace entries, with owner-reviewed ADR/schema work as needed; extend the existing registry writer and verified loader, with no shadow store. | writer | ~400 | 0.5–0.75 | EPIC-3 exit, Q6 | pending |
+| T19 | S2, S12 | Prepare a throwaway Android connection-key capability probe and redacted output checks; do not reuse it in production. | writer | ~200 | 0.5–0.75 | T1 | pending |
+| T20 | S2, S12 | Samsung key capability probe: run T19 on the owner's phone before choosing connection-key storage or proof. | owner | ~0 | 0.25 | T5, T19 | pending |
+| T21 | S2, S10, S14 | Approval-key Expo module, part 1: implement Kotlin Keystore lifecycle (generate P-256, public key, delete), minSdk ≥ 30 and per-use authentication policy. | writer | ~400 | 0.75–1.25 | T2 | pending |
+| T22 | S2, S10, S14 | Approval-key Expo module, part 2: bind key generation and returned attestation chain to the real host challenge; pass attested SPKI and chain through EPIC-3 registration and fail closed on invalid proof. | writer | ~400 | 0.75–1.25 | T6, T21 | pending |
+| T23 | S2, S10, S14 | Approval-key Expo module, part 3: BiometricPrompt/CryptoObject-gated signing of a canonical displayed request rebuilt by the module, never intent-supplied bytes; test no-auth refusal, per-use auth and tamper rejection. No remote approval UI or RPC. | writer | ~400 | 1–1.5 | T21 | pending |
+| T24 | S2, S10, S14 | Verify genuine Samsung attestation through the production registrar, terminal fingerprint/security-level prompt, fail-closed negatives and per-use authentication; record sanitized evidence. | verify | ~200 | 0.5–1 | T12, T22, T23, T26 | pending |
+| T25 | S10, S12, S14–S15 | Wire the minimum read-only registry pin exchange and storage using `host-trust` and the `phone-pin` reference: bind initial pin to the confirmed head, and refuse a non-extending chain on reconnect; retain S14 before activation. | writer | ~400 | 0.75–1.25 | T8, T9 | pending |
+| T26 | S2, S10, S14 | Attend the early real-attestation and per-use-authentication check on the Samsung; terminal confirmation remains local. | owner | ~0 | 0.25 | T12, T22, T23 | pending |
+
+**Reuse boundary:** `protocol` is the local bridge wire, not the full remote DTO contract. Keep the existing `gentle-remote-bridge` extension, `shell-client` Unix peer/file checks and ADR-0018 handshake, and `registry-writer` verification and ordered signed writes. `relay-it`, `interop-host` and `packages/interop-harness` are evidence, not production adapters. L2 supersedes the EPIC-5 deferral quoted in S12 only for the minimum permanent read-only transport, device authentication, revocation and pin integration. EPIC-5 retains resume tickets, the rest of the production protocol (including signed steer, abort and approval RPCs), final generated DTOs and full handover/pin contract coverage. EPIC-6 retains signed-workflow screens, refusal UX and distribution. EPIC-7 retains remaining CLI and lifecycle polish. No production stubs, downgrade, duplicate session owner or Windows transport work.
+
+## Estimate (proposed, pending owner confirmation)
+
+- EPIC-4 work breakdown: prior 9.25–13.25 developer-days + 3–5 for T21–T24 (transferred once from EPIC-6) + 0.5–0.75 for T18 + 0.5–0.75 for T19 + 0.75–1.25 for T25 = **14–21 developer-days**, plus **1.5–1.75 owner-days** (15.5–22.75 person-days). The estimate assumes a compatible connection-proof route; price any protocol change after Q5 rather than treating it as free.
+- EPIC-5 transfer: **4 developer-days** as a planning credit for the minimal transport and device-auth/revocation adapter (~2 d, T8–T9), initial/fresh pin integration (~1.25 d, T25 and its call sites), and connection-key handling in mobile pairing/reconnect (~0.75 d, portions of T12/T14). These days are already in the EPIC-4 breakdown; do not add them again. Resume tickets, signed mutations, full contract and generated schemas stay in EPIC-5.
+- Current → proposed: EPIC-4 **5 → 14–21**, EPIC-5 **8 → 4** (8 − 4), EPIC-6 **18–25 → 15–20** (18 − 3, 25 − 5) developer-days.
+- Transfers alone are neutral. The re-estimated read-only work leaves a residual **+2–7 developer-days**: low `14 + 4 + 15 − (5 + 8 + 18) = 2`; high `21 + 4 + 20 − (5 + 8 + 25) = 7`. Proposed v1 **100–128 developer-days** (98 + 2, 121 + 7); proposed serial critical path **85–109 days** (83 + 2, 102 + 7) because EPIC-4 → EPIC-5 → EPIC-6 are all serial. Owner time, decision waits and the separate Windows proposal are excluded. The current baselines remain in place until the owner confirms the proposal.
+
+## Owner-run plans
+
+Before each run, the writer or verifier gives the owner the exact commands or taps, expected messages, wait limits and safe stop instructions. Never ask the owner to infer a pass from a task ID. Do not record QR contents, keys, tokens, passphrases, raw transcripts or personal identifiers. If an expectation is not met, stop the checklist and record the failed step rather than accepting a new trust prompt or retrying blindly.
+
+### T4 — Provision the Linux VPS
+
+| Step | What you will see | What you do | What a pass looks like |
+|---|---|---|---|
+| 1. Provision | Provider console with a Linux instance, public endpoint and access settings; supported image, sizing and DNS requirements filled in before the run. | Create or designate the VPS and arrange deployment access by the approved private channel; do not paste credentials into chat or logs. | Authorized operator can reach the Linux instance and control the relay DNS record. |
+| 2. Deploy | Runbook and exact reviewed deployment commands filled in before the run, with a service health check. | Authorize the install and DNS/TLS setup; follow the runbook with the verifier. Stop on certificate, issuer or service errors. | Pinned relay and issuer pass health checks; public HTTPS/WSS certificate verifies for the canonical relay origin; relay validates the issuer via JWKS. |
+| 3. Check exposure | Expected ports and external verification commands filled in before the run. | Confirm the firewall rules and check from outside the VPS with the verifier. | Only documented relay/TLS and restricted administration ingress is reachable, issuer-private functionality stays private, and the Gentle Shell host has no inbound listener. |
+
+### T5 — Enable USB debugging and install the dev client
+
+| Step | What you will see | What you do | What a pass looks like |
+|---|---|---|---|
+| 1. Prepare the phone | Samsung Settings and the Android version; exact menu labels filled in before the run. | Verify Android 14 or later; enable Developer options and USB debugging on this phone. | USB debugging is on and the verifier confirms the supported OS without recording device identifiers. |
+| 2. Authorize USB | A USB debugging authorization prompt after connecting to the Mac. | Unlock the phone and authorize only this Mac; stop if the computer or prompt is unexpected. | The Mac reports one authorized device, not `unauthorized`. |
+| 3. Install and launch | Expected dev-client app name, install command and startup UI filled in before the run. | Install the locally built dev client over USB and launch it when asked. | The app starts without Expo Go, sodium loads and the expected screen opens. The exit-run build must not need USB or a LAN dev server for its live cellular stream. |
+
+### T20 — Samsung key capability probe
+
+| Step | What you will see | What you do | What a pass looks like |
+|---|---|---|---|
+| 1. Prepare | Throwaway probe build, install command, expected app identifier and wait limit filled in before the run. | On the authorized Mac and Samsung, install and open only that probe. | Probe opens on the target Android version with no production trust or pairing data. |
+| 2. Measure | Named checks for Ed25519 support/security level, Keystore AES wrapping availability and P-256 support/security level; exact controls filled in before the run. | Run the checks and accept only the expected Android authentication prompt if asked. | Verifier records supported, unsupported or failed for each check, with the reported backing level; software-only Ed25519 is a valid result, not a failure of the probe. No private keys or device IDs are copied. |
+| 3. Stop | Expected completion marker and cleanup steps filled in before the run. | Stop at the documented timeout or unexpected prompt; after recording the result, close and uninstall the throwaway probe with the verifier. | Redacted result is linked to Q5 before any key-storage choice; probe does not enter the production app. |
+
+### T26 — Early approval-key attestation and authentication
+
+| Step | What you will see | What you do | What a pass looks like |
+|---|---|---|---|
+| 1. Register | Dev client, terminal QR, approval-key fingerprint and reported security level; exact prompts and wait limits filled in before the run. | Scan, wait for real attestation verification, compare the expected fingerprint, and confirm only at the terminal. | Production registrar accepts the real Samsung chain; pending access is denied before confirmation, and trust is not written on refusal. |
+| 2. Check per-use auth | Test-only verifier for a synthetic displayed request, with prompts and cancellation behavior filled in before the run. | Authenticate once, then cancel the next authentication. | First canonical request verifies, the cancelled request is not signed, and no production remote approval operation was exposed. |
+
+### T16 — Attended Samsung cellular exit run
+
+| Step | What you will see | What you do | What a pass looks like |
+|---|---|---|---|
+| 1. Set up | Exact host startup, `allow` example, fixture workspaces, app build ID and wait limits filled in before the run. | Start two synthetic Gentle Shell sessions, one explicitly allowed and one unlisted. Disconnect USB; turn Wi-Fi off and leave mobile data on. | Phone is on cellular and the host is ready using only outbound relay access. |
+| 2. Reject pairing | First terminal QR and a local confirmation prompt; exact text, expected phone refusal and cancellation keys filled in before the run. | Scan the QR but decline at the terminal; do not type the registry passphrase. | No trust is written and no session data appears. The pending device cannot list or subscribe. |
+| 3. Pair successfully | A fresh QR and the expected local identity/fingerprint prompt; exact comparison and passphrase sequence filled in before the run. | Scan the new QR, check the presented identity against the prepared expectations, confirm locally and enter the passphrase only at the host when prompted. | The phone is activated through the approved path and the list only shows the allowed workspace. |
+| 4. Verify live view and denial | Synthetic markers and a verifier-prepared request for the unlisted workspace; exact controls and expected typed denial filled in before the run. | Open the allowed session and produce the first agreed marker in the terminal. With the verifier, attempt the unlisted subscription even though the app hides that workspace. | Marker arrives over cellular; the unlisted request receives no snapshot, metadata or deltas. |
+| 5. Switch networks and check resync | Reconnecting indication and an agreed cellular → Wi-Fi → cellular switch procedure; expected revision/epoch evidence and timeout filled in before the run. | Switch networks with the verifier, produce a second marker during the confirmed interruption and a third after reconnect. | The app reconnects under the same approved device identity, rebuilds from a valid snapshot and revision, then streams new deltas with no stale or duplicate markers. |
+| 6. End the run | Named foreground processes and exact shutdown points filled in before the run. | After the verifier records the result, use Ctrl+C only on the named foreground host process(es); stop earlier on a wrong fingerprint or if any check exceeds its wait limit. | The verifier records pass/fail for every row; no private transcript or trust material is captured. Revoke USB authorization or disable debugging when no further install is needed. |
+
+## Open questions
+
+1. **Approval key — Resolved (L2).** Build the P-256 approval-key module in EPIC-4 and verify real Samsung attestation without changing S14.
+2. **Reconnect — Resolved (L2).** Fresh authenticated E2EE v2 connection and snapshot/revision/epoch; resume tickets remain EPIC-5.
+3. **Estimate — Open.** Confirm the proposed rebaseline above, or retain the baseline and explicitly reassign work without weakening the exit criteria.
+4. **Integration — Resolved (L2).** Move only the minimal read-only transport, device authentication, revocation and pin work to EPIC-4.
+5. **Connection-key storage — Open (blocks T9/T12).** After T20, choose Keystore-wrapped Ed25519 (compatible proof, not hardware non-exportable Ed25519) or Keystore P-256 with an owner-reviewed proof protocol change. This connection key is distinct from the decided P-256 approval key.
+6. **Folder access — Resolved (L2).** Signed per-phone workspaces; select the sole paired phone automatically or use `--device <name>` with multiple phones. **Open implementation detail (Q6, blocks T18):** confirm the canonical workspace identity against the Gentle Shell feed and the handling of moves or aliases; use an existing stable feed ID if available, otherwise propose a verified canonical path identity. A method name or lossy alias cannot stand in for a folder.
+
+## Exit check
+
+| Spec | Status | Evidence and gaps |
+|---|---|---|
+| S6 — Physical Android on cellular: terminal session streams live | pending | T16 steps 1, 3–4; owner and verifier record synthetic markers, no USB or LAN dependency. |
+| S6, S15 — Survives a network switch and resyncs after reconnect | pending | T14 tests and T16 step 5; fresh authenticated channel and snapshot with revision/epoch, then ordered live deltas. |
+| S2, S6, S10, S14 — Pairing without local confirmation rejected | pending | T6 tests and T16 step 2; no trust write or session data. |
+| S3, S5, S6, S13 — Non-allowlisted subscription rejected | pending | T10–T11 tests and T16 step 4; hidden from list and direct subscribe denied. |
+| S1, S4, S6–S8, S11–S12, S16–S17 — Permanent code, no debug pairing path | pending | T1–T15, T17–T18 and T21–T26: tested dev-client subset and ADR, real relay/issuer, tested documented CLI, E2EE v2, authenticated local stream real Samsung attestation and active revocation; no fixtures in the production path. |
+
+## Log
+- L1 (2026-12-05, owner): Relay host: “A Linux VPS I own or will rent”. Android phone: “Samsung Galaxy, Android 14 or later”. App build: “Locally on this Mac, installed over USB (Recommended)”. For attended tests: “if you need me to run a test as human, please explain me what to do, because you said "run T24", I did, but I had zero visibility of what was expected and when accept and when break with crtl+c, thats why I asked you to run it. But I can do it if you share the plan before hand”.
+
+### L2
+
+Owner decisions (2026-12-05):
+- **Approval key:** "Build the key module now (Recommended)". Move 3–5 developer-days from EPIC-6 to EPIC-4, with no rule or project-total change from the transfer. Exercise real attestation on the Samsung early.
+- **Reconnect:** "Full reconnect + fresh screen (Recommended)". Use a new E2EE v2 handshake, re-prove device identity, recheck trust, revocation and workspace access, then apply a fresh snapshot plus revision/epoch. Resume tickets stay in EPIC-5.
+- **Integration:** "Minimal read-only part in EPIC-4 (Recommended)". Move only read-only transport, device authentication, revocation and pin pieces; EPIC-5 retains steer, abort and approvals and shrinks by the transferred effort.
+- **Folder access:** "Per phone (Recommended)". Each phone has its own allowed folders. With one paired phone select it automatically; otherwise use `--device <name>`.
