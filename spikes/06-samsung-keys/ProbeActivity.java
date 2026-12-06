@@ -157,7 +157,11 @@ public final class ProbeActivity extends Activity {
                     .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setIsStrongBoxBacked(strongBox).build());
                 SecretKey key = generator.generateKey();
-                backing = level((KeyInfo) SecretKeyFactory.getInstance("AES", STORE).getKeySpec(key, KeyInfo.class));
+                try {
+                    backing = level((KeyInfo) SecretKeyFactory.getInstance("AES", STORE).getKeySpec(key, KeyInfo.class));
+                } catch (Exception unavailable) {
+                    // Metadata failure does not prevent testing encryption and decryption.
+                }
                 Cipher encrypt = Cipher.getInstance("AES/GCM/NoPadding");
                 encrypt.init(Cipher.ENCRYPT_MODE, key);
                 byte[] wrapped = encrypt.doFinal(fixture);
