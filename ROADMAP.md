@@ -15,7 +15,7 @@ Planning estimate for v1: 98–121 developer-days (sum of the epic ranges below,
 - [ ] EPIC-8 Hardening and release (12–15d)
 - [ ] Post-v1 backlog: see [IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md#post-v1-backlog-not-estimated-in-v1) (Gentle Desktop is not planned)
 
-**Proposed, pending owner confirmation (EPIC-4 rebaseline).** EPIC-4: 14–21 developer-days (current 5); EPIC-5: 4 developer-days (current 8); EPIC-6: 15–20 developer-days (current 18–25). Transfers of 4d from EPIC-5 and 3–5d from EPIC-6 are neutral; the remaining EPIC-4 estimate adds 2–7d. Proposed v1 **100–128 developer-days** (current 98–121) and serial critical path **85–109 days** (current 83–102), excluding owner time and the separate Windows addition. See the [estimate and arithmetic](odd/tasks/epic-4-walking-skeleton.md#estimate-proposed-pending-owner-confirmation).
+**Proposed, not adopted (EPIC-4 rebaseline; [owner kept the current figures until EPIC-4 is partly built, L3](odd/tasks/epic-4-walking-skeleton.md#l3)).** EPIC-4: 14–21 developer-days (current 5); EPIC-5: 4 developer-days (current 8); EPIC-6: 15–20 developer-days (current 18–25). Transfers of 4d from EPIC-5 and 3–5d from EPIC-6 are neutral; the remaining EPIC-4 estimate adds 2–7d. Proposed v1 **100–128 developer-days** (current 98–121) and serial critical path **85–109 days** (current 83–102), excluding owner time and the separate Windows addition. See the [estimate and arithmetic](odd/tasks/epic-4-walking-skeleton.md#estimate-proposed-pending-owner-confirmation).
 
 ## Epic numbering: original to current
 | Original (roadmap at commit b06eb94, EPIC-00..08) | Current |

@@ -56,7 +56,7 @@ All pending. Each implementation row is a separate batch targeting up to about 4
 
 **Reuse boundary:** `protocol` is the local bridge wire, not the full remote DTO contract. Keep the existing `gentle-remote-bridge` extension, `shell-client` Unix peer/file checks and ADR-0018 handshake, and `registry-writer` verification and ordered signed writes. `relay-it`, `interop-host` and `packages/interop-harness` are evidence, not production adapters. L2 supersedes the EPIC-5 deferral quoted in S12 only for the minimum permanent read-only transport, device authentication, revocation and pin integration. EPIC-5 retains resume tickets, the rest of the production protocol (including signed steer, abort and approval RPCs), final generated DTOs and full handover/pin contract coverage. EPIC-6 retains signed-workflow screens, refusal UX and distribution. EPIC-7 retains remaining CLI and lifecycle polish. No production stubs, downgrade, duplicate session owner or Windows transport work.
 
-## Estimate (proposed, pending owner confirmation)
+## Estimate (proposed, not adopted; see L3)
 
 - EPIC-4 work breakdown: prior 9.25–13.25 developer-days + 3–5 for T21–T24 (transferred once from EPIC-6) + 0.5–0.75 for T18 + 0.5–0.75 for T19 + 0.75–1.25 for T25 = **14–21 developer-days**, plus **1.5–1.75 owner-days** (15.5–22.75 person-days). The estimate assumes a compatible connection-proof route; price any protocol change after Q5 rather than treating it as free.
 - EPIC-5 transfer: **4 developer-days** as a planning credit for the minimal transport and device-auth/revocation adapter (~2 d, T8–T9), initial/fresh pin integration (~1.25 d, T25 and its call sites), and connection-key handling in mobile pairing/reconnect (~0.75 d, portions of T12/T14). These days are already in the EPIC-4 breakdown; do not add them again. Resume tickets, signed mutations, full contract and generated schemas stay in EPIC-5.
@@ -113,7 +113,7 @@ Before each run, the writer or verifier gives the owner the exact commands or ta
 
 1. **Approval key — Resolved (L2).** Build the P-256 approval-key module in EPIC-4 and verify real Samsung attestation without changing S14.
 2. **Reconnect — Resolved (L2).** Fresh authenticated E2EE v2 connection and snapshot/revision/epoch; resume tickets remain EPIC-5.
-3. **Estimate — Open.** Confirm the proposed rebaseline above, or retain the baseline and explicitly reassign work without weakening the exit criteria.
+3. **Estimate — Deferred (L3).** The owner kept the current figures; re-measure the proposal once part of EPIC-4 is built, without weakening the exit criteria.
 4. **Integration — Resolved (L2).** Move only the minimal read-only transport, device authentication, revocation and pin work to EPIC-4.
 5. **Connection-key storage — Open (blocks T9/T12).** After T20, choose Keystore-wrapped Ed25519 (compatible proof, not hardware non-exportable Ed25519) or Keystore P-256 with an owner-reviewed proof protocol change. This connection key is distinct from the decided P-256 approval key.
 6. **Folder access — Resolved (L2).** Signed per-phone workspaces; select the sole paired phone automatically or use `--device <name>` with multiple phones. **Open implementation detail (Q6, blocks T18):** confirm the canonical workspace identity against the Gentle Shell feed and the handling of moves or aliases; use an existing stable feed ID if available, otherwise propose a verified canonical path identity. A method name or lossy alias cannot stand in for a folder.
@@ -138,3 +138,6 @@ Owner decisions (2026-12-05):
 - **Reconnect:** "Full reconnect + fresh screen (Recommended)". Use a new E2EE v2 handshake, re-prove device identity, recheck trust, revocation and workspace access, then apply a fresh snapshot plus revision/epoch. Resume tickets stay in EPIC-5.
 - **Integration:** "Minimal read-only part in EPIC-4 (Recommended)". Move only read-only transport, device authentication, revocation and pin pieces; EPIC-5 retains steer, abort and approvals and shrinks by the transferred effort.
 - **Folder access:** "Per phone (Recommended)". Each phone has its own allowed folders. With one paired phone select it automatically; otherwise use `--device <name>`.
+
+### L3
+Owner decision (2026-12-05) on the proposed rebaseline (EPIC-4 5 → 14–21, EPIC-5 8 → 4, EPIC-6 18–25 → 15–20, v1 98–121 → 100–128, critical path 83–102 → 85–109): "Keep the old figures for now" ("The new ones stay marked as proposed until EPIC-4 is partly built and better measured."). The current figures remain authoritative; the proposal is re-measured after part of EPIC-4 is built. The scope decisions in L2 stand.
