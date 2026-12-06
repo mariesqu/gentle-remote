@@ -943,6 +943,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-attended-run"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek 2.2.0",
+ "gentle-remote-host-signer",
+ "gentle-remote-host-trust",
+ "gentle-remote-pairing",
+ "gentle-remote-phone-pin",
+ "gentle-remote-registry-writer",
+ "getrandom 0.4.3",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "gentle-remote-attestation"
 version = "0.1.0"
 dependencies = [
