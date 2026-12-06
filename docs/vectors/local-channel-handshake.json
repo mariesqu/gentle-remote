@@ -1,0 +1,108 @@
+{
+  "schema": "gentle-remote/local-channel-handshake/vectors/1",
+  "adr": "docs/adr/0018-local-channel-handshake.md",
+  "domain": "gentle-remote/v1/local-channel",
+  "macInput": "HMAC-SHA256(secret, T || role || H || B || C): the domain tag above (ASCII, 30 bytes), the role host|bridge (ASCII), the 32-byte host nonce, the 32-byte bridge nonce (the host's first in both MACs) and the UTF-8 channel name, concatenated with no separators, no trailing NUL and no newline. The role tag keeps the two proofs distinct, so a proof cannot be reflected back at its producer.",
+  "encoding": "every binary value is 32 bytes, base64url without padding (exactly 43 characters)",
+  "shared": "one fixture for both suites: recomputed and cross-checked by crates/shell-client/tests/vectors.rs (Rust) and packages/gentle-remote-bridge/test/vectors.test.ts (TypeScript). The expected values were computed with the Rust implementation (crates/shell-client/src/auth.rs compute_mac) and independently cross-checked against hand-built HMAC inputs written out from the ADR text.",
+  "channels": "the Unix channel name is the socket basename s-<h>.sock; the Windows channel name is the full pipe name \\\\.\\pipe\\gentle-remote-<u>-s-<h> (ADR-0018 Decision 3). The <u> below is the first 12 hex characters of SHA-256 over the profile path C:\\Users\\alicia.",
+  "vectors": [
+    {
+      "name": "unix-socket-accept",
+      "covers": "ADR-0018 'The exchange' items 1-3: MB (the bridge's proof) and MH (the host's proof), with C = the socket basename on Unix",
+      "secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "hostNonce": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "bridgeNonce": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "channel": "s-0123456789ab.sock",
+      "expect": "accept",
+      "bridgeMac": "jkFjteMbTzpkTjQUd4xL1MrSeMEwf-nnker70Y974dE",
+      "hostMac": "PryPONpR9SM29i-WaVOGHa3VzSCfcIKfV1M9dd94Auk"
+    },
+    {
+      "name": "windows-pipe-accept",
+      "covers": "ADR-0018 'The exchange' with C = the full pipe name on Windows (Decision 3): the same MAC construction over a pipe channel",
+      "secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "hostNonce": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "bridgeNonce": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "channel": "\\\\.\\pipe\\gentle-remote-b5359f6ccab5-s-0123456789ab",
+      "expect": "accept",
+      "bridgeMac": "DCuAPTQ69wCWG5W4aiQ8jDFFb4EX48qin4jYKa0Wa9E",
+      "hostMac": "FJM9_KAzao1SWjXiAbrwUtfeUSfmPA4n8UjaZO2BOqU"
+    },
+    {
+      "name": "bridge-proof-wrong-secret",
+      "covers": "ADR-0018 'Rules': a proof computed with a different secret fails the constant-time comparison",
+      "secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "hostNonce": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "bridgeNonce": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "channel": "s-0123456789ab.sock",
+      "expect": "reject",
+      "flaw": "wrong-secret",
+      "position": "bridge",
+      "presentedSecret": "paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU",
+      "presentedMac": "wgzfBSKw13uWpmsmg2BCSrm88_zWu5m8gAFew-P2XYg"
+    },
+    {
+      "name": "bridge-proof-swapped-nonces",
+      "covers": "ADR-0018 'HMAC input': the nonces enter as H then B; a proof built from B then H is not the honest MAC",
+      "secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "hostNonce": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "bridgeNonce": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "channel": "s-0123456789ab.sock",
+      "expect": "reject",
+      "flaw": "swapped-nonces",
+      "position": "bridge",
+      "presentedMac": "aq1YD7QowqFfFlr9LJEithHSYc306Z1D5aauDLsQK7k"
+    },
+    {
+      "name": "bridge-proof-wrong-channel",
+      "covers": "ADR-0018 'HMAC input': C binds the proof to this channel; a proof over another channel name fails",
+      "secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "hostNonce": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "bridgeNonce": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "channel": "s-0123456789ab.sock",
+      "expect": "reject",
+      "flaw": "wrong-channel",
+      "position": "bridge",
+      "presentedChannel": "s-ffffffffffff.sock",
+      "presentedMac": "9TnyA9kRgey38GSQ4_QwkBQJeu_RN-AFrKpPinsDi8w"
+    },
+    {
+      "name": "bridge-proof-wrong-role",
+      "covers": "ADR-0018 'HMAC input': the role tag makes the two proofs distinct, so the host's proof reflected in the bridge position fails",
+      "secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "hostNonce": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "bridgeNonce": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "channel": "s-0123456789ab.sock",
+      "expect": "reject",
+      "flaw": "wrong-role",
+      "position": "bridge",
+      "presentedRole": "host",
+      "presentedMac": "PryPONpR9SM29i-WaVOGHa3VzSCfcIKfV1M9dd94Auk"
+    },
+    {
+      "name": "bridge-proof-truncated-mac",
+      "covers": "ADR-0018 'Framing': every binary value is 32 base64url bytes; an honest MAC with its last character dropped is not a 32-byte value and is refused",
+      "secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "hostNonce": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "bridgeNonce": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "channel": "s-0123456789ab.sock",
+      "expect": "reject",
+      "flaw": "truncated-mac",
+      "position": "bridge",
+      "presentedMac": "jkFjteMbTzpkTjQUd4xL1MrSeMEwf-nnker70Y974d"
+    },
+    {
+      "name": "bridge-proof-invalid-base64url-mac",
+      "covers": "ADR-0018 'Framing': base64url without padding only; a value outside that alphabet is refused before any comparison",
+      "secret": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "hostNonce": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "bridgeNonce": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "channel": "s-0123456789ab.sock",
+      "expect": "reject",
+      "flaw": "invalid-mac",
+      "position": "bridge",
+      "presentedMac": "AAAAAAAAAAAAAAAAAAAAA+AAAAAAAAAAAAAAAAAAAAA"
+    }
+  ]
+}
