@@ -18,6 +18,7 @@ fn device(label: &str) -> Device {
     let key = SoftwareSigner::generate().public_key();
     Device::new(
         TrustedDevice {
+            device_key: [0x42; 32],
             approval_key: ApprovalKey::from_sec1(&key).unwrap(),
             claimed_level: ClaimedSecurityLevel::StrongBox,
             label: DeviceLabel::new(label).unwrap(),

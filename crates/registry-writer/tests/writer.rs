@@ -47,6 +47,7 @@ impl Signer for Gate {
 fn trusted(label: &str, level: ClaimedSecurityLevel, verified: bool) -> TrustedDevice {
     let key = SoftwareSigner::generate().public_key();
     TrustedDevice {
+        device_key: [0x42; 32],
         approval_key: ApprovalKey::from_sec1(&key).unwrap(),
         claimed_level: level,
         label: DeviceLabel::new(label).unwrap(),
@@ -598,6 +599,7 @@ fn entry(t: &TrustedDevice, allow: &[&str]) -> Vec<u8> {
         e.push(a.len() as u8);
         e.extend_from_slice(a.as_bytes());
     }
+    e.extend_from_slice(&t.device_key);
     e
 }
 

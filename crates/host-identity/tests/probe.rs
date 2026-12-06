@@ -38,6 +38,7 @@ impl Fixture {
         let d = SoftwareSigner::generate().public_key();
         let device = Device::new(
             TrustedDevice {
+                device_key: [0x42; 32],
                 approval_key: ApprovalKey::from_sec1(&d).unwrap(),
                 claimed_level: ClaimedSecurityLevel::StrongBox,
                 label: DeviceLabel::new("phone").unwrap(),
