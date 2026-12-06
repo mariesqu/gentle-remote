@@ -162,4 +162,9 @@ done
 rc=0
 GENTLE_REMOTE_ISSUER_KEY_FILE="$root/key" sh issuer-entrypoint.sh thumbprints >"$root/out" 2>"$root/err" || rc=$?
 if [[ $rc == 0 && $(<"$root/out") == fixture-kid && ! -s $root/err ]]; then report pass 'thumbprints still reports IDs with no extra arguments'; else report fail 'thumbprints still reports IDs with no extra arguments'; fi
+# Checkout file modes (for example a umask 077 clone) must not decide what the non-root user can run.
+if grep -qx 'COPY --chmod=0555 deploy/relay-docker/issuer-entrypoint.sh /usr/local/bin/' issuer.Dockerfile &&
+    grep -qx 'COPY --chmod=0555 --from=build /src/target/release/gentle-remote-issuer /usr/local/bin/' issuer.Dockerfile; then
+    report pass 'issuer image sets executable modes independent of the checkout umask'
+else report fail 'issuer image sets executable modes independent of the checkout umask'; fi
 [[ $failures == 0 ]]
