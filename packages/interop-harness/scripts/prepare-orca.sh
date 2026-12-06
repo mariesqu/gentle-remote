@@ -28,5 +28,5 @@ echo "Orca scratch: $copy" >&2
 git -C "$upstream" archive "$pin" | tar -xf - -C "$copy"
 # Mobile is an independent workspace; shared imports use its locked dependencies too.
 CI=true pnpm --dir "$copy/mobile" install --frozen-lockfile --ignore-scripts --store-dir "$copy/.pnpm-store" >&2
-trap - EXIT
 echo "$copy"
+trap - EXIT
