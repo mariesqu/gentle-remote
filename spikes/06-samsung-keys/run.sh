@@ -66,11 +66,13 @@ path_result=$(device 5 shell "pm path $package 2>&1; echo pm-exit:\$?") || fail 
 [[ "$path_result" != package:* ]] || already_installed
 [ "${path_result//$'\r'/}" = pm-exit:1 ] || fail 'Could not confirm Gentle Key Probe is absent.'
 install_status=0
+# Absence is confirmed, so arm cleanup before adb runs: a signal during the
+# install, or a failed adb call, may still have committed this run's install.
+install_attempted=true
 # -R explicitly disables Package Manager replacement; keep raw diagnostics private.
 install_result=$(adb_exec 30 -s "$serial" install -R build/probe.apk 2>&1) || install_status=$?
-case "$install_result" in *INSTALL_FAILED_ALREADY_EXISTS*|*INSTALL_FAILED_UPDATE_INCOMPATIBLE*) already_installed ;; esac
-# Even a failed adb call may have committed this run's install.
-install_attempted=true
+case "$install_result" in *INSTALL_FAILED_ALREADY_EXISTS*|*INSTALL_FAILED_UPDATE_INCOMPATIBLE*)
+    install_attempted=false; already_installed ;; esac
 [ "$install_status" -eq 0 ] || fail 'Could not install Gentle Key Probe.'
 deadline=$((SECONDS + limit))
 timed_out() { fail 'Timed out launching or collecting Gentle Key Probe.'; }
