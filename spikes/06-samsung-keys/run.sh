@@ -49,7 +49,7 @@ install_attempted=false
 cleanup() {
     local status=$? result
     if $install_attempted; then
-        if ! result=$(device 5 uninstall --user 0 "$package") || [ "${result//$'\r'/}" != Success ]; then
+        if ! result=$(device 5 uninstall --user "$user" "$package") || [ "${result//$'\r'/}" != Success ]; then
             echo 'Could not confirm cleanup. Check Settings > Apps for "Gentle Key Probe" and uninstall it.' >&2
             [ "$status" -ne 0 ] || status=1
         fi
@@ -62,9 +62,13 @@ trap 'exit 143' TERM
 
 bash build.sh
 select_device "$serial" >/dev/null
+# Measure the Keystore of the user in the foreground, and touch only that user's package.
+user=$(device 5 shell am get-current-user) || fail 'Could not determine the active Android user.'
+user=${user//$'\r'/}
+[[ "$user" =~ ^[0-9]+$ ]] || fail 'Could not determine the active Android user.'
 already_installed() { fail 'Gentle Key Probe is already installed. Remove it in Settings > Apps first.'; }
 # A remote status marker distinguishes an absent package from a failed adb call.
-path_result=$(device 5 shell "pm path --user 0 $package 2>&1; echo pm-exit:\$?") || fail 'Could not confirm Gentle Key Probe is absent.'
+path_result=$(device 5 shell "pm path --user $user $package 2>&1; echo pm-exit:\$?") || fail 'Could not confirm Gentle Key Probe is absent.'
 [[ "$path_result" != package:* ]] || already_installed
 [ "${path_result//$'\r'/}" = pm-exit:1 ] || fail 'Could not confirm Gentle Key Probe is absent.'
 install_status=0
@@ -72,7 +76,7 @@ install_status=0
 # install, or a failed adb call, may still have committed this run's install.
 install_attempted=true
 # -R explicitly disables Package Manager replacement; keep raw diagnostics private.
-install_result=$(adb_exec 30 -s "$serial" install -R --user 0 build/probe.apk 2>&1) || install_status=$?
+install_result=$(adb_exec 30 -s "$serial" install -R --user "$user" build/probe.apk 2>&1) || install_status=$?
 case "$install_result" in *INSTALL_FAILED_ALREADY_EXISTS*|*INSTALL_FAILED_UPDATE_INCOMPATIBLE*)
     install_attempted=false; already_installed ;; esac
 [ "$install_status" -eq 0 ] || fail 'Could not install Gentle Key Probe.'
@@ -89,7 +93,7 @@ failed_step() {
 }
 # Scope log reads to this new process and to entries on or after this launch.
 since=$(remaining shell "date '+%m-%d %H:%M:%S.000'") || failed_step "$?" 'Could not read Android device time.'
-remaining shell am start --user 0 -W -S -n "$package/.ProbeActivity" >/dev/null || failed_step "$?" 'Could not launch Gentle Key Probe.'
+remaining shell am start --user "$user" -W -S -n "$package/.ProbeActivity" >/dev/null || failed_step "$?" 'Could not launch Gentle Key Probe.'
 
 while [ "$SECONDS" -lt "$deadline" ]; do
     pid=$(remaining shell pidof "$package") || { [ "$?" -ne 142 ] || timed_out; pid=; }
