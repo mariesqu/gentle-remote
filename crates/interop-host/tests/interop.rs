@@ -275,7 +275,7 @@ fn orca_mobile_interop() {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = node.try_wait().unwrap() {
-            assert!(status.success(), "Orca scenario failed: {status}");
+            assert!(status.success(), "Orca scenario failed");
             break;
         }
         if Instant::now() >= deadline {
