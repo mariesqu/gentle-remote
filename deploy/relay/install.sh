@@ -19,6 +19,7 @@ stop() { systemctl stop "${units[@]}"; }
 
 finish_install() {
     local status=$1
+    if [[ -n ${build_unit:-} ]]; then systemctl stop "$build_unit" || true; fi
     if [[ -n ${stage:-} ]]; then rm -rf -- "$stage"; fi
     if [[ ${caddy_masked:-0} == 1 ]]; then
         systemctl disable caddy.service || true
@@ -52,20 +53,59 @@ activate() {
         caddy_masked=0
     fi
     systemctl daemon-reload
-    systemctl enable --now "${units[@]:0:2}"
+    systemctl enable --now gentle-relay-issuer.service
+    retry_probe 12 issuer_matches || die 'Issuer listener ownership or JWKS fingerprint check failed.'
+    systemctl enable --now gentle-orca-relay.service
     systemctl enable caddy.service
     systemctl restart caddy.service
+}
+
+# The issuer has no public-key CLI. Its store validates RFC 7638 kids against the signing
+# keys; recompute every served thumbprint rather than trusting a kid supplied over HTTP.
+issuer_matches() {
+    local pid listener owner_re uid expected rows kid jwk hash actual now
+    pid=$(systemctl show --property=MainPID --value gentle-relay-issuer.service) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    listener=$(ss -H -ltnp 'sport = :18081') || return 1
+    owner_re='users:\(\("[^"]*",pid='"$pid"',fd=[0-9]+\)\)[[:space:]]*$'
+    [[ $listener != *$'\n'* && $listener == *'127.0.0.1:18081 '* && $listener =~ $owner_re ]] || return 1
+    uid=$(ps -p "$pid" -o uid=) || return 1
+    [[ ${uid//[[:space:]]/} == "$(id -u gentle-relay-issuer)" ]] || return 1
+    now=$(date +%s) || return 1
+    expected=$(jq -er --argjson now "$now" '[.keys[] | select(.retire_after == null or .retire_after > $now) | .kid] | sort | join("\n")' "$keys") || return 1
+    rows=$(curl -qfsS --max-time "$1" http://127.0.0.1:18081/jwks.json | jq -er '
+        .keys[] | if keys == ["alg","crv","kid","kty","use","x","y"] and .alg == "ES256" and .use == "sig" and .crv == "P-256" and .kty == "EC" and all(.x,.y; test("^[A-Za-z0-9_-]{43}$"))
+        then [.kid, ({crv,kty,x,y} | tojson)] | @tsv else error("invalid public JWK") end') || return 1
+    actual=$(echo "$rows" | while IFS=$'\t' read -r kid jwk; do
+        hash=$(printf '%s' "$jwk" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=') || exit 1
+        [[ $kid == "$hash" ]] || exit 1
+        echo "$hash"
+    done | LC_ALL=C sort) || return 1
+    [[ -n $expected && $actual == "$expected" && $(ss -H -ltnp 'sport = :18081') == "$listener" ]]
+}
+
+retry_probe() {
+    local deadline=$((SECONDS + $1)) remaining
+    shift
+    while (( (remaining = deadline - SECONDS) > 0 )); do
+        if "$@" "$remaining"; then return 0; fi
+        if (( SECONDS < deadline )); then sleep 1; fi
+    done
+    return 1
+}
+
+ready_probe() {
+    curl -qfsS --max-time "$2" "$1/ready" | jq -e '.ok == true and .degraded != true' >/dev/null
 }
 
 health() {
     local origin
     origin=$(cat "$etc/origin")
     curl -qfsS --max-time 8 --retry 6 --retry-all-errors --retry-max-time 60 "$origin/health" |
-        jq -e '.ok == true' >/dev/null
-    curl -qfsS --max-time 8 --retry 3 --retry-all-errors "$origin/ready" |
-        jq -e '.ok == true and .degraded != true' >/dev/null
+        jq -e '.ok == true' >/dev/null || return 1
+    retry_probe 30 ready_probe "$origin" || return 1
     curl -qfsS --max-time 8 "$origin/jwks.json" |
-        jq -e '.keys | length > 0 and all(.[]; .kty == "EC" and .crv == "P-256" and (has("d") | not))' >/dev/null
+        jq -e '.keys | length > 0 and all(.[]; .kty == "EC" and .crv == "P-256" and (has("d") | not))' >/dev/null || return 1
     echo "PASS: $origin/health, /ready and public ES256 JWKS. Confirm from outside the VPS."
 }
 
@@ -118,7 +158,12 @@ package_release() (
 switch_release() {
     local current marker
     current=$(readlink -e "$base/current" || true)
-    if [[ -n "$current" && $current != "$release" ]]; then
+    if [[ $current == "$release" ]]; then
+        echo 'Release already current; nothing changed. Checking health only.'
+        health
+        return
+    fi
+    if [[ -n "$current" ]]; then
         marker=$(mktemp "$base/.previous.XXXXXXXX")
         echo "$current" > "$marker"
         mv -Tf "$marker" "$base/previous"
@@ -166,9 +211,18 @@ if [[ -e "$etc/origin" && $(cat "$etc/origin") != "$origin" ]]; then
     die "Refusing to change the canonical origin of an existing installation."
 fi
 
+inputs=("$issuer" "$here/install.sh")
+for template in "${templates[@]}"; do inputs+=("$here/$template"); done
+release_id=$({ sha256sum -- "${inputs[@]}" | cut -c1-64; echo "$origin"; } | sha256sum | cut -c1-64)
+release=$base/releases/$release_id
+if [[ $(readlink -e "$base/current" || true) == "$release" ]]; then
+    switch_release
+    exit 0
+fi
+
 # The owner has verified SSH on TCP 22 and that this dedicated host has no other allow rules.
 apt-get update
-apt-get install -y ca-certificates curl git iproute2 jq openssl ufw xz-utils
+apt-get install -y ca-certificates curl git iproute2 jq openssl procps ufw xz-utils
 grep -qx 'IPV6=yes' /etc/default/ufw || die "Enable IPv6 filtering in /etc/default/ufw before deployment."
 LC_ALL=C ufw show added | while IFS= read -r rule; do
     case "$rule" in
@@ -193,17 +247,17 @@ install -d -m 0755 "$base/releases"
 install -d -m 0700 "$etc"
 install -d -m 0700 -o gentle-relay-issuer -g gentle-relay-issuer "$(dirname "$keys")"
 
-inputs=("$issuer" "$here/install.sh")
-for template in "${templates[@]}"; do inputs+=("$here/$template"); done
-release_id=$({ sha256sum -- "${inputs[@]}" | cut -c1-64; echo "$origin"; } | sha256sum | cut -c1-64)
-release=$base/releases/$release_id
 if [[ ! -d "$release" ]]; then
     stage=$(mktemp -d "$base/.build.XXXXXXXX")
     admin_listener=$(ss -H -ltn 'sport = :2019')
     [[ -z $admin_listener ]] || die 'A listener on TCP 2019 must be disabled before running the build.'
     chown gentle-relay-build:gentle-relay-build "$stage"
     # Fetch and build as an unprivileged account, never as root or a runtime user.
-    runuser -u gentle-relay-build -- env HOME="$stage" bash -ceu '
+    build_unit=gentle-relay-build.service
+    build_status=0
+    systemd-run --unit="$build_unit" --wait --pipe --collect --uid=gentle-relay-build --gid=gentle-relay-build \
+        -p SocketBindDeny=any -p KillMode=control-group -p NoNewPrivileges=yes -p ProtectControlGroups=yes \
+        -- /usr/bin/env HOME="$stage" /bin/bash -ceu '
         pin=$1 node=$2 pnpm=$3 arch=$4
         cd "$HOME"
         mkdir -p release/node
@@ -215,6 +269,8 @@ if [[ ! -d "$release" ]]; then
         tar -xJf "$tarball" -C release/node --strip-components=1
         export PATH="$HOME/release/node/bin:$HOME/pnpm/node_modules/.bin:/usr/bin:/bin"
         [[ $(node --version) == "v$node" ]]
+        node -e "require(\"node:net\").createServer().on(\"error\", e => process.exit(e.code === \"EPERM\" || e.code === \"EACCES\" ? 0 : 1)).listen(0, \"127.0.0.1\", () => process.exit(1))" ||
+            { echo "Build socket bind was not denied." >&2; exit 1; }
         npm install --prefix "$HOME/pnpm" --ignore-scripts --no-audit --no-fund "pnpm@$pnpm"
         [[ $(pnpm --version) == "$pnpm" ]]
         git init -q release/orca
@@ -227,7 +283,11 @@ if [[ ! -d "$release" ]]; then
         pnpm --filter @orca-cloud/relay-contract build
         pnpm --filter @orca-cloud/relay build
         git diff --exit-code HEAD --
-    ' _ "$pin" "$node" "$pnpm" "$arch"
+    ' _ "$pin" "$node" "$pnpm" "$arch" || build_status=$?
+    build_unit=
+    pkill -KILL -u gentle-relay-build || [[ $? == 1 ]]
+    if pgrep -u gentle-relay-build >/dev/null; then die 'Build account still has processes.'; else [[ $? == 1 ]]; fi
+    (( build_status == 0 )) || die "Orca build failed ($build_status)."
     if ! command -v caddy >/dev/null; then
         # Prevent the package from starting a stock Caddyfile with admin enabled.
         systemctl mask --runtime caddy.service
