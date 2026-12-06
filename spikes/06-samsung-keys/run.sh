@@ -16,21 +16,23 @@ adb_exec() { perl -e 'alarm shift; exec @ARGV or exit 127' "$1" "$adb" "${@:2}";
 bounded_adb() { adb_exec "$@"; } 2>/dev/null
 refuse() { fail 'Expected exactly one authorized USB Android device.'; }
 select_device() {
-    local devices id state details qemu selected= count=0
+    local devices id state usb qemu selected= count=0
     devices=$(bounded_adb 5 devices -l) || fail 'Could not list Android devices.'
-    while read -r id state details; do
+    while read -r id state _; do
         [ -n "$id" ] || continue
         count=$((count + 1))
         [ "$count" -eq 1 ] && [ "$state" = device ] || refuse
-        if [[ "$id" == emulator-* ]]; then
-            $allow || refuse
-        else
-            [[ "$details" =~ (^|[[:space:]])usb:[^[:space:]]+ ]] || refuse
-        fi
         selected=$id
     done < <(echo "$devices" | tail -n +2)
     [ "$count" -eq 1 ] || refuse
     [ "$#" -eq 0 ] || [ "$selected" = "$1" ] || refuse
+    if [[ "$selected" == emulator-* ]]; then
+        $allow || refuse
+    else
+        # The libusb backend may omit the usb: field in devices -l.
+        usb=$(bounded_adb 5 -d get-serialno) || refuse
+        [ "${usb//$'\r'/}" = "$selected" ] || refuse
+    fi
     qemu=$(bounded_adb 5 -s "$selected" shell getprop ro.kernel.qemu) || fail 'Could not identify Android device type.'
     qemu=${qemu//$'\r'/}
     if [[ "$selected" == emulator-* ]]; then
@@ -47,7 +49,7 @@ install_attempted=false
 cleanup() {
     local status=$? result
     if $install_attempted; then
-        if ! result=$(device 5 uninstall "$package") || [ "${result//$'\r'/}" != Success ]; then
+        if ! result=$(device 5 uninstall --user 0 "$package") || [ "${result//$'\r'/}" != Success ]; then
             echo 'Could not confirm cleanup. Check Settings > Apps for "Gentle Key Probe" and uninstall it.' >&2
             [ "$status" -ne 0 ] || status=1
         fi
@@ -62,7 +64,7 @@ bash build.sh
 select_device "$serial" >/dev/null
 already_installed() { fail 'Gentle Key Probe is already installed. Remove it in Settings > Apps first.'; }
 # A remote status marker distinguishes an absent package from a failed adb call.
-path_result=$(device 5 shell "pm path $package 2>&1; echo pm-exit:\$?") || fail 'Could not confirm Gentle Key Probe is absent.'
+path_result=$(device 5 shell "pm path --user 0 $package 2>&1; echo pm-exit:\$?") || fail 'Could not confirm Gentle Key Probe is absent.'
 [[ "$path_result" != package:* ]] || already_installed
 [ "${path_result//$'\r'/}" = pm-exit:1 ] || fail 'Could not confirm Gentle Key Probe is absent.'
 install_status=0
@@ -70,7 +72,7 @@ install_status=0
 # install, or a failed adb call, may still have committed this run's install.
 install_attempted=true
 # -R explicitly disables Package Manager replacement; keep raw diagnostics private.
-install_result=$(adb_exec 30 -s "$serial" install -R build/probe.apk 2>&1) || install_status=$?
+install_result=$(adb_exec 30 -s "$serial" install -R --user 0 build/probe.apk 2>&1) || install_status=$?
 case "$install_result" in *INSTALL_FAILED_ALREADY_EXISTS*|*INSTALL_FAILED_UPDATE_INCOMPATIBLE*)
     install_attempted=false; already_installed ;; esac
 [ "$install_status" -eq 0 ] || fail 'Could not install Gentle Key Probe.'
@@ -87,7 +89,7 @@ failed_step() {
 }
 # Scope log reads to this new process and to entries on or after this launch.
 since=$(remaining shell "date '+%m-%d %H:%M:%S.000'") || failed_step "$?" 'Could not read Android device time.'
-remaining shell am start -W -S -n "$package/.ProbeActivity" >/dev/null || failed_step "$?" 'Could not launch Gentle Key Probe.'
+remaining shell am start --user 0 -W -S -n "$package/.ProbeActivity" >/dev/null || failed_step "$?" 'Could not launch Gentle Key Probe.'
 
 while [ "$SECONDS" -lt "$deadline" ]; do
     pid=$(remaining shell pidof "$package") || { [ "$?" -ne 142 ] || timed_out; pid=; }
