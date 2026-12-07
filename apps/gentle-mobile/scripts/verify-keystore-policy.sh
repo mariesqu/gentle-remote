@@ -48,9 +48,15 @@ for avd in "$@"; do
   [ "$booted" = 1 ] || { fail 'emulator did not boot'; continue; }
   name=$(A emu avd name 2>/dev/null | head -1 | tr -d '\r')
   [ "$name" = "$avd" ] || { fail "serial $SERIAL runs '$name', not the requested AVD"; continue; }
-  full=$(A shell getprop ro.build.version.sdk_full | tr -d '\r')
-  sdk=$(A shell getprop ro.build.version.sdk | tr -d '\r')
-  [ -n "$full" ] || full="$sdk.0"
+  sdk=$(A shell getprop ro.build.version.sdk) || { fail 'could not read ro.build.version.sdk'; continue; }
+  sdk=$(tr -d '\r' <<<"$sdk")
+  full=$(A shell getprop ro.build.version.sdk_full) || { fail 'could not read ro.build.version.sdk_full'; continue; }
+  full=$(tr -d '\r' <<<"$full")
+  # API 36 spans 36.0 and 36.1, so the full version is required there; elsewhere the major decides.
+  if [ -z "$full" ]; then
+    [ "$sdk" != 36 ] || { fail 'API 36 image without ro.build.version.sdk_full'; continue; }
+    full="$sdk.0"
+  fi
   major=${full%%.*}; minor=${full#*.}
   if [ "$major" -gt 36 ] || { [ "$major" -eq 36 ] && [ "$minor" -ge 1 ]; }; then
     want='readable=true unlockedDeviceRequired=false'
@@ -66,7 +72,8 @@ for avd in "$@"; do
   # Wait for the approval profile's terminal line; it is logged after the connection checks.
   for _ in $(seq 1 60); do A logcat -d -s ReactNativeJS:* | grep -q 'GentleKeystore self-check approval: ' && break; sleep 2; done
   log=$(A logcat -d -s ReactNativeJS:* | grep -oE 'GentleKeystore self-check.*')
-  crash=$(A logcat -d -b crash | grep -cE 'FATAL|NoSuchField')
+  crashlog=$(A logcat -d -b crash) || { fail 'could not read the crash buffer'; continue; }
+  crash=$(grep -cE 'FATAL|NoSuchField' <<<"$crashlog")
   # A fresh AVD has no lock screen, so the approval key must be refused for that reason.
   if grep -q 'connection: ERR_SOFTWARE_ONLY' <<<"$log" && grep -q "connection-policy: $want api=" <<<"$log" &&
      grep -q 'connection-policy: PASS(policy-probe)' <<<"$log" && grep -q 'approval: ERR_NO_SECURE_LOCK' <<<"$log" &&
