@@ -325,6 +325,19 @@ impl HostIdentity {
     }
 }
 
+impl HostKeys for HostIdentity {
+    fn public_key(&self) -> [u8; 32] {
+        *self.public_key()
+    }
+
+    fn shared_key(
+        &self,
+        peer: &[u8; 32],
+    ) -> Result<gentle_remote_e2ee::SharedKey, gentle_remote_e2ee::Error> {
+        self.host_keys().shared_key(peer)
+    }
+}
+
 /// The host identity file: create (never replacing), load, rotate.
 ///
 /// File format v1: `magic "GRID" || version u8 = 1 || public key (32) || secret key (32) ||
