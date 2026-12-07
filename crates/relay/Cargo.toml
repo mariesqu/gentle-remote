@@ -11,7 +11,8 @@ workspace = true
 
 [dependencies]
 base64 = "0.23.1"
-crypto_box = { version = "0.9.1", features = ["std", "salsa20"] }
+crypto_secretbox = { version = "0.1.1", features = ["salsa20"] }
+gentle-remote-e2ee = { path = "../e2ee" }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 hmac = "0.13.0"
@@ -26,5 +27,6 @@ tokio-util = "0.7.20"
 tracing = "0.1.44"
 
 [dev-dependencies]
+crypto_box = { version = "0.9.1", features = ["std", "salsa20"] }
 axum = "0.8.9"
 hex = "0.4.3"
