@@ -10,6 +10,9 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 gentle-remote-phone-pin = { path = "../phone-pin" }
 gentle-remote-registry = { path = "../registry" }

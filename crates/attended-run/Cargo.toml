@@ -14,12 +14,12 @@ workspace = true
 [[example]]
 name = "gentle-remote-attended-run"
 path = "examples/attended.rs"
-test = false
+test = true
 
 [dev-dependencies]
 ed25519-dalek = { version = "2.2", features = ["zeroize"] }
 gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
-gentle-remote-host-trust = { path = "../host-trust" }
+gentle-remote-host-trust = { path = "../host-trust", features = ["test-support"] }
 gentle-remote-pairing = { path = "../pairing" }
 gentle-remote-phone-pin = { path = "../phone-pin" }
 gentle-remote-registry-writer = { path = "../registry-writer", features = ["test-support"] }
