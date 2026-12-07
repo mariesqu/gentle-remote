@@ -35,6 +35,8 @@ private val hexPattern = Regex("[0-9a-fA-F]+")
 private const val EC = KeyProperties.KEY_ALGORITHM_EC
 // Guard the check-before-create and any rollback against other module calls.
 private val aliasLock = Any()
+// Serialize probe lifetimes so stale-key cleanup cannot delete an active probe's key.
+private val lockedProbeLock = Any()
 
 private enum class Failure {
   ERR_ALIAS_EXISTS, ERR_ALIAS_RESERVED, ERR_SOFTWARE_ONLY, ERR_NO_SECURE_LOCK, ERR_UNSUPPORTED,
@@ -156,7 +158,11 @@ private fun connectionAttestation(store: KeyStore, alias: String, expectedSpki: 
   return chain.map { derBase64(it.encoded) }
 }
 
-private fun signConnectionKey(store: KeyStore, alias: String, message: ByteArray): String {
+private fun signConnectionKey(store: KeyStore, alias: String, transcriptHashHex: String): String {
+  if (transcriptHashHex.length != 64) fail(Failure.ERR_INVALID_ARGUMENT)
+  // Match deviceProofMessage in src/connection-proof.ts (ADR-0020 Amendment 1).
+  val message = "gentle-remote/v1/device-proof-p256\u0000auth\u0000".toByteArray(Charsets.US_ASCII) +
+    decodeHex(transcriptHashHex)
   val key = store.getKey(alias, null) as? PrivateKey ?: fail(Failure.ERR_FAILED)
   if (key.algorithm != EC) fail(Failure.ERR_WRONG_PROFILE)
   val info = keyInfo(key)
@@ -189,10 +195,9 @@ class GentleKeystoreModule : Module() {
       withStore(alias) { store -> generate(store, Profile.CONNECTION, alias, challenge) }
     }
 
-    AsyncFunction("signConnection") { alias: String, messageHex: String ->
+    AsyncFunction("signConnection") { alias: String, transcriptHashHex: String ->
       if (alias == CONNECTION_CHECK_ALIAS) requireDebuggable() else requireOrdinaryAlias(alias)
-      val message = decodeHex(messageHex)
-      withStore(alias) { store -> signConnectionKey(store, alias, message) }
+      withStore(alias) { store -> signConnectionKey(store, alias, transcriptHashHex) }
     }
 
     AsyncFunction("publicKey") { alias: String ->
@@ -237,7 +242,7 @@ class GentleKeystoreModule : Module() {
     AsyncFunction("debugLockedSignProbe") { challengeHex: String, waitMs: Int ->
       requireDebuggable()
       try {
-        val fields = lockedSignProbe(decodeChallenge(challengeHex), waitMs)
+        val fields = synchronized(lockedProbeLock) { lockedSignProbe(decodeChallenge(challengeHex), waitMs) }
         Log.i("GentleKeystoreLocked", "locked-sign: locked=${fields["locked"]} spki=${fields["spki"]} transcript=${fields["transcript"]} sig=${fields["sig"]}")
         fields
       } catch (error: Exception) {
@@ -268,7 +273,10 @@ class GentleKeystoreModule : Module() {
     val service = appContext.reactContext?.getSystemService(Context.KEYGUARD_SERVICE)
     val keyguard = service as? KeyguardManager ?: fail(Failure.ERR_UNSUPPORTED)
     val alias = LOCKED_CHECK_ALIAS
-    val key = withStore(alias) { store -> generate(store, Profile.CONNECTION, alias, challenge) }
+    val key = withStore(alias) { store ->
+      store.deleteEntry(alias) // Remove only this probe's stale key after a process interruption.
+      generate(store, Profile.CONNECTION, alias, challenge)
+    }
     try {
       val deadline = SystemClock.elapsedRealtime() + waitMs.coerceIn(5_000, 120_000)
       while (!keyguard.isDeviceLocked) {
@@ -277,14 +285,11 @@ class GentleKeystoreModule : Module() {
         SystemClock.sleep(minOf(500L, remaining))
       }
       val transcript = "a5".repeat(32)
-      // Match deviceProofMessage in src/connection-proof.ts (ADR-0020 Amendment 1).
-      val message = "gentle-remote/v1/device-proof-p256\u0000auth\u0000".toByteArray(Charsets.US_ASCII) +
-        decodeHex(transcript)
       val spkiHex = Base64.decode(key["spki"] as String, Base64.DEFAULT).joinToString("") { "%02x".format(it) }
       val sig = withStore(alias) { store ->
         if (SystemClock.elapsedRealtime() >= deadline) fail(Failure.ERR_LOCK_TIMEOUT)
         if (!keyguard.isDeviceLocked) fail(Failure.ERR_FAILED)
-        signConnectionKey(store, alias, message)
+        signConnectionKey(store, alias, transcript)
       }
       if (!keyguard.isDeviceLocked) fail(Failure.ERR_FAILED)
       return mapOf("locked" to true, "spki" to spkiHex, "transcript" to transcript, "sig" to sig)
