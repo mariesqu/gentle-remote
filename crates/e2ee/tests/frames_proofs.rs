@@ -159,7 +159,7 @@ fn frames_reproduce_the_vectors_through_the_host_channel() {
             &transport,
         )
         .unwrap();
-        let (mut tx, mut rx) = host_channel(&est.keys);
+        let (mut tx, mut rx) = host_channel(est.keys);
         let sid: [u8; 32] = h(&v["keySchedule"]["sessionIdHex"]);
         let mut mobile_tx = Sealer::new(
             &key_for(&v, &"mobile-to-desktop".into()),

@@ -45,13 +45,42 @@ impl std::fmt::Debug for Issued {
 
 /// Proof that an invite was spent by one specific E2EE session: later pairing steps (T4)
 /// must act only on a session whose transcript hash equals `transcript_hash`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// ```compile_fail
+/// use gentle_remote_pairing::Grant;
+/// fn forge() -> Grant {
+///     Grant { transport: gentle_remote_e2ee::Transport::Direct, transcript_hash: [0; 32] }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use gentle_remote_pairing::Grant;
+/// fn duplicate(grant: Grant) -> Grant { grant.clone() }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct Grant {
-    pub transport: Transport,
-    pub transcript_hash: [u8; 32],
+    transport: Transport,
+    transcript_hash: [u8; 32],
 }
 
 impl Grant {
+    pub fn transport(&self) -> &Transport {
+        &self.transport
+    }
+
+    pub fn transcript_hash(&self) -> &[u8; 32] {
+        &self.transcript_hash
+    }
+
+    /// Synthetic grant for tests that do not exercise invite consumption.
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    pub fn for_tests(transport: Transport, transcript_hash: [u8; 32]) -> Self {
+        Self {
+            transport,
+            transcript_hash,
+        }
+    }
+
     pub fn is_for_session(&self, transcript_hash: &[u8; 32]) -> bool {
         self.transcript_hash.ct_eq(transcript_hash).into()
     }

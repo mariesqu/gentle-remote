@@ -51,15 +51,17 @@ impl fmt::Debug for SharedKey {
 
 /// Per-direction keys and session id from the v2 schedule.
 pub struct SessionKeys {
-    m2d: Zeroizing<[u8; 32]>,
-    d2m: Zeroizing<[u8; 32]>,
-    sid: [u8; 32],
+    pub(crate) m2d: Zeroizing<[u8; 32]>,
+    pub(crate) d2m: Zeroizing<[u8; 32]>,
+    pub(crate) sid: [u8; 32],
 }
 
 impl SessionKeys {
+    #[cfg(all(feature = "test-support", debug_assertions))]
     pub fn mobile_to_desktop(&self) -> &[u8; 32] {
         &self.m2d
     }
+    #[cfg(all(feature = "test-support", debug_assertions))]
     pub fn desktop_to_mobile(&self) -> &[u8; 32] {
         &self.d2m
     }
@@ -77,11 +79,7 @@ impl fmt::Debug for SessionKeys {
 /// salt = SHA256("orca-mobile-e2ee/v2/salt\0" || clientNonce || desktopNonce);
 /// info = "orca-mobile-e2ee/v2/session\0" || transcriptHash; OKM(96) = HKDF-SHA256.
 /// Returns the keys and the transcript hash.
-pub fn derive_session_keys(
-    shared: &SharedKey,
-    hello: &Hello,
-    ready: &Ready,
-) -> (SessionKeys, [u8; 32]) {
+pub(crate) fn derive(shared: &SharedKey, hello: &Hello, ready: &Ready) -> (SessionKeys, [u8; 32]) {
     let hash: [u8; 32] = Sha256::digest(transcript(hello, ready)).into();
     let salt = Sha256::new()
         .chain_update(b"orca-mobile-e2ee/v2/salt\0")
