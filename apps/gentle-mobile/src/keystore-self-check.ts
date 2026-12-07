@@ -70,7 +70,9 @@ async function recoverOrdinaryAlias(): Promise<boolean> {
   }
 }
 
-async function checkOrdinaryLifecycle(profile: KeyProfile): Promise<boolean> {
+// The ordinary API must meet the same bar as the debug entry points: on a refusing device the same
+// refusal and no key left, otherwise a hardware P-256 key with a consistent level and the policy.
+async function checkOrdinaryLifecycle(profile: KeyProfile, expectedRefusal?: string): Promise<boolean> {
   try {
     // Do not overwrite an alias left pending by an earlier profile.
     if (await AsyncStorage.getItem(pendingOrdinaryAlias) !== null) return false
@@ -79,9 +81,18 @@ async function checkOrdinaryLifecycle(profile: KeyProfile): Promise<boolean> {
     if (await keystore.publicKey(alias) !== null) return false
     await AsyncStorage.setItem(pendingOrdinaryAlias, alias)
     try {
-      const { spki } = await keystore.generate(profile, alias)
-      // The ordinary bridge must honour the requested profile, not just return a key.
-      return !!spki && await keystore.publicKey(alias) === spki &&
+      let generated
+      try {
+        generated = await keystore.generate(profile, alias)
+      } catch (error) {
+        return expectedRefusal !== undefined && keystoreErrorCode(error) === expectedRefusal &&
+          await keystore.publicKey(alias) === null && await keystore.securityLevel(alias) === null
+      }
+      if (expectedRefusal !== undefined) return false
+      const { spki, securityLevel } = generated
+      return !!spki && isP256Spki(spki) && await keystore.publicKey(alias) === spki &&
+        (securityLevel === 'tee' || securityLevel === 'strongbox') &&
+        await keystore.securityLevel(alias) === securityLevel &&
         hasExpectedPolicy(profile, await keystore.policy(alias))
     } finally {
       await clearOrdinaryAlias(alias)
@@ -118,7 +129,7 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
     const code = keystoreErrorCode(error)
     if (code === 'ERR_SOFTWARE_ONLY' || (profile === 'approval' && code === 'ERR_NO_SECURE_LOCK')) {
       await checkAbsent()
-      return code
+      return await checkOrdinaryLifecycle(profile, code) ? code : 'FAIL(ordinary)'
     }
     throw error
   }
