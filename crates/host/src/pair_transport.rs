@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_pairing::RelayOffer;
 use gentle_remote_relay::{
-    BackoffConfig, ControlConfig, ControlEvent, ControlSession, HostIdentity, TokenProvider,
-    assign, connect, control::Splice, http_client,
+    BackoffConfig, ControlConfig, ControlEvent, ControlSession, HostIdentity, RelayError,
+    TokenProvider, assign, connect, control::Splice, http_client,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -63,12 +63,15 @@ pub async fn begin<P: TokenProvider>(
     ))
 }
 
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub async fn attach<P: TokenProvider>(
     session: &mut ControlSession<P>,
     lifetime: Duration,
     device: &str,
+    handshake_timeout: Duration,
 ) -> Result<Splice, &'static str> {
-    tokio::time::timeout(lifetime, async {
+    let work = async {
         let open = next_message(session, "conn-open", device).await?;
         session
             .attach_data(
@@ -76,12 +79,25 @@ pub async fn attach<P: TokenProvider>(
                 open["connTicket"]
                     .as_str()
                     .ok_or("invalid relay connection")?,
+                handshake_timeout,
             )
             .await
-            .map_err(|_| "relay data attachment failed before peer confirmation")
-    })
-    .await
-    .map_err(|_| "pairing invite expired")?
+            .map_err(|error| match error {
+                RelayError::DataUpgrade => "could not open relay data connection",
+                RelayError::RejectedAfterUpgrade => {
+                    "relay closed the data connection before the secure handshake"
+                }
+                RelayError::HandshakeTimeout => {
+                    "phone connected but did not start the secure handshake within 30 s"
+                }
+                _ => "relay data attachment failed",
+            })
+    };
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep(lifetime) => Err("pairing invite expired"),
+        result = work => result,
+    }
 }
 
 async fn next_message<P: TokenProvider>(

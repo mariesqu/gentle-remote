@@ -1,6 +1,8 @@
 # gentle-remote host
 
-`pair` currently prints an offer and waits for one outbound relay data attachment.
+`pair` prints an offer and confirms the outbound relay attachment on the phone's
+first handshake frame, within 30 seconds of connection or before the invite
+expires, whichever comes first.
 It does not register a device, write trust, or grant access. Use Ctrl+C to cancel.
 
 Provision an existing private Gentle Remote host identity file. Give only its

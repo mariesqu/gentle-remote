@@ -16,23 +16,29 @@ use common::{Fixture, within};
 use futures_util::{SinkExt, StreamExt};
 use gentle_remote_host::pair_transport;
 use gentle_remote_host_identity::HostIdentityStore;
-use gentle_remote_relay::{ControlConfig, HostIdentity, TransportPolicy};
+use gentle_remote_relay::{ControlConfig, HostIdentity, RelayError, TransportPolicy};
 use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build; see crates/relay-it/README.md"]
 async fn pair_attaches_outbound_and_drop_does_not_persist_pairing() {
-    splice(false).await;
+    splice(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build"]
 async fn stale_ticket_after_phone_disconnect_is_not_attachment_success() {
-    splice(true).await;
+    splice(true, false).await;
 }
 
-async fn splice(stale: bool) {
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn attached_but_idle_phone_times_out() {
+    splice(false, true).await;
+}
+
+async fn splice(stale: bool, idle: bool) {
     require_env!();
     let fx = Fixture::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -95,12 +101,19 @@ async fn splice(stale: bool) {
         .await;
         let id = open["connId"].as_str().unwrap();
         let ticket = open["connTicket"].as_str().unwrap();
-        let result = session.attach_data(id, ticket).await;
-        assert!(result.is_err(), "stale ticket reported attachment success");
+        let result = session
+            .attach_data(id, ticket, Duration::from_secs(2))
+            .await;
+        assert!(matches!(result, Err(RelayError::RejectedAfterUpgrade)));
         return;
     }
     let (result, ()) = tokio::join!(
-        pair_transport::attach(&mut session, Duration::from_secs(15), &device),
+        pair_transport::attach(
+            &mut session,
+            Duration::from_secs(15),
+            &device,
+            Duration::from_millis(if idle { 500 } else { 5_000 }),
+        ),
         async {
             let hello = within(15, "phone relay hello", phone.next())
                 .await
@@ -108,9 +121,18 @@ async fn splice(stale: bool) {
                 .unwrap();
             let frame: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
             assert!(frame["type"] == "relay-hello" && frame["ok"] == true);
-            phone.send(Message::binary(b"peer".to_vec())).await.unwrap();
+            if !idle {
+                phone.send(Message::binary(b"peer".to_vec())).await.unwrap();
+            }
         },
     );
+    if idle {
+        assert_eq!(
+            result.err(),
+            Some("phone connected but did not start the secure handshake within 30 s")
+        );
+        return;
+    }
     let (data, first) = result.unwrap();
     assert!(first.into_data().as_ref() == b"peer");
 
