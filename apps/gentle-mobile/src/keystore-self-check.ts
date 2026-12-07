@@ -93,7 +93,9 @@ async function checkConnectionPolicyProbe(): Promise<string> {
   try {
     const policy = await keystore.debugPolicyProbe('connection')
     console.log(`${tag} connection-policy: readable=${policy.unlockedDeviceRequiredReadable} unlockedDeviceRequired=${policy.unlockedDeviceRequired} api=${Platform.Version}`)
-    if (hasExpectedPolicy('connection', policy)) return 'PASS(policy-probe)'
+    // The probe must leave nothing behind under its reserved alias (see the native module).
+    const leftover = await keystore.publicKey('gentle-policy-probe-connection')
+    if (hasExpectedPolicy('connection', policy) && leftover === null) return 'PASS(policy-probe)'
   } catch {
     // Keep probe failures separate from the normal software refusal.
   }
