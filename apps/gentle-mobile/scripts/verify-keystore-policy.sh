@@ -64,14 +64,20 @@ for avd in "$@"; do
   [ "$(A install -r "$APK" 2>&1 | tail -1 | tr -d '\r')" = Success ] || { fail 'APK install failed'; continue; }
   A reverse tcp:8081 tcp:8081 >/dev/null || { fail 'adb reverse failed'; continue; }
   for _ in $(seq 1 60); do curl -sf http://localhost:8081/status >/dev/null && break; sleep 2; done
-  A logcat -c
-  A shell am start -a android.intent.action.VIEW \
-    -d "gentle-mobile://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081" dev.gentleremote.mobile >/dev/null
+  A shell am force-stop dev.gentleremote.mobile || { fail 'could not stop a previous app run'; continue; }
+  A logcat -b all -c || { fail 'could not clear logcat'; continue; }
+  A shell am start -W -a android.intent.action.VIEW \
+    -d "gentle-mobile://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081" dev.gentleremote.mobile \
+    >/dev/null || { fail 'could not launch the app'; continue; }
+  # Only this launch's process counts: logs and crashes are read for its pid.
+  pid=$(A shell pidof dev.gentleremote.mobile | tr -d '\r')
+  [[ "$pid" =~ ^[0-9]+$ ]] || { fail 'app process not found after launch'; continue; }
   # Wait for the approval profile's terminal line; it is logged after the connection checks.
-  for _ in $(seq 1 60); do A logcat -d -s ReactNativeJS:* | grep -q 'GentleKeystore self-check approval: ' && break; sleep 2; done
-  log=$(A logcat -d -s ReactNativeJS:* | grep -oE 'GentleKeystore self-check.*')
-  crashlog=$(A logcat -d -b crash) || { fail 'could not read the crash buffer'; continue; }
-  crash=$(grep -cE 'FATAL|NoSuchField' <<<"$crashlog")
+  for _ in $(seq 1 60); do A logcat -d --pid="$pid" -s ReactNativeJS:* | grep -q 'GentleKeystore self-check approval: ' && break; sleep 2; done
+  log=$(A logcat -d --pid="$pid" -s ReactNativeJS:* | grep -oE 'GentleKeystore self-check.*')
+  # Java crashes land in the crash buffer; native ones log "Fatal signal" (main buffer, libc).
+  crashlog=$(A logcat -d -b crash,main --pid="$pid") || { fail 'could not read the crash and main buffers'; continue; }
+  crash=$(grep -ciE 'FATAL EXCEPTION|Fatal signal|NoSuchFieldError' <<<"$crashlog")
   # A fresh AVD has no lock screen, so the approval key must be refused for that reason.
   if grep -q 'connection: ERR_SOFTWARE_ONLY' <<<"$log" && grep -q "connection-policy: $want api=" <<<"$log" &&
      grep -q 'connection-policy: PASS(policy-probe)' <<<"$log" && grep -q 'approval: ERR_NO_SECURE_LOCK' <<<"$log" &&
