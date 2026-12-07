@@ -8,6 +8,7 @@ use gentle_remote_relay::{
     TokenProvider, assign, connect, control::Splice, http_client,
 };
 use serde_json::{Value, json};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 pub async fn begin<P: TokenProvider>(
@@ -71,14 +72,18 @@ pub async fn attach<P: TokenProvider>(
     device: &str,
     handshake_timeout: Duration,
 ) -> Result<Splice, String> {
-    let work = async {
-        let open = next_message(session, "conn-open", device).await?;
-        session
+    let expiry = Instant::now() + lifetime;
+    let open = timeout_at(expiry, next_message(session, "conn-open", device))
+        .await
+        .map_err(|_| "pairing invite expired")??;
+    let deadline = expiry.min(Instant::now() + handshake_timeout);
+    session
             .attach_data(
                 open["connId"].as_str().ok_or("invalid relay connection")?,
                 open["connTicket"]
                     .as_str()
                     .ok_or("invalid relay connection")?,
+                deadline,
                 handshake_timeout,
             )
             .await
@@ -88,12 +93,6 @@ pub async fn attach<P: TokenProvider>(
                 ),
                 _ => error.to_string(),
             })
-    };
-    tokio::select! {
-        biased;
-        () = tokio::time::sleep(lifetime) => Err("pairing invite expired".into()),
-        result = work => result,
-    }
 }
 
 async fn next_message<P: TokenProvider>(
