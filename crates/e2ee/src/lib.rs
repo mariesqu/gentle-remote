@@ -2,13 +2,39 @@
 //! rejected. Sealed frames, device proofs and the relay host proof sit on top. No custom
 //! crypto: X25519 + HSalsa20, HKDF-SHA256, XSalsa20-Poly1305, HMAC-SHA256, P-256 and Ed25519 from
 //! audited RustCrypto/dalek crates.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("test-support is for tests only");
+
+// Run fixtures in both default test profiles; opt-in builds run them as standalone targets.
+#[cfg(all(test, not(feature = "test-support")))]
+extern crate self as gentle_remote_e2ee;
+#[cfg(all(test, not(feature = "test-support")))]
+#[path = "../tests/frames_proofs.rs"]
+mod frames_proofs;
+#[cfg(all(test, not(feature = "test-support")))]
+#[path = "../tests/no_panic.rs"]
+mod no_panic;
+#[cfg(all(test, not(feature = "test-support")))]
+#[path = "../tests/v2_core.rs"]
+mod v2_core;
+
 mod frames;
 mod keys;
 mod proofs;
 mod wire;
 
 pub use frames::{Direction, Kind, Opener, Sealer, host_channel};
-pub use keys::{HostKeys, SessionKeys, SharedKey, StaticHostKey, derive_session_keys};
+pub use keys::{HostKeys, SessionKeys, SharedKey, StaticHostKey};
+
+/// Expose the key schedule only to golden-vector tests.
+#[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+pub fn derive_session_keys(
+    shared: &SharedKey,
+    hello: &Hello,
+    ready: &Ready,
+) -> (SessionKeys, [u8; 32]) {
+    keys::derive(shared, hello, ready)
+}
 pub use proofs::{
     Clock, DEVICE_SPKI_LEN, DeviceKey, Purpose, RelayChallenge, RelayHostContext, SystemClock,
     answer_relay_host_challenge, authenticate_device, sign_device_proof, verify_device_proof,
@@ -82,7 +108,7 @@ pub fn respond(
         transport: hello.transport.clone(),
     };
     let shared = host.shared_key(&hello.client_public_key)?;
-    let (keys, transcript_hash) = derive_session_keys(&shared, &hello, &ready);
+    let (keys, transcript_hash) = keys::derive(&shared, &hello, &ready);
     Ok(Established {
         ready_json: ready.to_json(),
         transcript_hash,

@@ -17,7 +17,7 @@ path = "examples/attended.rs"
 test = true
 
 [dev-dependencies]
-ed25519-dalek = { version = "2.2", features = ["zeroize"] }
+ed25519-dalek = { version = "3.0", features = ["zeroize"] }
 gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
 gentle-remote-host-trust = { path = "../host-trust", features = ["test-support"] }
 gentle-remote-pairing = { path = "../pairing" }

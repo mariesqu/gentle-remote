@@ -22,6 +22,10 @@ pub enum Kind {
 
 const HEADER: usize = 42;
 const MIN_FRAME: usize = 24 + 16 + HEADER;
+/// The spliced data path's WebSocket message ceiling (docs/PROTOCOL.md#limits-and-chunking).
+const MAX_WIRE_FRAME: usize = 8 * 1024 * 1024;
+/// Text uses padded Base64: four wire bytes per three decoded bytes.
+const MAX_TEXT_FRAME: usize = MAX_WIRE_FRAME / 4 * 3;
 
 struct Ctx {
     key: Zeroizing<[u8; 32]>,
@@ -31,10 +35,10 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn new(key: &[u8; 32], sid: &[u8; 32], dir: Direction) -> Self {
+    fn new(key: Zeroizing<[u8; 32]>, sid: [u8; 32], dir: Direction) -> Self {
         Self {
-            key: Zeroizing::new(*key),
-            sid: *sid,
+            key,
+            sid,
             dir: u8::from(dir == Direction::DesktopToMobile),
             counter: 0,
         }
@@ -64,8 +68,9 @@ pub struct Sealer(Ctx);
 pub struct Opener(Ctx);
 
 impl Sealer {
+    #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
     pub fn new(key: &[u8; 32], sid: &[u8; 32], dir: Direction) -> Self {
-        Self(Ctx::new(key, sid, dir))
+        Self(Ctx::new(Zeroizing::new(*key), *sid, dir))
     }
 
     pub fn seal(&mut self, kind: Kind, payload: &[u8]) -> Result<Vec<u8>, Error> {
@@ -88,15 +93,27 @@ impl Sealer {
 }
 
 impl Opener {
+    #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
     pub fn new(key: &[u8; 32], sid: &[u8; 32], dir: Direction) -> Self {
-        Self(Ctx::new(key, sid, dir))
+        Self(Ctx::new(Zeroizing::new(*key), *sid, dir))
     }
 
     /// Opens the frame carrying exactly the next expected counter. A frame shorter than the
-    /// minimum is `FrameTruncated`; any other failure (gap, replay, reflection, kind confusion,
-    /// tampering) is `FrameRejected`; both leave the counter alone. A spent counter is
+    /// minimum is `FrameTruncated`. Frames exceeding 8 MiB on the wire (6 MiB decoded for
+    /// Base64 text; both limits include E2EE overhead) are `FrameRejected`, as are gaps,
+    /// replays, reflections, kind confusion and tampering. Rejection leaves the counter alone.
+    /// A spent counter is
     /// `CounterExhausted`, checked before decrypting so no plaintext is ever discarded.
     pub fn open(&mut self, kind: Kind, frame: &[u8]) -> Result<Vec<u8>, Error> {
+        self.open_with_copy(kind, frame, <[u8]>::to_vec)
+    }
+
+    fn open_with_copy(
+        &mut self,
+        kind: Kind,
+        frame: &[u8],
+        copy_ciphertext: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
         let next = self
             .0
             .counter
@@ -105,11 +122,18 @@ impl Opener {
         if frame.len() < MIN_FRAME {
             return Err(Error::FrameTruncated);
         }
+        let max = match kind {
+            Kind::Binary => MAX_WIRE_FRAME,
+            Kind::Text => MAX_TEXT_FRAME,
+        };
+        if frame.len() > max {
+            return Err(Error::FrameRejected);
+        }
         let nonce = self.0.nonce(kind);
         if !bool::from(frame[..24].ct_eq(&nonce)) {
             return Err(Error::FrameRejected);
         }
-        let mut buf = Zeroizing::new(frame[40..].to_vec());
+        let mut buf = Zeroizing::new(copy_ciphertext(&frame[40..]));
         self.0
             .cipher()
             .decrypt_in_place_detached((&nonce).into(), b"", &mut buf, frame[24..40].into())
@@ -135,17 +159,49 @@ impl fmt::Debug for Opener {
 }
 
 /// The host's end of an established session: seals desktop-to-mobile, opens mobile-to-desktop.
-pub fn host_channel(keys: &SessionKeys) -> (Sealer, Opener) {
-    let sid = keys.session_id();
+///
+/// ```compile_fail
+/// use gentle_remote_e2ee::{Established, host_channel};
+/// fn duplicate(session: Established) {
+///     let keys = session.keys;
+///     let _first = host_channel(keys);
+///     let _second = host_channel(keys);
+/// }
+/// ```
+pub fn host_channel(keys: SessionKeys) -> (Sealer, Opener) {
+    let SessionKeys { m2d, d2m, sid } = keys;
     (
-        Sealer::new(keys.desktop_to_mobile(), sid, Direction::DesktopToMobile),
-        Opener::new(keys.mobile_to_desktop(), sid, Direction::MobileToDesktop),
+        Sealer(Ctx::new(d2m, sid, Direction::DesktopToMobile)),
+        Opener(Ctx::new(m2d, sid, Direction::MobileToDesktop)),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_frame_is_rejected_without_spending_the_counter() {
+        for (kind, max) in [
+            (Kind::Binary, 8 * 1024 * 1024),
+            (Kind::Text, 6 * 1024 * 1024),
+        ] {
+            let (key, sid) = ([3u8; 32], [4u8; 32]);
+            let mut tx = Sealer::new(&key, &sid, Direction::MobileToDesktop);
+            let mut rx = Opener::new(&key, &sid, Direction::MobileToDesktop);
+            let payload = vec![1; max - MIN_FRAME];
+            let allowed = tx.seal(kind, &payload).unwrap();
+            let mut oversized = allowed.clone();
+            oversized.push(0);
+            assert_eq!(rx.open(kind, &oversized), Err(Error::FrameRejected));
+            let must_not_copy = |_: &[u8]| -> Vec<u8> { panic!("copied oversize frame") };
+            assert_eq!(
+                rx.open_with_copy(kind, &oversized, must_not_copy),
+                Err(Error::FrameRejected)
+            );
+            assert!(rx.open(kind, &allowed).unwrap() == payload);
+        }
+    }
 
     #[test]
     fn a_spent_counter_refuses_to_seal_and_to_open() {

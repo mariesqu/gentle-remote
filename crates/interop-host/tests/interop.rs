@@ -158,7 +158,7 @@ fn auth(socket: &mut Socket, host: &StaticHostKey) -> (Channel, [u8; 32], Vec<u8
     let hello = socket.read().unwrap().into_text().unwrap();
     let session = respond(host, hello.as_bytes(), random(), &Transport::Direct).unwrap();
     socket.send(Message::text(session.ready_json)).unwrap();
-    let (seal, open) = host_channel(&session.keys);
+    let (seal, open) = host_channel(session.keys);
     let mut channel = Channel(seal, open);
     let auth = channel.read(socket);
     assert_eq!(auth["type"], "gentle_device_proof_p256");

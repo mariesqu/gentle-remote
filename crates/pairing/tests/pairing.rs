@@ -242,8 +242,8 @@ fn invite_is_consumed_only_on_the_channel_it_was_offered_on() {
     );
     // A foreign-channel attempt does not burn the invite.
     let g = s.consume(&i.token, &relay, [7; 32]).unwrap();
-    assert_eq!(g.transport, relay);
-    assert_eq!(g.transcript_hash, [7; 32]);
+    assert_eq!(g.transport(), &relay);
+    assert_eq!(g.transcript_hash(), &[7; 32]);
 }
 
 // ---- offer: helpers ----
@@ -578,7 +578,7 @@ fn invite_is_spent_by_a_real_e2ee_session_and_grant_binds_to_it() {
     let g = s
         .consume(&i.token, &est.transport, est.transcript_hash)
         .unwrap();
-    assert_eq!(g.transport, est.transport);
+    assert_eq!(g.transport(), &est.transport);
     assert!(g.is_for_session(&est.transcript_hash));
 
     // A different session (other channel, or same hello with another desktop nonce) differs.
