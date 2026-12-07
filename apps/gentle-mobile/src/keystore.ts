@@ -27,6 +27,8 @@ interface KeystoreModule {
   delete(alias: string): Promise<void>
   securityLevel(alias: string): Promise<KeySecurityLevel | null>
   policy(alias: string): Promise<KeyPolicy | null>
+  debugSelfCheckGenerate(profile: KeyProfile): Promise<GeneratedKey>
+  debugSelfCheckDelete(profile: KeyProfile): Promise<void>
   debugPolicyProbe(profile: KeyProfile): Promise<KeyPolicy>
 }
 
