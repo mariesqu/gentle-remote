@@ -297,10 +297,7 @@ fn admit_authenticated(pending: &mut PendingDevices, session: [u8; 32]) {
 }
 
 fn grant(session: [u8; 32]) -> Grant {
-    Grant {
-        transport: Transport::Direct,
-        transcript_hash: session,
-    }
+    Grant::for_tests(Transport::Direct, session)
 }
 
 /// rcgen's default key type is P-384; the approval key is P-256.

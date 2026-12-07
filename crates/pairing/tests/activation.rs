@@ -3,10 +3,10 @@ use std::cell::Cell;
 
 use gentle_remote_e2ee::{DeviceKey, Transport, authenticate_device};
 use gentle_remote_pairing::{
-    ActivationError, ApprovalKey, ApprovalKeyError, ClaimedSecurityLevel, ConfirmPrompt,
-    DeviceLabel, DeviceState, Fingerprint, Grant, LabelError, MAX_LABEL_CHARS, METHOD_HOST_INFO,
-    METHOD_REGISTER_APPROVAL_KEY, PendingDevices, PromptFailed, RegistrationRequest, StoreFailed,
-    TrustStore, TrustedDevice, Unauthorized, gate, guarded,
+    ActivationError, AdmitError, ApprovalKey, ApprovalKeyError, ClaimedSecurityLevel,
+    ConfirmPrompt, DeviceLabel, DeviceState, Fingerprint, Grant, LabelError, MAX_LABEL_CHARS,
+    METHOD_HOST_INFO, METHOD_REGISTER_APPROVAL_KEY, PendingDevices, PromptFailed,
+    RegistrationRequest, StoreFailed, TrustStore, TrustedDevice, Unauthorized, gate, guarded,
 };
 
 const FP_OF_0X11: &str =
@@ -30,10 +30,7 @@ fn device_proof(session: &[u8; 32]) -> Vec<u8> {
 }
 
 fn grant(n: u8) -> Grant {
-    Grant {
-        transport: Transport::Direct,
-        transcript_hash: [n; 32],
-    }
+    Grant::for_tests(Transport::Direct, [n; 32])
 }
 
 fn request(level: ClaimedSecurityLevel) -> RegistrationRequest {
@@ -573,9 +570,16 @@ fn dead_session_before_the_prompt_shows_nothing_and_saves_nothing() {
 #[test]
 fn capacity_is_released_after_drop_and_every_confirm_outcome() {
     let mut p = registered_with_capacity(1, 1);
-    assert_eq!(p.admit(grant(2)), Err(ActivationError::Full));
+    let err = p.admit(grant(2)).unwrap_err();
+    assert_eq!(err.to_string(), "too many pending devices");
+    let AdmitError::Full(retry) = err else {
+        panic!("full table did not return the grant");
+    };
+    assert!(p.is_pending(&[1; 32]));
+    assert!(!p.is_pending(&[2; 32]));
     p.drop_session(&[1; 32]);
-    assert_eq!(p.admit(grant(2)), Ok(()));
+    assert_eq!(p.admit(retry), Ok(()));
+    assert!(p.is_pending(&[2; 32]));
 
     type Case = (
         &'static str,
@@ -632,12 +636,14 @@ fn capacity_is_released_after_drop_and_every_confirm_outcome() {
     ];
     for (name, mut prompt, mut store, is_live, want) in cases {
         let mut p = registered_with_capacity(1, 1);
-        assert_eq!(p.admit(grant(2)), Err(ActivationError::Full), "{name}");
+        let AdmitError::Full(retry) = p.admit(grant(2)).unwrap_err() else {
+            panic!("{name}: full table did not return the grant");
+        };
         let got = p
             .confirm(&[1; 32], &mut prompt, &mut store, &|_| is_live)
             .map(|_| ());
         assert_eq!(got, want, "{name}");
-        assert_eq!(p.admit(grant(2)), Ok(()), "{name}: capacity released");
+        assert_eq!(p.admit(retry), Ok(()), "{name}: capacity released");
     }
 }
 
@@ -721,8 +727,8 @@ fn backslash_is_escaped_so_the_rendering_is_unambiguous() {
 fn admission_is_bounded_and_one_per_session() {
     let mut p = PendingDevices::new(1);
     p.admit(grant(1)).unwrap();
-    assert_eq!(p.admit(grant(1)), Err(ActivationError::Duplicate));
-    assert_eq!(p.admit(grant(2)), Err(ActivationError::Full));
+    assert_eq!(p.admit(grant(1)), Err(AdmitError::Duplicate));
+    assert!(matches!(p.admit(grant(2)), Err(AdmitError::Full(_))));
 }
 
 #[test]
