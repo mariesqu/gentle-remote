@@ -100,15 +100,16 @@ private fun KeyInfo.policy(): Map<String, Any?> {
     if ((authType and (biometric or credential).inv()) != 0) add("unknown")
   }
   val validity = userAuthenticationValidityDurationSeconds
+  val unlockReadable =
+    Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1
   return mapOf(
     "userAuthenticationRequired" to isUserAuthenticationRequired,
     // KeyInfo can report -1 for the per-operation policy configured with 0.
     "userAuthenticationValidityDurationSeconds" to
       (if (isUserAuthenticationRequired && validity == -1) 0 else validity),
     "authenticators" to authenticators,
-    "unlockedDeviceRequired" to if (
-      Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1
-    ) isUnlockedDeviceRequired else null,
+    "unlockedDeviceRequiredReadable" to unlockReadable,
+    "unlockedDeviceRequired" to if (unlockReadable) isUnlockedDeviceRequired else null,
     "invalidatedByBiometricEnrollment" to isInvalidatedByBiometricEnrollment
   )
 }

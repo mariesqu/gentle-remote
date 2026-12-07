@@ -19,9 +19,11 @@ function isP256Spki(base64: string): boolean {
 function hasExpectedPolicy(profile: KeyProfile, policy: KeyPolicy | null): boolean {
   if (!policy) return false
   if (profile === 'connection') {
-    // Android < 36.1 cannot read the unlock requirement from KeyInfo.
+    // Where the OS can read the unlock requirement it must be false; elsewhere it must be absent.
     return policy.userAuthenticationRequired === false &&
-      (policy.unlockedDeviceRequired === false || policy.unlockedDeviceRequired === null)
+      (policy.unlockedDeviceRequiredReadable
+        ? policy.unlockedDeviceRequired === false
+        : policy.unlockedDeviceRequired === null)
   }
   return policy.userAuthenticationRequired === true &&
     policy.userAuthenticationValidityDurationSeconds === 0 &&
