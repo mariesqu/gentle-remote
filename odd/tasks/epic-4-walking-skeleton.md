@@ -317,4 +317,8 @@ Owner decision (2026-12-07):
 
 > Q: T21 has had ~9 approved review rounds, each with 2-3 new smaller notes about the debug self-check and verifier; how to continue? A: "Fix these 3, then open the PR (Recommended)". Further native-review advisories on the self-check or verifier are recorded as known limits in the task file and PR; Codex findings are all fixed.
 
-Slice boundary: the branch is about 870 lines, over the ~400-line slice, because of review-driven hardening of the self-check and verifier.
+Slice boundary: the branch is about 1,040 lines (21 commits), over the ~400-line slice, because of review-driven hardening of the self-check and verifier. It ships as one PR (#61) because every commit tightens the same module and its proof; splitting now would only re-review the same files.
+
+Known limits (native review `review-6e5454cc5588a975`, approved, recorded under this decision instead of fixed):
+- **Unbounded first inventory.** `verify-keystore-policy.sh` runs the initial `adb devices` inventory without a deadline. A stalled adb server hangs the verifier (and its Metro) instead of failing. Developer tooling only; interrupt and restart adb.
+- **Lost marker after a failed native rollback.** When the ordinary `generate` creates an entry, then fails and its own rollback deletion also throws, the self-check reports a failure but clears the pending marker. That debug-only key under the `gentle-ordinary-check-` prefix then needs manual removal (reinstalling the app clears it). Duplicate refusals still never delete another caller's key.
