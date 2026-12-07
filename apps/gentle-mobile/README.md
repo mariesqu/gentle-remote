@@ -15,6 +15,12 @@ npx expo prebuild --platform android
 
 Use `pnpm start --localhost` for the debug client's JS bundle. With an ARM64 emulator running and selected in adb, install `android/app/build/outputs/apk/debug/app-debug.apk`, run `adb reverse tcp:8081 tcp:8081`, and open the local Metro project from the dev launcher. Read the result with `adb logcat -d -s ReactNativeJS`. The debug client is not the offline distribution build. Generated `android/` is ignored because Expo prebuild regenerates it from the app config.
 
+## Android Keystore self-check (debug builds only)
+
+The local `GentleKeystore` Expo module requires Android 12 (API 31) so it can distinguish TEE and StrongBox using `KeyInfo.securityLevel` instead of guessing from the legacy hardware flag. The `connection` key does not require user authentication or an unlocked device. The `approval` key requires strong biometrics or device credentials on each use. With credential fallback, the approval key is bound to the secure user ID; enrolling biometrics alone does not invalidate it, but removing or forcibly resetting the secure lock does.
+
+Rebuild the dev client after changing the module or its Expo plugin. Look for `GentleKeystore self-check` in the `ReactNativeJS` log. On a software-backed emulator expect `connection: ERR_SOFTWARE_ONLY` and, with no lock configured, `approval: ERR_NO_SECURE_LOCK`. After setting a test PIN and relaunching, expect `approval: ERR_SOFTWARE_ONLY`. On hardware, `PASS (tee)` or `PASS (strongbox)` means generation, duplicate refusal, public-key/level readback, and deletion passed. No alias or key material is logged. Verify real hardware on the owner's Galaxy A22 separately.
+
 ## Orca source and attribution
 
 Metro and TypeScript both read the [in-tree Orca snapshot](../../vendor/orca/8e2fc8760f659832fbe5e1d948526348839034f4/) at `8e2fc8760f659832fbe5e1d948526348839034f4`. The build commands above work without an upstream checkout; `GENTLE_REMOTE_ORCA_DIR` is no longer used. Dependencies resolve from this app’s lockfile, and TypeScript uses the vendored alias and explicit dependency types through its in-memory project config. The checked roots are listed in the app-local lazy entry `src/self-check-modules.ts`. This does not enable pairing or activate Orca’s optional native gzip codec.
