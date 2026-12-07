@@ -1,6 +1,10 @@
 pub mod pair_transport;
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::time::Instant;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gentle_remote_e2ee::Transport;
@@ -17,13 +21,14 @@ impl<C: Clock> Clock for OfferClock<C> {
     }
 }
 
-type PreparedOffer<C> = (String, InviteStore<OfferClock<C>>, u64);
+type PreparedOffer<C> = (String, InviteStore<OfferClock<C>>, Instant);
 
 pub fn issue_offer<C: Clock>(
     clock: C,
     mut relay: RelayOffer,
     public: &[u8; 32],
 ) -> Result<PreparedOffer<C>, &'static str> {
+    let issued = Instant::now();
     let now = clock.now_ms();
     let deadline = now.saturating_add(INVITE_MS).min(relay.invite_expires_at);
     // Freeze the store's issuance reads at the same instant; consumption uses the live clock.
@@ -47,5 +52,9 @@ pub fn issue_offer<C: Clock>(
         .map_err(|_| "pairing offer does not fit a QR")?
         .render::<unicode::Dense1x2>()
         .build();
-    Ok((format!("{qr}\n{code}\n"), invites, deadline))
+    Ok((
+        format!("{qr}\n{code}\n"),
+        invites,
+        issued + Duration::from_millis(ttl),
+    ))
 }

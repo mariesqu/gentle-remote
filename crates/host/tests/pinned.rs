@@ -94,11 +94,12 @@ async fn splice(stale: bool, idle: bool) {
             panic!("control closed before conn-open");
         };
         assert!(open["type"] == "conn-open");
-        phone.close(None).await.unwrap();
-        within(15, "phone close", async {
-            while phone.next().await.is_some() {}
-        })
-        .await;
+        // Let the relay retire the pending ticket before trying it. A client-side close
+        // races relay cleanup and can instead hit the retired-during-attachment path.
+        let refusal = within(15, "relay attach deadline", phone.next()).await;
+        assert!(matches!(refusal, Some(Ok(Message::Text(_)))));
+        let closed = within(2, "expired phone close", phone.next()).await;
+        assert!(matches!(closed, Some(Ok(Message::Close(Some(f)))) if u16::from(f.code) == 4404));
         let id = open["connId"].as_str().unwrap();
         let ticket = open["connTicket"].as_str().unwrap();
         let budget = Duration::from_secs(2);
@@ -106,13 +107,16 @@ async fn splice(stale: bool, idle: bool) {
         let result = session
             .attach_data(id, ticket, deadline, budget, None)
             .await;
-        assert!(matches!(result, Err(RelayError::RejectedAfterUpgrade)));
+        assert!(
+            matches!(result, Err(RelayError::RejectedAfterUpgrade)),
+            "{result:?}"
+        );
         return;
     }
     let (result, ()) = tokio::join!(
         pair_transport::attach(
             &mut session,
-            Duration::from_secs(15),
+            tokio::time::Instant::now() + Duration::from_secs(15),
             &device,
             Duration::from_millis(if idle { 500 } else { 5_000 }),
         ),
