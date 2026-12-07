@@ -46,7 +46,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T16 | S2–S6, S8, S13–S15 | Run the attended cellular and network-switch exit checklist on the owner's Samsung. | owner | ~0 | 0.5 | T15 | pending |
 | T17 | S1–S17 | Finish `pair`/`allow` and deployment docs; link redacted evidence by exit criterion, leave unsupported claims pending, and record any approved epic-scope changes. | writer | ~200 | 0.25–0.5 | T16 | pending |
 | T18 | S3, S4, S10, S13 | Specify canonical workspace IDs and signed per-phone workspace entries, with owner-reviewed ADR/schema work as needed; extend the existing registry writer and verified loader, with no shadow store. | writer | ~400 | 0.5–0.75 | EPIC-3 exit, Q6 | pending |
-| T19 | S2, S12 | Prepare a throwaway Android connection-key capability probe and redacted output checks; do not reuse it in production. | writer | ~200 | 0.5–0.75 | T1 | pending |
+| T19 | S2, S12 | Prepare a throwaway Android connection-key capability probe and redacted output checks; do not reuse it in production. | writer | ~200 | 0.5–0.75 | T1 | done (this PR) |
 | T20 | S2, S12 | Samsung key capability probe: run T19 on the owner's phone before choosing connection-key storage or proof. | owner | ~0 | 0.25 | T5, T19 | pending |
 | T21 | S2, S10, S14 | Approval-key Expo module, part 1: implement Kotlin Keystore lifecycle (generate P-256, public key, delete), minSdk ≥ 30 and per-use authentication policy. | writer | ~400 | 0.75–1.25 | T2 | pending |
 | T22 | S2, S10, S14 | Approval-key Expo module, part 2: bind key generation and returned attestation chain to the real host challenge; pass attested SPKI and chain through EPIC-3 registration and fail closed on invalid proof. | writer | ~400 | 0.75–1.25 | T6, T21 | pending |
@@ -89,19 +89,11 @@ Completed on 2026-12-06 using T3b's [Docker owner-run table and commands](../../
 
 ### T5 — Enable USB debugging and install the dev client
 
-| Step | What you will see | What you do | What a pass looks like |
-|---|---|---|---|
-| 1. Prepare the phone | Samsung Settings and the Android version; exact menu labels filled in before the run. | Verify Android 14 or later; enable Developer options and USB debugging on this phone. | USB debugging is on and the verifier confirms the supported OS without recording device identifiers. |
-| 2. Authorize USB | A USB debugging authorization prompt after connecting to the Mac. | Unlock the phone and authorize only this Mac; stop if the computer or prompt is unexpected. | The Mac reports one authorized device, not `unauthorized`. |
-| 3. Install and launch | Expected dev-client app name, install command and startup UI filled in before the run. | Install the locally built dev client over USB and launch it when asked. | The app starts without Expo Go, sodium loads and the expected screen opens. The exit-run build must not need USB or a LAN dev server for its live cellular stream. |
+Use steps 1–3 of the [Samsung owner-run table](../../spikes/06-samsung-keys/README.md) with the prepared T1 dev client. Use step 5 to clean up if T20 is not run in the same sitting. T5 remains owner-run.
 
 ### T20 — Samsung key capability probe
 
-| Step | What you will see | What you do | What a pass looks like |
-|---|---|---|---|
-| 1. Prepare | Throwaway probe build, install command, expected app identifier and wait limit filled in before the run. | On the authorized Mac and Samsung, install and open only that probe. | Probe opens on the target Android version with no production trust or pairing data. |
-| 2. Measure | Named checks for Ed25519 support/security level, Keystore AES wrapping availability and P-256 support/security level; exact controls filled in before the run. | Run the checks and accept only the expected Android authentication prompt if asked. | Verifier records supported, unsupported or failed for each check, with the reported backing level; software-only Ed25519 is a valid result, not a failure of the probe. No private keys or device IDs are copied. |
-| 3. Stop | Expected completion marker and cleanup steps filled in before the run. | Stop at the documented timeout or unexpected prompt; after recording the result, close and uninstall the throwaway probe with the verifier. | Redacted result is linked to Q5 before any key-storage choice; probe does not enter the production app. |
+Use steps 4–5 of the same [Samsung owner-run table](../../spikes/06-samsung-keys/README.md) after T5. Send only the redacted JSON or the non-identifying stop message. T20 is pending; the emulator run in [L12](#l12) does not answer Q5.
 
 ### T26 — Early approval-key attestation and authentication
 
@@ -231,3 +223,15 @@ T3b/T4 (2026-12-06; S8, S16, S17): the agent ran the deployment over owner-autho
 - **Outside checks (operator Mac):** `/health` returned 200 with `{"ok":true,...}`; `/ready` returned 200 with `{"ok":true}`. `/jwks.json`, `/.well-known/jwks.json` and `/` returned 503 "no available server"; JWKS stayed internal. HTTP redirected to HTTPS with 301. The Cloudflare edge certificate was issued by Let's Encrypt; the Let's Encrypt origin certificate had the owner's relay hostname as its subject and was valid until 2027-03-06. Unauthenticated `POST /v1/assign` returned 401; an unauthenticated WebSocket upgrade to `/v1/host/control` returned 404.
 - **Authenticated WSS verifier: PASS.** A fresh throwaway host key was used and a token minted inside the issuer container was streamed over SSH stdin, never printed. `assign` returned HTTP 200 with `cellUrl` equal to the origin. `connectControl` verified the challenge transcript and received `host-hello-ack`. The scratch verifier and key were deleted.
 - **Exposure:** neither the relay nor the issuer published ports. The host's public listeners were 22, 80, 443 and 6001. Port 6001 was already published by Coolify's realtime service on `0.0.0.0` and `[::]`; Docker bypasses UFW for that published port. This was not caused by the relay deployment. No changes were made to Coolify or the firewall.
+
+### L12
+
+Owner decision (2026-12-06): "Fix these 3, then record any later ones (Recommended)". Any further review findings on this throwaway probe will be listed as known limits.
+
+T19 (S2, S12): [throwaway Samsung key probe](../../spikes/06-samsung-keys/README.md) built with the installed platform-35 SDK tools. On the headless `gentle-mobile-api34` AVD, the opt-in rerun `bash spikes/06-samsung-keys/run.sh --allow-emulator` exited 0, emitted one schema-checked JSON record and uninstalled the probe. Ed25519 generated a non-exportable API key and signed at the software level; AES-256-GCM completed a software-backed round trip; P-256 generated and signed at the software level, with per-use auth not demonstrated and a three-certificate test chain. Emulator and adb shutdown succeeded. No new SDK packages or production changes. This validates the harness only; T5, T20 and Q5 remain open pending the attended Samsung run.
+
+Final fix-round verification: the stubbed runner and JVM tests passed. The headless emulator attempt stopped at install confirmation and produced no JSON; emulator and adb shutdown succeeded. A subsequent fixture confirmed that an exact `Success` line need not be last. That parser correction passed the stubbed suite and was then rerun end to end on the headless `gentle-mobile-api34` AVD with `run.sh --allow-emulator` at `551a250`: exit 0, one redacted JSON record with `supported` status for Ed25519, AES-256-GCM and P-256 (software level, as expected on an emulator), probe uninstalled, emulator and adb shut down.
+
+Known limits (per the owner decision above; validator of `review-06a99680e42e990b` found no regression): the P-256 fallback behaviour (keep the generating backend's measurements, mark the aggregate `failed`) is implemented and its two helper decisions are JVM-tested, but there is no record-level test of the merged P-256 JSON for the StrongBox-indeterminate plus fallback-unsupported-signing combination; it can only be exercised on hardware with that failure pattern.
+
+Slice boundary: T19 exceeded the ~400-authored-line batch target (about 612 lines across six commits at `68014d6`) because of review-driven hardening of the throwaway runner; no production scope was added.
