@@ -1,7 +1,37 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { generateKeyPairSync, sign } from 'node:crypto'
+import { createPublicKey, generateKeyPairSync } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { p256 } from '@noble/curves/p256'
+import { sha256 } from '@noble/hashes/sha256'
 import { orca } from './resolve.mjs'
+
+const authPrefix = Buffer.from('gentle-remote/v1/device-proof-p256\0auth\0')
+const vector = JSON.parse(readFileSync(new URL('../../docs/vectors/device-proof-p256.json', import.meta.url)))
+const bytes = (name, test = {}) => Buffer.from(test[name] ?? vector[name], 'hex')
+function verifyVector(test) {
+  try {
+    const spki = bytes('spki', test)
+    if (spki.length !== 91) return false
+    const key = createPublicKey({ key: spki, type: 'spki', format: 'der' })
+    if (!key.export({ type: 'spki', format: 'der' }).equals(spki)) return false
+    const { crv, x, y } = key.export({ format: 'jwk' })
+    if (crv !== 'P-256') return false
+    const point = Buffer.concat([Buffer.of(4), Buffer.from(x, 'base64url'), Buffer.from(y, 'base64url')])
+    const signature = p256.Signature.fromDER(bytes('signature', test))
+    if (!Buffer.from(signature.toDERRawBytes()).equals(bytes('signature', test))) return false
+    const message = Buffer.concat([authPrefix, bytes('hash', test)])
+    return p256.verify(signature, sha256(message), point, { lowS: true })
+  } catch {
+    return false
+  }
+}
+assert.ok(Buffer.from(sha256(bytes('transcript'))).equals(bytes('hash')))
+assert.ok(Buffer.concat([authPrefix, bytes('hash')]).equals(bytes('message')))
+assert.ok(verifyVector({}), 'reference proof must verify')
+for (const [name, test] of Object.entries(vector.reject)) {
+  assert.ok(!verifyVector(test), name)
+}
 
 const deadline = setTimeout(() => { throw new Error('interop deadline exceeded') }, 10_000)
 try {
@@ -13,9 +43,9 @@ try {
     'src/shared/remote-runtime/e2ee/paired-e2ee-client-handshake.ts')
   const offer = parsePairingCode(process.env.GENTLE_REMOTE_TEST_OFFER)
   assert.ok(offer, 'Orca must parse the Rust offer')
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
-  const deviceId = publicKey.export({ format: 'jwk' }).x
-  const credential = { kind: 'device-key', deviceId, sign: async (bytes) => sign(null, bytes, privateKey) }
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const spki = publicKey.export({ format: 'der', type: 'spki' }).toString('base64')
+  const scalar = Buffer.from(privateKey.export({ format: 'jwk' }).d, 'base64url')
   const approval = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey
 
   async function connect(framing) {
@@ -39,7 +69,15 @@ try {
   async function authenticate(connection) {
     const { handshake, exchange } = connection
     assert.equal(handshake.acceptReadyText(await exchange(handshake.helloText())), 'accepted')
-    const frame = await exchange(await handshake.sealAuth(credential))
+    const hash = Buffer.from(handshake.transcriptHashB64(), 'base64')
+    assert.equal(hash.length, 32)
+    const message = Buffer.concat([authPrefix, hash])
+    // Noble 1.9.7 defaults to high-S-permitted for the NIST curve.
+    const signature = p256.sign(sha256(message), scalar, { lowS: true }).toDERHex()
+    const frame = await exchange(handshake.channel.sealText(JSON.stringify({
+      type: 'gentle_device_proof_p256', spki,
+      signature: Buffer.from(signature, 'hex').toString('base64')
+    })))
     return handshake.classifyAuthReply(handshake.channel.openText(frame))
   }
 
@@ -62,7 +100,7 @@ try {
     method, challenge, algorithm: 'ecdsa-p256',
     spki: approval.export({ type: 'spki', format: 'der' }).toString('base64')
   }), { status: 'paired' })
-  console.log('PASS pair: Orca offer and Ed25519 device proof')
+  console.log('PASS pair: Orca offer and P-256 device proof')
   assert.deepEqual(await rpc({ message: 'phone to Rust' }), { message: 'Rust to phone' })
   console.log('PASS encrypted messages in both directions')
   assert.equal((await paired.closed).reason, 'revoked')

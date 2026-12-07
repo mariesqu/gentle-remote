@@ -1,5 +1,8 @@
 //! The device-count bound (`MAX_DEVICES`) and the decode count check.
 
+#[path = "../../pairing/tests/support/registry_keys.rs"]
+mod registry_keys;
+
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{
@@ -30,7 +33,7 @@ fn device(n: u32) -> Device {
     let key = SoftwareSigner::from_secret_bytes(&b).unwrap().public_key();
     Device::new(
         TrustedDevice {
-            device_key: b,
+            device_key: registry_keys::device_key(&key),
             approval_key: ApprovalKey::from_sec1(&key).unwrap(),
             claimed_level: ClaimedSecurityLevel::StrongBox,
             label: DeviceLabel::new("d").unwrap(),
@@ -58,7 +61,7 @@ fn max_devices_is_1024() {
 fn a_list_of_exactly_max_devices_round_trips_and_one_more_is_refused() {
     let list = DeviceList::new(devices(MAX_DEVICES)).unwrap();
     assert_eq!(list.devices().len(), MAX_DEVICES);
-    assert_eq!(list.encode().len(), LIST_TAG.len() + 4 + 104 * MAX_DEVICES);
+    assert_eq!(list.encode().len(), LIST_TAG.len() + 4 + 163 * MAX_DEVICES);
     assert_eq!(DeviceList::decode(&list.encode()).unwrap(), list);
     let e = DeviceList::new(devices(MAX_DEVICES + 1)).unwrap_err();
     assert!(is_bad(&e), "{e:?}");
@@ -67,7 +70,7 @@ fn a_list_of_exactly_max_devices_round_trips_and_one_more_is_refused() {
 #[test]
 fn device_key_round_trips_and_changes_the_digest() {
     let list = DeviceList::new(vec![device(1)]).unwrap();
-    let mut bytes = list.encode();
+    let bytes = list.encode();
     let decoded = DeviceList::decode(&bytes).unwrap();
     assert_eq!(decoded, list);
     assert_eq!(decoded.digest(), list.digest());
@@ -75,8 +78,11 @@ fn device_key_round_trips_and_changes_the_digest() {
     let mut truncated = bytes.clone();
     truncated.pop();
     assert!(is_bad(&DeviceList::decode(&truncated).unwrap_err()));
-    *bytes.last_mut().unwrap() ^= 1;
-    let changed = DeviceList::decode(&bytes).unwrap();
+    let mut changed_bytes = list.encode();
+    let end = changed_bytes.len();
+    let replacement = device(2).device().device_key;
+    changed_bytes[end - replacement.as_bytes().len()..].copy_from_slice(replacement.as_bytes());
+    let changed = DeviceList::decode(&changed_bytes).unwrap();
     assert_eq!(
         changed.devices()[0].device().approval_key,
         list.devices()[0].device().approval_key

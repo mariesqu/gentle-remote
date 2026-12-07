@@ -1,10 +1,13 @@
-//! Orca device proofs (Ed25519) and the relay host proof (sealed challenge + HMAC ack).
+//! Gentle P-256 connection proofs and the Orca relay host proof.
+//! The legacy Orca Ed25519 protocol helpers are not used for Gentle authentication.
 //! The host-proof checks mirror pinned Orca `relay-host-proof.ts`, with the 30 s clock skew
 //! and 10 s window; every comparison is constant time and the secret is zeroized.
 use crate::{Error, HostKeys};
 use crypto_secretbox::{AeadInPlace, KeyInit, XSalsa20Poly1305};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
+use p256::ecdsa::{DerSignature, VerifyingKey as P256VerifyingKey, signature::Verifier};
+use p256::pkcs8::{DecodePublicKey, EncodePublicKey};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -47,19 +50,38 @@ pub fn verify_device_proof(
         .map_err(|_| Error::BadDeviceProof)
 }
 
-/// A device's Ed25519 public key, authenticated for a connection by `authenticate_device`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct DeviceKey([u8; 32]);
+/// Canonical DER SPKI size (P-256, named curve, uncompressed point).
+pub const DEVICE_SPKI_LEN: usize = 91;
+const AUTH_CONTEXT: &[u8] = b"gentle-remote/v1/device-proof-p256\0auth\0";
+
+/// A validated canonical P-256 SPKI. Parsing alone does not authenticate a session.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DeviceKey([u8; DEVICE_SPKI_LEN]);
 
 impl DeviceKey {
-    pub fn as_bytes(&self) -> &[u8; 32] {
+    pub fn as_bytes(&self) -> &[u8; DEVICE_SPKI_LEN] {
         &self.0
     }
 
-    /// Reconstruct the identity from registry bytes. These bytes are trustworthy only
-    /// after the signed device-list digest has been verified. This is not a session proof.
-    pub fn from_trusted_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+    pub fn from_spki(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse(bytes).map(|(key, _)| key)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<(Self, P256VerifyingKey), Error> {
+        let bad = Error::BadDeviceProof;
+        let spki = Self(bytes.try_into().map_err(|_| bad.clone())?);
+        let public = p256::PublicKey::from_public_key_der(bytes).map_err(|_| bad.clone())?;
+        // RustCrypto checks the algorithm, curve and point; a round trip also requires
+        // the one canonical uncompressed encoding used as the registry identity.
+        if public
+            .to_public_key_der()
+            .map_err(|_| bad.clone())?
+            .as_bytes()
+            != bytes
+        {
+            return Err(bad);
+        }
+        Ok((spki, P256VerifyingKey::from(public)))
     }
 }
 
@@ -69,19 +91,26 @@ impl std::fmt::Debug for DeviceKey {
     }
 }
 
-/// Verify Orca's existing connection authentication proof against the host's own transcript.
+/// Verify a Gentle P-256 connection proof against the host's own transcript. No fallback.
 pub fn authenticate_device(
     session_transcript_hash: &[u8; 32],
-    device_public_key: &[u8; 32],
-    proof: &[u8; 64],
+    device_public_key: &[u8],
+    proof: &[u8],
 ) -> Result<DeviceKey, Error> {
-    verify_device_proof(
-        device_public_key,
-        Purpose::Auth,
-        session_transcript_hash,
-        proof,
-    )?;
-    Ok(DeviceKey(*device_public_key))
+    let bad = Error::BadDeviceProof;
+    let (key, verifier) = DeviceKey::parse(device_public_key)?;
+    let der = DerSignature::from_bytes(proof).map_err(|_| bad.clone())?;
+    let signature = p256::ecdsa::Signature::try_from(der).map_err(|_| bad.clone())?;
+    if signature.to_der().as_bytes() != proof || signature.normalize_s() != signature {
+        return Err(bad);
+    }
+    verifier
+        .verify(
+            &[AUTH_CONTEXT, session_transcript_hash].concat(),
+            &signature,
+        )
+        .map_err(|_| bad)?;
+    Ok(key)
 }
 
 /// Milliseconds since the Unix epoch; injectable so skew checks never need sleeps.
@@ -298,7 +327,21 @@ pub fn answer_relay_host_challenge(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_fields;
+    use super::{Purpose, authenticate_device, parse_fields, sign_device_proof};
+
+    #[test]
+    fn rejects_valid_legacy_auth_proof() {
+        let seed = zeroize::Zeroizing::new([7; 32]);
+        let hash = [8; 32];
+        let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        let proof = sign_device_proof(&seed, Purpose::Auth, &hash);
+        assert_eq!(
+            authenticate_device(&hash, &public, &proof),
+            Err(crate::Error::BadDeviceProof)
+        );
+    }
 
     fn field(name: &str, value: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

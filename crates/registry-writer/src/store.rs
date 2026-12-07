@@ -10,7 +10,7 @@
 //! the real fix and is future work (ADR-0017).
 //!
 //! ```text
-//! file = "GRRG" || version u8 = 1 || record count u32 BE || records (233 each) || device list
+//! file = "GRRG" || version u8 = 2 || record count u32 BE || records (233 each) || device list
 //! ```
 //!
 //! The device list is the exact canonical encoding of [`DeviceList::encode`] to the end of the
@@ -56,7 +56,8 @@ pub const MAX_FILE_LEN: u64 = 4 * 1024 * 1024;
 /// ~18,000), not forever; chain compaction is the real fix.
 pub const HARD_MAX_FILE_LEN: u64 = 2 * MAX_FILE_LEN;
 const MAGIC: &[u8; 4] = b"GRRG";
-const VERSION: u8 = 1;
+// No deployed registries: reject version 1; re-pair development devices without migration.
+const VERSION: u8 = 2;
 const HEADER_LEN: usize = 9;
 
 /// A fully verified registry: the chain, its head and the device list the head signs.
@@ -578,7 +579,7 @@ mod tests {
         let key = SoftwareSigner::generate().public_key();
         let device = Device::new(
             TrustedDevice {
-                device_key: [0x42; 32],
+                device_key: crate::registry_keys::device_key(&key),
                 approval_key: ApprovalKey::from_sec1(&key).unwrap(),
                 claimed_level: ClaimedSecurityLevel::StrongBox,
                 label: DeviceLabel::new("a").unwrap(),

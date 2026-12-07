@@ -14,6 +14,10 @@
 //! File system requirements: hard links (creation) and advisory file locks (every change);
 //! without them the writer fails closed (`Io`, `LockUnsupported`) and writes nothing.
 
+#[cfg(test)]
+#[path = "../../pairing/tests/support/registry_keys.rs"]
+mod registry_keys;
+
 mod devices;
 mod store;
 mod writer;
