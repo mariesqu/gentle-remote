@@ -23,6 +23,7 @@ import java.security.PublicKey
 import java.security.spec.ECGenParameterSpec
 
 private const val STORE = "AndroidKeyStore"
+private const val SELF_CHECK_ALIAS_PREFIX = "gentle-selfcheck-"
 private const val PROBE_ALIAS_PREFIX = "gentle-policy-probe-"
 private const val EC = KeyProperties.KEY_ALGORITHM_EC
 // Guard the check-before-create and any rollback against other module calls.
@@ -156,12 +157,22 @@ class GentleKeystoreModule : Module() {
       withStore(alias) { store -> store.keyInfoForAlias(alias)?.policy() }
     }
 
-    AsyncFunction("debugPolicyProbe") { profile: String ->
-      val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
-      if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
-        fail(Failure.ERR_UNSUPPORTED)
-      }
+    AsyncFunction("debugSelfCheckGenerate") { profile: String ->
+      requireDebuggable()
+      val keyProfile = profileFor(profile)
+      val alias = "$SELF_CHECK_ALIAS_PREFIX$profile"
+      withStore(alias) { store -> generate(store, keyProfile, alias) }
+    }
 
+    AsyncFunction("debugSelfCheckDelete") { profile: String ->
+      requireDebuggable()
+      profileFor(profile)
+      val alias = "$SELF_CHECK_ALIAS_PREFIX$profile"
+      withStore(alias) { store -> store.deleteEntry(alias) }
+    }
+
+    AsyncFunction("debugPolicyProbe") { profile: String ->
+      requireDebuggable()
       val keyProfile = profileFor(profile)
       val alias = "$PROBE_ALIAS_PREFIX$profile"
       withStore(alias) { store ->
@@ -178,7 +189,16 @@ class GentleKeystoreModule : Module() {
   }
 
   private fun requireOrdinaryAlias(alias: String) {
-    if (alias.startsWith(PROBE_ALIAS_PREFIX)) fail(Failure.ERR_ALIAS_RESERVED)
+    if (alias.startsWith(SELF_CHECK_ALIAS_PREFIX) || alias.startsWith(PROBE_ALIAS_PREFIX)) {
+      fail(Failure.ERR_ALIAS_RESERVED)
+    }
+  }
+
+  private fun requireDebuggable() {
+    val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
+    if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+      fail(Failure.ERR_UNSUPPORTED)
+    }
   }
 
   private fun <T> withStore(alias: String, block: (KeyStore) -> T): T = synchronized(aliasLock) {

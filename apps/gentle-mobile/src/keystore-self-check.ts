@@ -39,6 +39,10 @@ function hasExpectedPolicy(profile: KeyProfile, policy: KeyPolicy | null): boole
     policy.invalidatedByBiometricEnrollment === false
 }
 
+function rejectsReserved(operation: Promise<unknown>): Promise<boolean> {
+  return operation.then(() => false, error => keystoreErrorCode(error) === 'ERR_ALIAS_RESERVED')
+}
+
 async function checkProfile(profile: KeyProfile): Promise<string> {
   // Reserved for this debug-only check. Never use these aliases for production keys.
   const alias = `gentle-selfcheck-${profile}`
@@ -48,10 +52,18 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
     }
   }
 
-  await keystore.delete(alias)
+  await keystore.debugSelfCheckDelete(profile)
+  await checkAbsent()
+  // Both reserved namespaces must refuse ordinary writes on every device, hardware or not, so the
+  // reservation is asserted here rather than only on the emulator-only probe path.
+  if (!await rejectsReserved(keystore.generate(profile, alias)) ||
+      !await rejectsReserved(keystore.delete(alias)) ||
+      !await rejectsReserved(keystore.delete(`gentle-policy-probe-${profile}`))) {
+    return 'FAIL(reserved)'
+  }
   let generated
   try {
-    generated = await keystore.generate(profile, alias)
+    generated = await keystore.debugSelfCheckGenerate(profile)
   } catch (error) {
     const code = keystoreErrorCode(error)
     if (code === 'ERR_SOFTWARE_ONLY' || (profile === 'approval' && code === 'ERR_NO_SECURE_LOCK')) {
@@ -64,7 +76,7 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
   let policyMatches: boolean
   try {
     try {
-      await keystore.generate(profile, alias)
+      await keystore.debugSelfCheckGenerate(profile)
       throw new Error('Duplicate generation was accepted')
     } catch (error) {
       if (keystoreErrorCode(error) !== 'ERR_ALIAS_EXISTS') throw error
@@ -79,7 +91,7 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
     }
     policyMatches = hasExpectedPolicy(profile, await keystore.policy(alias))
   } finally {
-    await keystore.delete(alias)
+    await keystore.debugSelfCheckDelete(profile)
   }
   await checkAbsent()
   return policyMatches ? `PASS (${generated.securityLevel})` : 'FAIL(policy)'
@@ -92,9 +104,7 @@ export function runKeystoreSelfCheck(): Promise<string> {
 async function checkConnectionPolicyProbe(): Promise<string> {
   try {
     const alias = 'gentle-policy-probe-connection'
-    const reserved = await keystore.generate('connection', alias)
-      .then(() => false, error => keystoreErrorCode(error) === 'ERR_ALIAS_RESERVED')
-    if (!reserved) return 'FAIL(policy-probe)'
+    if (!await rejectsReserved(keystore.delete(alias))) return 'FAIL(reserved)'
     const policy = await keystore.debugPolicyProbe('connection')
     console.log(`${tag} connection-policy: readable=${policy.unlockedDeviceRequiredReadable} unlockedDeviceRequired=${policy.unlockedDeviceRequired} api=${Platform.Version}`)
     // The probe must leave nothing behind under its reserved alias (see the native module).
