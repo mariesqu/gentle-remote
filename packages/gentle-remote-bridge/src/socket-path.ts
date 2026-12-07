@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, linkSync, readdirSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { type BigIntStats, chmodSync, closeSync, existsSync, linkSync, readdirSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { connect } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
@@ -104,23 +104,31 @@ function probe(path: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<boolean> {
  * Makes `path` free to bind. Only a socket file of ours that nobody listens on is removed;
  * regular files, symlinks, foreign-owned files and sockets a live process serves are refused.
  */
-export async function clearStaleSocket(path: string, hooks: { afterProbe?: () => void; probeTimeoutMs?: number } = {}): Promise<void> {
+export async function clearStaleSocket(path: string, hooks: {
+	afterProbe?: () => void;
+	probeTimeoutMs?: number;
+	lstat?: (path: string) => BigIntStats;
+} = {}): Promise<void> {
+	const lstat = hooks.lstat ?? ((path: string) => lstatSync(path, { bigint: true }));
 	let stat;
-	try { stat = lstatSync(path); } catch (error) {
+	try { stat = lstat(path); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw new BridgeStartError("probe_failed", `cannot inspect ${path}: ${(error as NodeJS.ErrnoException).code}`);
 	}
 	if (!stat.isSocket()) throw new BridgeStartError("not_a_socket", `${path} exists and is not a unix socket; refusing to replace it`);
-	if (stat.uid !== currentUid()) throw new BridgeStartError("foreign_owner", `${path} is owned by another user; refusing to replace it`);
+	if (stat.uid !== BigInt(currentUid())) throw new BridgeStartError("foreign_owner", `${path} is owned by another user; refusing to replace it`);
 	if (await probe(path, hooks.probeTimeoutMs)) throw new BridgeStartError("in_use", `${path} is served by a live process; refusing to replace it`);
 	hooks.afterProbe?.();
-	// The probe took time: only unlink the very node that was probed, never one bound meanwhile.
+	// Only unlink the node we probed: a replacement can immediately reuse the same inode.
 	let again;
-	try { again = lstatSync(path); } catch (error) {
+	try { again = lstat(path); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw new BridgeStartError("probe_failed", `cannot inspect ${path}: ${(error as NodeJS.ErrnoException).code}`);
 	}
-	if (again.ino !== stat.ino || again.dev !== stat.dev) throw new BridgeStartError("in_use", `${path} changed while it was being checked; refusing to replace it`);
+	if (again.ino !== stat.ino || again.dev !== stat.dev || again.ctimeNs !== stat.ctimeNs ||
+		(again.birthtimeNs !== 0n && stat.birthtimeNs !== 0n && again.birthtimeNs !== stat.birthtimeNs)) {
+		throw new BridgeStartError("in_use", `${path} changed while it was being checked; refusing to replace it`);
+	}
 	unlinkSync(path);
 }
 

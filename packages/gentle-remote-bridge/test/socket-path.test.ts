@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
@@ -122,14 +122,36 @@ test("clearStaleSocket re-checks the file right before unlinking: a socket bound
 		afterProbe: () => {
 			// Someone else replaces the stale node with a live socket between our probe and our unlink.
 			rmSync(sock);
-			live = createServer();
-			live.listen(sock);
+			const server = createServer();
+			t.after(() => server.close());
+			live = server;
+			server.listen(sock);
 		},
 	}), startError("in_use"));
 	await until("the live socket", () => live?.listening === true);
-	t.after(() => live?.close());
 	assert.ok(existsSync(sock), "the live replacement was not unlinked");
 });
+
+for (const timestamp of ["ctimeNs", "birthtimeNs"] as const) {
+	test(`clearStaleSocket refuses a reused inode with different ${timestamp}`, async (t) => {
+		const root = scratchDir();
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const sock = join(root, "s.sock");
+		await leaveBehindSocket(sock);
+		let reads = 0;
+		await assert.rejects(clearStaleSocket(sock, {
+			lstat: (path) => {
+				const stat = lstatSync(path, { bigint: true });
+				// Some filesystems do not report birth time; simulate one that does.
+				if (timestamp === "birthtimeNs" && stat.birthtimeNs === 0n) stat.birthtimeNs = 1n;
+				if (++reads === 2) stat[timestamp] += 1n;
+				return stat;
+			},
+		}), { name: "BridgeStartError", code: "in_use", message: `${sock} changed while it was being checked; refusing to replace it` });
+		assert.equal(reads, 2);
+		assert.ok(existsSync(sock), "the replacement node was not unlinked");
+	});
+}
 
 test("withSocketLock serialises bridges of one path, refuses a live holder, takes over a dead holder's lock and always releases", async (t) => {
 	const root = scratchDir();
