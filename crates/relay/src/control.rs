@@ -509,8 +509,14 @@ fn parse_ack(v: &Value) -> Result<(ActiveInfo, Secret), RelayError> {
 }
 
 impl<P: TokenProvider> ControlSession<P> {
-    /// Confirm the outbound splice and return its first peer frame for the next protocol layer.
-    pub async fn attach_data(&self, conn_id: &str, ticket: &str) -> Result<Splice, RelayError> {
+    /// The relay sends no host ACK. The phone initiates E2EE v2, so its first frame
+    /// confirms the splice and is returned for the host responder.
+    pub async fn attach_data(
+        &self,
+        conn_id: &str,
+        ticket: &str,
+        handshake_timeout: Duration,
+    ) -> Result<Splice, RelayError> {
         if conn_id.is_empty()
             || !conn_id
                 .bytes()
@@ -523,16 +529,17 @@ impl<P: TokenProvider> ControlSession<P> {
         let cfg = WebSocketConfig::default()
             .max_message_size(Some(self.cfg.max_frame_bytes))
             .max_frame_size(Some(self.cfg.max_frame_bytes));
+        let mut upgraded = false;
         let work = async {
             let (mut ws, _) = connect_async_with_config(url, Some(cfg), true)
                 .await
-                .map_err(|_| RelayError::Protocol("data socket upgrade failed"))?;
+                .map_err(|_| RelayError::DataUpgrade)?;
+            upgraded = true;
             ws.send(text_frame(&json!({
                 "type": "host-data-auth", "v": 1, "connTicket": ticket, "generation": self.generation()
             })))
             .await
-            .map_err(|_| RelayError::Protocol("data authentication send failed"))?;
-            // The pinned relay sends relay-hello only to the phone, not a host ACK.
+            .map_err(|_| RelayError::RejectedAfterUpgrade)?;
             while let Some(Ok(frame)) = ws.next().await {
                 match frame {
                     Message::Text(_) | Message::Binary(_) => return Ok((ws, frame)),
@@ -540,14 +547,20 @@ impl<P: TokenProvider> ControlSession<P> {
                     _ => break,
                 }
             }
-            Err(RelayError::Protocol("no peer confirmation"))
+            Err(RelayError::RejectedAfterUpgrade)
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => Err(RelayError::Cancelled),
-            result = tokio::time::timeout(self.cfg.handshake_timeout, work) =>
-                result.map_err(|_| RelayError::HandshakeTimeout)?,
-        }
+            () = self.cancel.cancelled() => return Err(RelayError::Cancelled),
+            result = tokio::time::timeout(handshake_timeout, work) => result,
+        };
+        result.map_err(|_| {
+            if upgraded {
+                RelayError::HandshakeTimeout
+            } else {
+                RelayError::DataUpgrade
+            }
+        })?
     }
 
     pub fn active(&self) -> &ActiveInfo {

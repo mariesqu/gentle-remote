@@ -107,7 +107,13 @@ async fn run(command: Command) -> Result<(), &'static str> {
 
     // Slice 1 stops at the transport. This socket grants no device or session access.
     let lifetime = Duration::from_millis(deadline.saturating_sub(WallClock.now_ms()));
-    let _data = pair_transport::attach(&mut session, lifetime, &device).await?;
+    let _data = pair_transport::attach(
+        &mut session,
+        lifetime,
+        &device,
+        pair_transport::HANDSHAKE_TIMEOUT,
+    )
+    .await?;
     writeln!(io::stdout(), "Relay attached (device not registered)")
         .map_err(|_| "could not display attachment status")
 }

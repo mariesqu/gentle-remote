@@ -99,6 +99,10 @@ pub enum RelayError {
     ClosedInHandshake(Option<u16>),
     #[error("handshake timed out")]
     HandshakeTimeout,
+    #[error("could not upgrade relay data socket")]
+    DataUpgrade,
+    #[error("relay rejected data socket after upgrade")]
+    RejectedAfterUpgrade,
     #[error("cancelled")]
     Cancelled,
 }
