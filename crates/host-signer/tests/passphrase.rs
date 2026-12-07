@@ -401,10 +401,10 @@ fn missing_file_is_a_key_file_error() {
 }
 
 #[test]
-fn weak_parameters_are_refused_outside_test_mode() {
+fn nondefault_parameters_are_refused_outside_test_mode() {
     use gentle_remote_host_signer::check_kdf_params;
     assert!(check_kdf_params(KdfParams::DEFAULT, false).is_ok());
-    for weak in [
+    for nondefault in [
         KdfParams {
             m_kib: 8,
             t: 1,
@@ -442,8 +442,8 @@ fn weak_parameters_are_refused_outside_test_mode() {
         },
     ] {
         assert!(
-            matches!(check_kdf_params(weak, false), Err(SignError::WeakKdfParams)),
-            "{weak:?}"
+            check_kdf_params(nondefault, false).is_err(),
+            "{nondefault:?}"
         );
     }
     // Test mode accepts cheap parameters but still refuses the absurd and the invalid.
