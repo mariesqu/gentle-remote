@@ -1,10 +1,9 @@
-//! Host-side approval-key registration exchange (EPIC-3 T20; S3, S11, S22, S23).
+//! Host-side pairing and approval-key attestation exchanges (EPIC-3 T20, EPIC-4 T33).
 //!
-//! Over the E2EE channel a pending device calls registration twice: the first call returns a
-//! single-use challenge bound to the device and channel, the second carries the approval key and
-//! its attestation chain. Verification runs through `gentle-remote-attestation`; only a full
-//! success records the key (still pending, until local terminal confirmation). Every failure is
-//! the phone-facing [`Unauthorized`] and stores nothing.
+//! A pending device obtains separate single-use challenges over E2EE. The connection exchange
+//! binds the transcript proof to the attested key; approval registration records the separately
+//! attested approval key. Both must succeed before local confirmation can persist a device.
+//! Failures return phone-facing [`Unauthorized`] and bind no key.
 //!
 //! No `host.info` handler exists yet; [`capabilities`] is what its builder will list.
 pub mod provisional;
@@ -40,6 +39,7 @@ pub const MAX_SPKI_BYTES: usize = 512;
 pub struct Registrar {
     verifier: Arc<Verifier>,
     challenges: Arc<ChallengeStore>,
+    connection_challenges: Arc<ChallengeStore>,
     expected: ExpectedApp,
     pending: Arc<Mutex<PendingDevices>>,
 }
@@ -90,6 +90,7 @@ impl Registrar {
         }
         Ok(Self {
             verifier,
+            connection_challenges: Arc::new(challenges.empty_with_same_policy()),
             challenges,
             expected,
             pending,
@@ -121,11 +122,30 @@ impl Registrar {
         channel: &str,
         call: RegistrationCall,
     ) -> Result<RegistrationReply, Reject> {
-        self.gate(session)?;
-        let device = device_id(session);
         match call {
+            RegistrationCall::ConnectionChallenge => {
+                if !self.lock_pending()?.is_pending(session) {
+                    return Err(Reject::NotPending);
+                }
+                Ok(RegistrationReply::ConnectionChallenge(
+                    self.connection_challenges
+                        .issue_connection(session, channel)?,
+                ))
+            }
+            RegistrationCall::BindConnection {
+                spki_der,
+                proof_der,
+                chain_der,
+            } => {
+                if !self.lock_pending()?.is_pending(session) {
+                    return Err(Reject::NotPending);
+                }
+                self.bind_connection(session, channel, spki_der, proof_der, chain_der)
+                    .await
+            }
             RegistrationCall::Challenge => {
-                let challenge = self.challenges.issue(&device, channel)?;
+                self.gate(session)?;
+                let challenge = self.challenges.issue(&device_id(session), channel)?;
                 Ok(RegistrationReply::Challenge(challenge))
             }
             RegistrationCall::Register {
@@ -134,12 +154,51 @@ impl Registrar {
                 chain_der,
                 label,
             } => {
+                self.gate(session)?;
                 self.register(
-                    session, &device, channel, algorithm, spki_der, chain_der, label,
+                    session,
+                    &device_id(session),
+                    channel,
+                    algorithm,
+                    spki_der,
+                    chain_der,
+                    label,
                 )
                 .await
             }
         }
+    }
+
+    async fn bind_connection(
+        &self,
+        session: &[u8; 32],
+        channel: &str,
+        spki_der: Vec<u8>,
+        proof_der: Vec<u8>,
+        chain_der: Vec<Vec<u8>>,
+    ) -> Result<RegistrationReply, Reject> {
+        // A P-256 DER signature is at most 72 bytes (two 33-byte positive INTEGERs).
+        if proof_der.len() > 72 {
+            return Err(Reject::TooLarge);
+        }
+        check_sizes(&spki_der, &chain_der)?;
+        let (verifier, challenges, expected) = (
+            self.verifier.clone(),
+            self.connection_challenges.clone(),
+            self.expected.clone(),
+        );
+        let (transcript, channel) = (*session, channel.to_owned());
+        let (verified, spki_der) = tokio::task::spawn_blocking(move || -> Result<_, Reject> {
+            let attested =
+                verifier.verify_connection(&chain_der, &transcript, &channel, &challenges)?;
+            let verified = attested.verify_key_properties(&expected, &spki_der)?;
+            Ok((verified, spki_der))
+        })
+        .await
+        .map_err(|_| Reject::Task)??;
+        self.lock_pending()?
+            .bind_device(session, &spki_der, &proof_der, Some(verified))?;
+        Ok(RegistrationReply::ConnectionBound)
     }
 
     /// Only a pending device that has not registered yet may proceed; nothing is touched.
@@ -168,12 +227,7 @@ impl Registrar {
         if algorithm != ALGORITHM {
             return Err(Reject::Algorithm);
         }
-        if spki_der.len() > MAX_SPKI_BYTES
-            || chain_der.len() > MAX_CHAIN_CERTS
-            || chain_der.iter().any(|c| c.len() > MAX_CERT_BYTES)
-        {
-            return Err(Reject::TooLarge);
-        }
+        check_sizes(&spki_der, &chain_der)?;
         // An early input check only; the stored key comes from the attestation proof.
         check_spki(&spki_der)?;
         let label = DeviceLabel::new(&label).map_err(|_| Reject::BadLabel)?;
@@ -200,6 +254,16 @@ impl Registrar {
         self.lock_pending()?.register(session, request)?;
         Ok(RegistrationReply::Pending { fingerprint })
     }
+}
+
+fn check_sizes(spki: &[u8], chain: &[Vec<u8>]) -> Result<(), Reject> {
+    if spki.len() > MAX_SPKI_BYTES
+        || chain.len() > MAX_CHAIN_CERTS
+        || chain.iter().any(|c| c.len() > MAX_CERT_BYTES)
+    {
+        return Err(Reject::TooLarge);
+    }
+    Ok(())
 }
 
 /// The SubjectPublicKeyInfo must be a P-256 key on the curve (`ApprovalKey::from_sec1` alone

@@ -41,9 +41,12 @@ impl Clock for TestClock {
     }
 }
 
-struct Src(Mutex<Vec<(String, String)>>);
+struct Src(Mutex<Vec<(String, String)>>, std::sync::atomic::AtomicBool);
 impl RevocationSource for Src {
     fn fetch(&self) -> Result<RevocationList, String> {
+        if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("test source unavailable".into());
+        }
         Ok(RevocationList::from_entries(self.0.lock().unwrap().clone()))
     }
 }
@@ -109,6 +112,16 @@ fn description_at(challenge: &[u8], att_level: u8, km_level: u8, pkg: &str) -> V
         (704, boot),
     ]);
     let software = list(&[(709, tlv(4, &app_id(pkg)))]);
+    key_description(challenge, att_level, km_level, software, hardware)
+}
+
+fn key_description(
+    challenge: &[u8],
+    att_level: u8,
+    km_level: u8,
+    software: Vec<u8>,
+    hardware: Vec<u8>,
+) -> Vec<u8> {
     let body = [
         int(4),
         tlv(10, &[att_level]),
@@ -219,7 +232,7 @@ fn env_with(max_challenges: usize) -> Env {
     let clock = Arc::new(TestClock(Mutex::new(SystemTime::from(date_time_ymd(
         2030, 1, 1,
     )))));
-    let src = Arc::new(Src(Mutex::new(Vec::new())));
+    let src = Arc::new(Src(Mutex::new(Vec::new()), Default::default()));
     struct Shared(Arc<Src>);
     impl RevocationSource for Shared {
         fn fetch(&self) -> Result<RevocationList, String> {
@@ -275,7 +288,7 @@ fn device_proof(session: &[u8; 32]) -> Vec<u8> {
 fn admit_authenticated(pending: &mut PendingDevices, session: [u8; 32]) {
     pending.admit(grant(session)).unwrap();
     pending
-        .bind_device(
+        .bind_unattested_connection_key_for_tests(
             &session,
             device_public().as_bytes(),
             &device_proof(&session),
@@ -338,8 +351,7 @@ impl Env {
         self.call(A, CH, register_call(key, chain)).await.unwrap()
     }
 
-    /// The registration was refused and left no trace: the session is still pending with no key
-    /// and `confirm` finds nothing to confirm.
+    /// Without a registered approval key, confirmation stays pending and has no side effects.
     fn assert_no_trace(&self, session: [u8; 32]) {
         let mut p = self.pending.lock().unwrap();
         assert!(p.is_pending(&session));
@@ -772,7 +784,7 @@ fn the_registrar_refuses_a_poisoned_pending_lock_at_construction() {
     )))));
     let verifier = Verifier::with_roots(
         Vec::new(),
-        Box::new(Src(Mutex::new(Vec::new()))),
+        Box::new(Src(Mutex::new(Vec::new()), Default::default())),
         clock.clone(),
     );
     let store = ChallengeStore::new(clock, Duration::from_secs(300), 4).unwrap();
@@ -856,7 +868,7 @@ fn the_registrar_refuses_a_challenge_store_smaller_than_the_pending_set() {
         )))));
         let verifier = Verifier::with_roots(
             Vec::new(),
-            Box::new(Src(Mutex::new(Vec::new()))),
+            Box::new(Src(Mutex::new(Vec::new()), Default::default())),
             clock.clone(),
         );
         let store = ChallengeStore::new(clock, Duration::from_secs(300), challenges).unwrap();
@@ -1079,4 +1091,182 @@ async fn a_lock_poisoned_during_verification_stores_nothing() {
         .await;
     assert_eq!(r, Err(Reject::Poisoned));
     assert_eq!(registered_despite_poison(&pending), (true, false));
+}
+
+#[tokio::test]
+async fn connection_attestation_refusals_and_binding() {
+    use gentle_remote_attestation::AuthzError::*;
+    use p256::{ecdsa::SigningKey, pkcs8::DecodePrivateKey};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    for (case, expected) in [
+        ("valid", Ok(RegistrationReply::ConnectionBound)),
+        ("app", Err(Reject::Authz(PackageName))),
+        (
+            "mismatch",
+            Err(Reject::Attestation(AttError::Challenge(
+                ChallengeError::Mismatch,
+            ))),
+        ),
+        (
+            "replay",
+            Err(Reject::Attestation(AttError::Challenge(
+                ChallengeError::NotIssued,
+            ))),
+        ),
+        (
+            "other channel",
+            Err(Reject::Attestation(AttError::Challenge(
+                ChallengeError::NotIssued,
+            ))),
+        ),
+        (
+            "expired",
+            Err(Reject::Attestation(AttError::Challenge(
+                ChallengeError::Expired,
+            ))),
+        ),
+        ("spki", Err(Reject::Authz(KeyMismatch))),
+        (
+            "software attestation",
+            Err(Reject::Authz(AttestationSecurityLevel)),
+        ),
+        (
+            "software keymaster",
+            Err(Reject::Authz(KeymasterSecurityLevel)),
+        ),
+        ("auth-bound", Err(Reject::Authz(ConnectionAuthentication))),
+        (
+            "unlock required",
+            Err(Reject::Authz(ConnectionAuthentication)),
+        ),
+        (
+            "software unlock required",
+            Err(Reject::Authz(ConnectionAuthentication)),
+        ),
+        ("unlocked boot", Err(Reject::Authz(UnverifiedBoot))),
+        ("unverified boot", Err(Reject::Authz(UnverifiedBoot))),
+        (
+            "unavailable",
+            Err(Reject::Attestation(AttError::NoFreshRevocationList {
+                detail: "test source unavailable".into(),
+            })),
+        ),
+        (
+            "stale",
+            Err(Reject::Attestation(AttError::NoFreshRevocationList {
+                detail: "test source unavailable".into(),
+            })),
+        ),
+        ("revoked", Err(Reject::Attestation(AttError::Revoked(0)))),
+    ] {
+        let e = env();
+        e.pending.lock().unwrap().drop_session(&A);
+        e.pending.lock().unwrap().admit(grant(A)).unwrap();
+        let approval = p256_key();
+        if case == "stale" {
+            e.register_ok(&approval).await;
+            *e.clock.0.lock().unwrap() += Duration::from_secs(24 * 60 * 60 + 1);
+        }
+        e.revoked
+            .1
+            .store(matches!(case, "stale" | "unavailable"), Relaxed);
+        if case == "revoked" {
+            e.revoked
+                .0
+                .lock()
+                .unwrap()
+                .push(("3".into(), "REVOKED".into()));
+        }
+        let Ok(RegistrationReply::ConnectionChallenge(mut challenge)) =
+            e.call(A, CH, RegistrationCall::ConnectionChallenge).await
+        else {
+            panic!("expected connection challenge");
+        };
+        if case == "expired" {
+            *e.clock.0.lock().unwrap() += Duration::from_secs(300);
+        }
+        if case == "mismatch" {
+            challenge[0] ^= 1;
+        }
+        let leaf = p256_key();
+        let signer = if case == "spki" {
+            connection_keys::signing_key(2)
+        } else {
+            SigningKey::from_pkcs8_der(&leaf.serialize_der()).unwrap()
+        };
+        let spki = connection_keys::public_key(&signer);
+        let boot = tlv(
+            0x30,
+            &[
+                tlv(4, &[5; 32]),
+                tlv(1, &[if case == "unlocked boot" { 0 } else { 0xFF }]),
+                tlv(10, &[u8::from(case == "unverified boot")]),
+            ]
+            .concat(),
+        );
+        let mut fields = vec![(1, tlv(0x31, &int(2))), (2, int(3)), (10, int(1))];
+        if case == "auth-bound" {
+            fields.extend([(504, int(1)), (505, int(0))]);
+        } else {
+            fields.push((503, tlv(5, &[])));
+        }
+        if case == "unlock required" {
+            fields.push((509, tlv(5, &[])));
+        }
+        fields.extend([(702, int(0)), (704, boot)]);
+        let call = |pkg| {
+            let mut software = vec![(709, tlv(4, &app_id(pkg)))];
+            if case == "software unlock required" {
+                software.push((509, tlv(5, &[])));
+            }
+            RegistrationCall::BindConnection {
+                spki_der: spki.as_bytes().to_vec(),
+                proof_der: connection_keys::proof(&signer, &A),
+                chain_der: e.pki.chain(
+                    &leaf,
+                    key_description(
+                        &challenge,
+                        u8::from(case != "software attestation"),
+                        u8::from(case != "software keymaster"),
+                        list(&software),
+                        list(&fields),
+                    ),
+                ),
+            }
+        };
+        if case == "replay" {
+            assert_eq!(
+                e.call(A, CH, call("wrong.app")).await,
+                Err(Reject::Authz(PackageName))
+            );
+        }
+        let channel = if case == "other channel" { "wrong" } else { CH };
+        let pkg = if case == "app" { "wrong.app" } else { PKG };
+        assert_eq!(e.call(A, channel, call(pkg)).await, expected, "{case}");
+        if case == "valid" {
+            // A production-attested connection key alone cannot be confirmed.
+            e.assert_no_trace(A);
+        }
+
+        if !matches!(case, "stale" | "unavailable" | "revoked") {
+            e.register_ok(&approval).await;
+        }
+        let mut pending = e.pending.lock().unwrap();
+        let (mut prompt, mut store) = (Prompt::default(), Store::default());
+        let confirmed = pending.confirm(&A, &mut prompt, &mut store, &|_| true);
+        if case == "valid" {
+            assert!(confirmed.is_ok());
+            assert_eq!(store.0[0].device_key, spki);
+        } else {
+            let reason = if matches!(case, "unavailable" | "revoked") {
+                ActivationError::NotRegistered
+            } else {
+                ActivationError::MissingDeviceKey
+            };
+            assert_eq!(confirmed, Err(reason), "{case}");
+            assert!(pending.is_pending(&A));
+            assert!(prompt.0.is_empty() && store.0.is_empty());
+        }
+    }
 }
