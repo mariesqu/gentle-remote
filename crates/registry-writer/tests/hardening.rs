@@ -617,6 +617,19 @@ fn raw_list(key: &ApprovalKey, r: &Raw) -> Vec<u8> {
 }
 
 #[test]
+fn decode_rejects_canonical_unverified_device() {
+    let key = trusted("k").approval_key;
+    let mut bytes = raw_list(&key, &Raw::default());
+    assert_eq!(DeviceList::decode(&bytes).unwrap().encode(), bytes);
+    // After the tag, count, approval key and claimed level comes the verified flag.
+    bytes[LIST_TAG.len() + 4 + key.as_bytes().len() + 1] = 0;
+    assert!(matches!(
+        DeviceList::decode(&bytes),
+        Err(WriterError::BadList("device attestation is unverified"))
+    ));
+}
+
+#[test]
 fn decode_rejects_what_the_encoding_forbids_and_accepts_the_control() {
     let key = trusted("k").approval_key;
     let many: Vec<Vec<u8>> = (0..=MAX_ALLOWLIST_ENTRIES)

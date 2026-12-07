@@ -4,7 +4,11 @@
 # Check binary defaults (the shipped selection) and defaults plus all non-test/debug features.
 # Library-only roots are checked with defaults.
 set -euo pipefail
-cd -- "$(dirname -- "$0")/../.."
+if (( $# > 1 )); then
+    echo "Usage: $0 [workspace-directory]" >&2
+    exit 2
+fi
+cd -- "${1:-$(dirname -- "$0")/../..}"
 
 metadata=$(cargo metadata --locked --no-deps --format-version 1)
 packages=$(jq -er '.packages[] | select(any(.targets[]; any(.kind[]; . == "bin" or . == "lib"))) | .name' <<< "$metadata")
