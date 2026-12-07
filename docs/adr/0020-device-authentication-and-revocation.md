@@ -2,6 +2,8 @@
 
 Status: Proposed (owner accepts at merge)
 
+**Amendment pending (EPIC-4 Q5, 2026-12-06).** The owner chose a hardware-backed P-256 connection key in place of the Ed25519 device proof described below. See [EPIC-4 L13](../../odd/tasks/epic-4-walking-skeleton.md#l13) for the decision and probe evidence; T32 tracks the amendment.
+
 ## Owner decisions (2026-12-05)
 
 1. Asked "T21 (revocation) hit a real design gap. A phone has two keys: its connection key (used for every encrypted session, set at pairing) and its approval key (the one in the signed trusted-phones list). Nothing records which connection key belongs to which approval key, so when you revoke a phone the host can't tell which live sessions to close. Also, the 'resume tickets' the plan mentions don't exist yet for phones (session resume is EPIC-5 work). How should T21 proceed?", the owner chose "Record both keys per phone (Recommended)".

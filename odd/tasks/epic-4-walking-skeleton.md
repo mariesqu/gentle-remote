@@ -23,7 +23,7 @@ Quoted verbatim from the implementation plan and governing ADR and protocol rule
 - S17 (plan, EPIC-2): “Linux-only production token issuer in the form chosen at 0B spike 1 (ES256 signing, JWKS, token minting), deployed alongside the self-hosted relay, with signing key in secure storage and a documented rotation procedure. The 0B spike issuer is not reused.”
 
 ## Tasks
-Each implementation row is a separate batch targeting up to about 400 authored lines including tests; split rather than defer a security check if a batch grows. T1 starts first; VPS and phone preparation can run in parallel. Later-numbered prerequisites are linked by task ID. Q5 and Q6 below still gate implementation; do not ship a stub in place of a blocked gate.
+Each implementation row is a separate batch targeting up to about 400 authored lines including tests; split rather than defer a security check if a batch grows. T1 starts first; VPS and phone preparation can run in parallel. Later-numbered prerequisites are linked by task ID. T32–T34 implement the resolved Q5 decision; the Q6 implementation detail below still gates T18. Do not ship a stub in place of a blocked gate.
 
 | Task | Specs | Scope | Role | Lines | Days | Depends on | Status |
 |---|---|---|---|---:|---:|---|---|
@@ -32,14 +32,14 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T3 | S8, S16, S17 | Write reproducible deployment scripts and runbook for pinned unmodified Orca relay and `crates/issuer` on Linux; cover TLS/WSS, canonical origin, JWKS, private issuer key, firewall and rollback. | writer | ~350 | 0.75–1 | EPIC-2 | done (this PR) |
 | T3b | S8, S16, S17 | Docker Compose deployment behind an existing Traefik (owner VPS path) | writer | ~400 | — | T3 | done (Compose render, image builds, rollback and activation verified on the owner's VPS; [L11](#l11)) |
 | T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3b (existing Traefik), otherwise T3 | done (TLS/WSS and no new relay/issuer exposure verified; pre-existing Coolify listener noted in [L11](#l11)) |
-| T5 | S1, S7 | Enable USB debugging on the Samsung and authorize the Mac; install and launch the T1 dev client with the owner. | owner | ~0 | 0.25 | T1 | pending |
+| T5 | S1, S7 | Enable USB debugging on the Samsung and authorize the Mac; install and launch the T1 dev client with the owner. | owner | ~0 | 0.25 | T1 | done (physical Samsung; logcat self-check PASS, [L13](#l13)) |
 | T6 | S2, S4, S10, S14 | Add native `gentle-remote pair`: terminal offer v2 QR, expiring single-use invite, real registration and attestation, local approval-key fingerprint/security-level confirmation and passphrase before signing trust; test refusal and cancellation. | writer | ~400 | 0.75–1 | EPIC-3 exit | pending |
 | T7 | S3, S4, S10, S13 | Implement `gentle-remote allow <workspace> [--device <name>]` over the signed per-phone registry schema (T18). Select the sole paired phone automatically; require a unique name when multiple phones are paired. Refuse zero phones, unknown or ambiguous names, and invalid workspaces without changing trust; test isolation and persistence. | writer | ~350 | 0.5–0.75 | T6, T18 | pending |
 | T8 | S2, S8, S10, S12 | Wire outbound relay control and data attach to `relay`, `host-identity`, `host-trust` and `e2ee`; exercise E2EE v2 only over the pinned relay, with no inbound listener. | writer | ~400 | 0.75–1 | T3, T6 | pending |
-| T9 | S2, S10, S12, S14 | Wire transcript-bound connection-device proof (distinct from the approval key) to real revocation and connection closure; serialize admission and registry reload, and test invalid proof, live closure and denied reconnect. | writer | ~400 | 0.75–1 | T7, T8, Q5 | pending |
+| T9 | S2, S10, S12, S14 | Wire transcript-bound connection-device proof (distinct from the approval key) to real revocation and connection closure; serialize admission and registry reload, and test invalid proof, live closure and denied reconnect. | writer | ~400 | 0.75–1 | T7, T8, T33 | pending |
 | T10 | S5, S9, S11, S13–S15 | Add read-only `session.list` using existing session discovery/feed and explicit DTOs; filter by verified workspace allowlist and hide unlisted metadata. | writer | ~300 | 0.5–0.75 | EPIC-1 M1, T7, T9 | pending |
 | T11 | S5, S9, S11, S13–S15 | Bridge `session.subscribe` through the authenticated `shell-client` stream; check workspace before any snapshot or event, carry epoch and revision, clean up on unsubscribe/disconnect, and test denied subscriptions. | writer | ~400 | 0.75–1 | T10 | pending |
-| T12 | S1, S2, S7, S10, S12, S14 | Build mobile scan-and-pair using the chosen connection-key storage, real attested approval-key registration and initial registry pin; show waiting, refused and confirmed states without granting access from the phone. | writer | ~400 | 0.75–1 | T2, T5, T9, T22, T25, Q5 | pending |
+| T12 | S1, S2, S7, S10, S12, S14 | Build mobile scan-and-pair using the chosen connection-key storage, real attested approval-key registration and initial registry pin; show waiting, refused and confirmed states without granting access from the phone. | writer | ~400 | 0.75–1 | T2, T5, T9, T22, T25, T34 | pending |
 | T13 | S5, S13, S15 | Build Gentle Mobile's session list and live read-only view from the wire DTOs; no controls or duplicate raw event mapping. The skeleton screens already follow the Gentle Shell look; the read-only design reference is Gentle Desktop (`Gentleman-Programming/gentle-shell-gpui` at `6809785a2ac1a139e18f8f8eebaa76e4eefbeaa6`): `docs/design-system.md` (principles, colour tokens, typography, spacing, motion, brand and icons), `docs/design-tokens.svg`, and `crates/app/themes` (`Gentle.json` and other themes). | writer | ~350 | 0.75–1 | T11, T12 | pending |
 | T14 | S6, S10, S12, S13, S15 | On network switch, do a new E2EE v2 handshake; re-prove device identity and recheck the pin, revocation and per-phone workspace access before receiving a fresh snapshot and revision/epoch. Discard stale data; no resume ticket. | writer | ~400 | 0.75–1 | T13, T25 | pending |
 | T15 | S1–S17 | Verify the deployed slice and rehearse positive/negative cases, including per-phone isolation; publish exact prompts, timeouts, stop points and redacted evidence checklist before the exit run. | verify | ~200 | 0.5–0.75 | T4, T5, T14, T24, T26 | pending |
@@ -47,7 +47,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T17 | S1–S17 | Finish `pair`/`allow` and deployment docs; link redacted evidence by exit criterion, leave unsupported claims pending, and record any approved epic-scope changes. | writer | ~200 | 0.25–0.5 | T16 | pending |
 | T18 | S3, S4, S10, S13 | Specify canonical workspace IDs and signed per-phone workspace entries, with owner-reviewed ADR/schema work as needed; extend the existing registry writer and verified loader, with no shadow store. | writer | ~400 | 0.5–0.75 | EPIC-3 exit, Q6 | pending |
 | T19 | S2, S12 | Prepare a throwaway Android connection-key capability probe and redacted output checks; do not reuse it in production. | writer | ~200 | 0.5–0.75 | T1 | done (this PR) |
-| T20 | S2, S12 | Samsung key capability probe: run T19 on the owner's phone before choosing connection-key storage or proof. | owner | ~0 | 0.25 | T5, T19 | pending |
+| T20 | S2, S12 | Samsung key capability probe: run T19 on the owner's phone before choosing connection-key storage or proof. | owner | ~0 | 0.25 | T5, T19 | done (`run.sh` exited 0; redacted result and uninstall, [L13](#l13)) |
 | T21 | S2, S10, S14 | Approval-key Expo module, part 1: implement Kotlin Keystore lifecycle (generate P-256, public key, delete), minSdk ≥ 30 and per-use authentication policy. | writer | ~400 | 0.75–1.25 | T2 | pending |
 | T22 | S2, S10, S14 | Approval-key Expo module, part 2: bind key generation and returned attestation chain to the real host challenge; pass attested SPKI and chain through EPIC-3 registration and fail closed on invalid proof. | writer | ~400 | 0.75–1.25 | T6, T21 | pending |
 | T23 | S2, S10, S14 | Approval-key Expo module, part 3: BiometricPrompt/CryptoObject-gated signing of a canonical displayed request rebuilt by the module, never intent-supplied bytes; test no-auth refusal, per-use auth and tamper rejection. No remote approval UI or RPC. | writer | ~400 | 1–1.5 | T21 | pending |
@@ -59,6 +59,9 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T29 | S1, S7 | Switch the mobile resolver, Metro and TypeScript to the in-tree pin. Preserve the app-local lazy entry, locked dependency resolution and explicit types; update build instructions and release notices. | writer | ~50–90 | — | T28 | done (this PR; L8) |
 | T30 | S1, S7 | Switch the EPIC-3 T23 Node harness to the same pin with its own pinned lockfile and a frozen, scripts-disabled install; preserve the test-only secure-random shim and Rust interop assertions. | writer | ~70–120 | — | T28 | done (this PR; L8) |
 | T31 | S1, S7 | Verify Android typecheck, Metro export, dev-client build and emulator self-check from a clean clone, and run EPIC-3 T23 against the Rust host in CI. Add live Android relay binary-frame correctness and performance parity checks for stock versus patched WebSocket receive. | writer | ~100–160 | — | T29, T30, T8 | pending |
+| T32 | S2, S12 | Draft the owner-reviewed ADR-0020 amendment: replace the Ed25519 connection-device proof with ECDSA P-256 (SHA-256), bound to the same E2EE v2 transcript hash and purpose, with a distinct versioned Gentle proof domain and no Ed25519 fallback. Specify DER SPKI for the P-256 public key and strict ASN.1 DER signatures to use standard Android Keystore/JCA encodings directly and avoid a phone-side raw conversion. Document the wire and signed-registry format impact and address ADR-0009 compatibility and review. | writer | ~90 | 0.25–0.5 | T20, Q5 (resolved) | pending |
+| T33 | S2, S12 | Implement host verification of the new connection-device proof in `crates/e2ee/src/proofs.rs` (`authenticate_device`); update affected device-key consumers and reuse the signed registry path. Add interoperable positive vectors and rejection vectors for wrong purpose, transcript or key, malformed DER and legacy proofs. | writer | ~250 | 0.5–0.75 | T32 (owner-reviewed amendment) | pending |
+| T34 | S1, S2, S7, S12 | Implement an Android Keystore P-256 connection key and transcript-bound proof for Gentle Mobile. Share the T21 Expo module where sensible, but keep a separate hardware-backed, non-exportable key without per-use authentication; refuse software fallback. Test the signing path against the host vectors and leave approval-key policy unchanged. | writer | ~250 | 0.25–0.75 | T21, T32 (owner-reviewed amendment), T33 (vectors) | pending |
 
 **T28:** `node scripts/vendor/orca.mjs verify` checks the snapshot without an upstream checkout. CI wiring pending owner decision.
 
@@ -68,7 +71,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 
 ## Estimate (proposed, not adopted; see L3)
 
-- EPIC-4 work breakdown: prior 9.25–13.25 developer-days + 3–5 for T21–T24 (transferred once from EPIC-6) + 0.5–0.75 for T18 + 0.5–0.75 for T19 + 0.75–1.25 for T25 = **14–21 developer-days**, plus **1.5–1.75 owner-days** (15.5–22.75 person-days). The estimate assumes a compatible connection-proof route; price any protocol change after Q5 rather than treating it as free.
+- EPIC-4 work breakdown: prior 9.25–13.25 developer-days + 3–5 for T21–T24 (transferred once from EPIC-6) + 0.5–0.75 for T18 + 0.5–0.75 for T19 + 0.75–1.25 for T25 = **14–21 developer-days**, plus **1.5–1.75 owner-days** (15.5–22.75 person-days). This breakdown predates Q5. T32–T34 add an estimated **1–2 developer-days** for the P-256 connection proof (ADR, host and phone). The addition is proposed only, outside the figures below, pending re-measurement per [L3](#l3); the implementation-plan baseline is unchanged.
 - EPIC-5 transfer: **4 developer-days** as a planning credit for the minimal transport and device-auth/revocation adapter (~2 d, T8–T9), initial/fresh pin integration (~1.25 d, T25 and its call sites), and connection-key handling in mobile pairing/reconnect (~0.75 d, portions of T12/T14). These days are already in the EPIC-4 breakdown; do not add them again. Resume tickets, signed mutations, full contract and generated schemas stay in EPIC-5.
 - Current → proposed: EPIC-4 **5 → 14–21**, EPIC-5 **8 → 4** (8 − 4), EPIC-6 **18–25 → 15–20** (18 − 3, 25 − 5) developer-days.
 - Transfers alone are neutral. The re-estimated read-only work leaves a residual **+2–7 developer-days**: low `14 + 4 + 15 − (5 + 8 + 18) = 2`; high `21 + 4 + 20 − (5 + 8 + 25) = 7`. Proposed v1 **100–128 developer-days** (98 + 2, 121 + 7); proposed serial critical path **85–109 days** (83 + 2, 102 + 7) because EPIC-4 → EPIC-5 → EPIC-6 are all serial. Owner time, decision waits and the separate Windows proposal are excluded. The current baselines remain in place until the owner confirms the proposal.
@@ -89,11 +92,11 @@ Completed on 2026-12-06 using T3b's [Docker owner-run table and commands](../../
 
 ### T5 — Enable USB debugging and install the dev client
 
-Use steps 1–3 of the [Samsung owner-run table](../../spikes/06-samsung-keys/README.md) with the prepared T1 dev client. Use step 5 to clean up if T20 is not run in the same sitting. T5 remains owner-run.
+Completed on 2026-12-06 using the [Samsung owner-run table](../../spikes/06-samsung-keys/README.md). See [L13](#l13) for the physical-phone dev-client result.
 
 ### T20 — Samsung key capability probe
 
-Use steps 4–5 of the same [Samsung owner-run table](../../spikes/06-samsung-keys/README.md) after T5. Send only the redacted JSON or the non-identifying stop message. T20 is pending; the emulator run in [L12](#l12) does not answer Q5.
+Completed on 2026-12-06 using the [Samsung owner-run table](../../spikes/06-samsung-keys/README.md). The physical-phone result in [L13](#l13), not the emulator run in [L12](#l12), informed Q5.
 
 ### T26 — Early approval-key attestation and authentication
 
@@ -119,7 +122,7 @@ Use steps 4–5 of the same [Samsung owner-run table](../../spikes/06-samsung-ke
 2. **Reconnect — Resolved (L2).** Fresh authenticated E2EE v2 connection and snapshot/revision/epoch; resume tickets remain EPIC-5.
 3. **Estimate — Deferred (L3).** The owner kept the current figures; re-measure the proposal once part of EPIC-4 is built, without weakening the exit criteria.
 4. **Integration — Resolved (L2).** Move only the minimal read-only transport, device authentication, revocation and pin work to EPIC-4.
-5. **Connection-key storage — Open (blocks T9/T12).** After T20, choose Keystore-wrapped Ed25519 (compatible proof, not hardware non-exportable Ed25519) or Keystore P-256 with an owner-reviewed proof protocol change. This connection key is distinct from the decided P-256 approval key.
+5. **Connection-key storage — Resolved ([L13](#l13)).** "P-256 in hardware on every phone (Recommended)". Use a separate Keystore connection key, not the P-256 approval key. T9 and T12 depend on the new proof work in T32–T34.
 6. **Folder access — Resolved (L2).** Signed per-phone workspaces; select the sole paired phone automatically or use `--device <name>` with multiple phones. **Open implementation detail (Q6, blocks T18):** confirm the canonical workspace identity against the Gentle Shell feed and the handling of moves or aliases; use an existing stable feed ID if available, otherwise propose a verified canonical path identity. A method name or lossy alias cannot stand in for a folder.
 
 ## Exit check
@@ -130,7 +133,7 @@ Use steps 4–5 of the same [Samsung owner-run table](../../spikes/06-samsung-ke
 | S6, S15 — Survives a network switch and resyncs after reconnect | pending | T14 tests and T16 step 5; fresh authenticated channel and snapshot with revision/epoch, then ordered live deltas. |
 | S2, S6, S10, S14 — Pairing without local confirmation rejected | pending | T6 tests and T16 step 2; no trust write or session data. |
 | S3, S5, S6, S13 — Non-allowlisted subscription rejected | pending | T10–T11 tests and T16 step 4; hidden from list and direct subscribe denied. |
-| S1, S4, S6–S8, S11–S12, S16–S17 — Permanent code, no debug pairing path | pending | T1–T15, T17–T18 and T21–T26: tested dev-client subset and ADR, real relay/issuer, tested documented CLI, E2EE v2, authenticated local stream real Samsung attestation and active revocation; no fixtures in the production path. |
+| S1, S4, S6–S8, S11–S12, S16–S17 — Permanent code, no debug pairing path | pending | T1–T15, T17–T18, T21–T26 and T32–T34: tested dev-client subset and ADR, real relay/issuer, tested documented CLI, E2EE v2, authenticated local stream real Samsung attestation and active revocation; no fixtures in the production path. |
 
 ## Log
 - L1 (2026-12-05, owner): Relay host: “A Linux VPS I own or will rent”. Android phone: “Samsung Galaxy, Android 14 or later”. App build: “Locally on this Mac, installed over USB (Recommended)”. For attended tests: “if you need me to run a test as human, please explain me what to do, because you said "run T24", I did, but I had zero visibility of what was expected and when accept and when break with crtl+c, thats why I asked you to run it. But I can do it if you share the plan before hand”.
@@ -235,3 +238,24 @@ Final fix-round verification: the stubbed runner and JVM tests passed. The headl
 Known limits (per the owner decision above; validator of `review-06a99680e42e990b` found no regression): the P-256 fallback behaviour (keep the generating backend's measurements, mark the aggregate `failed`) is implemented and its two helper decisions are JVM-tested, but there is no record-level test of the merged P-256 JSON for the StrongBox-indeterminate plus fallback-unsupported-signing combination; it can only be exercised on hardware with that failure pattern.
 
 Slice boundary: T19 exceeded the ~400-authored-line batch target (about 612 lines across six commits at `68014d6`) because of review-driven hardening of the throwaway runner; no production scope was added.
+
+### L13
+
+T5/T20 (2026-12-06; S1, S2, S7, S12): the owner performed the phone steps and the agent ran the Mac commands.
+
+- **Phone:** Samsung SM-A226BR (Galaxy A22 5G), Android 13 (API 33), not the “Samsung Galaxy, Android 14 or later” reported in L1. Security patch: 2023-06-01. Hardware Keystore feature version 4 (Keymaster 4, not KeyMint); no StrongBox.
+- **USB:** The Mac initially did not see the phone through the Dell D6000 dock and cable. A direct connection fixed detection. The owner authorized USB debugging with **Always allow** unticked.
+- **T5 — done:** The first dev-client rebuild failed with PKIX errors: this Mac's Zscaler TLS interception made the JDK reject Gradle downloads. The owner turned Zscaler off, and the rebuild succeeded (APK: 63,929,558 bytes). The agent installed it for foreground Android user 0 and launched the dev client through Metro with `adb reverse`. Logcat showed `Gentle Mobile self-check PASS`.
+- **T20 — done:** The first probe install failed with `INSTALL_FAILED_OLDER_SDK` (requires 34, current 33). This branch lowered the probe's min SDK from 34 to 33; target SDK stays 34. API 33 provides everything this probe uses, including Keystore Ed25519 on this phone, `KeyInfo.getSecurityLevel` (API 31) and `KeyStoreException.getNumericErrorCode` (API 33). `run.sh` exited 0, emitted one redacted JSON record and uninstalled the probe:
+
+```json
+{"model":"SM-A226BR","android":"13","securityPatch":"2023-06-01","strongBoxFeature":false,"hardwareKeystoreVersion":4,"ed25519":{"status":"supported","generated":true,"level":"software","nonExportable":true,"signs":true},"aes256Gcm":{"status":"supported","level":"tee","roundTrip":true},"p256":{"status":"supported","generated":true,"level":"tee","nonExportable":true,"signs":true,"perUseAuth":true,"attestation":{"chainLength":4,"rootSubject":"2.5.4.5=#131066393230303965383533623662303435"}}}
+```
+
+Ed25519 was available only in software; AES-256-GCM and P-256 were TEE-backed. The probe demonstrated per-use authentication support, not a post-authentication signature. The four-certificate attestation chain ended at the Google hardware attestation root: the subject decodes to `serialNumber=f92009e853b6b045` (a CA serial, not a device identifier). This probe did not perform production attestation validation.
+
+**Q5 owner decision:** "P-256 in hardware on every phone (Recommended)".
+
+Option description: "Same protection on all phones: the key never leaves the secure hardware. Costs an ADR-0020 change (P-256 device proof), our own proof code instead of Orca's, and host changes: ~1–2 extra days (estimate). Your current phone can be used for testing."
+
+The owner added: "I can switch to a modern device if need it". A newer device such as a Pixel 8 or Galaxy S23 or later would allow StrongBox testing; this run establishes TEE capability on the Samsung, not StrongBox. T32–T34 track the new work. The ~1–2 day addition is proposed only, pending re-measurement per [L3](#l3).
