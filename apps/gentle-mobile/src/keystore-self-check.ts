@@ -1,7 +1,10 @@
+import AsyncStorage from '@react-native-async-storage/async-storage'
+import { getRandomBytes } from 'expo-crypto'
 import { Platform } from 'react-native'
 import { keystore, keystoreErrorCode, type KeyPolicy, type KeyProfile } from './keystore'
 
 const tag = 'GentleKeystore self-check'
+const pendingOrdinaryAlias = 'gentle.selfcheck.pendingOrdinaryAlias'
 let inFlight: Promise<string> | undefined
 
 // DER SubjectPublicKeyInfo prefix for an uncompressed P-256 key (id-ecPublicKey, prime256v1).
@@ -43,9 +46,49 @@ function rejectsReserved(operation: Promise<unknown>): Promise<boolean> {
   return operation.then(() => false, error => keystoreErrorCode(error) === 'ERR_ALIAS_RESERVED')
 }
 
+async function clearOrdinaryAlias(alias: string): Promise<void> {
+  await keystore.delete(alias)
+  if (await keystore.publicKey(alias) !== null) throw new Error('Ordinary key remains after deletion')
+  await AsyncStorage.removeItem(pendingOrdinaryAlias)
+}
+
+async function recoverOrdinaryAlias(): Promise<boolean> {
+  try {
+    const alias = await AsyncStorage.getItem(pendingOrdinaryAlias)
+    if (alias !== null) {
+      // Never direct deletion at an arbitrary alias from storage.
+      if (!/^gentle-ordinary-check-(connection|approval)-[0-9a-f]{32}$/.test(alias)) return false
+      await clearOrdinaryAlias(alias)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function checkOrdinaryLifecycle(profile: KeyProfile): Promise<boolean> {
+  try {
+    // Do not overwrite an alias left pending by an earlier profile.
+    if (await AsyncStorage.getItem(pendingOrdinaryAlias) !== null) return false
+    const suffix = Array.from(getRandomBytes(16), byte => byte.toString(16).padStart(2, '0')).join('')
+    const alias = `gentle-ordinary-check-${profile}-${suffix}`
+    if (await keystore.publicKey(alias) !== null) return false
+    await AsyncStorage.setItem(pendingOrdinaryAlias, alias)
+    try {
+      const { spki } = await keystore.generate(profile, alias)
+      return !!spki && await keystore.publicKey(alias) === spki
+    } finally {
+      await clearOrdinaryAlias(alias)
+    }
+  } catch {
+    return false
+  }
+}
+
 async function checkProfile(profile: KeyProfile): Promise<string> {
   // Reserved for this debug-only check. Never use these aliases for production keys.
   const alias = `gentle-selfcheck-${profile}`
+  const probeAlias = `gentle-policy-probe-${profile}`
   const checkAbsent = async () => {
     if (await keystore.publicKey(alias) !== null || await keystore.securityLevel(alias) !== null) {
       throw new Error('Key remains after deletion or refusal')
@@ -58,7 +101,8 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
   // reservation is asserted here rather than only on the emulator-only probe path.
   if (!await rejectsReserved(keystore.generate(profile, alias)) ||
       !await rejectsReserved(keystore.delete(alias)) ||
-      !await rejectsReserved(keystore.delete(`gentle-policy-probe-${profile}`))) {
+      !await rejectsReserved(keystore.generate(profile, probeAlias)) ||
+      !await rejectsReserved(keystore.delete(probeAlias))) {
     return 'FAIL(reserved)'
   }
   let generated
@@ -94,7 +138,9 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
     await keystore.debugSelfCheckDelete(profile)
   }
   await checkAbsent()
-  return policyMatches ? `PASS (${generated.securityLevel})` : 'FAIL(policy)'
+  if (!policyMatches) return 'FAIL(policy)'
+  if (!await checkOrdinaryLifecycle(profile)) return 'FAIL(ordinary)'
+  return `PASS (${generated.securityLevel})`
 }
 
 export function runKeystoreSelfCheck(): Promise<string> {
@@ -117,11 +163,12 @@ async function checkConnectionPolicyProbe(): Promise<string> {
 }
 
 async function checkProfiles(): Promise<string> {
+  const recovered = await recoverOrdinaryAlias()
   const results: string[] = []
   for (const profile of ['connection', 'approval'] as const) {
     let result: string
     try {
-      result = await checkProfile(profile)
+      result = recovered ? await checkProfile(profile) : 'FAIL(ordinary)'
     } catch (error) {
       result = `FAIL (${keystoreErrorCode(error)})`
     }
