@@ -3,6 +3,19 @@ import { keystore, keystoreErrorCode, type KeyPolicy, type KeyProfile } from './
 const tag = 'GentleKeystore self-check'
 let inFlight: Promise<string> | undefined
 
+// DER SubjectPublicKeyInfo prefix for an uncompressed P-256 key (id-ecPublicKey, prime256v1).
+const P256_SPKI_PREFIX = '3059301306072a8648ce3d020106082a8648ce3d03010703420004'
+
+function isP256Spki(base64: string): boolean {
+  let hex = ''
+  try {
+    for (const char of atob(base64)) hex += char.charCodeAt(0).toString(16).padStart(2, '0')
+  } catch {
+    return false
+  }
+  return hex.length === 91 * 2 && hex.startsWith(P256_SPKI_PREFIX)
+}
+
 function hasExpectedPolicy(profile: KeyProfile, policy: KeyPolicy | null): boolean {
   if (!policy) return false
   if (profile === 'connection') {
@@ -14,7 +27,9 @@ function hasExpectedPolicy(profile: KeyProfile, policy: KeyPolicy | null): boole
     policy.userAuthenticationValidityDurationSeconds === 0 &&
     policy.authenticators.includes('biometric-strong') &&
     policy.authenticators.includes('device-credential') &&
-    !policy.authenticators.includes('unknown')
+    !policy.authenticators.includes('unknown') &&
+    // Credential fallback stays valid after a new fingerprint, so enrollment must not invalidate.
+    policy.invalidatedByBiometricEnrollment === false
 }
 
 async function checkProfile(profile: KeyProfile): Promise<string> {
@@ -47,7 +62,7 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
     } catch (error) {
       if (keystoreErrorCode(error) !== 'ERR_ALIAS_EXISTS') throw error
     }
-    if (!generated.spki || await keystore.publicKey(alias) !== generated.spki ||
+    if (!generated.spki || !isP256Spki(generated.spki) || await keystore.publicKey(alias) !== generated.spki ||
         await keystore.securityLevel(alias) !== generated.securityLevel) {
       throw new Error('Keystore round trip mismatch')
     }
