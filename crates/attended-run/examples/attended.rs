@@ -1,3 +1,6 @@
+//! Test-only registry ceremony. Older ceremony directories using production `GRRG` magic
+//! cannot be resumed. Start a fresh ceremony directory for the `GRTS` fixture path.
+
 #[path = "../../pairing/tests/support/registry_keys.rs"]
 mod registry_keys;
 
@@ -5,7 +8,9 @@ use gentle_remote_host_signer::{
     BlobError, KdfParams, PassphrasePrompt, PassphraseSigner, SignError, Signer, SoftwareSigner,
     TerminalPrompt, prove_rotation, read_blob, write_blob_new,
 };
-use gentle_remote_host_trust::{PhoneCheckError, PhoneRefusal, StartError, check_phone_pin};
+use gentle_remote_host_trust::{
+    PhoneCheckError, PhoneRefusal, StartError, check_fixture_phone_pin,
+};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_phone_pin::Pin;
 use gentle_remote_registry_writer::{
@@ -216,7 +221,8 @@ impl Ceremony<'_> {
                 } else {
                     let pin = Pin::decode(&read_blob(&path)?).ok_or("invalid pin file")?;
                     let chain = load_fixture(&registry).map_err(StartError::from)?;
-                    let caught_up = check_phone_pin(&chain, &pin).map_err(PhoneCheckError::from)?;
+                    let caught_up =
+                        check_fixture_phone_pin(&chain, &pin).map_err(PhoneCheckError::from)?;
                     println!(
                         "Pin accepted at counter {} (pinned at {})",
                         caught_up.head.counter(),
@@ -238,6 +244,36 @@ impl Ceremony<'_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn saved_fixture_pin_is_accepted_after_rotation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ceremony = Ceremony {
+        dir: dir.path(),
+        test_generation: Some(0),
+    };
+    let command = |words: &[&str]| {
+        let args = words.iter().map(|word| (*word).into()).collect::<Vec<_>>();
+        ceremony.run(&args, false)
+    };
+    command(&["setup"])?;
+    command(&["pin-save", "phone"])?;
+    command(&["rotate"])?;
+    command(&["pin-check", "phone"])?;
+
+    let pin = Pin::decode(&read_blob(&dir.path().join("pin-phone.bin"))?).unwrap();
+    let chain = load_fixture(&dir.path().join("registry.bin"))?;
+    let caught_up = check_fixture_phone_pin(&chain, &pin)?;
+    assert_eq!(pin.counter, 1);
+    assert_eq!(caught_up.head.counter(), 2);
+    assert_ne!(pin.key, *caught_up.head.key());
+    assert_eq!(caught_up.records.len(), 1);
+    assert!(matches!(
+        gentle_remote_host_trust::check_phone_pin(&chain, &pin),
+        Err(PhoneRefusal::WrongDomain)
+    ));
+    Ok(())
 }
 
 fn run(args: &[String]) -> Result<ExitCode> {
