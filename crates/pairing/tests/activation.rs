@@ -30,10 +30,7 @@ fn device_proof(session: &[u8; 32]) -> Vec<u8> {
 }
 
 fn grant(n: u8) -> Grant {
-    Grant {
-        transport: Transport::Direct,
-        transcript_hash: [n; 32],
-    }
+    Grant::for_tests(Transport::Direct, [n; 32])
 }
 
 fn request(level: ClaimedSecurityLevel) -> RegistrationRequest {

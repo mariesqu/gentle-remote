@@ -511,7 +511,7 @@ impl PendingDevices {
 
     /// Start the pending state for the session that spent an invite.
     pub fn admit(&mut self, grant: Grant) -> Result<(), ActivationError> {
-        if self.is_pending(&grant.transcript_hash) {
+        if self.is_pending(grant.transcript_hash()) {
             return Err(ActivationError::Duplicate);
         }
         if self.entries.len() >= self.capacity {
@@ -562,7 +562,7 @@ impl PendingDevices {
         if entry.device_key.is_some() {
             return Err(ActivationError::DeviceKeyAlreadyBound);
         }
-        let key = authenticate_device(&entry.grant.transcript_hash, public_key, proof)
+        let key = authenticate_device(entry.grant.transcript_hash(), public_key, proof)
             .map_err(|_| ActivationError::BadDeviceProof)?;
         entry.device_key = Some(key);
         Ok(())
