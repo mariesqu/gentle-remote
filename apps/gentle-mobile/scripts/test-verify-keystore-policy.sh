@@ -52,5 +52,18 @@ sequence wrong-api 1 "$connection" "${readback/api=36/api=37}" "$probe" "$approv
 sequence twice 1 "${clean[@]}" "${clean[@]}"
 sequence unrelated 1 "${clean[@]}" 'unexpected self-check message'
 
+adb_failed() { return 7; }
+adb_busy() { printf 'List of devices attached\nemulator-5580\tdevice\n'; }
+adb_free() { echo 'List of devices attached'; }
+stub_launch() { echo 'LAUNCHED'; }
+inventory() {
+  local rc=0 out
+  out=$(launch_if_free "$1" emulator-5580 fixture stub_launch) || rc=$?
+  result "$1" "$2" "$rc:$out"
+}
+inventory adb_failed '2:FAIL fixture: adb devices failed'
+inventory adb_busy '1:FAIL fixture: emulator-5580 already in use'
+inventory adb_free '0:LAUNCHED'
+
 echo "$((total - failed))/$total fixtures passed"
 [ "$failed" = 0 ]

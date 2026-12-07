@@ -35,6 +35,17 @@ check_sequence() {
   [ "$actual" = "$expected"$'\n' ]
 }
 
+launch_if_free() {
+  local adb=$1 serial=$2 avd=$3 inventory
+  shift 3
+  inventory=$("$adb" devices) || { echo "FAIL $avd: adb devices failed"; return 2; }
+  if grep -q "^$serial[[:space:]]" < <(printf '%s\n' "$inventory"); then
+    echo "FAIL $avd: $serial already in use"
+    return 1
+  fi
+  "$@"
+}
+
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 set -u
 [ $# -gt 0 ] || { echo "usage: $0 <avd> [<avd> ...]" >&2; exit 2; }
@@ -76,9 +87,14 @@ done
 [ "$ready" = 1 ] || { echo 'this run'"'"'s bundler did not start' >&2; exit 2; }
 metro_alive() { kill -0 "$metro" 2>/dev/null; }
 fail() { echo "FAIL $avd: $1"; failed=1; stop_emu; }
+start_emulator() {
+  "$ANDROID_HOME/emulator/emulator" -avd "$1" -port "$PORT" -no-window -no-audio -no-snapshot -no-boot-anim >/dev/null 2>&1 & emu=$!
+}
 for avd in "$@"; do
-  if "$ADB" devices | grep -q "^$SERIAL[[:space:]]"; then echo "FAIL $avd: $SERIAL already in use"; failed=1; continue; fi
-  "$ANDROID_HOME/emulator/emulator" -avd "$avd" -port "$PORT" -no-window -no-audio -no-snapshot -no-boot-anim >/dev/null 2>&1 & emu=$!
+  launch_if_free "$ADB" "$SERIAL" "$avd" start_emulator "$avd" || {
+    [ "$?" != 2 ] || exit 1
+    failed=1; continue
+  }
   booted=0
   for _ in $(seq 1 120); do
     kill -0 "$emu" 2>/dev/null || break
