@@ -143,22 +143,31 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
     .map_err(|_| "could not display attachment status".into())
 }
 
+async fn report_error(message: String) -> ExitCode {
+    let write = pair_transport::display(move || writeln!(io::stderr(), "{message}"));
+    let _ = timeout(Duration::from_secs(2), write).await;
+    ExitCode::FAILURE
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mut session = None;
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
     let result = tokio::select! {
         biased;
-        signal = tokio::signal::ctrl_c() => {
+        signal = &mut interrupt => {
             if signal.is_ok() {
                 return pair_transport::cancel(session).await;
             }
-            Err("could not listen for cancellation".into())
+            return report_error("could not listen for cancellation".into()).await;
         }
         result = async {
             // Test the CLI's actual writer and signal loop without making a network connection.
             #[cfg(all(unix, debug_assertions, feature = "cli-test-transport"))]
-            if std::env::var_os("GENTLE_REMOTE_TEST_BLOCKED_OFFER").is_some() {
-                return display_offer(Instant::now() + Duration::from_secs(30), || {
+            if let Some(mode) = std::env::var_os("GENTLE_REMOTE_TEST_BLOCKED_OFFER") {
+                let ms = if mode == "timeout" { 100 } else { 30_000 };
+                return display_offer(Instant::now() + Duration::from_millis(ms), || {
                     eprintln!("writing test offer");
                     io::stdout().lock().write_all(&vec![b'x'; 1 << 20])
                 }).await;
@@ -169,8 +178,12 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
+            drop(session);
+            tokio::select! {
+                biased;
+                _ = &mut interrupt => ExitCode::from(130),
+                code = report_error(message) => code,
+            }
         }
     }
 }

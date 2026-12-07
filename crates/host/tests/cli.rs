@@ -85,3 +85,34 @@ async fn sigint_exits_while_offer_output_is_blocked() {
         .unwrap();
     assert_eq!(status.code(), Some(130));
 }
+
+#[cfg(all(unix, debug_assertions, feature = "cli-test-transport"))]
+#[tokio::test]
+async fn blocked_stderr_after_offer_timeout_is_bounded_and_cancellable() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    for code in [130, 1] {
+        let (_unread, pipe) = std::io::pipe().unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+            .env("GENTLE_REMOTE_TEST_BLOCKED_OFFER", "timeout")
+            .stdout(pipe.try_clone().unwrap())
+            .stderr(pipe)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        if code == 130 {
+            // The offer expires at 100 ms; interrupt while the error writer is blocked.
+            let grace = Duration::from_millis(500);
+            assert!(timeout(grace, child.wait()).await.is_err());
+            let pid = child.id().unwrap().to_string();
+            let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+            assert!(sent.success());
+        }
+        let status = timeout(Duration::from_secs(3), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("blocked stderr exit {code} timed out"))
+            .unwrap();
+        assert_eq!(status.code(), Some(code));
+    }
+}
