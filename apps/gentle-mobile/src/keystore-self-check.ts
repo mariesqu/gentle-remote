@@ -1,20 +1,26 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
+import { bytesToHex } from '@noble/hashes/utils'
 import { getRandomBytes } from 'expo-crypto'
 import { Platform } from 'react-native'
-import { keystore, keystoreErrorCode, type KeyPolicy, type KeyProfile } from './keystore'
+import { P256_SPKI_PREFIX, verifyConnectionProof } from './connection-proof'
+import { connectionProof, keystore, keystoreErrorCode, type KeyPolicy, type KeyProfile } from './keystore'
 import { checkPendingGeneration, recoverPendingAlias } from './pending-alias'
 
 const tag = 'GentleKeystore self-check'
 const pendingOrdinaryAlias = 'gentle.selfcheck.pendingOrdinaryAlias'
 let inFlight: Promise<string> | undefined
 
-// DER SubjectPublicKeyInfo prefix for an uncompressed P-256 key (id-ecPublicKey, prime256v1).
-const P256_SPKI_PREFIX = '3059301306072a8648ce3d020106082a8648ce3d03010703420004'
+const proofChallenge = 'a5'.repeat(32)
+const proofTranscriptHash = new Uint8Array(32).fill(0x5a)
+
+function spkiHex(base64: string): string {
+  return bytesToHex(Uint8Array.from(atob(base64), ch => ch.charCodeAt(0)))
+}
 
 function isP256Spki(base64: string): boolean {
-  let hex = ''
+  let hex: string
   try {
-    for (const char of atob(base64)) hex += char.charCodeAt(0).toString(16).padStart(2, '0')
+    hex = spkiHex(base64)
   } catch {
     return false
   }
@@ -156,15 +162,34 @@ async function checkConnectionPolicyProbe(): Promise<string> {
   return 'FAIL(policy-probe)'
 }
 
+async function checkConnectionProof(): Promise<string> {
+  const alias = 'gentle-selfcheck-connection'
+  if (!await rejectsReserved(keystore.generateConnection(alias, proofChallenge))) {
+    throw new Error('Attested generation accepted a reserved alias')
+  }
+  const key = await keystore.debugSelfCheckGenerateConnection(proofChallenge)
+  try {
+    if (!key.attestationChain.length || !key.leafMatches) throw new Error('Attestation leaf mismatch')
+    const spki = spkiHex(key.spki)
+    const sig = await connectionProof(alias, proofTranscriptHash)
+    if (!verifyConnectionProof(spki, proofTranscriptHash, sig)) throw new Error('Invalid connection proof')
+    return `connection-proof: spki=${spki} transcript=${bytesToHex(proofTranscriptHash)} sig=${sig}`
+  } finally {
+    await keystore.debugSelfCheckDelete('connection')
+    if (await keystore.publicKey(alias) !== null) throw new Error('Connection proof key remains')
+  }
+}
+
 async function checkNonDebuggable(): Promise<string> {
   const outcomes = await Promise.allSettled([
     keystore.debugSelfCheckGenerate('connection'),
     keystore.debugSelfCheckDelete('connection'),
     keystore.debugPolicyProbe('connection'),
+    keystore.debugSelfCheckGenerateConnection(proofChallenge),
   ])
   const refused = outcomes.every(result =>
     result.status === 'rejected' && keystoreErrorCode(result.reason) === 'ERR_UNSUPPORTED')
-  const line = refused ? 'non-debuggable: ERR_UNSUPPORTED x3' : 'non-debuggable: FAIL(non-debuggable)'
+  const line = refused ? 'non-debuggable: ERR_UNSUPPORTED x4' : 'non-debuggable: FAIL(non-debuggable)'
   console.log(`${tag} ${line}`)
   return line
 }
@@ -180,9 +205,18 @@ async function checkProfiles(): Promise<string> {
     } catch (error) {
       result = `FAIL (${keystoreErrorCode(error)})`
     }
+    let proofLine: string | undefined
+    if (profile === 'connection' && result.startsWith('PASS (')) {
+      try {
+        proofLine = await checkConnectionProof()
+      } catch {
+        result = 'FAIL(proof)'
+      }
+    }
     const line = `${profile}: ${result}`
     console.log(`${tag} ${line}`)
     results.push(line)
+    if (proofLine) console.log(`${tag} ${proofLine}`)
     if (__DEV__ && profile === 'connection' && result === 'ERR_SOFTWARE_ONLY') {
       const probeLine = `connection-policy: ${await checkConnectionPolicyProbe()}`
       console.log(`${tag} ${probeLine}`)
