@@ -24,9 +24,8 @@
 //!   a plain hello. Events for a slow receiver are bounded: overflow is announced by
 //!   [`HostEvent::Dropped`]. Token fetches for refreshes run beside the socket, never blocking pongs.
 //!
-//! Integration tests against the real relay live in `crates/relay-it`. Not here yet: data-leg/splice
-//! handling. The seam is [`control::ControlEvent::Message`] (raw `connection-open` frames and other
-//! control messages) plus [`control::ControlSession::send`].
+//! Integration tests against the real relay live in `crates/relay-it`. Callers receive raw
+//! `conn-open` messages and attach outbound using [`ControlSession::attach_data`].
 
 pub mod assign;
 pub mod backoff;
@@ -39,7 +38,8 @@ pub mod supervisor;
 pub use assign::{Assignment, assign, http_client};
 pub use backoff::BackoffConfig;
 pub use control::{
-    ActiveInfo, CloseReason, ControlConfig, ControlEvent, ControlSession, ResumeState, connect,
+    ActiveInfo, CloseReason, ControlConfig, ControlEvent, ControlSession, DataSocket, ResumeState,
+    connect,
 };
 pub use identity::{HostIdentity, TokenError, TokenIdentity, TokenProvider};
 pub use origin::TransportPolicy;

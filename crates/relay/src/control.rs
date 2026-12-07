@@ -35,7 +35,8 @@ use crate::{
     random_unit,
 };
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type DataSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Ws = DataSocket;
 
 const CAPABILITIES_HEADER: &str = "x-orca-host-capabilities";
 const LEASE_HEADER: &str = "x-orca-relay-assignment-lease";
@@ -166,6 +167,7 @@ impl fmt::Debug for ControlEvent {
 
 pub struct ControlSession<P> {
     ws: Ws,
+    cell_url: String,
     provider: Arc<P>,
     identity: TokenIdentity,
     cfg: ControlConfig,
@@ -227,13 +229,13 @@ fn note_floor_warning(
 }
 
 /// `http(s)://host` → `ws(s)://host/v1/host/control`, touching nothing else.
-fn control_url(cell_url: &str) -> Result<String, RelayError> {
+fn ws_url(cell_url: &str, path: &str) -> Result<String, RelayError> {
     let rest = cell_url
         .strip_prefix("https://")
         .map(|r| ("wss://", r))
         .or_else(|| cell_url.strip_prefix("http://").map(|r| ("ws://", r)))
         .ok_or(RelayError::Protocol("cellUrl is not http(s)"))?;
-    Ok(format!("{}{}{CONTROL_PATH}", rest.0, rest.1))
+    Ok(format!("{}{}{path}", rest.0, rest.1))
 }
 
 fn text_frame(v: &Value) -> Message {
@@ -303,7 +305,7 @@ async fn dial<P: TokenProvider>(
     let identity =
         TokenIdentity::parse(&token).map_err(|e| RelayError::MalformedToken(e.0.clone()))?;
 
-    let mut req = control_url(&assignment.cell_url)?
+    let mut req = ws_url(&assignment.cell_url, CONTROL_PATH)?
         .into_client_request()
         .map_err(transport)?;
     let h = req.headers_mut();
@@ -363,6 +365,7 @@ async fn dial<P: TokenProvider>(
     let now = Instant::now();
     let mut session = ControlSession {
         ws,
+        cell_url: assignment.cell_url.clone(),
         provider: Arc::clone(provider),
         identity,
         cfg: cfg.clone(),
@@ -447,7 +450,7 @@ async fn handshake(
                     organization_id: identity.org.as_deref().unwrap_or_default(),
                     relay_host_id: host.relay_host_id(),
                     host_public_key: *host.public_key(),
-                    host_secret_key: host.secret_key(),
+                    host_keys: host.keys(),
                     assignment_epoch: assignment.assignment_epoch,
                     previous_generation: resume.map(|r| r.generation),
                     resume_requested: resume.is_some(),
@@ -505,6 +508,39 @@ fn parse_ack(v: &Value) -> Result<(ActiveInfo, Secret), RelayError> {
 }
 
 impl<P: TokenProvider> ControlSession<P> {
+    /// Open the outbound data leg on this control session's cell and generation.
+    pub async fn attach_data(&self, conn_id: &str, ticket: &str) -> Result<DataSocket, RelayError> {
+        if conn_id.is_empty()
+            || !conn_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            || ticket.is_empty()
+        {
+            return Err(RelayError::Protocol("invalid data attachment"));
+        }
+        let url = ws_url(&self.cell_url, &format!("/v1/host/data/{conn_id}"))?;
+        let cfg = WebSocketConfig::default()
+            .max_message_size(Some(self.cfg.max_frame_bytes))
+            .max_frame_size(Some(self.cfg.max_frame_bytes));
+        let work = async {
+            let (mut ws, _) = connect_async_with_config(url, Some(cfg), true)
+                .await
+                .map_err(|_| RelayError::Protocol("data socket upgrade failed"))?;
+            ws.send(text_frame(&json!({
+                "type": "host-data-auth", "v": 1, "connTicket": ticket, "generation": self.generation()
+            })))
+            .await
+            .map_err(|_| RelayError::Protocol("data authentication send failed"))?;
+            Ok(ws)
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(RelayError::Cancelled),
+            result = tokio::time::timeout(self.cfg.handshake_timeout, work) =>
+                result.map_err(|_| RelayError::HandshakeTimeout)?,
+        }
+    }
+
     pub fn active(&self) -> &ActiveInfo {
         &self.active
     }

@@ -1,0 +1,83 @@
+// Reuse the pinned Orca/issuer fixture without shipping it in the host.
+#[path = "../../relay-it/tests/common/mod.rs"]
+mod common;
+
+use std::time::Duration;
+
+use common::{Fixture, within};
+use futures_util::{SinkExt, StreamExt};
+use gentle_remote_host::pair_transport;
+use gentle_remote_host_identity::HostIdentityStore;
+use gentle_remote_relay::{ControlConfig, HostIdentity, TransportPolicy};
+use serde_json::{Value, json};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build; see crates/relay-it/README.md"]
+async fn pair_attaches_outbound_and_drop_does_not_persist_pairing() {
+    require_env!();
+    let fx = Fixture::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let identity_path = dir.path().join("identity");
+    let store = HostIdentityStore::new(&identity_path);
+    let public = *store.create().unwrap().public_key();
+    let host = HostIdentity::from_keys(store.load().unwrap());
+    let provider = common::KeyProvider::new(&fx.issuer.store, &host, 600);
+    let cfg = ControlConfig {
+        transport: TransportPolicy {
+            allow_insecure_loopback: true,
+            ..TransportPolicy::default()
+        },
+        ..ControlConfig::default()
+    };
+    let (mut session, offer) = within(
+        30,
+        "create relay invite",
+        pair_transport::begin(&fx.relay.origin, &host, provider, &cfg),
+    )
+    .await
+    .unwrap();
+    assert_eq!(offer.relay_host_id, host.relay_host_id());
+    assert!(offer.invite_expires_at > common::unix_now() * 1000);
+
+    let mut phone = within(
+        15,
+        "phone dial",
+        connect_async(format!(
+            "ws://127.0.0.1:{}/v1/connect/{}",
+            fx.relay.port,
+            host.relay_host_id()
+        )),
+    )
+    .await
+    .unwrap()
+    .0;
+    within(
+        15,
+        "phone auth",
+        phone.send(Message::text(
+            json!({
+                "type":"relay-auth", "v":1, "mode":"connect", "credential":offer.invite_token
+            })
+            .to_string(),
+        )),
+    )
+    .await
+    .unwrap();
+    let data = pair_transport::attach(&mut session, Duration::from_secs(15))
+        .await
+        .unwrap();
+    let hello = within(15, "phone relay hello", phone.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let frame: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+    assert!(frame["type"] == "relay-hello");
+
+    drop(data);
+    drop(session);
+    let closed = within(15, "phone disconnection", phone.next()).await;
+    assert!(!matches!(closed, Some(Ok(message)) if !message.is_close()));
+    assert_eq!(*store.load().unwrap().public_key(), public);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
