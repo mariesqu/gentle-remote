@@ -354,7 +354,8 @@ impl RegistrationRequest {
 /// What the trust store persists after a positive confirmation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TrustedDevice {
-    /// Ed25519 key authenticated by the granting session, not supplied by registration.
+    /// P-256 connection key (canonical DER SPKI, ADR-0020 Amendment 1) authenticated by the
+    /// granting session, not supplied by registration.
     pub device_key: DeviceKey,
     pub approval_key: ApprovalKey,
     pub claimed_level: ClaimedSecurityLevel,
