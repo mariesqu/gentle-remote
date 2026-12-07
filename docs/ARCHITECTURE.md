@@ -19,7 +19,7 @@ Glossary: `gentle-remote` is the Rust host daemon and CLI; `shell-client` is the
 - relay: director, cell, framing, secure channel, pairing, reconnect and shutdown.
 - remote: device registry, authorization, dispatch and subscription lifecycle.
 - shell-client: feed client (snapshot, inbox, outbox) and client of the bridge extension channel.
-- host binary: `gentle-remote` daemon and CLI.
+- `crates/host`: the `gentle-remote` host CLI. The first `pair` slice prints a terminal offer and attaches outbound to the relay; it does not grant device trust.
 
 No GPUI. No session ownership in Rust: each Gentle Shell process owns its session; the host only observes and commands it through the feed and the extension. Bounded queues and resync for slow clients. Proposed dependencies: tokio, tokio-tungstenite, rustls, reqwest, serde, tokio-util, keyring, secrecy, zeroize, tracing, thiserror, schemars, ts-rs, proptest. Select crypto libraries only after audit.
 ```mermaid

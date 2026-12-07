@@ -341,3 +341,21 @@ Verification (2026-12-07, run by the orchestrator; the owner approved the locked
 Owner decision (2026-12-07):
 
 > Q: T34 is proven on the phone side (hardware signing, locked and unlocked, accepted by the host verifier) but its text also includes the real pairing challenge, sending the attestation chain with the proof, and a real locked reconnect, which need pairing and reconnect that don't exist yet. How should the plan record that? A: "Move those 3 checks to the later tasks (Recommended)". Mark T34 done for the phone side; add the real-challenge and send-the-chain checks to T6/T22 (pairing) and the real locked reconnect to T14; estimates unchanged.
+
+### L21
+
+Owner decisions (2026-12-07):
+
+> "Where should the `gentle-remote` command live?": "New crate crates/host (Recommended)".
+>
+> "How should `gentle-remote pair` show the pairing code?": "Terminal QR via `qrcode` crate (Recommended)".
+>
+> "How long should a pairing invite stay valid? It is single-use either way.": "5 minutes, capped by relay (Recommended)".
+>
+> "T6 was planned as about 400 lines (0.75–1 day). Mapping shows about 1,200 lines in 3 PRs, plus an A22 pairing run (about 2–3 days). How should the plan record that?": "Record as a proposal only (Recommended)".
+
+**PROPOSAL** — three T6 slices; the official estimates are unchanged:
+
+- **S1 (this PR):** CLI, outbound relay, terminal QR, invite.
+- **S2:** E2EE admission and both attestation exchanges through `Registrar`, with the interop harness as the stand-in phone over the relay.
+- **S3:** local consent and passphrase, the signed GRRG v2 commit, refusal and cancel tests, and the attended A22 run that closes L20 together with T22.

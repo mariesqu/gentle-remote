@@ -35,7 +35,9 @@ use crate::{
     random_unit,
 };
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type DataSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Ws = DataSocket;
+pub type Splice = (DataSocket, Message);
 
 const CAPABILITIES_HEADER: &str = "x-orca-host-capabilities";
 const LEASE_HEADER: &str = "x-orca-relay-assignment-lease";
@@ -166,6 +168,7 @@ impl fmt::Debug for ControlEvent {
 
 pub struct ControlSession<P> {
     ws: Ws,
+    cell_url: String,
     provider: Arc<P>,
     identity: TokenIdentity,
     cfg: ControlConfig,
@@ -227,13 +230,13 @@ fn note_floor_warning(
 }
 
 /// `http(s)://host` → `ws(s)://host/v1/host/control`, touching nothing else.
-fn control_url(cell_url: &str) -> Result<String, RelayError> {
+fn ws_url(cell_url: &str, path: &str) -> Result<String, RelayError> {
     let rest = cell_url
         .strip_prefix("https://")
         .map(|r| ("wss://", r))
         .or_else(|| cell_url.strip_prefix("http://").map(|r| ("ws://", r)))
         .ok_or(RelayError::Protocol("cellUrl is not http(s)"))?;
-    Ok(format!("{}{}{CONTROL_PATH}", rest.0, rest.1))
+    Ok(format!("{}{}{path}", rest.0, rest.1))
 }
 
 fn text_frame(v: &Value) -> Message {
@@ -303,7 +306,7 @@ async fn dial<P: TokenProvider>(
     let identity =
         TokenIdentity::parse(&token).map_err(|e| RelayError::MalformedToken(e.0.clone()))?;
 
-    let mut req = control_url(&assignment.cell_url)?
+    let mut req = ws_url(&assignment.cell_url, CONTROL_PATH)?
         .into_client_request()
         .map_err(transport)?;
     let h = req.headers_mut();
@@ -363,6 +366,7 @@ async fn dial<P: TokenProvider>(
     let now = Instant::now();
     let mut session = ControlSession {
         ws,
+        cell_url: assignment.cell_url.clone(),
         provider: Arc::clone(provider),
         identity,
         cfg: cfg.clone(),
@@ -447,7 +451,7 @@ async fn handshake(
                     organization_id: identity.org.as_deref().unwrap_or_default(),
                     relay_host_id: host.relay_host_id(),
                     host_public_key: *host.public_key(),
-                    host_secret_key: host.secret_key(),
+                    host_keys: host.keys(),
                     assignment_epoch: assignment.assignment_epoch,
                     previous_generation: resume.map(|r| r.generation),
                     resume_requested: resume.is_some(),
@@ -504,7 +508,97 @@ fn parse_ack(v: &Value) -> Result<(ActiveInfo, Secret), RelayError> {
     Ok((active, Secret::new(secret)))
 }
 
+fn peer_frame(
+    frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+) -> Result<Option<Message>, RelayError> {
+    match frame {
+        Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => Ok(Some(frame)),
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(None),
+        Some(Ok(Message::Close(frame))) => match frame.map(|f| u16::from(f.code)) {
+            // Orca BAD_OUTER_CREDENTIAL: invalid host data ticket.
+            Some(4401) => Err(RelayError::RejectedAfterUpgrade),
+            code => Err(RelayError::AttachClosed { code }),
+        },
+        _ => Err(RelayError::AttachInterrupted),
+    }
+}
+
+async fn data_phases<T, U>(
+    deadline: Instant,
+    budget: Duration,
+    invite: Option<Duration>,
+    upgrade_cap: Duration,
+    upgrade: impl Future<Output = Result<T, RelayError>>,
+    confirm: impl AsyncFnOnce(T) -> Result<U, RelayError>,
+) -> Result<U, RelayError> {
+    let expired = |error| invite.map_or(error, RelayError::InviteExpired);
+    let upgrade_deadline = Instant::now() + upgrade_cap;
+    let upgrade_error = if upgrade_deadline < deadline {
+        RelayError::DataAttachTimeout(upgrade_cap, "upgrade cap")
+    } else {
+        expired(RelayError::DataAttachTimeout(budget, "overall budget"))
+    };
+    let socket = tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(upgrade_deadline.min(deadline)) => return Err(upgrade_error),
+        result = upgrade => result?,
+    };
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => Err(expired(RelayError::HandshakeTimeout)),
+        result = confirm(socket) => result,
+    }
+}
+
 impl<P: TokenProvider> ControlSession<P> {
+    /// The relay sends no host ACK. The phone initiates E2EE v2, so its first frame
+    /// confirms the splice only; it is not evidence of a secure handshake.
+    /// `invite` is the remaining invite lifetime when it limits `deadline`.
+    pub async fn attach_data(
+        &self,
+        conn_id: &str,
+        ticket: &str,
+        deadline: Instant,
+        budget: Duration,
+        invite: Option<Duration>,
+    ) -> Result<Splice, RelayError> {
+        if conn_id.is_empty()
+            || !conn_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            || ticket.is_empty()
+        {
+            return Err(RelayError::Protocol("invalid data attachment"));
+        }
+        let url = ws_url(&self.cell_url, &format!("/v1/host/data/{conn_id}"))?;
+        let cfg = WebSocketConfig::default()
+            .max_message_size(Some(self.cfg.max_frame_bytes))
+            .max_frame_size(Some(self.cfg.max_frame_bytes));
+        let upgrade = async {
+            let (mut ws, _) = connect_async_with_config(url, Some(cfg), true)
+                .await
+                .map_err(|_| RelayError::DataUpgrade)?;
+            ws.send(text_frame(&json!({
+                "type": "host-data-auth", "v": 1, "connTicket": ticket, "generation": self.generation()
+            })))
+            .await
+            .map_err(|_| RelayError::AttachInterrupted)?;
+            Ok::<_, RelayError>(ws)
+        };
+        let confirm = async |mut ws: Ws| {
+            loop {
+                if let Some(frame) = peer_frame(ws.next().await)? {
+                    return Ok((ws, frame));
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(RelayError::Cancelled),
+            result = data_phases(deadline, budget, invite, self.cfg.handshake_timeout, upgrade, confirm) => result,
+        }
+    }
+
     pub fn active(&self) -> &ActiveInfo {
         &self.active
     }
@@ -678,6 +772,71 @@ impl<P: TokenProvider> ControlSession<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_upgrade_leaves_only_the_remaining_frame_budget() {
+        let budget = Duration::from_millis(200);
+        let wait = async |ms| {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(())
+        };
+        let confirm = async |()| wait(100).await;
+        for invite in [None, Some(budget)] {
+            let deadline = Instant::now() + budget;
+            let config = if invite.is_some() { budget * 2 } else { budget };
+            let (result, ()) = tokio::join!(
+                data_phases(deadline, config, invite, budget, wait(150), confirm),
+                tokio::time::advance(Duration::from_millis(150)),
+            );
+            match invite {
+                None => assert!(matches!(result, Err(RelayError::HandshakeTimeout))),
+                Some(ttl) => {
+                    assert!(matches!(result, Err(RelayError::InviteExpired(d)) if d == ttl))
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upgrade_timeout_names_its_limit() {
+        let s = Duration::from_secs;
+        let stalled = std::future::pending::<Result<(), RelayError>>;
+        let confirm = async |()| Ok(());
+        for (cap, limit, cause) in [(1, 1, "upgrade cap"), (3, 2, "overall budget")] {
+            let end = Instant::now() + s(2);
+            let result = data_phases(end, s(2), None, s(cap), stalled(), confirm).await;
+            assert!(
+                matches!(result, Err(RelayError::DataAttachTimeout(d, c)) if d == s(limit) && c == cause)
+            );
+        }
+    }
+
+    #[test]
+    fn normal_close_is_not_a_relay_refusal() {
+        use tokio_tungstenite::tungstenite::{
+            protocol::CloseFrame, protocol::frame::coding::CloseCode,
+        };
+        let close = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "".into(),
+        };
+        assert_eq!(
+            peer_frame(Some(Ok(Message::Close(Some(close)))))
+                .unwrap_err()
+                .to_string(),
+            "connection closed before the phone's first message (code Some(1000))"
+        );
+    }
+
+    #[test]
+    fn read_failure_is_not_a_relay_refusal() {
+        use tokio_tungstenite::tungstenite::Error;
+        let error = peer_frame(Some(Err(Error::ConnectionClosed))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "connection lost before the phone's first message"
+        );
+    }
 
     #[test]
     fn successive_refreshes_each_one_second_shorter_warn_once() {
