@@ -101,8 +101,9 @@ async fn splice(stale: bool, idle: bool) {
         .await;
         let id = open["connId"].as_str().unwrap();
         let ticket = open["connTicket"].as_str().unwrap();
+        let budget = Duration::from_secs(2);
         let result = session
-            .attach_data(id, ticket, Duration::from_secs(2))
+            .attach_data(id, ticket, tokio::time::Instant::now() + budget, budget)
             .await;
         assert!(matches!(result, Err(RelayError::RejectedAfterUpgrade)));
         return;

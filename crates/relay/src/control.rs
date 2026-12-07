@@ -508,13 +508,35 @@ fn parse_ack(v: &Value) -> Result<(ActiveInfo, Secret), RelayError> {
     Ok((active, Secret::new(secret)))
 }
 
+async fn data_phases<T, U>(
+    deadline: Instant,
+    budget: Duration,
+    upgrade_cap: Duration,
+    upgrade: impl Future<Output = Result<T, RelayError>>,
+    confirm: impl AsyncFnOnce(T) -> Result<U, RelayError>,
+) -> Result<U, RelayError> {
+    let upgrade_deadline = deadline.min(Instant::now() + upgrade_cap);
+    let socket = tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(upgrade_deadline) => return Err(RelayError::DataAttachTimeout(budget)),
+        result = upgrade => result?,
+    };
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => Err(RelayError::HandshakeTimeout),
+        result = confirm(socket) => result,
+    }
+}
+
 impl<P: TokenProvider> ControlSession<P> {
     /// The relay sends no host ACK. The phone initiates E2EE v2, so its first frame
     /// confirms the splice only; it is not evidence of a secure handshake.
+    /// `deadline` caps both phases; `handshake_timeout` is the configured overall duration.
     pub async fn attach_data(
         &self,
         conn_id: &str,
         ticket: &str,
+        deadline: Instant,
         handshake_timeout: Duration,
     ) -> Result<Splice, RelayError> {
         if conn_id.is_empty()
@@ -540,15 +562,8 @@ impl<P: TokenProvider> ControlSession<P> {
             .map_err(|_| RelayError::RejectedAfterUpgrade)?;
             Ok::<_, RelayError>(ws)
         };
-        let work = async {
-            let limit = self.cfg.handshake_timeout;
-            let socket = tokio::time::timeout(limit, upgrade).await;
-            let mut ws = socket.map_err(|_| RelayError::DataAttachTimeout(limit))??;
-            let deadline = Instant::now() + handshake_timeout;
-            while let Some(Ok(frame)) = tokio::time::timeout_at(deadline, ws.next())
-                .await
-                .map_err(|_| RelayError::HandshakeTimeout)?
-            {
+        let confirm = async |mut ws: Ws| {
+            while let Some(Ok(frame)) = ws.next().await {
                 match frame {
                     Message::Text(_) | Message::Binary(_) => return Ok((ws, frame)),
                     Message::Ping(_) | Message::Pong(_) => {}
@@ -560,7 +575,7 @@ impl<P: TokenProvider> ControlSession<P> {
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(RelayError::Cancelled),
-            result = work => result,
+            result = data_phases(deadline, handshake_timeout, self.cfg.handshake_timeout, upgrade, confirm) => result,
         }
     }
 
@@ -737,6 +752,19 @@ impl<P: TokenProvider> ControlSession<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_upgrade_leaves_only_the_remaining_frame_budget() {
+        let budget = Duration::from_millis(200);
+        let wait = async |ms| {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(())
+        };
+        let deadline = Instant::now() + budget;
+        let confirm = async |()| wait(100).await;
+        let result = data_phases(deadline, budget, budget, wait(150), confirm).await;
+        assert!(matches!(result, Err(RelayError::HandshakeTimeout)));
+    }
 
     #[test]
     fn successive_refreshes_each_one_second_shorter_warn_once() {
