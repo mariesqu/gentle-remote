@@ -190,7 +190,7 @@ verify_avds() {
     log=$(printf '%s\n' "$snapshot" | grep -E '^GentleKeystore self-check( |$)')
     crash=$(grep -ciE 'FATAL EXCEPTION|Fatal signal|NoSuchFieldError' < <(printf '%s\n' "$crashlog"))
     if [ "$mode" = refusal ]; then
-      expected='GentleKeystore self-check non-debuggable: ERR_UNSUPPORTED x4'
+      expected='GentleKeystore self-check non-debuggable: ERR_UNSUPPORTED x5'
       if [ "$log" = "$expected" ] && [ "$crash" = 0 ]; then
         echo "$log"
       else

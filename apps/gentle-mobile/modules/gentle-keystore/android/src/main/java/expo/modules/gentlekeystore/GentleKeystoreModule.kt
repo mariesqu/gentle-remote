@@ -4,11 +4,13 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Build
+import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
+import android.util.Log
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -28,6 +30,7 @@ private const val STORE = "AndroidKeyStore"
 private const val SELF_CHECK_ALIAS_PREFIX = "gentle-selfcheck-"
 private const val PROBE_ALIAS_PREFIX = "gentle-policy-probe-"
 private const val CONNECTION_CHECK_ALIAS = "${SELF_CHECK_ALIAS_PREFIX}connection"
+private const val LOCKED_CHECK_ALIAS = "${SELF_CHECK_ALIAS_PREFIX}connection-locked"
 private val hexPattern = Regex("[0-9a-fA-F]+")
 private const val EC = KeyProperties.KEY_ALGORITHM_EC
 // Guard the check-before-create and any rollback against other module calls.
@@ -35,7 +38,7 @@ private val aliasLock = Any()
 
 private enum class Failure {
   ERR_ALIAS_EXISTS, ERR_ALIAS_RESERVED, ERR_SOFTWARE_ONLY, ERR_NO_SECURE_LOCK, ERR_UNSUPPORTED,
-  ERR_INVALID_ARGUMENT, ERR_WRONG_PROFILE, ERR_FAILED
+  ERR_INVALID_ARGUMENT, ERR_WRONG_PROFILE, ERR_LOCK_TIMEOUT, ERR_FAILED
 }
 
 private class KeystoreFailure(val failure: Failure) :
@@ -153,6 +156,22 @@ private fun connectionAttestation(store: KeyStore, alias: String, expectedSpki: 
   return chain.map { derBase64(it.encoded) }
 }
 
+private fun signConnectionKey(store: KeyStore, alias: String, message: ByteArray): String {
+  val key = store.getKey(alias, null) as? PrivateKey ?: fail(Failure.ERR_FAILED)
+  if (key.algorithm != EC) fail(Failure.ERR_WRONG_PROFILE)
+  val info = keyInfo(key)
+  if (info.isUserAuthenticationRequired ||
+    (canReadUnlockRequirement() && info.isUnlockedDeviceRequired) ||
+    info.keySize != 256 || info.purposes != KeyProperties.PURPOSE_SIGN ||
+    KeyProperties.DIGEST_SHA256 !in info.digests) fail(Failure.ERR_WRONG_PROFILE)
+  hardwareLevel(info.securityLevel)
+  return Signature.getInstance("SHA256withECDSA").run {
+    initSign(key)
+    update(message)
+    sign().joinToString("") { "%02x".format(it) }
+  }
+}
+
 class GentleKeystoreModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("GentleKeystore")
@@ -173,21 +192,7 @@ class GentleKeystoreModule : Module() {
     AsyncFunction("signConnection") { alias: String, messageHex: String ->
       if (alias == CONNECTION_CHECK_ALIAS) requireDebuggable() else requireOrdinaryAlias(alias)
       val message = decodeHex(messageHex)
-      withStore(alias) { store ->
-        val key = store.getKey(alias, null) as? PrivateKey ?: fail(Failure.ERR_FAILED)
-        if (key.algorithm != EC) fail(Failure.ERR_WRONG_PROFILE)
-        val info = keyInfo(key)
-        if (info.isUserAuthenticationRequired ||
-          (canReadUnlockRequirement() && info.isUnlockedDeviceRequired) ||
-          info.keySize != 256 || info.purposes != KeyProperties.PURPOSE_SIGN ||
-          KeyProperties.DIGEST_SHA256 !in info.digests) fail(Failure.ERR_WRONG_PROFILE)
-        hardwareLevel(info.securityLevel)
-        Signature.getInstance("SHA256withECDSA").run {
-          initSign(key)
-          update(message)
-          sign().joinToString("") { "%02x".format(it) }
-        }
-      }
+      withStore(alias) { store -> signConnectionKey(store, alias, message) }
     }
 
     AsyncFunction("publicKey") { alias: String ->
@@ -229,6 +234,19 @@ class GentleKeystoreModule : Module() {
       withStore(alias) { store -> store.deleteEntry(alias) }
     }
 
+    AsyncFunction("debugLockedSignProbe") { challengeHex: String, waitMs: Int ->
+      requireDebuggable()
+      try {
+        val fields = lockedSignProbe(decodeChallenge(challengeHex), waitMs)
+        Log.i("GentleKeystoreLocked", "locked-sign: locked=${fields["locked"]} spki=${fields["spki"]} transcript=${fields["transcript"]} sig=${fields["sig"]}")
+        fields
+      } catch (error: Exception) {
+        val failure = errorFor(error)
+        Log.i("GentleKeystoreLocked", "locked-sign: ERROR ${failure.name}")
+        fail(failure)
+      }
+    }
+
     AsyncFunction("debugPolicyProbe") { profile: String ->
       requireDebuggable()
       val keyProfile = profileFor(profile)
@@ -243,6 +261,35 @@ class GentleKeystoreModule : Module() {
           store.deleteEntry(alias)
         }
       }
+    }
+  }
+
+  private fun lockedSignProbe(challenge: ByteArray, waitMs: Int): Map<String, Any> {
+    val service = appContext.reactContext?.getSystemService(Context.KEYGUARD_SERVICE)
+    val keyguard = service as? KeyguardManager ?: fail(Failure.ERR_UNSUPPORTED)
+    val alias = LOCKED_CHECK_ALIAS
+    val key = withStore(alias) { store -> generate(store, Profile.CONNECTION, alias, challenge) }
+    try {
+      val deadline = SystemClock.elapsedRealtime() + waitMs.coerceIn(5_000, 120_000)
+      while (!keyguard.isDeviceLocked) {
+        val remaining = deadline - SystemClock.elapsedRealtime()
+        if (remaining <= 0) fail(Failure.ERR_LOCK_TIMEOUT)
+        SystemClock.sleep(minOf(500L, remaining))
+      }
+      val transcript = "a5".repeat(32)
+      // Match deviceProofMessage in src/connection-proof.ts (ADR-0020 Amendment 1).
+      val message = "gentle-remote/v1/device-proof-p256\u0000auth\u0000".toByteArray(Charsets.US_ASCII) +
+        decodeHex(transcript)
+      val spkiHex = Base64.decode(key["spki"] as String, Base64.DEFAULT).joinToString("") { "%02x".format(it) }
+      val sig = withStore(alias) { store ->
+        if (SystemClock.elapsedRealtime() >= deadline) fail(Failure.ERR_LOCK_TIMEOUT)
+        if (!keyguard.isDeviceLocked) fail(Failure.ERR_FAILED)
+        signConnectionKey(store, alias, message)
+      }
+      if (!keyguard.isDeviceLocked) fail(Failure.ERR_FAILED)
+      return mapOf("locked" to true, "spki" to spkiHex, "transcript" to transcript, "sig" to sig)
+    } finally {
+      withStore(alias) { store -> store.deleteEntry(alias) }
     }
   }
 

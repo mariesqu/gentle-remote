@@ -186,10 +186,11 @@ async function checkNonDebuggable(): Promise<string> {
     keystore.debugSelfCheckDelete('connection'),
     keystore.debugPolicyProbe('connection'),
     keystore.debugSelfCheckGenerateConnection(proofChallenge),
+    keystore.debugLockedSignProbe(proofChallenge, 90_000),
   ])
   const refused = outcomes.every(result =>
     result.status === 'rejected' && keystoreErrorCode(result.reason) === 'ERR_UNSUPPORTED')
-  const line = refused ? 'non-debuggable: ERR_UNSUPPORTED x4' : 'non-debuggable: FAIL(non-debuggable)'
+  const line = refused ? 'non-debuggable: ERR_UNSUPPORTED x5' : 'non-debuggable: FAIL(non-debuggable)'
   console.log(`${tag} ${line}`)
   return line
 }
@@ -222,6 +223,9 @@ async function checkProfiles(): Promise<string> {
       console.log(`${tag} ${probeLine}`)
       results.push(probeLine)
     }
+  }
+  if (process.env.EXPO_PUBLIC_GENTLE_LOCKED_PROBE === '1') {
+    await keystore.debugLockedSignProbe(proofChallenge, 90_000).catch(() => {}) // Native log is the evidence.
   }
   return results.join('\n')
 }
