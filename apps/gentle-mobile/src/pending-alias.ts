@@ -11,6 +11,31 @@ export async function clearPendingAlias(deps: PendingAliasDeps, alias: string): 
   await deps.removeItem()
 }
 
+export async function checkPendingGeneration<T>(
+  deps: PendingAliasDeps,
+  alias: string,
+  generate: () => Promise<T>,
+  verify: (key: T) => Promise<boolean>,
+  verifyRefusal: (error: unknown) => Promise<boolean>,
+): Promise<boolean> {
+  let key: T
+  try {
+    key = await generate()
+  } catch (error) {
+    try {
+      return await verifyRefusal(error)
+    } finally {
+      // Rejected generation did not transfer ownership of the alias.
+      await deps.removeItem()
+    }
+  }
+  try {
+    return await verify(key)
+  } finally {
+    await clearPendingAlias(deps, alias)
+  }
+}
+
 export async function recoverPendingAlias(deps: PendingAliasDeps): Promise<boolean> {
   try {
     const alias = await deps.getItem()

@@ -2,7 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage'
 import { getRandomBytes } from 'expo-crypto'
 import { Platform } from 'react-native'
 import { keystore, keystoreErrorCode, type KeyPolicy, type KeyProfile } from './keystore'
-import { clearPendingAlias, recoverPendingAlias } from './pending-alias'
+import { checkPendingGeneration, recoverPendingAlias } from './pending-alias'
 
 const tag = 'GentleKeystore self-check'
 const pendingOrdinaryAlias = 'gentle.selfcheck.pendingOrdinaryAlias'
@@ -64,23 +64,16 @@ async function checkOrdinaryLifecycle(profile: KeyProfile, expectedRefusal?: str
     const alias = `gentle-ordinary-check-${profile}-${suffix}`
     if (await keystore.publicKey(alias) !== null) return false
     await AsyncStorage.setItem(pendingOrdinaryAlias, alias)
-    try {
-      let generated
-      try {
-        generated = await keystore.generate(profile, alias)
-      } catch (error) {
-        return expectedRefusal !== undefined && keystoreErrorCode(error) === expectedRefusal &&
-          await keystore.publicKey(alias) === null && await keystore.securityLevel(alias) === null
-      }
-      if (expectedRefusal !== undefined) return false
-      const { spki, securityLevel } = generated
-      return !!spki && isP256Spki(spki) && await keystore.publicKey(alias) === spki &&
+    return await checkPendingGeneration(pendingAliasDeps, alias,
+      () => keystore.generate(profile, alias),
+      async ({ spki, securityLevel }) => expectedRefusal === undefined &&
+        !!spki && isP256Spki(spki) && await keystore.publicKey(alias) === spki &&
         (securityLevel === 'tee' || securityLevel === 'strongbox') &&
         await keystore.securityLevel(alias) === securityLevel &&
-        hasExpectedPolicy(profile, await keystore.policy(alias))
-    } finally {
-      await clearPendingAlias(pendingAliasDeps, alias)
-    }
+        hasExpectedPolicy(profile, await keystore.policy(alias)),
+      async error => expectedRefusal !== undefined && keystoreErrorCode(error) === expectedRefusal &&
+        await keystore.publicKey(alias) === null && await keystore.securityLevel(alias) === null,
+    )
   } catch {
     return false
   }
@@ -163,7 +156,21 @@ async function checkConnectionPolicyProbe(): Promise<string> {
   return 'FAIL(policy-probe)'
 }
 
+async function checkNonDebuggable(): Promise<string> {
+  const outcomes = await Promise.allSettled([
+    keystore.debugSelfCheckGenerate('connection'),
+    keystore.debugSelfCheckDelete('connection'),
+    keystore.debugPolicyProbe('connection'),
+  ])
+  const refused = outcomes.every(result =>
+    result.status === 'rejected' && keystoreErrorCode(result.reason) === 'ERR_UNSUPPORTED')
+  const line = refused ? 'non-debuggable: ERR_UNSUPPORTED x3' : 'non-debuggable: FAIL(non-debuggable)'
+  console.log(`${tag} ${line}`)
+  return line
+}
+
 async function checkProfiles(): Promise<string> {
+  if (!keystore.isDebuggable()) return checkNonDebuggable()
   const recovered = await recoverPendingAlias(pendingAliasDeps)
   const results: string[] = []
   for (const profile of ['connection', 'approval'] as const) {

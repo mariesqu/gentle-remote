@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { recoverPendingAlias } from '../src/pending-alias.ts'
+import { checkPendingGeneration, recoverPendingAlias } from '../src/pending-alias.ts'
 
 const alias = 'gentle-ordinary-check-connection-' + 'a'.repeat(32)
 for (const [name, initial, deletion, expected, marker, calls] of [
@@ -36,5 +36,28 @@ for (const [name, initial, deletion, expected, marker, calls] of [
       assert.equal(await recoverPendingAlias(deps), true)
       assert.deepEqual([stored, key, seen.join(' ')], [null, null, 'get delete verify remove'])
     }
+  })
+}
+
+for (const errorCode of ['ERR_ALIAS_EXISTS', 'ERR_FAILED', null]) {
+  test(errorCode ? `${errorCode} never deletes an unowned alias` : 'successful generation deletes and verifies', async () => {
+    let marker = alias
+    let key = 'spki'
+    const calls = []
+    const deps = {
+      async removeItem() { calls.push('remove'); marker = null },
+      async deleteKey(name) { assert.equal(name, alias); calls.push('delete'); key = null },
+      async publicKey(name) { assert.equal(name, alias); calls.push('publicKey'); return key },
+    }
+    const passed = await checkPendingGeneration(deps, alias, async () => {
+      calls.push('generate')
+      if (errorCode) throw Object.assign(new Error(errorCode), { code: errorCode })
+      return 'spki'
+    }, async spki => spki === await deps.publicKey(alias), async () => false)
+    assert.equal(passed, errorCode === null)
+    assert.equal(marker, null)
+    assert.equal(key, errorCode ? 'spki' : null)
+    assert.deepEqual(calls, errorCode ? ['generate', 'remove'] :
+      ['generate', 'publicKey', 'delete', 'publicKey', 'remove'])
   })
 }

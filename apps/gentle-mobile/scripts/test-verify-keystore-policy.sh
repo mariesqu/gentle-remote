@@ -65,5 +65,16 @@ inventory adb_failed '2:FAIL fixture: adb devices failed'
 inventory adb_busy '1:FAIL fixture: emulator-5580 already in use'
 inventory adb_free '0:LAUNCHED'
 
+bounded() {
+  local rc=0 start=$SECONDS output
+  output=$(run_bounded 1 "$@" 2>&1) || rc=$?
+  result "$1 exit" "$expected:" "$rc:$output"
+  if [ "$expected" = 124 ]; then
+    result 'stalled command bounded' yes "$([ "$((SECONDS - start))" -lt 3 ] && echo yes || echo no)"
+  fi
+}
+expected=124 bounded sleep 3
+expected=7 bounded bash -c 'exit 7'
+
 echo "$((total - failed))/$total fixtures passed"
 [ "$failed" = 0 ]

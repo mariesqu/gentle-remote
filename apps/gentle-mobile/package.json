@@ -6,7 +6,8 @@
   "scripts": {
     "start": "expo start --dev-client",
     "typecheck": "bash ./typecheck.sh",
-    "test": "node --test scripts/test-pending-alias.mjs && bash scripts/test-verify-keystore-policy.sh"
+    "test": "node --test scripts/test-pending-alias.mjs && bash scripts/test-verify-keystore-policy.sh",
+    "verify:release-refusal": "bash scripts/verify-release-refusal.sh"
   },
   "dependencies": {
     "@noble/hashes": "1.8.0",
