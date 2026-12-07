@@ -101,8 +101,12 @@ pub enum RelayError {
     HandshakeTimeout,
     #[error("could not upgrade relay data socket")]
     DataUpgrade,
-    #[error("relay data attachment timed out after {0:?}")]
-    DataAttachTimeout(std::time::Duration),
+    #[error("relay data attachment timed out after {0:?} ({1})")]
+    DataAttachTimeout(std::time::Duration, &'static str),
+    #[error("pairing invite expired after {0:?}; scan a fresh code")]
+    InviteExpired(std::time::Duration),
+    #[error("connection lost before the phone's first message")]
+    AttachInterrupted,
     #[error("relay rejected data socket after upgrade")]
     RejectedAfterUpgrade,
     #[error("cancelled")]

@@ -508,22 +508,40 @@ fn parse_ack(v: &Value) -> Result<(ActiveInfo, Secret), RelayError> {
     Ok((active, Secret::new(secret)))
 }
 
+fn peer_frame(
+    frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+) -> Result<Option<Message>, RelayError> {
+    match frame {
+        Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => Ok(Some(frame)),
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(None),
+        Some(Ok(Message::Close(_))) => Err(RelayError::RejectedAfterUpgrade),
+        _ => Err(RelayError::AttachInterrupted),
+    }
+}
+
 async fn data_phases<T, U>(
     deadline: Instant,
     budget: Duration,
+    invite: Option<Duration>,
     upgrade_cap: Duration,
     upgrade: impl Future<Output = Result<T, RelayError>>,
     confirm: impl AsyncFnOnce(T) -> Result<U, RelayError>,
 ) -> Result<U, RelayError> {
-    let upgrade_deadline = deadline.min(Instant::now() + upgrade_cap);
+    let expired = |error| invite.map_or(error, RelayError::InviteExpired);
+    let upgrade_deadline = Instant::now() + upgrade_cap;
+    let upgrade_error = if upgrade_deadline < deadline {
+        RelayError::DataAttachTimeout(upgrade_cap, "upgrade cap")
+    } else {
+        expired(RelayError::DataAttachTimeout(budget, "overall budget"))
+    };
     let socket = tokio::select! {
         biased;
-        () = tokio::time::sleep_until(upgrade_deadline) => return Err(RelayError::DataAttachTimeout(budget)),
+        () = tokio::time::sleep_until(upgrade_deadline.min(deadline)) => return Err(upgrade_error),
         result = upgrade => result?,
     };
     tokio::select! {
         biased;
-        () = tokio::time::sleep_until(deadline) => Err(RelayError::HandshakeTimeout),
+        () = tokio::time::sleep_until(deadline) => Err(expired(RelayError::HandshakeTimeout)),
         result = confirm(socket) => result,
     }
 }
@@ -531,13 +549,14 @@ async fn data_phases<T, U>(
 impl<P: TokenProvider> ControlSession<P> {
     /// The relay sends no host ACK. The phone initiates E2EE v2, so its first frame
     /// confirms the splice only; it is not evidence of a secure handshake.
-    /// `deadline` caps both phases; `handshake_timeout` is the configured overall duration.
+    /// `invite` is the remaining invite lifetime when it limits `deadline`.
     pub async fn attach_data(
         &self,
         conn_id: &str,
         ticket: &str,
         deadline: Instant,
-        handshake_timeout: Duration,
+        budget: Duration,
+        invite: Option<Duration>,
     ) -> Result<Splice, RelayError> {
         if conn_id.is_empty()
             || !conn_id
@@ -559,23 +578,20 @@ impl<P: TokenProvider> ControlSession<P> {
                 "type": "host-data-auth", "v": 1, "connTicket": ticket, "generation": self.generation()
             })))
             .await
-            .map_err(|_| RelayError::RejectedAfterUpgrade)?;
+            .map_err(|_| RelayError::AttachInterrupted)?;
             Ok::<_, RelayError>(ws)
         };
         let confirm = async |mut ws: Ws| {
-            while let Some(Ok(frame)) = ws.next().await {
-                match frame {
-                    Message::Text(_) | Message::Binary(_) => return Ok((ws, frame)),
-                    Message::Ping(_) | Message::Pong(_) => {}
-                    _ => break,
+            loop {
+                if let Some(frame) = peer_frame(ws.next().await)? {
+                    return Ok((ws, frame));
                 }
             }
-            Err(RelayError::RejectedAfterUpgrade)
         };
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(RelayError::Cancelled),
-            result = data_phases(deadline, handshake_timeout, self.cfg.handshake_timeout, upgrade, confirm) => result,
+            result = data_phases(deadline, budget, invite, self.cfg.handshake_timeout, upgrade, confirm) => result,
         }
     }
 
@@ -753,17 +769,52 @@ impl<P: TokenProvider> ControlSession<P> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_upgrade_leaves_only_the_remaining_frame_budget() {
         let budget = Duration::from_millis(200);
         let wait = async |ms| {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             Ok(())
         };
-        let deadline = Instant::now() + budget;
         let confirm = async |()| wait(100).await;
-        let result = data_phases(deadline, budget, budget, wait(150), confirm).await;
-        assert!(matches!(result, Err(RelayError::HandshakeTimeout)));
+        for invite in [None, Some(budget)] {
+            let deadline = Instant::now() + budget;
+            let config = if invite.is_some() { budget * 2 } else { budget };
+            let (result, ()) = tokio::join!(
+                data_phases(deadline, config, invite, budget, wait(150), confirm),
+                tokio::time::advance(Duration::from_millis(150)),
+            );
+            match invite {
+                None => assert!(matches!(result, Err(RelayError::HandshakeTimeout))),
+                Some(ttl) => {
+                    assert!(matches!(result, Err(RelayError::InviteExpired(d)) if d == ttl))
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upgrade_timeout_names_its_limit() {
+        let s = Duration::from_secs;
+        let stalled = std::future::pending::<Result<(), RelayError>>;
+        let confirm = async |()| Ok(());
+        for (cap, limit, cause) in [(1, 1, "upgrade cap"), (3, 2, "overall budget")] {
+            let end = Instant::now() + s(2);
+            let result = data_phases(end, s(2), None, s(cap), stalled(), confirm).await;
+            assert!(
+                matches!(result, Err(RelayError::DataAttachTimeout(d, c)) if d == s(limit) && c == cause)
+            );
+        }
+    }
+
+    #[test]
+    fn read_failure_is_not_a_relay_refusal() {
+        use tokio_tungstenite::tungstenite::Error;
+        let error = peer_frame(Some(Err(Error::ConnectionClosed))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "connection lost before the phone's first message"
+        );
     }
 
     #[test]

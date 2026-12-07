@@ -102,8 +102,9 @@ async fn splice(stale: bool, idle: bool) {
         let id = open["connId"].as_str().unwrap();
         let ticket = open["connTicket"].as_str().unwrap();
         let budget = Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + budget;
         let result = session
-            .attach_data(id, ticket, tokio::time::Instant::now() + budget, budget)
+            .attach_data(id, ticket, deadline, budget, None)
             .await;
         assert!(matches!(result, Err(RelayError::RejectedAfterUpgrade)));
         return;
@@ -139,8 +140,8 @@ async fn splice(stale: bool, idle: bool) {
 
     let (started, signal) = tokio::sync::oneshot::channel();
     drop(data);
-    let writer = pair_transport::display(move || {
-        let (_hold, blocked) = std::sync::mpsc::channel::<()>();
+    let (hold, blocked) = std::sync::mpsc::channel::<()>();
+    let (thread, writer) = pair_transport::output_thread(move || {
         started.send(()).unwrap();
         blocked.recv().map_err(std::io::Error::other)
     });
@@ -148,12 +149,14 @@ async fn splice(stale: bool, idle: bool) {
         _ = within(4, "writer start", signal) => assert_eq!(pair_transport::cancel(Some(session)).await, std::process::ExitCode::from(130)),
         _ = writer => panic!("blocked writer completed"),
     };
-    within(4, "host shutdown", async {
-        while !fx.relay.log().contains("\"host shutdown\"") {
+    drop(hold);
+    within(4, "writer exit and host shutdown", async {
+        while !thread.is_finished() || !fx.relay.log().contains("\"host shutdown\"") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
+    thread.join().unwrap();
     let closed = within(15, "phone disconnection", phone.next()).await;
     assert!(!matches!(closed, Some(Ok(message)) if !message.is_close()));
     assert_eq!(*store.load().unwrap().public_key(), public);

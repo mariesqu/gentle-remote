@@ -1,5 +1,5 @@
 //! One outbound pairing attempt. Dropping it drops the control socket.
-use std::{io, process::ExitCode, sync::Arc, time::Duration};
+use std::{io, process::ExitCode, sync::Arc, thread::JoinHandle, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_pairing::RelayOffer;
@@ -8,7 +8,10 @@ use gentle_remote_relay::{
     TokenProvider, assign, connect, control::Splice, http_client,
 };
 use serde_json::{Value, json};
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
 
 pub async fn begin<P: TokenProvider>(
@@ -75,8 +78,10 @@ pub async fn attach<P: TokenProvider>(
     let expiry = Instant::now() + lifetime;
     let open = timeout_at(expiry, next_message(session, "conn-open", device))
         .await
-        .map_err(|_| "pairing invite expired")??;
-    let deadline = expiry.min(Instant::now() + handshake_timeout);
+        .map_err(|_| RelayError::InviteExpired(lifetime).to_string())??;
+    let now = Instant::now();
+    let deadline = expiry.min(now + handshake_timeout);
+    let invite = (deadline == expiry).then(|| expiry.saturating_duration_since(now));
     session
             .attach_data(
                 open["connId"].as_str().ok_or("invalid relay connection")?,
@@ -85,6 +90,7 @@ pub async fn attach<P: TokenProvider>(
                     .ok_or("invalid relay connection")?,
                 deadline,
                 handshake_timeout,
+                invite,
             )
             .await
             .map_err(|error| match error {
@@ -131,9 +137,13 @@ fn only_this_invites_open_matches() {
     assert!(matches_message(&open("ours"), "conn-open", "ours"));
 }
 pub async fn display(write: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || tx.send(write()));
-    rx.await.map_err(io::Error::other)?
+    output_thread(write).1.await.map_err(io::Error::other)?
+}
+type OutputThread = (JoinHandle<()>, oneshot::Receiver<io::Result<()>>);
+pub fn output_thread(write: impl FnOnce() -> io::Result<()> + Send + 'static) -> OutputThread {
+    let (tx, rx) = oneshot::channel();
+    let thread = std::thread::spawn(move || drop(tx.send(write())));
+    (thread, rx)
 }
 pub async fn cancel<P: TokenProvider>(session: Option<ControlSession<P>>) -> ExitCode {
     if let Some(session) = session {
