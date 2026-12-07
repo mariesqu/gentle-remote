@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage'
 import { getRandomBytes } from 'expo-crypto'
 import { Platform } from 'react-native'
 import { keystore, keystoreErrorCode, type KeyPolicy, type KeyProfile } from './keystore'
+import { clearPendingAlias, recoverPendingAlias } from './pending-alias'
 
 const tag = 'GentleKeystore self-check'
 const pendingOrdinaryAlias = 'gentle.selfcheck.pendingOrdinaryAlias'
@@ -46,28 +47,11 @@ function rejectsReserved(operation: Promise<unknown>): Promise<boolean> {
   return operation.then(() => false, error => keystoreErrorCode(error) === 'ERR_ALIAS_RESERVED')
 }
 
-async function clearOrdinaryAlias(alias: string): Promise<void> {
-  await keystore.delete(alias)
-  if (await keystore.publicKey(alias) !== null) throw new Error('Ordinary key remains after deletion')
-  await AsyncStorage.removeItem(pendingOrdinaryAlias)
-}
-
-async function recoverOrdinaryAlias(): Promise<boolean> {
-  try {
-    const alias = await AsyncStorage.getItem(pendingOrdinaryAlias)
-    if (alias !== null) {
-      // Never direct deletion at an arbitrary alias from storage. A malformed marker is dropped
-      // without touching any key: this run reports the fault, the next run can proceed.
-      if (!/^gentle-ordinary-check-(connection|approval)-[0-9a-f]{32}$/.test(alias)) {
-        await AsyncStorage.removeItem(pendingOrdinaryAlias)
-        return false
-      }
-      await clearOrdinaryAlias(alias)
-    }
-    return true
-  } catch {
-    return false
-  }
+const pendingAliasDeps = {
+  getItem: () => AsyncStorage.getItem(pendingOrdinaryAlias),
+  removeItem: () => AsyncStorage.removeItem(pendingOrdinaryAlias),
+  deleteKey: (alias: string) => keystore.delete(alias),
+  publicKey: (alias: string) => keystore.publicKey(alias),
 }
 
 // The ordinary API must meet the same bar as the debug entry points: on a refusing device the same
@@ -95,7 +79,7 @@ async function checkOrdinaryLifecycle(profile: KeyProfile, expectedRefusal?: str
         await keystore.securityLevel(alias) === securityLevel &&
         hasExpectedPolicy(profile, await keystore.policy(alias))
     } finally {
-      await clearOrdinaryAlias(alias)
+      await clearPendingAlias(pendingAliasDeps, alias)
     }
   } catch {
     return false
@@ -180,7 +164,7 @@ async function checkConnectionPolicyProbe(): Promise<string> {
 }
 
 async function checkProfiles(): Promise<string> {
-  const recovered = await recoverOrdinaryAlias()
+  const recovered = await recoverPendingAlias(pendingAliasDeps)
   const results: string[] = []
   for (const profile of ['connection', 'approval'] as const) {
     let result: string
