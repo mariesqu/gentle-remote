@@ -27,6 +27,7 @@ interface KeystoreModule {
   delete(alias: string): Promise<void>
   securityLevel(alias: string): Promise<KeySecurityLevel | null>
   policy(alias: string): Promise<KeyPolicy | null>
+  debugPolicyProbe(profile: KeyProfile): Promise<KeyPolicy>
 }
 
 export const keystore = requireNativeModule<KeystoreModule>('GentleKeystore')

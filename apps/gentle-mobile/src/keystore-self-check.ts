@@ -85,6 +85,17 @@ export function runKeystoreSelfCheck(): Promise<string> {
   return inFlight ??= checkProfiles().finally(() => { inFlight = undefined })
 }
 
+async function checkConnectionPolicyProbe(): Promise<string> {
+  try {
+    const policy = await keystore.debugPolicyProbe('connection')
+    console.log(`${tag} connection-policy: readable=${policy.unlockedDeviceRequiredReadable} unlockedDeviceRequired=${policy.unlockedDeviceRequired} api=${Platform.Version}`)
+    if (hasExpectedPolicy('connection', policy)) return 'PASS(policy-probe)'
+  } catch {
+    // Keep probe failures separate from the normal software refusal.
+  }
+  return 'FAIL(policy-probe)'
+}
+
 async function checkProfiles(): Promise<string> {
   const results: string[] = []
   for (const profile of ['connection', 'approval'] as const) {
@@ -97,6 +108,11 @@ async function checkProfiles(): Promise<string> {
     const line = `${profile}: ${result}`
     console.log(`${tag} ${line}`)
     results.push(line)
+    if (__DEV__ && profile === 'connection' && result === 'ERR_SOFTWARE_ONLY') {
+      const probeLine = `connection-policy: ${await checkConnectionPolicyProbe()}`
+      console.log(`${tag} ${probeLine}`)
+      results.push(probeLine)
+    }
   }
   return results.join('\n')
 }

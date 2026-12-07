@@ -2,6 +2,7 @@ package expo.modules.gentlekeystore
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
@@ -90,6 +91,17 @@ private fun KeyStore.keyInfoForAlias(alias: String): KeyInfo? =
   if (!containsAlias(alias)) null
   else keyInfo(getKey(alias, null) as? PrivateKey ?: fail(Failure.ERR_UNSUPPORTED))
 
+private fun canReadUnlockRequirement(): Boolean = when {
+  Build.VERSION.SDK_INT >= 37 -> true
+  Build.VERSION.SDK_INT < 36 -> false
+  else -> try {
+    Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1
+  } catch (_: NoSuchFieldError) {
+    // Treat API 36 builds without the full-version field as 36.0.
+    false
+  }
+}
+
 private fun KeyInfo.policy(): Map<String, Any?> {
   val authType = userAuthenticationType
   val biometric = KeyProperties.AUTH_BIOMETRIC_STRONG
@@ -100,8 +112,7 @@ private fun KeyInfo.policy(): Map<String, Any?> {
     if ((authType and (biometric or credential).inv()) != 0) add("unknown")
   }
   val validity = userAuthenticationValidityDurationSeconds
-  val unlockReadable =
-    Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1
+  val unlockReadable = canReadUnlockRequirement()
   return mapOf(
     "userAuthenticationRequired" to isUserAuthenticationRequired,
     // KeyInfo can report -1 for the per-operation policy configured with 0.
@@ -140,6 +151,26 @@ class GentleKeystoreModule : Module() {
 
     AsyncFunction("policy") { alias: String ->
       withStore(alias) { store -> store.keyInfoForAlias(alias)?.policy() }
+    }
+
+    AsyncFunction("debugPolicyProbe") { profile: String ->
+      val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
+      if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+        fail(Failure.ERR_UNSUPPORTED)
+      }
+
+      val keyProfile = profileFor(profile)
+      val alias = "gentle-policy-probe-$profile"
+      withStore(alias) { store ->
+        store.deleteEntry(alias) // Remove a stale probe key after a process interruption.
+        try {
+          // Only this probe accepts software backing. No key or signing operation crosses the bridge.
+          val pair = generateKeyPair(specBuilder(keyProfile, alias, strongBox = false).build())
+          keyInfo(pair.private).policy()
+        } finally {
+          store.deleteEntry(alias)
+        }
+      }
     }
   }
 
