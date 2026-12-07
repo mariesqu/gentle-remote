@@ -14,7 +14,9 @@ export interface KeyPolicy {
   /** Per-use authentication is reported as 0. */
   userAuthenticationValidityDurationSeconds: number
   authenticators: ('biometric-strong' | 'device-credential' | 'unknown')[]
-  /** Null before Android API 36.1, where KeyInfo cannot read this flag. */
+  /** Whether this OS can read the unlock requirement back (Android API 36.1 and later). */
+  unlockedDeviceRequiredReadable: boolean
+  /** Null when the flag is not readable on this OS. */
   unlockedDeviceRequired: boolean | null
   invalidatedByBiometricEnrollment: boolean
 }
