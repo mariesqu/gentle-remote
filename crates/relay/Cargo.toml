@@ -30,3 +30,4 @@ tracing = "0.1.44"
 crypto_box = { version = "0.9.1", features = ["std", "salsa20"] }
 axum = "0.8.9"
 hex = "0.4.3"
+tokio = { version = "1.54.1", features = ["test-util"] }
