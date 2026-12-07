@@ -71,11 +71,11 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn attach<P: TokenProvider>(
     session: &mut ControlSession<P>,
-    lifetime: Duration,
+    expiry: Instant,
     device: &str,
     handshake_timeout: Duration,
 ) -> Result<Splice, String> {
-    let expiry = Instant::now() + lifetime;
+    let lifetime = expiry.saturating_duration_since(Instant::now());
     let open = timeout_at(expiry, next_message(session, "conn-open", device))
         .await
         .map_err(|_| RelayError::InviteExpired(lifetime).to_string())??;

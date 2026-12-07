@@ -109,6 +109,8 @@ pub enum RelayError {
     AttachInterrupted,
     #[error("relay rejected data socket after upgrade")]
     RejectedAfterUpgrade,
+    #[error("connection closed before the phone's first message (code {code:?})")]
+    AttachClosed { code: Option<u16> },
     #[error("cancelled")]
     Cancelled,
 }

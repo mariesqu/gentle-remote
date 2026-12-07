@@ -13,6 +13,9 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+cli-test-transport = []
+
 [dependencies]
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -33,5 +36,5 @@ zeroize = "1.9.2"
 futures-util = "0.3.34"
 gentle-remote-issuer = { path = "../issuer", features = ["test-helpers"] }
 tempfile = { version = "3.27.0", default-features = false }
-tokio = { version = "1.54.1", features = ["process", "io-util"] }
+tokio = { version = "1.54.1", features = ["process", "io-util", "test-util"] }
 tokio-tungstenite = "0.30.0"

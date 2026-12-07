@@ -514,7 +514,11 @@ fn peer_frame(
     match frame {
         Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => Ok(Some(frame)),
         Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(None),
-        Some(Ok(Message::Close(_))) => Err(RelayError::RejectedAfterUpgrade),
+        Some(Ok(Message::Close(frame))) => match frame.map(|f| u16::from(f.code)) {
+            // Orca BAD_OUTER_CREDENTIAL: invalid host data ticket.
+            Some(4401) => Err(RelayError::RejectedAfterUpgrade),
+            code => Err(RelayError::AttachClosed { code }),
+        },
         _ => Err(RelayError::AttachInterrupted),
     }
 }
@@ -805,6 +809,23 @@ mod tests {
                 matches!(result, Err(RelayError::DataAttachTimeout(d, c)) if d == s(limit) && c == cause)
             );
         }
+    }
+
+    #[test]
+    fn normal_close_is_not_a_relay_refusal() {
+        use tokio_tungstenite::tungstenite::{
+            protocol::CloseFrame, protocol::frame::coding::CloseCode,
+        };
+        let close = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "".into(),
+        };
+        assert_eq!(
+            peer_frame(Some(Ok(Message::Close(Some(close)))))
+                .unwrap_err()
+                .to_string(),
+            "connection closed before the phone's first message (code Some(1000))"
+        );
     }
 
     #[test]

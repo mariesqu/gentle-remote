@@ -13,6 +13,7 @@ use gentle_remote_pairing::Clock;
 use gentle_remote_relay::{
     ControlConfig, ControlSession, HostIdentity, TokenError, TokenIdentity, TokenProvider,
 };
+use tokio::time::{Instant, sleep_until, timeout};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -82,6 +83,18 @@ impl Clock for WallClock {
     }
 }
 
+async fn display_offer(
+    deadline: Instant,
+    write: impl FnOnce() -> io::Result<()> + Send + 'static,
+) -> Result<(), String> {
+    tokio::select! {
+        biased;
+        () = sleep_until(deadline) => Err("pairing invite expired".into()),
+        result = pair_transport::display(write) =>
+            result.map_err(|_| "could not display pairing offer".into()),
+    }
+}
+
 async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> Result<(), String> {
     let Command::Pair {
         relay_origin,
@@ -102,28 +115,32 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
         pair_transport::begin(&relay_origin, &host, provider, &ControlConfig::default()).await?;
     let session = slot.insert(session);
     let (terminal, _invites, deadline) = issue_offer(WallClock, offer, host.public_key())?;
-    let output = pair_transport::display(move || {
+    display_offer(deadline, move || {
         let mut out = io::stdout().lock();
         out.write_all(terminal.as_bytes())?;
         out.flush()
-    });
-    let remaining = || Duration::from_millis(deadline.saturating_sub(WallClock.now_ms()));
-    tokio::time::timeout(remaining(), output)
-        .await
-        .map_err(|_| "pairing invite expired")?
-        .map_err(|_| "could not display pairing offer")?;
+    })
+    .await?;
 
     // Slice 1 stops at the transport. This socket grants no device or session access.
-    let _data = pair_transport::attach(
+    let data = pair_transport::attach(
         session,
-        remaining(),
+        deadline,
         &device,
         pair_transport::HANDSHAKE_TIMEOUT,
     )
     .await?;
-    pair_transport::display(|| writeln!(io::stdout(), "Relay attached (device not registered)"))
-        .await
-        .map_err(|_| "could not display attachment status".into())
+    drop(data);
+    drop(slot.take());
+    timeout(
+        Duration::from_secs(2),
+        pair_transport::display(|| {
+            writeln!(io::stdout(), "Relay attached (device not registered)")
+        }),
+    )
+    .await
+    .map_err(|_| "attachment status output timed out")?
+    .map_err(|_| "could not display attachment status".into())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -137,7 +154,17 @@ async fn main() -> ExitCode {
             }
             Err("could not listen for cancellation".into())
         }
-        result = async { run(Cli::parse().command, &mut session).await } => result,
+        result = async {
+            // Test the CLI's actual writer and signal loop without making a network connection.
+            #[cfg(all(unix, debug_assertions, feature = "cli-test-transport"))]
+            if std::env::var_os("GENTLE_REMOTE_TEST_BLOCKED_OFFER").is_some() {
+                return display_offer(Instant::now() + Duration::from_secs(30), || {
+                    eprintln!("writing test offer");
+                    io::stdout().lock().write_all(&vec![b'x'; 1 << 20])
+                }).await;
+            }
+            run(Cli::parse().command, &mut session).await
+        } => result,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

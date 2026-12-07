@@ -47,6 +47,19 @@ fn qr_text_round_trips_and_invite_cannot_be_replayed() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn wall_clock_step_cannot_extend_the_offer_wait() {
+    use std::{future::pending, time::Duration};
+    use tokio::time::{Instant, timeout_at};
+
+    let start = Instant::now();
+    let wall = Cell::new(120_000);
+    let (_, _, deadline) = issue_offer(TestClock(&wall), relay(600_000), &[1; 32]).unwrap();
+    wall.set(60_000);
+    assert!(timeout_at(deadline, pending::<()>()).await.is_err());
+    assert_eq!(start.elapsed(), Duration::from_secs(300));
+}
+
 #[test]
 fn relay_expiry_caps_offer_and_store() {
     let now = Cell::new(1000);
