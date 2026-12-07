@@ -1,5 +1,5 @@
 //! One outbound pairing attempt. Dropping it drops the control socket.
-use std::{sync::Arc, time::Duration};
+use std::{io, process::ExitCode, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_pairing::RelayOffer;
@@ -70,7 +70,7 @@ pub async fn attach<P: TokenProvider>(
     lifetime: Duration,
     device: &str,
     handshake_timeout: Duration,
-) -> Result<Splice, &'static str> {
+) -> Result<Splice, String> {
     let work = async {
         let open = next_message(session, "conn-open", device).await?;
         session
@@ -83,19 +83,15 @@ pub async fn attach<P: TokenProvider>(
             )
             .await
             .map_err(|error| match error {
-                RelayError::DataUpgrade => "could not open relay data connection",
-                RelayError::RejectedAfterUpgrade => {
-                    "relay closed the data connection before the secure handshake"
-                }
-                RelayError::HandshakeTimeout => {
-                    "phone connected but did not start the secure handshake within 30 s"
-                }
-                _ => "relay data attachment failed",
+                RelayError::HandshakeTimeout => format!(
+                    "phone connected but did not start the secure handshake within {handshake_timeout:?}"
+                ),
+                _ => error.to_string(),
             })
     };
     tokio::select! {
         biased;
-        () = tokio::time::sleep(lifetime) => Err("pairing invite expired"),
+        () = tokio::time::sleep(lifetime) => Err("pairing invite expired".into()),
         result = work => result,
     }
 }
@@ -134,4 +130,15 @@ fn only_this_invites_open_matches() {
     let open = |device| json!({"type":"conn-open", "kind":"invite", "relayDeviceId":device});
     assert!(!matches_message(&open("other"), "conn-open", "ours"));
     assert!(matches_message(&open("ours"), "conn-open", "ours"));
+}
+pub async fn display(write: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || tx.send(write()));
+    rx.await.map_err(io::Error::other)?
+}
+pub async fn cancel<P: TokenProvider>(session: Option<ControlSession<P>>) -> ExitCode {
+    if let Some(session) = session {
+        session.shutdown().await;
+    }
+    ExitCode::from(130)
 }

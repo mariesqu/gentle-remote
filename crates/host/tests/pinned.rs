@@ -128,16 +128,31 @@ async fn splice(stale: bool, idle: bool) {
     );
     if idle {
         assert_eq!(
-            result.err(),
-            Some("phone connected but did not start the secure handshake within 30 s")
+            result.err().as_deref(),
+            Some("phone connected but did not start the secure handshake within 500ms")
         );
         return;
     }
     let (data, first) = result.unwrap();
     assert!(first.into_data().as_ref() == b"peer");
 
+    let (started, signal) = tokio::sync::oneshot::channel();
     drop(data);
-    drop(session);
+    let writer = pair_transport::display(move || {
+        let (_hold, blocked) = std::sync::mpsc::channel::<()>();
+        started.send(()).unwrap();
+        blocked.recv().map_err(std::io::Error::other)
+    });
+    tokio::select! {
+        _ = within(4, "writer start", signal) => assert_eq!(pair_transport::cancel(Some(session)).await, std::process::ExitCode::from(130)),
+        _ = writer => panic!("blocked writer completed"),
+    };
+    within(4, "host shutdown", async {
+        while !fx.relay.log().contains("\"host shutdown\"") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     let closed = within(15, "phone disconnection", phone.next()).await;
     assert!(!matches!(closed, Some(Ok(message)) if !message.is_close()));
     assert_eq!(*store.load().unwrap().public_key(), public);

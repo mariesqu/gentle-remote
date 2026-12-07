@@ -10,7 +10,9 @@ use clap::{Parser, Subcommand};
 use gentle_remote_host::{issue_offer, pair_transport};
 use gentle_remote_host_identity::HostIdentityStore;
 use gentle_remote_pairing::Clock;
-use gentle_remote_relay::{ControlConfig, HostIdentity, TokenError, TokenIdentity, TokenProvider};
+use gentle_remote_relay::{
+    ControlConfig, ControlSession, HostIdentity, TokenError, TokenIdentity, TokenProvider,
+};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -80,7 +82,7 @@ impl Clock for WallClock {
     }
 }
 
-async fn run(command: Command) -> Result<(), &'static str> {
+async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> Result<(), String> {
     let Command::Pair {
         relay_origin,
         relay_token_file,
@@ -89,46 +91,53 @@ async fn run(command: Command) -> Result<(), &'static str> {
     if !url::Url::parse(&relay_origin).is_ok_and(|url| {
         url.scheme() == "https" && url.origin().ascii_serialization() == relay_origin
     }) {
-        return Err("relay origin must be a canonical HTTPS origin");
+        return Err("relay origin must be a canonical HTTPS origin".into());
     }
     let provider = Arc::new(load_token(&relay_token_file)?);
     let identity = HostIdentityStore::new(&identity_file)
         .load()
         .map_err(|_| "could not load host identity")?;
     let host = HostIdentity::from_keys(identity);
-    let (mut session, offer, device) =
+    let (session, offer, device) =
         pair_transport::begin(&relay_origin, &host, provider, &ControlConfig::default()).await?;
+    let session = slot.insert(session);
     let (terminal, _invites, deadline) = issue_offer(WallClock, offer, host.public_key())?;
-    io::stdout()
-        .lock()
-        .write_all(terminal.as_bytes())
-        .and_then(|()| io::stdout().flush())
+    let output = pair_transport::display(move || {
+        let mut out = io::stdout().lock();
+        out.write_all(terminal.as_bytes())?;
+        out.flush()
+    });
+    let remaining = || Duration::from_millis(deadline.saturating_sub(WallClock.now_ms()));
+    tokio::time::timeout(remaining(), output)
+        .await
+        .map_err(|_| "pairing invite expired")?
         .map_err(|_| "could not display pairing offer")?;
 
     // Slice 1 stops at the transport. This socket grants no device or session access.
-    let lifetime = Duration::from_millis(deadline.saturating_sub(WallClock.now_ms()));
     let _data = pair_transport::attach(
-        &mut session,
-        lifetime,
+        session,
+        remaining(),
         &device,
         pair_transport::HANDSHAKE_TIMEOUT,
     )
     .await?;
-    writeln!(io::stdout(), "Relay attached (device not registered)")
-        .map_err(|_| "could not display attachment status")
+    pair_transport::display(|| writeln!(io::stdout(), "Relay attached (device not registered)"))
+        .await
+        .map_err(|_| "could not display attachment status".into())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let command = Cli::parse().command;
+    let mut session = None;
     let result = tokio::select! {
-        result = run(command) => result,
+        biased;
         signal = tokio::signal::ctrl_c() => {
             if signal.is_ok() {
-                return ExitCode::from(130);
+                return pair_transport::cancel(session).await;
             }
-            Err("could not listen for cancellation")
+            Err("could not listen for cancellation".into())
         }
+        result = async { run(Cli::parse().command, &mut session).await } => result,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

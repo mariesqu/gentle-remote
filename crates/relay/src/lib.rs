@@ -101,6 +101,8 @@ pub enum RelayError {
     HandshakeTimeout,
     #[error("could not upgrade relay data socket")]
     DataUpgrade,
+    #[error("relay data attachment timed out after {0:?}")]
+    DataAttachTimeout(std::time::Duration),
     #[error("relay rejected data socket after upgrade")]
     RejectedAfterUpgrade,
     #[error("cancelled")]
