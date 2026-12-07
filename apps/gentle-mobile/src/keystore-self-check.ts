@@ -1,8 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
-import { bytesToHex } from '@noble/hashes/utils'
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils'
 import { getRandomBytes } from 'expo-crypto'
 import { Platform } from 'react-native'
-import { P256_SPKI_PREFIX, verifyConnectionProof } from './connection-proof'
+import { normalizeLowS, P256_SPKI_PREFIX, verifyConnectionProof } from './connection-proof'
 import { connectionProof, keystore, keystoreErrorCode, type KeyPolicy, type KeyProfile } from './keystore'
 import { checkPendingGeneration, recoverPendingAlias } from './pending-alias'
 
@@ -225,7 +225,13 @@ async function checkProfiles(): Promise<string> {
     }
   }
   if (process.env.EXPO_PUBLIC_GENTLE_LOCKED_PROBE === '1') {
-    await keystore.debugLockedSignProbe(proofChallenge, 90_000).catch(() => {}) // Native log is the evidence.
+    const proof = await keystore.debugLockedSignProbe(proofChallenge, 90_000).catch(() => null)
+    if (proof) {
+      const { locked, spki, transcript } = proof
+      const sig = normalizeLowS(proof.sig)
+      const verified = verifyConnectionProof(spki, hexToBytes(transcript), sig)
+      console.log(`${tag} locked-proof: locked=${locked} spki=${spki} transcript=${transcript} sig=${sig} verified=${verified}`)
+    }
   }
   return results.join('\n')
 }

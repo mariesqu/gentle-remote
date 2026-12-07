@@ -1,6 +1,6 @@
 import { bytesToHex } from '@noble/hashes/utils'
 import { requireNativeModule } from 'expo-modules-core'
-import { deviceProofMessage, normalizeLowS } from './connection-proof'
+import { normalizeLowS } from './connection-proof'
 
 export type KeyProfile = 'approval' | 'connection'
 export type KeySecurityLevel = 'strongbox' | 'tee'
@@ -32,7 +32,7 @@ interface KeystoreModule {
   isDebuggable(): boolean
   generate(profile: KeyProfile, alias: string): Promise<GeneratedKey>
   generateConnection(alias: string, challengeHex: string): Promise<AttestedConnectionKey>
-  signConnection(alias: string, messageHex: string): Promise<string>
+  signConnection(alias: string, transcriptHashHex: string): Promise<string>
   publicKey(alias: string): Promise<string | null>
   delete(alias: string): Promise<void>
   securityLevel(alias: string): Promise<KeySecurityLevel | null>
@@ -49,8 +49,7 @@ interface KeystoreModule {
 export const keystore = requireNativeModule<KeystoreModule>('GentleKeystore')
 
 export async function connectionProof(alias: string, transcriptHash: Uint8Array): Promise<string> {
-  const messageHex = bytesToHex(deviceProofMessage(transcriptHash))
-  return normalizeLowS(await keystore.signConnection(alias, messageHex))
+  return normalizeLowS(await keystore.signConnection(alias, bytesToHex(transcriptHash)))
 }
 
 export function keystoreErrorCode(error: unknown) {
