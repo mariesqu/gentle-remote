@@ -5,6 +5,19 @@
 #[cfg(all(feature = "test-support", not(debug_assertions)))]
 compile_error!("test-support is for tests only");
 
+// Keep fixture coverage in default debug workspace tests without enabling a Cargo feature.
+#[cfg(all(test, debug_assertions, not(feature = "test-support")))]
+extern crate self as gentle_remote_e2ee;
+#[cfg(all(test, debug_assertions, not(feature = "test-support")))]
+#[path = "../tests/frames_proofs.rs"]
+mod frames_proofs;
+#[cfg(all(test, debug_assertions, not(feature = "test-support")))]
+#[path = "../tests/no_panic.rs"]
+mod no_panic;
+#[cfg(all(test, debug_assertions, not(feature = "test-support")))]
+#[path = "../tests/v2_core.rs"]
+mod v2_core;
+
 mod frames;
 mod keys;
 mod proofs;
@@ -14,7 +27,7 @@ pub use frames::{Direction, Kind, Opener, Sealer, host_channel};
 pub use keys::{HostKeys, SessionKeys, SharedKey, StaticHostKey};
 
 /// Expose the key schedule only to golden-vector tests.
-#[cfg(all(feature = "test-support", debug_assertions))]
+#[cfg(all(debug_assertions, any(test, feature = "test-support")))]
 pub fn derive_session_keys(
     shared: &SharedKey,
     hello: &Hello,
