@@ -252,7 +252,7 @@ T5/T20 (2026-12-06; S1, S2, S7, S12): the owner performed the phone steps and th
 {"model":"SM-A226BR","android":"13","securityPatch":"2023-06-01","strongBoxFeature":false,"hardwareKeystoreVersion":4,"ed25519":{"status":"supported","generated":true,"level":"software","nonExportable":true,"signs":true},"aes256Gcm":{"status":"supported","level":"tee","roundTrip":true},"p256":{"status":"supported","generated":true,"level":"tee","nonExportable":true,"signs":true,"perUseAuth":true,"attestation":{"chainLength":4,"rootSubject":"2.5.4.5=#131066393230303965383533623662303435"}}}
 ```
 
-Ed25519 was available only in software; AES-256-GCM and P-256 were TEE-backed. The probe demonstrated per-use authentication support, not a post-authentication signature. The four-certificate attestation chain ended at the Google hardware attestation root: the subject decodes to `serialNumber=f92009e853b6b045` (a CA serial, not a device identifier). This probe did not perform production attestation validation.
+Ed25519 was available only in software; AES-256-GCM and P-256 were TEE-backed. The probe demonstrated per-use authentication support, not a post-authentication signature. The four-certificate attestation chain ended at a certificate whose subject matches the expected Google hardware attestation root: it decodes to `serialNumber=f92009e853b6b045` (a CA serial, not a device identifier). Only the subject was recorded; the root's public key was not compared with the pinned Google root, so the trust anchor is not verified by this probe (production attestation verification is EPIC-3's `crates/attestation`). This probe did not perform production attestation validation.
 
 **Q5 owner decision:** "P-256 in hardware on every phone (Recommended)".
 
