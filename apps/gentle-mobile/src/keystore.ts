@@ -36,6 +36,7 @@ export function keystoreErrorCode(error: unknown) {
   const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : null
   switch (code) {
     case 'ERR_ALIAS_EXISTS':
+    case 'ERR_ALIAS_RESERVED':
     case 'ERR_SOFTWARE_ONLY':
     case 'ERR_NO_SECURE_LOCK':
     case 'ERR_UNSUPPORTED':

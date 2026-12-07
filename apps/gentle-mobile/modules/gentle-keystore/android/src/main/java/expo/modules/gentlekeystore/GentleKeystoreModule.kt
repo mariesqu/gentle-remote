@@ -23,12 +23,13 @@ import java.security.PublicKey
 import java.security.spec.ECGenParameterSpec
 
 private const val STORE = "AndroidKeyStore"
+private const val PROBE_ALIAS_PREFIX = "gentle-policy-probe-"
 private const val EC = KeyProperties.KEY_ALGORITHM_EC
 // Guard the check-before-create and any rollback against other module calls.
 private val aliasLock = Any()
 
 private enum class Failure {
-  ERR_ALIAS_EXISTS, ERR_SOFTWARE_ONLY, ERR_NO_SECURE_LOCK, ERR_UNSUPPORTED, ERR_FAILED
+  ERR_ALIAS_EXISTS, ERR_ALIAS_RESERVED, ERR_SOFTWARE_ONLY, ERR_NO_SECURE_LOCK, ERR_UNSUPPORTED, ERR_FAILED
 }
 
 private class KeystoreFailure(val failure: Failure) :
@@ -134,6 +135,7 @@ class GentleKeystoreModule : Module() {
     Name("GentleKeystore")
 
     AsyncFunction("generate") { profile: String, alias: String ->
+      requireOrdinaryAlias(alias)
       withStore(alias) { store -> generate(store, profileFor(profile), alias) }
     }
 
@@ -142,6 +144,7 @@ class GentleKeystoreModule : Module() {
     }
 
     AsyncFunction("delete") { alias: String ->
+      requireOrdinaryAlias(alias)
       withStore(alias) { store -> store.deleteEntry(alias) }
     }
 
@@ -160,7 +163,7 @@ class GentleKeystoreModule : Module() {
       }
 
       val keyProfile = profileFor(profile)
-      val alias = "gentle-policy-probe-$profile"
+      val alias = "$PROBE_ALIAS_PREFIX$profile"
       withStore(alias) { store ->
         store.deleteEntry(alias) // Remove a stale probe key after a process interruption.
         try {
@@ -172,6 +175,10 @@ class GentleKeystoreModule : Module() {
         }
       }
     }
+  }
+
+  private fun requireOrdinaryAlias(alias: String) {
+    if (alias.startsWith(PROBE_ALIAS_PREFIX)) fail(Failure.ERR_ALIAS_RESERVED)
   }
 
   private fun <T> withStore(alias: String, block: (KeyStore) -> T): T = synchronized(aliasLock) {

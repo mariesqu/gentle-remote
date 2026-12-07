@@ -284,6 +284,27 @@ T23 uses the release-guarded `test-support` connection-key attestation bypass so
 
 T21 (S2, S10, S14): Added the local Android Keystore lifecycle and a debug-only self-check for separate connection and approval keys. API 31 is the minimum so the module can identify TEE and StrongBox explicitly; software and unknown levels are refused. Signing and attestation remain in T22, T23 and T34.
 
+**Acceptance contract (Astra second opinion, owner-requested, 2026-12-07)**
+
+| Image evidence | Required outcome |
+|---|---|
+| Either adb read fails; `sdk` is not an integer; or a non-empty `sdk_full` is malformed (not `MAJOR.MINOR`) or its major differs from `sdk` | FAIL before the self-check |
+| Empty `sdk_full`, major < 36 | expect `false/null` |
+| Empty `sdk_full`, major = 36 | exit non-zero for that AVD with "unverifiable: cannot distinguish 36.0 from 36.1"; no PASS |
+| Empty `sdk_full`, major > 36 | expect `true/false` |
+| Valid, matching `MAJOR.MINOR` | below 36.1: `false/null`; at or above 36.1: `true/false` |
+
+Report unknown minors as unknown. Use the first approval message only for readiness, verify the launch PID is alive, then force-stop before taking checked final self-check and crash snapshots for that PID and launch window. Accept exactly these four messages in order (no extras):
+
+```
+connection: ERR_SOFTWARE_ONLY
+connection-policy: readable=<r> unlockedDeviceRequired=<u> api=<sdk>
+connection-policy: PASS(policy-probe)
+approval: ERR_NO_SECURE_LOCK
+```
+
+Ordinary generation and deletion must refuse the reserved probe alias prefix; reads remain available for the cleanup assertion.
+
 Verification (2026-12-07, run by the orchestrator; the writer did not build because install and prebuild write ignored outputs): `pnpm install --frozen-lockfile`, `npx expo prebuild --platform android --clean` and `./gradlew assembleDebug -PreactNativeArchitectures=arm64-v8a` succeeded with clean Gradle downloads (APK 92,363,183 bytes). On the headless `gentle-mobile-api34` emulator, with no lock screen: `approval: ERR_NO_SECURE_LOCK`, `connection: ERR_SOFTWARE_ONLY`; with a temporary test PIN (removed afterwards): `approval: ERR_SOFTWARE_ONLY`, `connection: ERR_SOFTWARE_ONLY`, the correct refusals on an emulator without secure hardware. On the owner's Galaxy A22 (SM-A226BR, Android 13, USB, foreground user, no prompt): `Gentle Mobile self-check PASS`, `GentleKeystore self-check approval: PASS (tee)`, `GentleKeystore self-check connection: PASS (tee)`; the test keys were deleted by the self-check. T21 done.
 
 Review advisories (`review-fd560f620133fef5`): the self-check now asserts each generated key's policy via `KeyInfo` (approval: authentication required per use with biometric-strong or device credential; connection: no authentication; `unlockedDeviceRequired` is not readable before API 36.1 and is reported as unknown, not as verified) and uses fixed debug-only aliases, deleting stale entries before each serial run. Re-verified after rebuild: emulator unchanged (`connection: ERR_SOFTWARE_ONLY`; `approval: ERR_NO_SECURE_LOCK`, then `ERR_SOFTWARE_ONLY` with a temporary PIN); Galaxy A22 `connection: PASS (tee)` and `approval: PASS (tee)` with the policy assertions passing.

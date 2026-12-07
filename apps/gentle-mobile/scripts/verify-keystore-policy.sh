@@ -5,7 +5,37 @@
 #   36.1 and later: readable=true  unlockedDeviceRequired=false
 #   earlier:        readable=false unlockedDeviceRequired=null
 # Usage: bash scripts/verify-keystore-policy.sh <avd> [<avd> ...]   (after assembleDebug)
-# Uses adb -e so an attached phone is never touched. Requires ANDROID_HOME.
+# Pins adb to the launched emulator's serial. Requires ANDROID_HOME.
+expect_for() {
+  local major full=$4
+  if [ "$1" != 0 ]; then echo 'FAIL:could not read ro.build.version.sdk'; return; fi
+  if [ "$3" != 0 ]; then echo 'FAIL:could not read ro.build.version.sdk_full'; return; fi
+  if ! [[ "$2" =~ ^[0-9]+$ ]]; then echo 'FAIL:unexpected OS version'; return; fi
+  major=${2#"${2%%[!0]*}"}; major=${major:-0}
+  if [ -n "$full" ] && ! [[ "$full" =~ ^0*$major\.[0-9]+$ ]]; then
+    echo 'FAIL:unexpected OS version'
+  elif (( ${#major} > 2 || 10#$major > 36 )); then
+    echo 'true/false'
+  elif [ "$major" = 36 ] && [ -z "$full" ]; then
+    echo 'UNVERIFIABLE'
+  elif [ "$major" = 36 ] && [[ "${full#*.}" == *[1-9]* ]]; then
+    echo 'true/false'
+  else
+    echo 'false/null'
+  fi
+}
+
+check_sequence() {
+  local actual expected
+  expected=$(printf '%s\n' 'connection: ERR_SOFTWARE_ONLY' \
+    "connection-policy: readable=${1%/*} unlockedDeviceRequired=${1#*/} api=$2" \
+    'connection-policy: PASS(policy-probe)' 'approval: ERR_NO_SECURE_LOCK')
+  # Read without stripping trailing blank lines; a NUL is not valid input either.
+  if IFS= read -r -d '' actual; then return 1; fi
+  [ "$actual" = "$expected"$'\n' ]
+}
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 set -u
 [ $# -gt 0 ] || { echo "usage: $0 <avd> [<avd> ...]" >&2; exit 2; }
 : "${ANDROID_HOME:?set ANDROID_HOME}"
@@ -58,49 +88,53 @@ for avd in "$@"; do
   [ "$booted" = 1 ] || { fail 'emulator did not boot'; continue; }
   name=$(A emu avd name 2>/dev/null | head -1 | tr -d '\r')
   [ "$name" = "$avd" ] || { fail "serial $SERIAL runs '$name', not the requested AVD"; continue; }
-  sdk=$(A shell getprop ro.build.version.sdk) || { fail 'could not read ro.build.version.sdk'; continue; }
-  sdk=$(tr -d '\r' <<<"$sdk")
-  full=$(A shell getprop ro.build.version.sdk_full) || { fail 'could not read ro.build.version.sdk_full'; continue; }
-  full=$(tr -d '\r' <<<"$full")
-  # A failed adb read fails the run above. An image that reads successfully but reports no
-  # sdk_full predates the property (36.1 images define it), so it is treated as minor 0.
-  [ -n "$full" ] || full="$sdk.0"
-  # Only a well-formed version whose major matches the separately read SDK selects an expectation.
-  [[ "$sdk" =~ ^[0-9]+$ && "$full" =~ ^[0-9]+\.[0-9]+$ && "${full%%.*}" = "$sdk" ]] ||
-    { fail "unexpected OS version (sdk '$sdk', sdk_full '$full')"; continue; }
-  major=${full%%.*}; minor=${full#*.}
-  if [ "$major" -gt 36 ] || { [ "$major" -eq 36 ] && [ "$minor" -ge 1 ]; }; then
-    want='readable=true unlockedDeviceRequired=false'
-  else
-    want='readable=false unlockedDeviceRequired=null'
-  fi
+  sdk=$(A shell getprop ro.build.version.sdk); sdk_rc=$?
+  full=$(A shell getprop ro.build.version.sdk_full); full_rc=$?
+  sdk=${sdk%$'\r'}; full=${full%$'\r'}
+  pair=$(expect_for "$sdk_rc" "$sdk" "$full_rc" "$full")
+  case "$pair" in
+    FAIL:*) fail "${pair#FAIL:}"; continue ;;
+    UNVERIFIABLE) fail "sdk $sdk (minor unknown): unverifiable: cannot distinguish 36.0 from 36.1"; continue ;;
+  esac
+  version="sdk $sdk (minor unknown)"
+  [ -z "$full" ] || version="sdk_full $full"
+  want="readable=${pair%/*} unlockedDeviceRequired=${pair#*/}"
   [ "$(A install -r "$APK" 2>&1 | tail -1 | tr -d '\r')" = Success ] || { fail 'APK install failed'; continue; }
   metro_alive || { fail 'this run'"'"'s bundler exited'; continue; }
   A reverse tcp:$METRO_PORT tcp:$METRO_PORT >/dev/null || { fail 'adb reverse failed'; continue; }
   A shell am force-stop dev.gentleremote.mobile || { fail 'could not stop a previous app run'; continue; }
   # Logs are not cleared; reads are limited to this launch's process and to lines after this time.
   since=$(A shell date +%s) || { fail 'could not read the device time'; continue; }
-  since="$(tr -d '\r' <<<"$since").000"
+  since="${since%$'\r'}.000"
   [[ "$since" =~ ^[0-9]+\.000$ ]] || { fail 'unexpected device time'; continue; }
   A shell am start -W -a android.intent.action.VIEW \
     -d "gentle-mobile://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A$METRO_PORT" dev.gentleremote.mobile \
     >/dev/null || { fail 'could not launch the app'; continue; }
   # Only this launch's process counts: logs and crashes are read for its pid.
-  pid=$(A shell pidof dev.gentleremote.mobile | tr -d '\r')
+  pid=$(A shell pidof dev.gentleremote.mobile) || { fail 'app process not found after launch'; continue; }
+  pid=${pid%$'\r'}
   [[ "$pid" =~ ^[0-9]+$ ]] || { fail 'app process not found after launch'; continue; }
-  # Wait for the approval profile's terminal line; it is logged after the connection checks.
-  for _ in $(seq 1 60); do A logcat -d -T "$since" --pid="$pid" -s ReactNativeJS:* | grep -q 'GentleKeystore self-check approval: ' && break; sleep 2; done
-  log=$(A logcat -d -T "$since" --pid="$pid" -s ReactNativeJS:* | grep -oE 'GentleKeystore self-check.*')
+  js_log() { A logcat -d -T "$since" --pid="$pid" -v raw -s 'ReactNativeJS:*'; }
+  ready=0
+  for _ in $(seq 1 60); do
+    snapshot=$(js_log) || { fail 'could not read the readiness log'; continue 2; }
+    if grep -q '^GentleKeystore self-check approval: ' < <(printf '%s\n' "$snapshot"); then ready=1; break; fi
+    sleep 2
+  done
+  [ "$ready" = 1 ] || { fail 'approval readiness timed out'; continue; }
+  current=$(A shell pidof dev.gentleremote.mobile) || { fail 'launch PID no longer alive'; continue; }
+  [ "${current%$'\r'}" = "$pid" ] || { fail 'launch PID changed'; continue; }
+  # Freeze the observation window before reading either final snapshot.
+  A shell am force-stop dev.gentleremote.mobile || { fail 'could not end the observation window'; continue; }
+  snapshot=$(js_log) || { fail 'could not read the final self-check log'; continue; }
   # Java crashes land in the crash buffer; native ones log "Fatal signal" (main buffer, libc).
   crashlog=$(A logcat -d -T "$since" -b crash,main --pid="$pid") || { fail 'could not read the crash and main buffers'; continue; }
-  crash=$(grep -ciE 'FATAL EXCEPTION|Fatal signal|NoSuchFieldError' <<<"$crashlog")
-  # A fresh AVD has no lock screen, so the approval key must be refused for that reason.
-  if grep -q 'connection: ERR_SOFTWARE_ONLY' <<<"$log" && grep -q "connection-policy: $want api=" <<<"$log" &&
-     grep -q 'connection-policy: PASS(policy-probe)' <<<"$log" && grep -q 'approval: ERR_NO_SECURE_LOCK' <<<"$log" &&
-     [ "$crash" = 0 ]; then
-    echo "PASS $avd (sdk_full $full): $want"
+  log=$(printf '%s\n' "$snapshot" | grep -E '^GentleKeystore self-check( |$)')
+  crash=$(grep -ciE 'FATAL EXCEPTION|Fatal signal|NoSuchFieldError' < <(printf '%s\n' "$crashlog"))
+  if printf '%s\n' "$log" | cut -d ' ' -f 3- | check_sequence "$pair" "$sdk" && [ "$crash" = 0 ]; then
+    echo "PASS $avd ($version): $want"
   else
-    echo "FAIL $avd (sdk_full $full): expected $want, crash lines $crash"; echo "$log"; failed=1
+    echo "FAIL $avd ($version): expected $want at api=$sdk in order, crash lines $crash"; echo "$log"; failed=1
   fi
   stop_emu
 done
