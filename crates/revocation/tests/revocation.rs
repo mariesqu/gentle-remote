@@ -362,22 +362,27 @@ fn signed_unverified_registry_fails_startup_and_closes_live_sessions_on_reload()
     let mut writer = create(&path, &signer);
     let negative = dir.path().join("negative.bin");
     let (mut negative_writer, _) = RegistryWriter::create_fixture(&negative, &signer).unwrap();
-    phone.pair(&mut writer);
-    let mut unverified = writer.devices().devices()[0].device().clone();
-    unverified.attestation_verified = false;
+    let unverified = TrustedDevice {
+        device_key: phone.public,
+        approval_key: phone.approval.clone(),
+        claimed_level: ClaimedSecurityLevel::StrongBox,
+        label: DeviceLabel::new("phone").unwrap(),
+        attestation_verified: false,
+    };
     assert!(matches!(
         Device::new(unverified.clone(), vec![]),
-        Err(WriterError::BadList(_))
+        Err(WriterError::BadList("device attestation is unverified"))
     ));
     let device = Device::new_fixture(unverified, vec![]).unwrap();
     let verified = std::fs::read(&path).unwrap();
     let counter = writer.next_counter();
     assert!(matches!(
         writer.apply(Change::Pair(device.clone())),
-        Err(WriterError::BadList(_))
+        Err(WriterError::BadList("device attestation is unverified"))
     ));
     assert_eq!(writer.next_counter(), counter);
     assert_eq!(std::fs::read(&path).unwrap(), verified);
+    phone.pair(&mut writer);
     negative_writer.apply(Change::Pair(device)).unwrap();
     assert!(matches!(load(&negative), Err(WriterError::Corrupt(_))));
     let mut bytes = std::fs::read(&negative).unwrap();
@@ -394,7 +399,7 @@ fn signed_unverified_registry_fails_startup_and_closes_live_sessions_on_reload()
     assert!(matches!(load(&negative), Err(WriterError::BadList(_))));
     assert!(matches!(
         RevocationGate::open(&negative),
-        Err(WriterError::BadList(_))
+        Err(WriterError::BadList("device attestation is unverified"))
     ));
     let error = gate.reload(&negative, &mut sessions).unwrap_err();
     assert!(matches!(error.source_error(), WriterError::BadList(_)));
