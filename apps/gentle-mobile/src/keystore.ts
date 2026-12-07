@@ -39,6 +39,9 @@ interface KeystoreModule {
   policy(alias: string): Promise<KeyPolicy | null>
   debugSelfCheckGenerate(profile: KeyProfile): Promise<GeneratedKey>
   debugSelfCheckGenerateConnection(challengeHex: string): Promise<AttestedConnectionKey & { leafMatches: boolean }>
+  debugLockedSignProbe(challengeHex: string, waitMs: number): Promise<{
+    locked: boolean; spki: string; transcript: string; sig: string
+  }>
   debugSelfCheckDelete(profile: KeyProfile): Promise<void>
   debugPolicyProbe(profile: KeyProfile): Promise<KeyPolicy>
 }
