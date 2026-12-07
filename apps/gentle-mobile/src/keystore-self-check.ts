@@ -91,11 +91,15 @@ export function runKeystoreSelfCheck(): Promise<string> {
 
 async function checkConnectionPolicyProbe(): Promise<string> {
   try {
+    const alias = 'gentle-policy-probe-connection'
+    const reserved = await keystore.generate('connection', alias)
+      .then(() => false, error => keystoreErrorCode(error) === 'ERR_ALIAS_RESERVED')
+    if (!reserved) return 'FAIL(policy-probe)'
     const policy = await keystore.debugPolicyProbe('connection')
     console.log(`${tag} connection-policy: readable=${policy.unlockedDeviceRequiredReadable} unlockedDeviceRequired=${policy.unlockedDeviceRequired} api=${Platform.Version}`)
     // The probe must leave nothing behind under its reserved alias (see the native module).
-    const leftover = await keystore.publicKey('gentle-policy-probe-connection')
-    if (hasExpectedPolicy('connection', policy) && leftover === null) return 'PASS(policy-probe)'
+    if (hasExpectedPolicy('connection', policy) && await keystore.publicKey(alias) === null &&
+        await keystore.securityLevel(alias) === null) return 'PASS(policy-probe)'
   } catch {
     // Keep probe failures separate from the normal software refusal.
   }
