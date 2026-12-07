@@ -111,17 +111,17 @@ fn description_at(challenge: &[u8], att_level: u8, km_level: u8, pkg: &str) -> V
         (505, int(0)),
         (704, boot),
     ]);
-    key_description(challenge, att_level, km_level, pkg, hardware)
+    let software = list(&[(709, tlv(4, &app_id(pkg)))]);
+    key_description(challenge, att_level, km_level, software, hardware)
 }
 
 fn key_description(
     challenge: &[u8],
     att_level: u8,
     km_level: u8,
-    pkg: &str,
+    software: Vec<u8>,
     hardware: Vec<u8>,
 ) -> Vec<u8> {
-    let software = list(&[(709, tlv(4, &app_id(pkg)))]);
     let body = [
         int(4),
         tlv(10, &[att_level]),
@@ -351,8 +351,7 @@ impl Env {
         self.call(A, CH, register_call(key, chain)).await.unwrap()
     }
 
-    /// The registration was refused and left no trace: the session is still pending with no key
-    /// and `confirm` finds nothing to confirm.
+    /// Without a registered approval key, confirmation stays pending and has no side effects.
     fn assert_no_trace(&self, session: [u8; 32]) {
         let mut p = self.pending.lock().unwrap();
         assert!(p.is_pending(&session));
@@ -1141,6 +1140,10 @@ async fn connection_attestation_refusals_and_binding() {
             "unlock required",
             Err(Reject::Authz(ConnectionAuthentication)),
         ),
+        (
+            "software unlock required",
+            Err(Reject::Authz(ConnectionAuthentication)),
+        ),
         ("unlocked boot", Err(Reject::Authz(UnverifiedBoot))),
         ("unverified boot", Err(Reject::Authz(UnverifiedBoot))),
         (
@@ -1212,19 +1215,25 @@ async fn connection_attestation_refusals_and_binding() {
             fields.push((509, tlv(5, &[])));
         }
         fields.extend([(702, int(0)), (704, boot)]);
-        let call = |pkg| RegistrationCall::BindConnection {
-            spki_der: spki.as_bytes().to_vec(),
-            proof_der: connection_keys::proof(&signer, &A),
-            chain_der: e.pki.chain(
-                &leaf,
-                key_description(
-                    &challenge,
-                    u8::from(case != "software attestation"),
-                    u8::from(case != "software keymaster"),
-                    pkg,
-                    list(&fields),
+        let call = |pkg| {
+            let mut software = vec![(709, tlv(4, &app_id(pkg)))];
+            if case == "software unlock required" {
+                software.push((509, tlv(5, &[])));
+            }
+            RegistrationCall::BindConnection {
+                spki_der: spki.as_bytes().to_vec(),
+                proof_der: connection_keys::proof(&signer, &A),
+                chain_der: e.pki.chain(
+                    &leaf,
+                    key_description(
+                        &challenge,
+                        u8::from(case != "software attestation"),
+                        u8::from(case != "software keymaster"),
+                        list(&software),
+                        list(&fields),
+                    ),
                 ),
-            ),
+            }
         };
         if case == "replay" {
             assert_eq!(
@@ -1235,6 +1244,10 @@ async fn connection_attestation_refusals_and_binding() {
         let channel = if case == "other channel" { "wrong" } else { CH };
         let pkg = if case == "app" { "wrong.app" } else { PKG };
         assert_eq!(e.call(A, channel, call(pkg)).await, expected, "{case}");
+        if case == "valid" {
+            // A production-attested connection key alone cannot be confirmed.
+            e.assert_no_trace(A);
+        }
 
         if !matches!(case, "stale" | "unavailable" | "revoked") {
             e.register_ok(&approval).await;
