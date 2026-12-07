@@ -6,6 +6,14 @@ pub use gentle_remote_pairing::{Fingerprint, Unauthorized};
 /// What a pending device may send to the registration method.
 #[derive(Clone, PartialEq, Eq)]
 pub enum RegistrationCall {
+    /// Request a separate challenge before generating the connection key.
+    ConnectionChallenge,
+    /// Canonical P-256 SPKI, transcript signature and DER certificates, leaf first.
+    BindConnection {
+        spki_der: Vec<u8>,
+        proof_der: Vec<u8>,
+        chain_der: Vec<Vec<u8>>,
+    },
     /// First call: ask for the single-use challenge.
     Challenge,
     /// Second call: the approval key and its attestation chain (leaf first, DER).
@@ -25,6 +33,8 @@ impl std::fmt::Debug for RegistrationCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Challenge => f.write_str("Challenge"),
+            Self::ConnectionChallenge => f.write_str("ConnectionChallenge"),
+            Self::BindConnection { .. } => f.write_str("BindConnection(<redacted>)"),
             Self::Register {
                 spki_der,
                 chain_der,
@@ -41,6 +51,8 @@ impl std::fmt::Debug for RegistrationCall {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum RegistrationReply {
+    ConnectionChallenge([u8; 32]),
+    ConnectionBound,
     Challenge([u8; 32]),
     /// Registered; the device stays pending until local terminal confirmation.
     Pending {
@@ -54,6 +66,8 @@ impl std::fmt::Debug for RegistrationReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Challenge(c) => write!(f, "Challenge(<{} bytes>)", c.len()),
+            Self::ConnectionChallenge(c) => write!(f, "ConnectionChallenge(<{} bytes>)", c.len()),
+            Self::ConnectionBound => f.write_str("ConnectionBound"),
             Self::Pending { fingerprint } => f
                 .debug_struct("Pending")
                 .field("fingerprint", fingerprint)

@@ -92,7 +92,7 @@ fn registered_with_capacity(capacity: usize, n: u8) -> PendingDevices {
     let mut p = PendingDevices::new(capacity);
     p.allow_unverified_for_tests();
     p.admit(grant(n)).unwrap();
-    p.bind_device(
+    p.bind_unattested_connection_key_for_tests(
         &[n; 32],
         device_public().as_bytes(),
         &device_proof(&[n; 32]),
@@ -115,14 +115,18 @@ fn second_authenticated_device_key_cannot_replace_the_first() {
     let mut p = PendingDevices::new(1);
     p.allow_unverified_for_tests();
     p.admit(grant(1)).unwrap();
-    p.bind_device(
+    p.bind_unattested_connection_key_for_tests(
         &transcript,
         device_public().as_bytes(),
         &device_proof(&transcript),
     )
     .unwrap();
     assert_eq!(
-        p.bind_device(&transcript, second_public.as_bytes(), &second_proof),
+        p.bind_unattested_connection_key_for_tests(
+            &transcript,
+            second_public.as_bytes(),
+            &second_proof
+        ),
         Err(ActivationError::DeviceKeyAlreadyBound)
     );
     p.register(&transcript, request(ClaimedSecurityLevel::StrongBox))
@@ -135,6 +139,33 @@ fn second_authenticated_device_key_cannot_replace_the_first() {
 }
 
 #[test]
+fn production_binding_refuses_a_valid_proof_without_attestation() {
+    let mut p = PendingDevices::new(1);
+    p.allow_unverified_for_tests();
+    p.admit(grant(1)).unwrap();
+    p.register(&[1; 32], request(ClaimedSecurityLevel::StrongBox))
+        .unwrap();
+    let result = p.bind_device(
+        &[1; 32],
+        device_public().as_bytes(),
+        &device_proof(&[1; 32]),
+        None,
+    );
+    assert_eq!(
+        result.map_err(|e| e.to_string()),
+        Err("connection-key attestation required".into())
+    );
+    let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
+    assert_eq!(
+        p.confirm(&[1; 32], &mut prompt, &mut store, &alive),
+        Err(ActivationError::MissingDeviceKey)
+    );
+    assert!(p.is_registered(&[1; 32]));
+    assert!(prompt.shown.is_empty());
+    assert!(store.saved.is_empty());
+}
+
+#[test]
 fn confirmation_without_authenticated_device_key_fails_closed() {
     let mut p = PendingDevices::new(1);
     p.allow_unverified_for_tests();
@@ -142,7 +173,7 @@ fn confirmation_without_authenticated_device_key_fails_closed() {
     p.register(&[1; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
     assert_eq!(
-        p.bind_device(
+        p.bind_unattested_connection_key_for_tests(
             &[1; 32],
             device_public().as_bytes(),
             &device_proof(&[2; 32])
@@ -327,7 +358,7 @@ fn prompt_receives_the_display_form_and_store_the_raw_label() {
     let mut p = PendingDevices::new(1);
     p.allow_unverified_for_tests();
     p.admit(grant(1)).unwrap();
-    p.bind_device(
+    p.bind_unattested_connection_key_for_tests(
         &[1; 32],
         device_public().as_bytes(),
         &device_proof(&[1; 32]),
@@ -698,7 +729,7 @@ fn admission_is_bounded_and_one_per_session() {
 fn confirm_refuses_an_unverified_request_before_the_prompt_unless_allowed() {
     let mut p = PendingDevices::new(1);
     p.admit(grant(1)).unwrap();
-    p.bind_device(
+    p.bind_unattested_connection_key_for_tests(
         &[1; 32],
         device_public().as_bytes(),
         &device_proof(&[1; 32]),

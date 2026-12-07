@@ -27,6 +27,7 @@ use std::time::SystemTime;
 pub use authz::{
     AuthzError, ExpectedApp, KeyProperties, SecurityLevel, VerifiedKey, verify_key_properties,
 };
+use challenge::connection_device;
 pub use challenge::{ChallengeError, ChallengeStore};
 pub use revocation::{
     HttpRevocationSource, REVOCATION_URL, RevocationCache, RevocationList, RevocationSource,
@@ -177,6 +178,39 @@ impl std::fmt::Debug for Attested {
     }
 }
 
+/// A connection-key chain and live challenge verified for this pairing transcript.
+pub struct AttestedConnection {
+    attested: Attested,
+    session: [u8; 32],
+}
+
+/// A connection-key attestation that passed the connection policy, not the approval policy.
+pub struct VerifiedConnectionKey {
+    spki: Vec<u8>,
+    session: [u8; 32],
+}
+
+impl AttestedConnection {
+    pub fn verify_key_properties(
+        self,
+        expected: &ExpectedApp,
+        proof_spki: &[u8],
+    ) -> Result<VerifiedConnectionKey, AuthzError> {
+        authz::verify_connection_properties(&self.attested, expected, proof_spki)?;
+        Ok(VerifiedConnectionKey {
+            spki: self.attested.leaf_spki_der,
+            session: self.session,
+        })
+    }
+}
+
+impl VerifiedConnectionKey {
+    /// Accept only the exact attested SPKI and the transcript that owned its challenge.
+    pub fn matches(&self, session: &[u8; 32], proof_spki: &[u8]) -> bool {
+        &self.session == session && self.spki == proof_spki
+    }
+}
+
 /// Chain verifier bound to a set of trusted roots and a revocation cache.
 pub struct Verifier {
     roots: Vec<chain::PinnedRoot>,
@@ -250,6 +284,22 @@ impl Verifier {
             revocation,
             clock,
         }
+    }
+
+    /// Verify the chain and consume a connection-key challenge, not an approval challenge.
+    pub fn verify_connection(
+        &self,
+        chain_der: &[Vec<u8>],
+        session: &[u8; 32],
+        channel: &str,
+        challenges: &ChallengeStore,
+    ) -> Result<AttestedConnection, Error> {
+        let attested =
+            self.verify_registration(chain_der, &connection_device(session), channel, challenges)?;
+        Ok(AttestedConnection {
+            attested,
+            session: *session,
+        })
     }
 
     /// Verify the chain (leaf first, DER) and consume the host-issued challenge for
