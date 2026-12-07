@@ -1,7 +1,7 @@
 //! T4 (S2, S11, S22): pending state, pre-activation gate, local confirmation, trust persistence.
 use std::cell::Cell;
 
-use gentle_remote_e2ee::{Purpose, Transport, Zeroizing, authenticate_device, sign_device_proof};
+use gentle_remote_e2ee::{DeviceKey, Transport, authenticate_device};
 use gentle_remote_pairing::{
     ActivationError, ApprovalKey, ApprovalKeyError, ClaimedSecurityLevel, ConfirmPrompt,
     DeviceLabel, DeviceState, Fingerprint, Grant, LabelError, MAX_LABEL_CHARS, METHOD_HOST_INFO,
@@ -18,19 +18,15 @@ fn key() -> ApprovalKey {
     ApprovalKey::from_sec1(&b).unwrap()
 }
 
-// RFC 8032 test vector 1 (public test fixture).
-const DEVICE_PUBLIC: [u8; 32] = [
-    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
-    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
-];
+#[path = "../../e2ee/tests/support/connection_keys.rs"]
+mod connection_keys;
 
-fn device_proof(session: &[u8; 32]) -> [u8; 64] {
-    let seed = Zeroizing::new([
-        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
-        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
-        0x7f, 0x60,
-    ]);
-    sign_device_proof(&seed, Purpose::Auth, session)
+fn device_public() -> DeviceKey {
+    connection_keys::public_key(&connection_keys::signing_key(1))
+}
+
+fn device_proof(session: &[u8; 32]) -> Vec<u8> {
+    connection_keys::proof(&connection_keys::signing_key(1), session)
 }
 
 fn grant(n: u8) -> Grant {
@@ -96,8 +92,12 @@ fn registered_with_capacity(capacity: usize, n: u8) -> PendingDevices {
     let mut p = PendingDevices::new(capacity);
     p.allow_unverified_for_tests();
     p.admit(grant(n)).unwrap();
-    p.bind_device(&[n; 32], &DEVICE_PUBLIC, &device_proof(&[n; 32]))
-        .unwrap();
+    p.bind_device(
+        &[n; 32],
+        device_public().as_bytes(),
+        &device_proof(&[n; 32]),
+    )
+    .unwrap();
     p.register(&[n; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
     p
@@ -105,29 +105,24 @@ fn registered_with_capacity(capacity: usize, n: u8) -> PendingDevices {
 
 #[test]
 fn second_authenticated_device_key_cannot_replace_the_first() {
-    // RFC 8032 test vector 2 (public test fixture).
-    let second_seed = Zeroizing::new([
-        0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda, 0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e,
-        0x0f, 0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24, 0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8,
-        0xa6, 0xfb,
-    ]);
-    let second_public = [
-        0x3d, 0x40, 0x17, 0xc3, 0xe8, 0x43, 0x89, 0x5a, 0x92, 0xb7, 0x0a, 0xa7, 0x4d, 0x1b, 0x7e,
-        0xbc, 0x9c, 0x98, 0x2c, 0xcf, 0x2e, 0xc4, 0x96, 0x8c, 0xc0, 0xcd, 0x55, 0xf1, 0x2a, 0xf4,
-        0x66, 0x0c,
-    ];
+    let second_seed = connection_keys::signing_key(2);
+    let second_public = connection_keys::public_key(&second_seed);
     let transcript = [1; 32];
-    let second_proof = sign_device_proof(&second_seed, Purpose::Auth, &transcript);
-    assert_ne!(second_public, DEVICE_PUBLIC);
-    assert!(authenticate_device(&transcript, &second_public, &second_proof).is_ok());
+    let second_proof = connection_keys::proof(&second_seed, &transcript);
+    assert_ne!(second_public, device_public());
+    assert!(authenticate_device(&transcript, second_public.as_bytes(), &second_proof).is_ok());
 
     let mut p = PendingDevices::new(1);
     p.allow_unverified_for_tests();
     p.admit(grant(1)).unwrap();
-    p.bind_device(&transcript, &DEVICE_PUBLIC, &device_proof(&transcript))
-        .unwrap();
+    p.bind_device(
+        &transcript,
+        device_public().as_bytes(),
+        &device_proof(&transcript),
+    )
+    .unwrap();
     assert_eq!(
-        p.bind_device(&transcript, &second_public, &second_proof),
+        p.bind_device(&transcript, second_public.as_bytes(), &second_proof),
         Err(ActivationError::DeviceKeyAlreadyBound)
     );
     p.register(&transcript, request(ClaimedSecurityLevel::StrongBox))
@@ -136,7 +131,7 @@ fn second_authenticated_device_key_cannot_replace_the_first() {
     p.confirm(&transcript, &mut FakePrompt::default(), &mut store, &alive)
         .unwrap();
     assert_eq!(store.saved.len(), 1);
-    assert_eq!(store.saved[0].device_key, DEVICE_PUBLIC);
+    assert_eq!(store.saved[0].device_key, device_public());
 }
 
 #[test]
@@ -147,7 +142,11 @@ fn confirmation_without_authenticated_device_key_fails_closed() {
     p.register(&[1; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
     assert_eq!(
-        p.bind_device(&[1; 32], &DEVICE_PUBLIC, &device_proof(&[2; 32])),
+        p.bind_device(
+            &[1; 32],
+            device_public().as_bytes(),
+            &device_proof(&[2; 32])
+        ),
         Err(ActivationError::BadDeviceProof)
     );
     let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());
@@ -328,8 +327,12 @@ fn prompt_receives_the_display_form_and_store_the_raw_label() {
     let mut p = PendingDevices::new(1);
     p.allow_unverified_for_tests();
     p.admit(grant(1)).unwrap();
-    p.bind_device(&[1; 32], &DEVICE_PUBLIC, &device_proof(&[1; 32]))
-        .unwrap();
+    p.bind_device(
+        &[1; 32],
+        device_public().as_bytes(),
+        &device_proof(&[1; 32]),
+    )
+    .unwrap();
     p.register(
         &[1; 32],
         RegistrationRequest::unverified(
@@ -695,8 +698,12 @@ fn admission_is_bounded_and_one_per_session() {
 fn confirm_refuses_an_unverified_request_before_the_prompt_unless_allowed() {
     let mut p = PendingDevices::new(1);
     p.admit(grant(1)).unwrap();
-    p.bind_device(&[1; 32], &DEVICE_PUBLIC, &device_proof(&[1; 32]))
-        .unwrap();
+    p.bind_device(
+        &[1; 32],
+        device_public().as_bytes(),
+        &device_proof(&[1; 32]),
+    )
+    .unwrap();
     p.register(&[1; 32], request(ClaimedSecurityLevel::StrongBox))
         .unwrap();
     let (mut prompt, mut store) = (FakePrompt::default(), FakeStore::default());

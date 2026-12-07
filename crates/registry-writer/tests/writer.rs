@@ -1,6 +1,9 @@
 //! Registry writer behaviour, through the public API only, with the software test signer and
 //! a signer that fails on demand.
 
+#[path = "../../pairing/tests/support/registry_keys.rs"]
+mod registry_keys;
+
 use gentle_remote_host_signer::{SignError, Signer, SoftwareSigner, prove_rotation};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_phone_pin::{Checked, Head, Pin, Reply};
@@ -47,7 +50,7 @@ impl Signer for Gate {
 fn trusted(label: &str, level: ClaimedSecurityLevel, verified: bool) -> TrustedDevice {
     let key = SoftwareSigner::generate().public_key();
     TrustedDevice {
-        device_key: Sha256::digest(label.as_bytes()).into(),
+        device_key: registry_keys::device_key(&key),
         approval_key: ApprovalKey::from_sec1(&key).unwrap(),
         claimed_level: level,
         label: DeviceLabel::new(label).unwrap(),
@@ -599,13 +602,13 @@ fn entry(t: &TrustedDevice, allow: &[&str]) -> Vec<u8> {
         e.push(a.len() as u8);
         e.extend_from_slice(a.as_bytes());
     }
-    e.extend_from_slice(&t.device_key);
+    e.extend_from_slice(t.device_key.as_bytes());
     e
 }
 
 #[test]
 fn the_device_list_encoding_matches_the_documented_bytes() {
-    assert_eq!(LIST_TAG, b"gentle-remote/v1/devices-list");
+    assert_eq!(LIST_TAG, b"gentle-remote/v2/devices-list");
     let a = trusted("Pixel é", ClaimedSecurityLevel::StrongBox, true);
     let b = trusted("Old", ClaimedSecurityLevel::TrustedEnvironment, false);
     let mut want = vec![

@@ -2,7 +2,8 @@
 //! panics. Deterministic seed, bounded iterations.
 use gentle_remote_e2ee::{
     Clock, Direction, Hello, Kind, Opener, Purpose, Ready, RelayChallenge, RelayHostContext,
-    StaticHostKey, Transport, Zeroizing, answer_relay_host_challenge, respond, verify_device_proof,
+    StaticHostKey, Transport, Zeroizing, answer_relay_host_challenge, authenticate_device, respond,
+    verify_device_proof,
 };
 
 const ITERATIONS: usize = 2_000;
@@ -59,10 +60,15 @@ fn untrusted_inputs_never_panic() {
         previous_generation: None,
         resume_requested: false,
     };
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/vectors/device-proof-p256.json")).unwrap();
+    let spki = hex::decode(vector["spki"].as_str().unwrap()).unwrap();
     for _ in 0..ITERATIONS {
         let b = rng.bytes(300);
         let _ = Hello::parse(&b);
         let _ = Ready::parse(&b);
+        let _ = authenticate_device(&[0; 32], &b, &b);
+        let _ = authenticate_device(&[0; 32], &spki, &b);
         let mut opener = Opener::new(&[1; 32], &[2; 32], Direction::MobileToDesktop);
         let _ = opener.open(Kind::Binary, &b);
         // A relay ephemeral key with a random low-order-ish prefix and a random ciphertext.

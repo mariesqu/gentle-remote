@@ -1,6 +1,9 @@
 //! Registry writer hardening (review fixes): single writer, rollback, size caps, directory
 //! fsync outcome, device validation, `load` against swapped paths, decode bounds.
 
+#[path = "../../pairing/tests/support/registry_keys.rs"]
+mod registry_keys;
+
 use gentle_remote_host_signer::{SignError, Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{
@@ -49,7 +52,7 @@ impl Signer for Hook {
 fn trusted(label: &str) -> TrustedDevice {
     let key = SoftwareSigner::generate().public_key();
     TrustedDevice {
-        device_key: Sha256::digest(key).into(),
+        device_key: registry_keys::device_key(&key),
         approval_key: ApprovalKey::from_sec1(&key).unwrap(),
         claimed_level: ClaimedSecurityLevel::StrongBox,
         label: DeviceLabel::new(label).unwrap(),
@@ -609,7 +612,7 @@ fn raw_list(key: &ApprovalKey, r: &Raw) -> Vec<u8> {
         out.push(n.len() as u8);
         out.extend_from_slice(n);
     }
-    out.extend_from_slice(&[0x42; 32]);
+    out.extend_from_slice(registry_keys::device_key(key.as_bytes()).as_bytes());
     out
 }
 

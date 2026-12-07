@@ -17,6 +17,6 @@ gentle-remote-registry-writer = { path = "../registry-writer" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
-ed25519-dalek = { version = "2.2", features = ["zeroize"] }
+p256.workspace = true
 gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
 tempfile = { version = "3.27.0", default-features = false }
