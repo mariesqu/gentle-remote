@@ -8,7 +8,8 @@
 //! construction as tweetnacl `box`), `hmac` and `sha2`.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use crypto_box::{Nonce, PublicKey, SalsaBox, SecretKey, aead::Aead};
+use crypto_secretbox::{Nonce, XSalsa20Poly1305, aead::Aead};
+use gentle_remote_e2ee::{HostKeys, Zeroizing};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
@@ -132,7 +133,7 @@ pub struct Context<'a> {
     pub organization_id: &'a str,
     pub relay_host_id: &'a str,
     pub host_public_key: [u8; 32],
-    pub host_secret_key: &'a [u8; 32],
+    pub host_keys: &'a (dyn HostKeys + Send + Sync),
     pub assignment_epoch: u64,
     pub previous_generation: Option<u64>,
     pub resume_requested: bool,
@@ -185,13 +186,12 @@ pub fn answer_challenge(ch: &Challenge, cx: &Context, now_ms: u64) -> Result<Str
     let ct = STANDARD
         .decode(&ch.ciphertext_b64)
         .map_err(|_| Malformed("ciphertext encoding"))?;
-    let sb = SalsaBox::new(
-        &PublicKey::from(relay_key),
-        &SecretKey::from(*cx.host_secret_key),
+    let shared = cx.host_keys.shared_key(&relay_key).map_err(|_| BoxOpen)?;
+    let sb = <XSalsa20Poly1305 as crypto_secretbox::KeyInit>::new(shared.as_bytes().into());
+    let plain = Zeroizing::new(
+        sb.decrypt(Nonce::from_slice(&nonce), ct.as_slice())
+            .map_err(|_| BoxOpen)?,
     );
-    let plain = sb
-        .decrypt(Nonce::from_slice(&nonce), ct.as_slice())
-        .map_err(|_| BoxOpen)?;
 
     let dom = format!("{CHALLENGE_DOMAIN}\0");
     let rest = plain
@@ -208,7 +208,7 @@ pub fn answer_challenge(ch: &Challenge, cx: &Context, now_ms: u64) -> Result<Str
         return Err(Malformed("plaintext layout"));
     }
     let (transcript, secret) = body.split_at(tlen);
-    let secret: [u8; 32] = secret.try_into().expect("32 bytes");
+    let secret: &[u8; 32] = secret.try_into().expect("32 bytes");
 
     let fields = parse_fields(transcript).ok_or(Malformed("transcript structure"))?;
     if fields.len() != TRANSCRIPT_FIELDS {
@@ -268,12 +268,14 @@ pub fn answer_challenge(ch: &Challenge, cx: &Context, now_ms: u64) -> Result<Str
             offset_ms: skew_offset_ms(now_ms, issued),
         });
     }
-    Ok(STANDARD.encode(proof(&secret, transcript)))
+    Ok(STANDARD.encode(proof(secret, transcript)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crypto_box::{PublicKey, SalsaBox, SecretKey};
+    use gentle_remote_e2ee::StaticHostKey;
     use serde_json::Value;
 
     fn vectors() -> Value {
@@ -292,7 +294,7 @@ mod tests {
 
     struct Case {
         v: Value,
-        host_secret: [u8; 32],
+        host_keys: StaticHostKey,
         ch: Challenge,
     }
     impl Case {
@@ -305,7 +307,7 @@ mod tests {
                 organization_id: i["organizationId"].as_str().unwrap(),
                 relay_host_id: i["relayHostId"].as_str().unwrap(),
                 host_public_key: hx(&i["hostPublicKeyHex"]),
-                host_secret_key: &self.host_secret,
+                host_keys: &self.host_keys,
                 assignment_epoch: i["assignmentEpoch"].as_u64().unwrap(),
                 previous_generation: i["previousGeneration"].as_u64(),
                 resume_requested: i["resumeRequested"].as_bool().unwrap(),
@@ -324,7 +326,9 @@ mod tests {
             .map(|c| {
                 let m = &c["hostChallengeMessage"];
                 Case {
-                    host_secret: hx(&c["inputs"]["hostSecretKeyHex"]),
+                    host_keys: StaticHostKey::from_secret(Zeroizing::new(hx(
+                        &c["inputs"]["hostSecretKeyHex"],
+                    ))),
                     ch: Challenge {
                         challenge_id: m["challengeId"].as_str().unwrap().into(),
                         relay_ephemeral_public_key_b64: m["relayEphemeralPublicKeyB64"]

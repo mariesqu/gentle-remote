@@ -2,39 +2,42 @@
 use std::{fmt, future::Future, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use crypto_box::{PublicKey, SecretKey};
-use sha2::{Digest, Sha256};
+use gentle_remote_e2ee::{HostKeys, StaticHostKey, Zeroizing, relay_host_id};
 
 /// The host's long-lived NaCl box key. `Debug` shows the relay host id only.
 pub struct HostIdentity {
     public: [u8; 32],
-    secret: [u8; 32],
+    keys: Box<dyn HostKeys + Send + Sync>,
     relay_host_id: String,
 }
 
 impl HostIdentity {
     pub fn from_secret(secret: [u8; 32]) -> Self {
-        let public = *PublicKey::from(&SecretKey::from(secret)).as_bytes();
-        let relay_host_id = URL_SAFE_NO_PAD.encode(Sha256::digest(public))[..16].to_owned();
+        Self::from_keys(StaticHostKey::from_secret(Zeroizing::new(secret)))
+    }
+
+    pub fn from_keys(keys: impl HostKeys + Send + Sync + 'static) -> Self {
+        let public = keys.public_key();
+        let relay_host_id = relay_host_id(&public);
         Self {
             public,
-            secret,
+            keys: Box::new(keys),
             relay_host_id,
         }
     }
 
     pub fn generate() -> Self {
-        let mut s = [0u8; 32];
-        getrandom::fill(&mut s).expect("system randomness");
-        Self::from_secret(s)
+        let mut s = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *s).expect("system randomness");
+        Self::from_keys(StaticHostKey::from_secret(s))
     }
 
     pub fn public_key(&self) -> &[u8; 32] {
         &self.public
     }
 
-    pub(crate) fn secret_key(&self) -> &[u8; 32] {
-        &self.secret
+    pub(crate) fn keys(&self) -> &(dyn HostKeys + Send + Sync) {
+        self.keys.as_ref()
     }
 
     /// `base64url(sha256(publicKey))[..16]`, the id the relay binds tokens to.
