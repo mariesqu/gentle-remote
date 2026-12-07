@@ -1,6 +1,6 @@
 use gentle_remote_e2ee::{
-    Error, Hello, Purpose, Ready, Transport, Zeroizing, authenticate_device, sign_device_proof,
-    transcript,
+    DeviceKey, Error, Hello, Purpose, Ready, Transport, Zeroizing, authenticate_device,
+    sign_device_proof, transcript,
 };
 use p256::ecdsa::{Signature, signature::Signer};
 use serde_json::{Value, json};
@@ -45,6 +45,8 @@ fn reference() -> Value {
     let ed_public = ed25519_dalek::SigningKey::from_bytes(&seed)
         .verifying_key()
         .to_bytes();
+    let mut off_curve = spki;
+    off_curve[27..].fill(0);
     let mut wrong_algorithm = spki;
     wrong_algorithm[12] = 2; // Change id-ecPublicKey's final OID arc at the same encoded width.
     let mut spki_trailing = spki.to_vec();
@@ -72,10 +74,29 @@ fn reference() -> Value {
             "ed25519_legacy": {"spki": hex::encode(ed_public), "signature": hex::encode(sign_device_proof(&seed, Purpose::Auth, &hash))},
             "wrong_curve": {"spki": wrong_curve},
             "wrong_algorithm": {"spki": hex::encode(wrong_algorithm)},
+            "off_curve": {"spki": hex::encode(off_curve)},
             "truncated_spki": {"spki": hex::encode(&spki[..spki.len() - 1])},
             "trailing_spki": {"spki": hex::encode(spki_trailing)}
         }
     })
+}
+
+#[test]
+fn rejects_off_curve_point_in_canonical_p256_spki() {
+    let vector: Value =
+        serde_json::from_str(include_str!("../../../docs/vectors/device-proof-p256.json")).unwrap();
+    let spki = hex::decode(
+        vector["reject"]["off_curve"]["spki"]
+            .as_str()
+            .expect("off-curve vector is missing"),
+    )
+    .unwrap();
+    let valid_spki = hex::decode(vector["spki"].as_str().unwrap()).unwrap();
+    // The 27-byte header includes the uncompressed point marker. Only X and Y differ.
+    assert_eq!(spki.len(), valid_spki.len());
+    assert!(spki[..27] == valid_spki[..27]);
+    assert!(spki[27..] == [0; 64]);
+    assert_eq!(DeviceKey::from_spki(&spki), Err(Error::BadDeviceProof));
 }
 
 #[test]
