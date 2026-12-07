@@ -9,11 +9,22 @@ export interface GeneratedKey {
   spki: string
 }
 
+export interface KeyPolicy {
+  userAuthenticationRequired: boolean
+  /** Per-use authentication is reported as 0. */
+  userAuthenticationValidityDurationSeconds: number
+  authenticators: ('biometric-strong' | 'device-credential' | 'unknown')[]
+  /** Null before Android API 36.1, where KeyInfo cannot read this flag. */
+  unlockedDeviceRequired: boolean | null
+  invalidatedByBiometricEnrollment: boolean
+}
+
 interface KeystoreModule {
   generate(profile: KeyProfile, alias: string): Promise<GeneratedKey>
   publicKey(alias: string): Promise<string | null>
   delete(alias: string): Promise<void>
   securityLevel(alias: string): Promise<KeySecurityLevel | null>
+  policy(alias: string): Promise<KeyPolicy | null>
 }
 
 export const keystore = requireNativeModule<KeystoreModule>('GentleKeystore')

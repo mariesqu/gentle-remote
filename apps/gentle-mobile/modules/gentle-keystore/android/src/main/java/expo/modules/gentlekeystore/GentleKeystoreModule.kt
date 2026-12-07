@@ -2,6 +2,7 @@ package expo.modules.gentlekeystore
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
@@ -82,9 +83,35 @@ private fun hardwareLevel(level: Int): String = when (level) {
   else -> fail(Failure.ERR_UNSUPPORTED)
 }
 
-private fun securityLevelOf(key: PrivateKey): String = hardwareLevel(
-  KeyFactory.getInstance(EC, STORE).getKeySpec(key, KeyInfo::class.java).securityLevel
-)
+private fun keyInfo(key: PrivateKey): KeyInfo =
+  KeyFactory.getInstance(EC, STORE).getKeySpec(key, KeyInfo::class.java)
+
+private fun KeyStore.keyInfoForAlias(alias: String): KeyInfo? =
+  if (!containsAlias(alias)) null
+  else keyInfo(getKey(alias, null) as? PrivateKey ?: fail(Failure.ERR_UNSUPPORTED))
+
+private fun KeyInfo.policy(): Map<String, Any?> {
+  val authType = userAuthenticationType
+  val biometric = KeyProperties.AUTH_BIOMETRIC_STRONG
+  val credential = KeyProperties.AUTH_DEVICE_CREDENTIAL
+  val authenticators = buildList {
+    if ((authType and biometric) != 0) add("biometric-strong")
+    if ((authType and credential) != 0) add("device-credential")
+    if ((authType and (biometric or credential).inv()) != 0) add("unknown")
+  }
+  val validity = userAuthenticationValidityDurationSeconds
+  return mapOf(
+    "userAuthenticationRequired" to isUserAuthenticationRequired,
+    // KeyInfo can report -1 for the per-operation policy configured with 0.
+    "userAuthenticationValidityDurationSeconds" to
+      (if (isUserAuthenticationRequired && validity == -1) 0 else validity),
+    "authenticators" to authenticators,
+    "unlockedDeviceRequired" to if (
+      Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1
+    ) isUnlockedDeviceRequired else null,
+    "invalidatedByBiometricEnrollment" to isInvalidatedByBiometricEnrollment
+  )
+}
 
 private fun spki(key: PublicKey): String = Base64.encodeToString(
   key.encoded ?: fail(Failure.ERR_FAILED), Base64.NO_WRAP
@@ -107,10 +134,11 @@ class GentleKeystoreModule : Module() {
     }
 
     AsyncFunction("securityLevel") { alias: String ->
-      withStore(alias) { store ->
-        if (!store.containsAlias(alias)) null
-        else securityLevelOf(store.getKey(alias, null) as? PrivateKey ?: fail(Failure.ERR_UNSUPPORTED))
-      }
+      withStore(alias) { store -> store.keyInfoForAlias(alias)?.let { hardwareLevel(it.securityLevel) } }
+    }
+
+    AsyncFunction("policy") { alias: String ->
+      withStore(alias) { store -> store.keyInfoForAlias(alias)?.policy() }
     }
   }
 
@@ -142,7 +170,7 @@ class GentleKeystoreModule : Module() {
         requestedStrongBox = false
         generateKeyPair(specBuilder(profile, alias, strongBox = false).build())
       }
-      val level = securityLevelOf(pair.private)
+      val level = hardwareLevel(keyInfo(pair.private).securityLevel)
       if (requestedStrongBox && level != "strongbox") fail(Failure.ERR_UNSUPPORTED)
       val result = mapOf("securityLevel" to level, "spki" to spki(pair.public))
       accepted = true
