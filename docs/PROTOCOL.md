@@ -34,7 +34,12 @@ ASCII("gentle-remote/v1/device-proof-p256") || 0x00 || ASCII("auth") || 0x00 || 
 
 `transcript_hash` is the raw SHA-256 of the canonical E2EE v2 hello/ready transcript. The host uses the hash computed locally for this connection. The encrypted payload carries canonical Base64 of the 91-byte DER SubjectPublicKeyInfo (`id-ecPublicKey`, named curve `prime256v1`, uncompressed point) and the strict DER ECDSA signature (one sequence of minimally encoded positive, in-range integers `r` and `s`). The phone normalizes to low-S using a vetted library. Reject high-S, non-canonical encodings and trailing bytes. No proof algorithm negotiation or fallback.
 
-Pairing requires attestation for this key: the host issues a separate short-lived, single-use challenge over the encrypted pairing channel before key generation. The host verifies the chain, revocation status and connection-key policy, and checks that the attested SPKI equals the proof SPKI before binding the key to the pending device. This pairing step is not an additional RPC allowed before activation. Reconnects do not repeat attestation, and the connection key can sign while locked; the separate approval key still requires per-use authentication.
+Pairing requires a two-step connection-key attestation exchange on the encrypted channel, after invite admission and before approval-key registration. This pairing step is not an additional RPC allowed before activation. Provisional message order:
+
+1. The phone requests a connection-key challenge (no key fields); the host returns a fresh 32-byte challenge bound to the pairing transcript and channel. The connection challenge is separate from the approval challenge, single-use, and has the same expiry window.
+2. The phone generates the key using that challenge and submits the canonical P-256 DER SPKI, DER transcript signature, and DER attestation chain (leaf first). The host binds the key only after verifying the proof, byte-for-byte SPKI equality, the chain and fresh revocation status, and the connection-key policy (hardware-generated P-256 SIGN, verified and locked boot, configured app identity, and no user-authentication or unlock requirement). Any refusal is `unauthorized` and binds no key.
+
+Reconnects prove possession of the stored key without repeating attestation. The connection key can sign while the phone is locked; the separate approval key still requires per-use authentication.
 
 *Superseded by Amendment 1: Orca's Ed25519 proof previously authenticated the separate connection key, not approvals.*
 

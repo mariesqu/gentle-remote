@@ -142,6 +142,8 @@ pub enum AuthzError {
     CertDigest,
     #[error("attested key is not the registration key")]
     KeyMismatch,
+    #[error("connection key must not require user authentication or an unlocked device")]
+    ConnectionAuthentication,
 }
 
 use AuthzError::Malformed as Bad;
@@ -151,6 +153,31 @@ pub fn verify_key_properties(
     attested: &Attested,
     expected: &ExpectedApp,
     registration_spki: &[u8],
+) -> Result<KeyProperties, AuthzError> {
+    verify_properties(attested, expected, registration_spki, KeyPolicy::Approval)
+}
+
+enum KeyPolicy {
+    Approval,
+    Connection,
+}
+
+pub(crate) fn verify_connection_properties(
+    attested: &Attested,
+    expected: &ExpectedApp,
+    proof_spki: &[u8],
+) -> Result<(), AuthzError> {
+    if attested.leaf_spki_der() != proof_spki {
+        return Err(AuthzError::KeyMismatch);
+    }
+    verify_properties(attested, expected, proof_spki, KeyPolicy::Connection).map(|_| ())
+}
+
+fn verify_properties(
+    attested: &Attested,
+    expected: &ExpectedApp,
+    registration_spki: &[u8],
+    policy: KeyPolicy,
 ) -> Result<KeyProperties, AuthzError> {
     let seq = AnyRef::from_der(attested.extension()).map_err(|_| Bad)?;
     if seq.tag() != Tag::Sequence {
@@ -167,7 +194,7 @@ pub fn verify_key_properties(
     let km_level = int(next(Tag::Enumerated)?)?;
     next(Tag::OctetString)?;
     next(Tag::OctetString)?;
-    let software = next(Tag::Sequence)?; // only tag 709 is ever read from it
+    let software = next(Tag::Sequence)?;
     let hardware = next(Tag::Sequence)?;
     if !r.is_finished() {
         return Err(Bad);
@@ -203,24 +230,40 @@ pub fn verify_key_properties(
     if !curve_ok {
         return Err(AuthzError::Curve);
     }
-    if list.no_auth_required {
-        return Err(AuthzError::NoAuthRequired);
-    }
-    if !matches!(list.user_auth_type, Some(t) if t != 0) {
-        return Err(AuthzError::UserAuthType);
-    }
-    if !matches!(list.auth_timeout, None | Some(0)) {
-        return Err(AuthzError::AuthTimeout);
-    }
+    // Approval keeps its existing parser and policy. Connection auth restrictions must
+    // be absent in both authorization lists, with noAuthRequired enforced in hardware.
+    let software_list = match policy {
+        KeyPolicy::Approval => {
+            if list.no_auth_required {
+                return Err(AuthzError::NoAuthRequired);
+            }
+            if !matches!(list.user_auth_type, Some(t) if t != 0) {
+                return Err(AuthzError::UserAuthType);
+            }
+            if !matches!(list.auth_timeout, None | Some(0)) {
+                return Err(AuthzError::AuthTimeout);
+            }
+            None
+        }
+        KeyPolicy::Connection => {
+            let sw = AuthList::parse(software.value())?;
+            if !list.no_auth_required || list.requires_auth() || sw.requires_auth() {
+                return Err(AuthzError::ConnectionAuthentication);
+            }
+            Some(sw)
+        }
+    };
     if list.origin != Some(ORIGIN_GENERATED) {
         return Err(AuthzError::NotGenerated);
     }
     check_boot(list.root_of_trust)?;
     let app_id = match list.app_id {
         Some(a) => a,
-        None => AuthList::parse(software.value())?
-            .app_id
-            .ok_or(AuthzError::PackageName)?,
+        None => match software_list {
+            Some(sw) => sw.app_id,
+            None => AuthList::parse(software.value())?.app_id,
+        }
+        .ok_or(AuthzError::PackageName)?,
     };
     check_app_id(app_id, expected)?;
     let sec1 = check_key(attested.leaf_spki_der(), registration_spki)?;
@@ -245,12 +288,19 @@ struct AuthList<'a> {
     no_auth_required: bool,
     user_auth_type: Option<i64>,
     auth_timeout: Option<i64>,
+    unlocked_device_required: bool,
     origin: Option<i64>,
     app_id: Option<&'a [u8]>,
     root_of_trust: Option<&'a [u8]>,
 }
 
 impl<'a> AuthList<'a> {
+    fn requires_auth(&self) -> bool {
+        self.user_auth_type.is_some()
+            || self.auth_timeout.is_some()
+            || self.unlocked_device_required
+    }
+
     fn parse(bytes: &'a [u8]) -> Result<Self, AuthzError> {
         let mut r = SliceReader::new(bytes).map_err(|_| Bad)?;
         let (mut out, mut seen) = (Self::default(), BTreeSet::<u32>::new());
@@ -280,6 +330,7 @@ impl<'a> AuthList<'a> {
                 }
                 504 => out.user_auth_type = Some(int(inner()?)?),
                 505 => out.auth_timeout = Some(int(inner()?)?),
+                509 => out.unlocked_device_required = true,
                 702 => out.origin = Some(int(inner()?)?),
                 704 => out.root_of_trust = Some(f.value()),
                 709 => {

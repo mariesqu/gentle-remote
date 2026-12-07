@@ -220,7 +220,9 @@ fn orca_mobile_interop() {
     let mut pending = PendingDevices::new(1);
     pending.allow_unverified_for_tests();
     pending.admit(grant).unwrap();
-    pending.bind_device(&transcript, &key, &proof).unwrap();
+    pending
+        .bind_unattested_connection_key_for_tests(&transcript, &key, &proof)
+        .unwrap();
     let approval = registration::register(&mut channel, &mut socket, &mut pending, &transcript);
     pending
         .confirm(
