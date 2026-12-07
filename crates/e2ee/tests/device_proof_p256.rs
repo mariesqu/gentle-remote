@@ -136,3 +136,48 @@ fn pinned_rfc6979_vectors() {
         "unexpected proof results: {unexpected:?}"
     );
 }
+
+// Probe from the independent T33a verification: scalar boundaries and the
+// compressed SEC1 encoding of the fixture point must both be refused.
+#[test]
+fn rejects_scalar_boundaries_and_compressed_form_of_the_same_key() {
+    let vector: Value =
+        serde_json::from_str(include_str!("../../../docs/vectors/device-proof-p256.json")).unwrap();
+    let bytes = |field: &str| hex::decode(vector[field].as_str().unwrap()).unwrap();
+    let hash: [u8; 32] = bytes("hash").try_into().unwrap();
+    let spki = bytes("spki");
+    let proof = bytes("signature");
+    assert!(authenticate_device(&hash, &spki, &proof).is_ok());
+
+    let order = concat!(
+        "ffffffff00000000ffffffffffffffff",
+        "bce6faada7179e84f3b9cac2fc632551"
+    );
+    for encoded in [
+        "3006020100020101".to_owned(),      // r = 0
+        "3006020101020100".to_owned(),      // s = 0
+        "3006020180020101".to_owned(),      // negative r
+        "300702020001020101".to_owned(),    // redundant padding
+        format!("3026022100{order}020101"), // r = n
+        format!("3026020101022100{order}"), // s = n
+    ] {
+        assert_eq!(
+            authenticate_device(&hash, &spki, &hex::decode(&encoded).unwrap()),
+            Err(Error::BadDeviceProof),
+            "unexpected result for {encoded}"
+        );
+    }
+
+    let mut compressed =
+        hex::decode("3039301306072a8648ce3d020106082a8648ce3d030107032200").unwrap();
+    compressed.push(2 | (spki[90] & 1));
+    compressed.extend_from_slice(&spki[27..59]);
+    assert_eq!(
+        DeviceKey::from_spki(&compressed),
+        Err(Error::BadDeviceProof)
+    );
+    assert_eq!(
+        authenticate_device(&hash, &compressed, &proof),
+        Err(Error::BadDeviceProof)
+    );
+}
