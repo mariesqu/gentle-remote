@@ -356,6 +356,18 @@ fn edited_device_key_bytes_fail_closed_without_rewriting_the_registry() {
 }
 
 #[test]
+fn fixture_genesis_relabelled_as_production_is_rejected() {
+    let (_dir, path, signer) = fixture();
+    RegistryWriter::create_fixture(&path, &signer).unwrap();
+    assert!(gentle_remote_registry_writer::load_fixture(&path).is_ok());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[..4].copy_from_slice(b"GRRG");
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(load(&path), Err(WriterError::Registry(_))));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn signed_unverified_registry_fails_startup_and_closes_live_sessions_on_reload() {
     let (dir, path, signer) = fixture();
     let phone = Phone::new(1);
@@ -382,13 +394,20 @@ fn signed_unverified_registry_fails_startup_and_closes_live_sessions_on_reload()
     ));
     assert_eq!(writer.next_counter(), counter);
     assert_eq!(std::fs::read(&path).unwrap(), verified);
-    phone.pair(&mut writer);
-    negative_writer.apply(Change::Pair(device)).unwrap();
+    let mut record = negative_writer.apply(Change::Pair(device)).unwrap().record;
     assert!(matches!(load(&negative), Err(WriterError::Corrupt(_))));
     let mut bytes = std::fs::read(&negative).unwrap();
-    // Exercise a legacy GRRG writer that signed the same unverified list. The
-    // container magic is outside the signed records; the signature stays valid.
+    // Rebuild the legacy GRRG chain: keep the production genesis and sign the
+    // unverified list in the production context so the policy check is reached.
+    let len = record.encode().len();
+    record.prev = *writer.head().digest();
+    record.signature = signer
+        .sign(&record.encode()[..len - record.signature.len()])
+        .unwrap();
     bytes[..4].copy_from_slice(b"GRRG");
+    bytes[9..9 + len].copy_from_slice(&verified[9..9 + len]);
+    bytes[9 + len..9 + 2 * len].copy_from_slice(&record.encode());
+    phone.pair(&mut writer);
     std::fs::write(&negative, bytes).unwrap();
 
     let mut gate = RevocationGate::open(&path).unwrap();

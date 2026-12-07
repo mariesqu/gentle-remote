@@ -6,7 +6,7 @@ use crate::store::{
 use crate::{Device, DeviceList, HARD_MAX_FILE_LEN, Loaded, MAX_FILE_LEN, WriterError};
 use gentle_remote_host_signer::{Signer, verify_rotation_pop};
 use gentle_remote_pairing::ApprovalKey;
-use gentle_remote_registry::{Record, VerifiedHead, signed_prefix, verify_chain, verify_extension};
+use gentle_remote_registry::{Record, SigningDomain, VerifiedHead};
 use p256::ecdsa::VerifyingKey;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -84,20 +84,22 @@ const LIMITS: Limits = Limits {
 };
 
 fn sign_record(
+    domain: SigningDomain,
     signer: &dyn Signer,
     counter: u64,
     prev: [u8; 32],
     devices: [u8; 32],
     key: VerifyingKey,
 ) -> Result<Record, WriterError> {
-    let signature = signer.sign(&signed_prefix(counter, &prev, &devices, &key))?;
-    Ok(Record {
+    let mut record = Record {
         counter,
         prev,
         devices,
         key,
-        signature,
-    })
+        signature: [0; 64],
+    };
+    record.signature = signer.sign(&domain.signed_bytes(&record))?;
+    Ok(record)
 }
 
 impl<'s> RegistryWriter<'s> {
@@ -176,9 +178,10 @@ impl<'s> RegistryWriter<'s> {
         if file_len(1, &devices) > MAX_FILE_LEN {
             return Err(WriterError::TooLarge);
         }
-        let record = sign_record(signer, 1, [0; 32], devices.digest(), key)?;
+        let domain = format.domain();
+        let record = sign_record(domain, signer, 1, [0; 32], devices.digest(), key)?;
         let records = vec![record];
-        let head = verify_chain(&records)?;
+        let head = domain.verify(None, &records)?;
         let bytes = encode_file(format, &records, &devices);
         check_round_trip(format, &bytes, &records, &devices)?;
         let dir_sync = write_atomic(path, &bytes, false, &*sync, &|_| Ok(()))?;
@@ -349,9 +352,11 @@ impl<'s> RegistryWriter<'s> {
         }
         // Signed by the current key (the signer rule), carrying `key`, which differs only
         // for a rotation.
-        let record = sign_record(self.signer, counter, *head.digest(), devices.digest(), key)?;
+        let domain = self.format.domain();
+        let prev = *head.digest();
+        let record = sign_record(domain, self.signer, counter, prev, devices.digest(), key)?;
         // The stored chain was verified by the load; only the new record is checked here.
-        let new_head = verify_extension(&self.state.head, std::slice::from_ref(&record))?;
+        let new_head = domain.verify(Some(head), std::slice::from_ref(&record))?;
         let mut records = self.state.records.clone();
         records.push(record.clone());
         let bytes = encode_file(self.format, &records, &devices);
