@@ -50,6 +50,11 @@ impl fmt::Debug for SharedKey {
 }
 
 /// Per-direction keys and session id from the v2 schedule.
+///
+/// ```compile_fail,E0599
+/// use gentle_remote_e2ee::SessionKeys;
+/// fn duplicate(keys: SessionKeys) -> SessionKeys { keys.clone() }
+/// ```
 pub struct SessionKeys {
     pub(crate) m2d: Zeroizing<[u8; 32]>,
     pub(crate) d2m: Zeroizing<[u8; 32]>,
@@ -57,11 +62,11 @@ pub struct SessionKeys {
 }
 
 impl SessionKeys {
-    #[cfg(all(feature = "test-support", debug_assertions))]
+    #[cfg(all(debug_assertions, any(test, feature = "test-support")))]
     pub fn mobile_to_desktop(&self) -> &[u8; 32] {
         &self.m2d
     }
-    #[cfg(all(feature = "test-support", debug_assertions))]
+    #[cfg(all(debug_assertions, any(test, feature = "test-support")))]
     pub fn desktop_to_mobile(&self) -> &[u8; 32] {
         &self.d2m
     }

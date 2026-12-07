@@ -942,7 +942,6 @@ dependencies = [
  "base64",
  "crypto_secretbox",
  "ed25519-dalek",
- "gentle-remote-e2ee",
  "hex",
  "hkdf",
  "hmac 0.12.1",

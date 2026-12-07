@@ -404,12 +404,18 @@ pub trait TrustStore {
     fn persist(&mut self, device: TrustedDevice) -> Result<(), StoreFailed>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum ActivationError {
+/// Failure to admit a session that has spent an invite.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AdmitError {
+    /// The grant was not admitted and can be retried when a slot opens.
     #[error("too many pending devices")]
-    Full,
+    Full(Grant),
     #[error("session already has a pending device")]
     Duplicate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ActivationError {
     #[error("no pending device for this session")]
     NotPending,
     #[error("approval key already registered")]
@@ -510,12 +516,13 @@ impl PendingDevices {
     }
 
     /// Start the pending state for the session that spent an invite.
-    pub fn admit(&mut self, grant: Grant) -> Result<(), ActivationError> {
+    /// On capacity refusal, returns the original grant in [`AdmitError::Full`].
+    pub fn admit(&mut self, grant: Grant) -> Result<(), AdmitError> {
         if self.is_pending(grant.transcript_hash()) {
-            return Err(ActivationError::Duplicate);
+            return Err(AdmitError::Duplicate);
         }
         if self.entries.len() >= self.capacity {
-            return Err(ActivationError::Full);
+            return Err(AdmitError::Full(grant));
         }
         self.entries.push(Pending {
             grant,
