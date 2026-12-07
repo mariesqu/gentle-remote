@@ -52,11 +52,9 @@ for avd in "$@"; do
   sdk=$(tr -d '\r' <<<"$sdk")
   full=$(A shell getprop ro.build.version.sdk_full) || { fail 'could not read ro.build.version.sdk_full'; continue; }
   full=$(tr -d '\r' <<<"$full")
-  # API 36 spans 36.0 and 36.1, so the full version is required there; elsewhere the major decides.
-  if [ -z "$full" ]; then
-    [ "$sdk" != 36 ] || { fail 'API 36 image without ro.build.version.sdk_full'; continue; }
-    full="$sdk.0"
-  fi
+  # A failed adb read fails the run above. An image that reads successfully but reports no
+  # sdk_full predates the property (36.1 images define it), so it is treated as minor 0.
+  [ -n "$full" ] || full="$sdk.0"
   major=${full%%.*}; minor=${full#*.}
   if [ "$major" -gt 36 ] || { [ "$major" -eq 36 ] && [ "$minor" -ge 1 ]; }; then
     want='readable=true unlockedDeviceRequired=false'
