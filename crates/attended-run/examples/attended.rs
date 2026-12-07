@@ -1,3 +1,6 @@
+//! Test-only registry ceremony. Older ceremony directories using production `GRRG` magic
+//! cannot be resumed. Start a fresh ceremony directory for the `GRTS` fixture path.
+
 #[path = "../../pairing/tests/support/registry_keys.rs"]
 mod registry_keys;
 
@@ -6,12 +9,12 @@ use gentle_remote_host_signer::{
     TerminalPrompt, prove_rotation, read_blob, write_blob_new,
 };
 use gentle_remote_host_trust::{
-    PhoneCheckError, PhoneRefusal, StartCheck, StartError, check_phone_pin_fresh,
+    PhoneCheckError, PhoneRefusal, StartError, check_fixture_phone_pin,
 };
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_phone_pin::Pin;
 use gentle_remote_registry_writer::{
-    Change, Device, DeviceList, RegistryWriter, WriterError, load,
+    Change, Device, RegistryWriter, WriterError, fingerprint, load_fixture,
 };
 use std::{collections::VecDeque, error::Error, fs, io, path::Path, process::ExitCode};
 use zeroize::Zeroizing;
@@ -99,14 +102,13 @@ impl Ceremony<'_> {
         match cmd.as_slice() {
             ["setup"] => {
                 let signer = self.create_key(&key, self.test_generation)?;
-                let (_, applied) =
-                    RegistryWriter::create(&registry, &signer, DeviceList::new(vec![])?)?;
+                let (_, applied) = RegistryWriter::create_fixture(&registry, &signer)?;
                 println!("Fingerprint: {}", applied.fingerprint);
             }
             ["pair" | "revoke", label] => {
                 let label = DeviceLabel::new(label)?;
                 let signer = PassphraseSigner::open(&key, self.open_prompt(cancel))?;
-                let mut writer = RegistryWriter::open(&registry, &signer)?;
+                let mut writer = RegistryWriter::open_fixture(&registry, &signer)?;
                 let existing = writer
                     .devices()
                     .devices()
@@ -124,7 +126,7 @@ impl Ceremony<'_> {
                         "Synthetic pairing for {}: attestation is not exercised.",
                         label.display()
                     );
-                    Change::Pair(Device::new(
+                    Change::Pair(Device::new_fixture(
                         TrustedDevice {
                             device_key,
                             approval_key,
@@ -155,7 +157,7 @@ impl Ceremony<'_> {
                     )?])
                 };
                 let old = PassphraseSigner::open(&key, prompt)?;
-                let mut writer = RegistryWriter::open(&registry, &old)?;
+                let mut writer = RegistryWriter::open_fixture(&registry, &old)?;
                 let staged = self.dir.join("next-key.bin");
                 let next_generation = match self.test_generation {
                     Some(generation) => Some(
@@ -191,10 +193,11 @@ impl Ceremony<'_> {
                     Err(SignError::KeyFile(BlobError::Missing)) => [0; 65],
                     Err(err) => return Err(format!("all devices are unpaired: {err}").into()),
                 };
-                println!(
-                    "Fingerprint: {}",
-                    StartCheck::run(&registry, &public)?.fingerprint
-                );
+                let loaded = load_fixture(&registry).map_err(StartError::from)?;
+                if loaded.head.key().to_sec1_point(false).as_bytes() != public {
+                    return Err(StartError::SignerKeyMismatch.into());
+                }
+                println!("Fingerprint: {}", fingerprint(&public));
             }
             ["pin-save" | "pin-check", name] => {
                 if name.is_empty()
@@ -208,7 +211,7 @@ impl Ceremony<'_> {
                 }
                 let path = self.dir.join(format!("pin-{name}.bin"));
                 if cmd[0] == "pin-save" {
-                    let chain = load(&registry)?;
+                    let chain = load_fixture(&registry)?;
                     let record = chain.records.last().ok_or("no head record")?;
                     // The verified local head digest stands in for the phone's independently
                     // confirmed digest in this synthetic ceremony.
@@ -217,7 +220,9 @@ impl Ceremony<'_> {
                     println!("Pin saved at counter {}", pin.counter);
                 } else {
                     let pin = Pin::decode(&read_blob(&path)?).ok_or("invalid pin file")?;
-                    let caught_up = check_phone_pin_fresh(&registry, &pin)?;
+                    let chain = load_fixture(&registry).map_err(StartError::from)?;
+                    let caught_up =
+                        check_fixture_phone_pin(&chain, &pin).map_err(PhoneCheckError::from)?;
                     println!(
                         "Pin accepted at counter {} (pinned at {})",
                         caught_up.head.counter(),
@@ -239,6 +244,36 @@ impl Ceremony<'_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn saved_fixture_pin_is_accepted_after_rotation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ceremony = Ceremony {
+        dir: dir.path(),
+        test_generation: Some(0),
+    };
+    let command = |words: &[&str]| {
+        let args = words.iter().map(|word| (*word).into()).collect::<Vec<_>>();
+        ceremony.run(&args, false)
+    };
+    command(&["setup"])?;
+    command(&["pin-save", "phone"])?;
+    command(&["rotate"])?;
+    command(&["pin-check", "phone"])?;
+
+    let pin = Pin::decode(&read_blob(&dir.path().join("pin-phone.bin"))?).unwrap();
+    let chain = load_fixture(&dir.path().join("registry.bin"))?;
+    let caught_up = check_fixture_phone_pin(&chain, &pin)?;
+    assert_eq!(pin.counter, 1);
+    assert_eq!(caught_up.head.counter(), 2);
+    assert_ne!(pin.key, *caught_up.head.key());
+    assert_eq!(caught_up.records.len(), 1);
+    assert!(matches!(
+        gentle_remote_host_trust::check_phone_pin(&chain, &pin),
+        Err(PhoneRefusal::WrongDomain)
+    ));
+    Ok(())
 }
 
 fn run(args: &[String]) -> Result<ExitCode> {

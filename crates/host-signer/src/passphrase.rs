@@ -57,12 +57,6 @@ const HEADER_LEN: usize = 4 + 1 + 12 + SALT_LEN + NONCE_LEN + PUB_LEN;
 const CT_LEN: usize = 32 + 16;
 const FILE_LEN: usize = HEADER_LEN + CT_LEN;
 
-/// Sanity caps on the parameters of a file we are asked to open (a corrupt or hostile file must
-/// not make us allocate gigabytes). 1 GiB, 16 passes, 16 lanes.
-const MAX_M_KIB: u32 = 1024 * 1024;
-const MAX_T: u32 = 16;
-const MAX_P: u32 = 16;
-
 /// Where a passphrase comes from. Implementations read from the local owner only.
 pub trait PassphrasePrompt {
     /// Ask for a passphrase. `purpose` says why, for the owner to read. Return
@@ -121,7 +115,7 @@ pub struct KdfParams {
 }
 
 impl KdfParams {
-    /// ADR-0017: m = 64 MiB, t = 3, p = 1. The minimum a production build accepts.
+    /// Version 1 production cost: m = 64 MiB, t = 3, p = 1.
     pub const DEFAULT: KdfParams = KdfParams {
         m_kib: 64 * 1024,
         t: 3,
@@ -138,23 +132,23 @@ impl KdfParams {
     };
 }
 
-/// Check KDF parameters. Always refuses values Argon2 rejects or that exceed the sanity caps;
-/// unless `allow_weak` (test builds), also refuses anything below [`KdfParams::DEFAULT`].
+/// Validate version 1 costs before prompting or deriving a key. Only the fixed production
+/// cost is supported; test-support builds may explicitly opt into the exact fixture cost.
 pub fn check_kdf_params(params: KdfParams, allow_weak: bool) -> Result<(), SignError> {
-    let KdfParams { m_kib, t, p } = params;
-    if p == 0 || t == 0 || p > MAX_P || t > MAX_T || m_kib > MAX_M_KIB {
+    let default = KdfParams::DEFAULT;
+    if params == default {
+        return Ok(());
+    }
+    #[cfg(feature = "test-support")]
+    if allow_weak && params == KdfParams::TEST {
+        return Ok(());
+    }
+    let _ = allow_weak;
+    if params.m_kib < default.m_kib || params.t < default.t || params.p < default.p {
         return Err(SignError::WeakKdfParams);
     }
-    if m_kib < p.saturating_mul(8) {
-        return Err(SignError::WeakKdfParams);
-    }
-    let d = KdfParams::DEFAULT;
-    // Known equivalent mutant: `p < d.p` can never differ from the original, because `p >= 1`
-    // is already enforced above and `d.p` is 1.
-    if !allow_weak && (m_kib < d.m_kib || t < d.t || p < d.p) {
-        return Err(SignError::WeakKdfParams);
-    }
-    Ok(())
+    // Unauthenticated header values must not select a more expensive KDF.
+    Err(SignError::UnsupportedKdfParams)
 }
 
 /// Whether this build accepts files below the ADR minimum. Every production entry point
@@ -171,7 +165,7 @@ fn derive_key(
     salt: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, SignError> {
     let argon_params = Params::new(params.m_kib, params.t, params.p, Some(32))
-        .map_err(|_| SignError::WeakKdfParams)?;
+        .map_err(|_| SignError::Internal("invalid fixed KDF parameters"))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut key = Zeroizing::new([0u8; 32]);
     argon

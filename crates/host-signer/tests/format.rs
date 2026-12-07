@@ -114,6 +114,50 @@ fn swapped_key_file_is_refused_before_any_prompt() {
     assert_eq!(f.calls(), 0, "nothing is asked for a file that is not ours");
 }
 
+#[test]
+fn public_v1_predicate_rejects_stronger_nondefault_cost() {
+    let stronger = KdfParams {
+        t: 4,
+        ..KdfParams::DEFAULT
+    };
+    for allow_fixture in [false, true] {
+        assert!(matches!(
+            check_kdf_params(stronger, allow_fixture),
+            Err(SignError::UnsupportedKdfParams)
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.key");
+    let prompt = Fake::default();
+    assert!(matches!(
+        PassphraseSigner::create_with_params(&path, Box::new(prompt.clone()), stronger),
+        Err(SignError::UnsupportedKdfParams)
+    ));
+    assert_eq!(prompt.calls(), 0);
+    assert!(!path.exists());
+}
+
+#[test]
+fn tampered_v1_cost_is_rejected_before_the_prompt_or_kdf() {
+    let (_d, p, _) = fresh();
+    let prompt = Fake::default();
+    let signer = PassphraseSigner::open(&p, Box::new(prompt.clone())).unwrap();
+    let mut bytes = fs::read(&p).unwrap();
+    bytes[5..9].copy_from_slice(&(1024_u32 * 1024).to_be_bytes());
+    bytes[9..13].copy_from_slice(&KdfParams::DEFAULT.t.to_be_bytes());
+    write_blob(&p, &bytes).unwrap();
+    assert!(matches!(
+        signer.sign(b"m"),
+        Err(SignError::UnsupportedKdfParams)
+    ));
+    assert!(matches!(
+        PassphraseSigner::open(&p, Box::new(prompt.clone())),
+        Err(SignError::UnsupportedKdfParams)
+    ));
+    assert_eq!(prompt.calls(), 0);
+    assert_eq!(fs::read(&p).unwrap(), bytes);
+}
+
 /// Kills: the post-decryption scalar/public-key consistency check in `sign` removed.
 #[test]
 fn header_key_that_does_not_match_the_encrypted_scalar_never_signs() {
@@ -133,20 +177,18 @@ fn header_key_that_does_not_match_the_encrypted_scalar_never_signs() {
     assert!(matches!(opened.sign(b"m"), Err(SignError::KeyFileCorrupt)));
 }
 
-/// Kills: `p > MAX_P` removed, `t > MAX_T` off by one, `m_kib > MAX_M_KIB` off by one.
 #[test]
-fn kdf_sanity_caps_are_inclusive() {
+fn formerly_allowed_higher_costs_are_refused() {
     let ok = |m, t, p| check_kdf_params(KdfParams { m_kib: m, t, p }, false).is_ok();
-    assert!(ok(65536, 16, 16));
-    assert!(ok(1024 * 1024, 3, 1));
+    assert!(!ok(65536, 16, 16));
+    assert!(!ok(1024 * 1024, 3, 1));
     assert!(!ok(65536, 17, 1));
     assert!(!ok(65536, 3, 17));
     assert!(!ok(1024 * 1024 + 1, 3, 1));
 }
 
-/// Kills: the `m_kib >= 8 * p` rule removed (test mode still refuses what Argon2 rejects).
 #[test]
-fn memory_below_eight_kib_per_lane_is_refused_even_in_test_mode() {
+fn fixture_cost_cannot_be_changed_even_with_opt_in() {
     assert!(
         check_kdf_params(
             KdfParams {
@@ -167,7 +209,7 @@ fn memory_below_eight_kib_per_lane_is_refused_even_in_test_mode() {
             },
             true
         )
-        .is_ok()
+        .is_err()
     );
 }
 

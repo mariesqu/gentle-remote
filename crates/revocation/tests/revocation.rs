@@ -356,6 +356,80 @@ fn edited_device_key_bytes_fail_closed_without_rewriting_the_registry() {
 }
 
 #[test]
+fn fixture_genesis_relabelled_as_production_is_rejected() {
+    let (_dir, path, signer) = fixture();
+    RegistryWriter::create_fixture(&path, &signer).unwrap();
+    assert!(gentle_remote_registry_writer::load_fixture(&path).is_ok());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[..4].copy_from_slice(b"GRRG");
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(load(&path), Err(WriterError::Registry(_))));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn signed_unverified_registry_fails_startup_and_closes_live_sessions_on_reload() {
+    let (dir, path, signer) = fixture();
+    let phone = Phone::new(1);
+    let mut writer = create(&path, &signer);
+    let negative = dir.path().join("negative.bin");
+    let (mut negative_writer, _) = RegistryWriter::create_fixture(&negative, &signer).unwrap();
+    let unverified = TrustedDevice {
+        device_key: phone.public,
+        approval_key: phone.approval.clone(),
+        claimed_level: ClaimedSecurityLevel::StrongBox,
+        label: DeviceLabel::new("phone").unwrap(),
+        attestation_verified: false,
+    };
+    assert!(matches!(
+        Device::new(unverified.clone(), vec![]),
+        Err(WriterError::BadList("device attestation is unverified"))
+    ));
+    let device = Device::new_fixture(unverified, vec![]).unwrap();
+    let verified = std::fs::read(&path).unwrap();
+    let counter = writer.next_counter();
+    assert!(matches!(
+        writer.apply(Change::Pair(device.clone())),
+        Err(WriterError::BadList("device attestation is unverified"))
+    ));
+    assert_eq!(writer.next_counter(), counter);
+    assert_eq!(std::fs::read(&path).unwrap(), verified);
+    let mut record = negative_writer.apply(Change::Pair(device)).unwrap().record;
+    assert!(matches!(load(&negative), Err(WriterError::Corrupt(_))));
+    let mut bytes = std::fs::read(&negative).unwrap();
+    // Rebuild the legacy GRRG chain: keep the production genesis and sign the
+    // unverified list in the production context so the policy check is reached.
+    let len = record.encode().len();
+    record.prev = *writer.head().digest();
+    record.signature = signer
+        .sign(&record.encode()[..len - record.signature.len()])
+        .unwrap();
+    bytes[..4].copy_from_slice(b"GRRG");
+    bytes[9..9 + len].copy_from_slice(&verified[9..9 + len]);
+    bytes[9 + len..9 + 2 * len].copy_from_slice(&record.encode());
+    phone.pair(&mut writer);
+    std::fs::write(&negative, bytes).unwrap();
+
+    let mut gate = RevocationGate::open(&path).unwrap();
+    let identity = phone.authorize(&gate).unwrap();
+    let mut sessions = MemorySessions::default();
+    sessions.register(identity.device_key(), 1);
+    let before = std::fs::read(&negative).unwrap();
+    assert!(matches!(load(&negative), Err(WriterError::BadList(_))));
+    assert!(matches!(
+        RevocationGate::open(&negative),
+        Err(WriterError::BadList("device attestation is unverified"))
+    ));
+    let error = gate.reload(&negative, &mut sessions).unwrap_err();
+    assert!(matches!(error.source_error(), WriterError::BadList(_)));
+    assert_eq!(error.removed().devices(), std::slice::from_ref(&identity));
+    assert_eq!(error.removed().closed_count(), 1);
+    assert_eq!(phone.authorize(&gate), Err(Denied));
+    assert!(!sessions.contains(identity.device_key(), 1));
+    assert_eq!(std::fs::read(&negative).unwrap(), before);
+}
+
+#[test]
 fn missing_file_then_higher_fork_cannot_replace_a_retained_head() {
     let (dir, path, signer) = fixture();
     let mut writer = create(&path, &signer);

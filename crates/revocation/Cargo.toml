@@ -10,6 +10,9 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = ["gentle-remote-registry-writer/test-support"]
+
 [dependencies]
 gentle-remote-e2ee = { path = "../e2ee" }
 gentle-remote-pairing = { path = "../pairing" }
@@ -17,6 +20,7 @@ gentle-remote-registry-writer = { path = "../registry-writer" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+gentle-remote-registry-writer = { path = "../registry-writer", features = ["test-support"] }
 p256.workspace = true
 gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
 tempfile = { version = "3.27.0", default-features = false }

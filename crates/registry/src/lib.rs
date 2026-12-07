@@ -23,6 +23,8 @@ pub enum RegistryError {
     BadLength(usize),
     #[error("record key is not a valid uncompressed P-256 point")]
     BadPoint,
+    #[error("starting head has the wrong signing domain")]
+    WrongDomain,
     #[error("the chain is empty")]
     Empty,
     #[error("counter gap at record {index}")]
@@ -58,26 +60,30 @@ pub struct Record {
 /// Fields are private: a value comes only from the verify functions or, for a stored pin,
 /// from [`VerifiedHead::from_pinned`].
 ///
-/// Equality compares counter, digest and key only. `devices` is extra verified context, not part
-/// of the head's identity, so a verified head equals the pin rebuilt from the same three values.
+/// Equality compares the domain, counter, digest and key. `devices` is extra verified context,
+/// so a production head equals the production pin rebuilt from the same three values.
 #[derive(Debug, Clone)]
 pub struct VerifiedHead {
     counter: u64,
     digest: [u8; 32],
     key: VerifyingKey,
     devices: Option<[u8; 32]>,
+    domain: SigningDomain,
 }
 
 impl PartialEq for VerifiedHead {
     fn eq(&self, other: &Self) -> bool {
-        self.counter == other.counter && self.digest == other.digest && self.key == other.key
+        self.counter == other.counter
+            && self.digest == other.digest
+            && self.key == other.key
+            && self.domain == other.domain
     }
 }
 
 impl Eq for VerifiedHead {}
 
 impl VerifiedHead {
-    /// Rebuild a head from a stored pin.
+    /// Rebuild a production head from a trusted stored production pin.
     ///
     /// The caller vouches that these values came from a head returned by a previous successful
     /// verification; nothing is checked here. The result carries no devices digest.
@@ -87,16 +93,18 @@ impl VerifiedHead {
             digest,
             key,
             devices: None,
+            domain: SigningDomain::Production,
         }
     }
 
     /// The head a successful check of `rec` yields.
-    fn verified(rec: &Record) -> Self {
+    fn verified(domain: SigningDomain, rec: &Record) -> Self {
         Self {
             counter: rec.counter,
             digest: rec.digest(),
             key: rec.key,
             devices: Some(rec.devices),
+            domain,
         }
     }
 
@@ -105,6 +113,10 @@ impl VerifiedHead {
     /// against this.
     pub fn devices(&self) -> Option<&[u8; 32]> {
         self.devices.as_ref()
+    }
+
+    pub fn domain(&self) -> SigningDomain {
+        self.domain
     }
 
     pub fn counter(&self) -> u64 {
@@ -193,8 +205,38 @@ impl Record {
     }
 }
 
+/// Signature context selected by the registry container, not by record contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningDomain {
+    Production,
+    Fixture,
+}
+
+impl SigningDomain {
+    pub fn signed_bytes(self, rec: &Record) -> [u8; SIGNED_LEN] {
+        let mut bytes = signed_prefix(rec.counter, &rec.prev, &rec.devices, &rec.key);
+        if matches!(self, Self::Fixture) {
+            bytes[..TAG.len()].copy_from_slice(b"gentle-remote/v1/fixture-record!");
+        }
+        bytes
+    }
+
+    pub fn verify(
+        self,
+        start: Option<&VerifiedHead>,
+        records: &[Record],
+    ) -> Result<VerifiedHead, RegistryError> {
+        verify_from(self, start, records)
+    }
+}
+
 /// Check one record against the previous head (`None` for the first record).
-fn check(index: usize, rec: &Record, prev: Option<&VerifiedHead>) -> Result<(), RegistryError> {
+fn check(
+    domain: SigningDomain,
+    index: usize,
+    rec: &Record,
+    prev: Option<&VerifiedHead>,
+) -> Result<(), RegistryError> {
     let (want_counter, want_prev) = match prev {
         None => (1, [0u8; 32]),
         Some(p) => (p.counter.wrapping_add(1), p.digest),
@@ -213,7 +255,7 @@ fn check(index: usize, rec: &Record, prev: Option<&VerifiedHead>) -> Result<(), 
         return Err(RegistryError::HighS { index });
     }
     let signer = prev.map_or(&rec.key, |p| &p.key);
-    let msg = &rec.encode()[..SIGNED_LEN];
+    let msg = &domain.signed_bytes(rec);
     if signer.verify(msg, &sig).is_ok() {
         return Ok(());
     }
@@ -225,20 +267,24 @@ fn check(index: usize, rec: &Record, prev: Option<&VerifiedHead>) -> Result<(), 
 }
 
 fn verify_from(
+    domain: SigningDomain,
     start: Option<&VerifiedHead>,
     records: &[Record],
 ) -> Result<VerifiedHead, RegistryError> {
+    if start.is_some_and(|head| head.domain != domain) {
+        return Err(RegistryError::WrongDomain);
+    }
     let mut head = start.cloned();
     for (index, rec) in records.iter().enumerate() {
-        check(index, rec, head.as_ref())?;
-        head = Some(VerifiedHead::verified(rec));
+        check(domain, index, rec, head.as_ref())?;
+        head = Some(VerifiedHead::verified(domain, rec));
     }
     head.ok_or(RegistryError::Empty)
 }
 
 /// Verify a full chain from its first record.
 pub fn verify_chain(records: &[Record]) -> Result<VerifiedHead, RegistryError> {
-    verify_from(None, records)
+    SigningDomain::Production.verify(None, records)
 }
 
 /// Verify a full chain, then require its head digest to equal `anchor_digest`.
@@ -262,8 +308,5 @@ pub fn verify_extension(
     pinned: &VerifiedHead,
     records: &[Record],
 ) -> Result<VerifiedHead, RegistryError> {
-    if records.is_empty() {
-        return Ok(pinned.clone());
-    }
-    verify_from(Some(pinned), records)
+    SigningDomain::Production.verify(Some(pinned), records)
 }

@@ -38,7 +38,7 @@
 //! `LockUnsupported`.
 
 use crate::{DeviceList, WriterError};
-use gentle_remote_registry::{RECORD_LEN, Record, VerifiedHead, verify_chain};
+use gentle_remote_registry::{RECORD_LEN, Record, SigningDomain, VerifiedHead};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -55,7 +55,39 @@ pub const MAX_FILE_LEN: u64 = 4 * 1024 * 1024;
 /// bytes), so revocation stays possible for a bounded number of changes past the cap (at least
 /// ~18,000), not forever; chain compaction is the real fix.
 pub const HARD_MAX_FILE_LEN: u64 = 2 * MAX_FILE_LEN;
-const MAGIC: &[u8; 4] = b"GRRG";
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Format {
+    #[default]
+    Production,
+    #[cfg(feature = "test-support")]
+    Fixture,
+}
+
+impl Format {
+    pub(crate) fn domain(self) -> SigningDomain {
+        match self {
+            Self::Production => SigningDomain::Production,
+            #[cfg(feature = "test-support")]
+            Self::Fixture => SigningDomain::Fixture,
+        }
+    }
+
+    fn magic(self) -> &'static [u8; 4] {
+        match self {
+            Self::Production => b"GRRG",
+            #[cfg(feature = "test-support")]
+            Self::Fixture => b"GRTS",
+        }
+    }
+
+    pub(crate) fn check(self, devices: &DeviceList) -> Result<(), WriterError> {
+        match self {
+            Self::Production => devices.require_attested(),
+            #[cfg(feature = "test-support")]
+            Self::Fixture => Ok(()),
+        }
+    }
+}
 // No deployed registries: reject version 1; re-pair development devices without migration.
 const VERSION: u8 = 2;
 const HEADER_LEN: usize = 9;
@@ -73,8 +105,8 @@ fn record_count(n: usize) -> Option<[u8; 4]> {
     u32::try_from(n).ok().map(u32::to_be_bytes)
 }
 
-pub(crate) fn encode_file(records: &[Record], devices: &DeviceList) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+pub(crate) fn encode_file(format: Format, records: &[Record], devices: &DeviceList) -> Vec<u8> {
+    let mut out = format.magic().to_vec();
     out.push(VERSION);
     out.extend_from_slice(&record_count(records.len()).expect("record count fits"));
     for r in records {
@@ -94,6 +126,7 @@ pub(crate) fn file_len(records: usize, devices: &DeviceList) -> u64 {
 /// record's bytes compared, and only the device list decoded. The chain's signatures are not
 /// checked again here: `records` were verified by the caller and are compared byte for byte.
 pub(crate) fn check_round_trip(
+    format: Format,
     bytes: &[u8],
     records: &[Record],
     devices: &DeviceList,
@@ -101,7 +134,7 @@ pub(crate) fn check_round_trip(
     let bad = || WriterError::Corrupt("encoded registry does not round-trip");
     let chain_end = HEADER_LEN + records.len() * RECORD_LEN;
     if bytes.len() < chain_end
-        || &bytes[..4] != MAGIC
+        || &bytes[..4] != format.magic()
         || bytes[4] != VERSION
         || record_count(records.len()).is_none_or(|n| bytes[5..9] != n)
     {
@@ -113,7 +146,7 @@ pub(crate) fn check_round_trip(
         .iter()
         .zip(records)
         .all(|(stored, r)| *stored == r.encode());
-    if !same_chain || DeviceList::decode(&bytes[chain_end..])? != *devices {
+    if !same_chain || DeviceList::decode_structural(&bytes[chain_end..])? != *devices {
         return Err(bad());
     }
     Ok(())
@@ -135,13 +168,22 @@ fn is_reparse_point(m: &fs::Metadata) -> bool {
 /// swapped in after the check), strict framing, the full chain, and a device list whose digest
 /// equals the head's devices digest.
 pub fn load(path: &Path) -> Result<Loaded, WriterError> {
-    decode_file(&read_registry(path)?)
+    Ok(load_with_bytes(path, Format::Production)?.1)
+}
+
+/// Read a synthetic test registry. Production loaders always reject this format.
+#[cfg(feature = "test-support")]
+pub fn load_fixture(path: &Path) -> Result<Loaded, WriterError> {
+    Ok(load_with_bytes(path, Format::Fixture)?.1)
 }
 
 /// `load`, also returning the exact bytes that were verified.
-pub(crate) fn load_with_bytes(path: &Path) -> Result<(Vec<u8>, Loaded), WriterError> {
+pub(crate) fn load_with_bytes(
+    path: &Path,
+    format: Format,
+) -> Result<(Vec<u8>, Loaded), WriterError> {
     let bytes = read_registry(path)?;
-    let loaded = decode_file(&bytes)?;
+    let loaded = decode_file(&bytes, format)?;
     Ok((bytes, loaded))
 }
 
@@ -214,8 +256,8 @@ fn read_bounded(file: &mut File) -> Result<Vec<u8>, WriterError> {
     Ok(bytes)
 }
 
-fn decode_file(bytes: &[u8]) -> Result<Loaded, WriterError> {
-    if bytes.len() < HEADER_LEN || &bytes[..4] != MAGIC {
+fn decode_file(bytes: &[u8], format: Format) -> Result<Loaded, WriterError> {
+    if bytes.len() < HEADER_LEN || &bytes[..4] != format.magic() {
         return Err(WriterError::Corrupt("bad magic or length"));
     }
     if bytes[4] != VERSION {
@@ -233,11 +275,12 @@ fn decode_file(bytes: &[u8]) -> Result<Loaded, WriterError> {
         .iter()
         .map(|c| Record::decode(c))
         .collect::<Result<Vec<_>, _>>()?;
-    let head = verify_chain(&records)?;
-    let devices = DeviceList::decode(list)?;
+    let head = format.domain().verify(None, &records)?;
+    let devices = DeviceList::decode_structural(list)?;
     if head.devices() != Some(&devices.digest()) {
         return Err(WriterError::DevicesDigestMismatch);
     }
+    format.check(&devices)?;
     Ok(Loaded {
         records,
         head,
@@ -597,7 +640,7 @@ mod tests {
     #[test]
     fn the_round_trip_check_accepts_the_exact_encoding_and_refuses_each_deviation() {
         let (l, good) = two_records();
-        let check = |b: &[u8]| check_round_trip(b, &l.records, &l.devices);
+        let check = |b: &[u8]| check_round_trip(Format::Production, b, &l.records, &l.devices);
         check(&good).unwrap();
         let chain_end = HEADER_LEN + l.records.len() * RECORD_LEN;
         let corrupt = |e: WriterError| {

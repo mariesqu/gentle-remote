@@ -44,8 +44,11 @@
 //! crate only decides and reports: it holds no device state, no key material, and no error or
 //! message carries key material.
 
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("test-support is for tests only");
+
 use gentle_remote_phone_pin::Pin;
-use gentle_remote_registry::{Record, VerifiedHead};
+use gentle_remote_registry::{Record, SigningDomain, VerifiedHead};
 use gentle_remote_registry_writer::{Loaded, WriterError, fingerprint, load};
 use std::path::Path;
 
@@ -164,6 +167,8 @@ pub struct CatchUp {
 /// needs terminal confirmation plus the passphrase. No variant carries key material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PhoneRefusal {
+    #[error("registry head has the wrong signing domain")]
+    WrongDomain,
     /// The phone has seen a head newer than the local one: the registry file was rolled back
     /// or replaced by an older chain. Detected only because this phone still holds a newer
     /// head (ADR-0017's accepted limit).
@@ -199,7 +204,20 @@ pub enum PhoneRefusal {
 /// records after the pin's counter ([`CatchUp`], the `host.info` `since_counter` bound,
 /// exclusive); refuses otherwise ([`PhoneRefusal`]).
 pub fn check_phone_pin(chain: &Loaded, pin: &Pin) -> Result<CatchUp, PhoneRefusal> {
+    check_pin(SigningDomain::Production, chain, pin)
+}
+
+/// The ceremony's pin check, with the same comparison rules but fixture heads only.
+#[cfg(feature = "test-support")]
+pub fn check_fixture_phone_pin(chain: &Loaded, pin: &Pin) -> Result<CatchUp, PhoneRefusal> {
+    check_pin(SigningDomain::Fixture, chain, pin)
+}
+
+fn check_pin(domain: SigningDomain, chain: &Loaded, pin: &Pin) -> Result<CatchUp, PhoneRefusal> {
     let head = &chain.head;
+    if head.domain() != domain {
+        return Err(PhoneRefusal::WrongDomain);
+    }
     // Ahead of the local head: the registry was rolled back or replaced by an older chain.
     if pin.counter > head.counter() {
         return Err(PhoneRefusal::PinAhead {

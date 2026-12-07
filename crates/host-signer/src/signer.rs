@@ -37,9 +37,12 @@ pub enum SignError {
     /// The key file declares a version this build does not know.
     #[error("unsupported key file version {0}")]
     UnsupportedVersion(u8),
-    /// The key file's KDF parameters are below the ADR-0017 minimum (or above the sanity cap).
+    /// The key file's KDF parameters are below the v1 minimum.
     #[error("key file KDF parameters are outside the allowed range")]
     WeakKdfParams,
+    /// The cost meets the minimum but is not the fixed value for this format.
+    #[error("unsupported key file KDF parameters for version 1")]
+    UnsupportedKdfParams,
     /// The two passphrases typed at creation differ.
     #[error("the two passphrases do not match")]
     PassphraseMismatch,
