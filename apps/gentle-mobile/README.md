@@ -23,6 +23,8 @@ Rebuild the dev client after changing the module or its Expo plugin. Look for `G
 
 After `connection: ERR_SOFTWARE_ONLY`, a debuggable client runs a separate, temporary policy probe. Expect `connection-policy: PASS(policy-probe)` and readback of `readable=false unlockedDeviceRequired=null` on API 34 and 36.0, or `readable=true unlockedDeviceRequired=false` on API 36.1. The probe reserves the `gentle-policy-probe-` alias prefix, deletes its key, and does not relax the hardware requirement for normal generation. Non-debuggable apps cannot run it.
 
+To check the readback against the OS version reported by the image itself (`ro.build.version.sdk_full`) rather than by the module, run `bash scripts/verify-keystore-policy.sh <avd>...` after `assembleDebug`, for example with API 34, 36.0 and 36.1 AVDs. It uses `adb -e`, so an attached phone is not touched, and exits non-zero on any mismatch or crash.
+
 ## Orca source and attribution
 
 Metro and TypeScript both read the [in-tree Orca snapshot](../../vendor/orca/8e2fc8760f659832fbe5e1d948526348839034f4/) at `8e2fc8760f659832fbe5e1d948526348839034f4`. The build commands above work without an upstream checkout; `GENTLE_REMOTE_ORCA_DIR` is no longer used. Dependencies resolve from this app’s lockfile, and TypeScript uses the vendored alias and explicit dependency types through its in-memory project config. The checked roots are listed in the app-local lazy entry `src/self-check-modules.ts`. This does not enable pairing or activate Orca’s optional native gzip codec.
