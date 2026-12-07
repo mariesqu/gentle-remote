@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use gentle_remote_host::{INVITE_MS, issue_offer, pair_transport};
+use gentle_remote_host::{issue_offer, pair_transport};
 use gentle_remote_host_identity::HostIdentityStore;
 use gentle_remote_pairing::Clock;
 use gentle_remote_relay::{ControlConfig, HostIdentity, TokenError, TokenIdentity, TokenProvider};
@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show a pairing offer and wait for the phone's outbound relay connection.
+    /// Show a pairing offer and wait for a peer frame confirming the relay connection.
     Pair {
         /// Canonical HTTPS relay origin, with no path or trailing slash.
         #[arg(long)]
@@ -96,16 +96,9 @@ async fn run(command: Command) -> Result<(), &'static str> {
         .load()
         .map_err(|_| "could not load host identity")?;
     let host = HostIdentity::from_keys(identity);
-    let (mut session, offer) =
+    let (mut session, offer, device) =
         pair_transport::begin(&relay_origin, &host, provider, &ControlConfig::default()).await?;
-    let started = tokio::time::Instant::now();
-    let lifetime = Duration::from_millis(
-        offer
-            .invite_expires_at
-            .saturating_sub(WallClock.now_ms())
-            .min(INVITE_MS),
-    );
-    let (terminal, _invites) = issue_offer(WallClock, offer, host.public_key())?;
+    let (terminal, _invites, deadline) = issue_offer(WallClock, offer, host.public_key())?;
     io::stdout()
         .lock()
         .write_all(terminal.as_bytes())
@@ -113,9 +106,10 @@ async fn run(command: Command) -> Result<(), &'static str> {
         .map_err(|_| "could not display pairing offer")?;
 
     // Slice 1 stops at the transport. This socket grants no device or session access.
-    let _data =
-        pair_transport::attach(&mut session, lifetime.saturating_sub(started.elapsed())).await?;
-    Ok(())
+    let lifetime = Duration::from_millis(deadline.saturating_sub(WallClock.now_ms()));
+    let _data = pair_transport::attach(&mut session, lifetime, &device).await?;
+    writeln!(io::stdout(), "Relay attached (device not registered)")
+        .map_err(|_| "could not display attachment status")
 }
 
 #[tokio::main(flavor = "current_thread")]

@@ -1,3 +1,11 @@
+// Allow a read-only prepared relay in another checkout without worktree links.
+macro_rules! env {
+    ("CARGO_MANIFEST_DIR") => {
+        std::env::var("GENTLE_REMOTE_RELAY_FIXTURE_CRATE")
+            .unwrap_or_else(|_| std::env!("CARGO_MANIFEST_DIR").into())
+    };
+}
+
 // Reuse the pinned Orca/issuer fixture without shipping it in the host.
 #[path = "../../relay-it/tests/common/mod.rs"]
 mod common;
@@ -15,6 +23,16 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build; see crates/relay-it/README.md"]
 async fn pair_attaches_outbound_and_drop_does_not_persist_pairing() {
+    splice(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn stale_ticket_after_phone_disconnect_is_not_attachment_success() {
+    splice(true).await;
+}
+
+async fn splice(stale: bool) {
     require_env!();
     let fx = Fixture::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -30,7 +48,7 @@ async fn pair_attaches_outbound_and_drop_does_not_persist_pairing() {
         },
         ..ControlConfig::default()
     };
-    let (mut session, offer) = within(
+    let (mut session, offer, device) = within(
         30,
         "create relay invite",
         pair_transport::begin(&fx.relay.origin, &host, provider, &cfg),
@@ -64,15 +82,37 @@ async fn pair_attaches_outbound_and_drop_does_not_persist_pairing() {
     )
     .await
     .unwrap();
-    let data = pair_transport::attach(&mut session, Duration::from_secs(15))
-        .await
-        .unwrap();
-    let hello = within(15, "phone relay hello", phone.next())
-        .await
-        .unwrap()
-        .unwrap();
-    let frame: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
-    assert!(frame["type"] == "relay-hello");
+    if stale {
+        let open = within(15, "conn-open", session.next_event()).await;
+        let gentle_remote_relay::ControlEvent::Message(open) = open else {
+            panic!("control closed before conn-open");
+        };
+        assert!(open["type"] == "conn-open");
+        phone.close(None).await.unwrap();
+        within(15, "phone close", async {
+            while phone.next().await.is_some() {}
+        })
+        .await;
+        let id = open["connId"].as_str().unwrap();
+        let ticket = open["connTicket"].as_str().unwrap();
+        let result = session.attach_data(id, ticket).await;
+        assert!(result.is_err(), "stale ticket reported attachment success");
+        return;
+    }
+    let (result, ()) = tokio::join!(
+        pair_transport::attach(&mut session, Duration::from_secs(15), &device),
+        async {
+            let hello = within(15, "phone relay hello", phone.next())
+                .await
+                .unwrap()
+                .unwrap();
+            let frame: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+            assert!(frame["type"] == "relay-hello" && frame["ok"] == true);
+            phone.send(Message::binary(b"peer".to_vec())).await.unwrap();
+        },
+    );
+    let (data, first) = result.unwrap();
+    assert!(first.into_data().as_ref() == b"peer");
 
     drop(data);
     drop(session);

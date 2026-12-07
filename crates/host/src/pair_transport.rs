@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_pairing::RelayOffer;
 use gentle_remote_relay::{
-    BackoffConfig, ControlConfig, ControlEvent, ControlSession, DataSocket, HostIdentity,
-    TokenProvider, assign, connect, http_client,
+    BackoffConfig, ControlConfig, ControlEvent, ControlSession, HostIdentity, TokenProvider,
+    assign, connect, control::Splice, http_client,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -15,7 +15,7 @@ pub async fn begin<P: TokenProvider>(
     host: &HostIdentity,
     provider: Arc<P>,
     cfg: &ControlConfig,
-) -> Result<(ControlSession<P>, RelayOffer), &'static str> {
+) -> Result<(ControlSession<P>, RelayOffer, String), &'static str> {
     let cancel = CancellationToken::new();
     let assignment = assign(
         &http_client(),
@@ -41,7 +41,7 @@ pub async fn begin<P: TokenProvider>(
             .send(&json!({"type":"invite-create", "reqId":request, "relayDeviceId":request}))
             .await
             .map_err(|_| "relay invite request failed")?;
-        next_message(&mut session, "invite-created", Some(&request)).await
+        next_message(&mut session, "invite-created", &request).await
     })
     .await
     .map_err(|_| "relay invite request timed out")??;
@@ -59,15 +59,17 @@ pub async fn begin<P: TokenProvider>(
             token.to_owned(),
             expires,
         ),
+        request,
     ))
 }
 
 pub async fn attach<P: TokenProvider>(
     session: &mut ControlSession<P>,
     lifetime: Duration,
-) -> Result<DataSocket, &'static str> {
+    device: &str,
+) -> Result<Splice, &'static str> {
     tokio::time::timeout(lifetime, async {
-        let open = next_message(session, "conn-open", None).await?;
+        let open = next_message(session, "conn-open", device).await?;
         session
             .attach_data(
                 open["connId"].as_str().ok_or("invalid relay connection")?,
@@ -76,7 +78,7 @@ pub async fn attach<P: TokenProvider>(
                     .ok_or("invalid relay connection")?,
             )
             .await
-            .map_err(|_| "relay data attachment failed")
+            .map_err(|_| "relay data attachment failed before peer confirmation")
     })
     .await
     .map_err(|_| "pairing invite expired")?
@@ -85,20 +87,35 @@ pub async fn attach<P: TokenProvider>(
 async fn next_message<P: TokenProvider>(
     session: &mut ControlSession<P>,
     kind: &str,
-    request: Option<&str>,
+    request: &str,
 ) -> Result<Value, &'static str> {
     loop {
         match session.next_event().await {
-            ControlEvent::Message(v) if request.is_none_or(|id| v["reqId"] == id) => {
-                if v["type"] == kind {
+            ControlEvent::Message(v) => {
+                if matches_message(&v, kind, request) {
                     return Ok(v);
                 }
-                if v["type"] == "control-error" {
+                if v["type"] == "control-error" && v["reqId"] == request {
                     return Err("relay rejected pairing request");
                 }
             }
             ControlEvent::Closed(_) => return Err("relay control connection closed"),
-            _ => {}
         }
     }
+}
+
+fn matches_message(v: &Value, kind: &str, correlation: &str) -> bool {
+    v["type"] == kind
+        && if kind == "conn-open" {
+            v["kind"] == "invite" && v["relayDeviceId"] == correlation
+        } else {
+            v["reqId"] == correlation
+        }
+}
+
+#[test]
+fn only_this_invites_open_matches() {
+    let open = |device| json!({"type":"conn-open", "kind":"invite", "relayDeviceId":device});
+    assert!(!matches_message(&open("other"), "conn-open", "ours"));
+    assert!(matches_message(&open("ours"), "conn-open", "ours"));
 }

@@ -8,7 +8,9 @@ struct TestClock<'a>(&'a Cell<u64>);
 
 impl Clock for TestClock<'_> {
     fn now_ms(&self) -> u64 {
-        self.0.get()
+        let now = self.0.get();
+        self.0.set(now + 1);
+        now
     }
 }
 
@@ -26,7 +28,7 @@ fn relay(expires: u64) -> RelayOffer {
 #[test]
 fn qr_text_round_trips_and_invite_cannot_be_replayed() {
     let now = Cell::new(1000);
-    let (terminal, mut store) = issue_offer(TestClock(&now), relay(600_000), &[1; 32]).unwrap();
+    let (terminal, mut store, _) = issue_offer(TestClock(&now), relay(600_000), &[1; 32]).unwrap();
     let (qr, text) = terminal.trim_end().rsplit_once('\n').unwrap();
     assert!(qr.contains('█'));
     let offer = parse_pairing_code(text, now.get()).unwrap();
@@ -49,7 +51,7 @@ fn qr_text_round_trips_and_invite_cannot_be_replayed() {
 fn relay_expiry_caps_offer_and_store() {
     let now = Cell::new(1000);
     assert!(issue_offer(TestClock(&now), relay(1000), &[1; 32]).is_err());
-    let (terminal, mut store) = issue_offer(TestClock(&now), relay(2000), &[1; 32]).unwrap();
+    let (terminal, mut store, _) = issue_offer(TestClock(&now), relay(2000), &[1; 32]).unwrap();
     let text = terminal.lines().last().unwrap();
     let offer = parse_pairing_code(text, 1999).unwrap();
     let relay = offer.relay.unwrap();
