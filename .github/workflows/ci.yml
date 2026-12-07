@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PNPM_VERSION: '12.23.0'
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+        env:
+          GENTLE_REMOTE_REQUIRE_NODE: '1'
+
+  interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - run: bash packages/interop-harness/scripts/prepare-orca.sh
+      - name: Interop test (must execute at least one test)
+        run: |
+          set -o pipefail
+          cargo test --locked -p gentle-remote-interop-host --test interop -- --include-ignored 2>&1 | tee interop.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' interop.log
+
+  vendor-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: node scripts/vendor/orca.mjs verify
+
+  mobile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/gentle-mobile
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm typecheck
+
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/gentle-remote-bridge
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - id: pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - name: Check RustSec exception requires stable Rust
+        run: |
+          python3 -c '
+          import tomllib
+          from pathlib import Path
+
+          config = Path(".cargo/audit.toml")
+          if config.is_file():
+              ignored = tomllib.loads(config.read_text()).get("advisories", {}).get("ignore", [])
+              channel = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
+              if "RUSTSEC-2026-0620" in ignored and channel != "stable":
+                  raise SystemExit("RUSTSEC-2026-0620 exception requires channel = stable")
+          '
+      - run: cargo install --locked cargo-audit --version 0.23.0
+      - run: cargo audit
+      - name: Report every Gentle Mobile advisory (non-blocking, unfiltered)
+        if: ${{ !cancelled() && steps.pnpm.outcome == 'success' }}
+        working-directory: apps/gentle-mobile
+        run: pnpm audit --prod || true
+      - name: Audit Gentle Mobile production dependencies (fails on high or critical)
+        if: ${{ !cancelled() && steps.pnpm.outcome == 'success' }}
+        working-directory: apps/gentle-mobile
+        run: pnpm audit --prod --audit-level high
+      - name: Audit bridge production dependencies
+        if: ${{ !cancelled() && steps.pnpm.outcome == 'success' }}
+        working-directory: packages/gentle-remote-bridge
+        run: pnpm audit --prod
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup show
+      # W6 compile-only allowlist: no Unix-only or attestation-dependent crates.
+      - run: >-
+          cargo check --locked
+          -p gentle-remote-e2ee
+          -p gentle-remote-host-identity
+          -p gentle-remote-host-signer
+          -p gentle-remote-phone-pin
+          -p gentle-remote-protocol
+          -p gentle-remote-registry
