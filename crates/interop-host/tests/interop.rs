@@ -156,7 +156,7 @@ impl Channel {
 
 fn auth(socket: &mut Socket, host: &StaticHostKey) -> (Channel, [u8; 32], Vec<u8>, Vec<u8>) {
     let hello = socket.read().unwrap().into_text().unwrap();
-    let session = respond(host, hello.as_bytes(), random(), &Transport::Direct).unwrap();
+    let session = respond(host, hello.as_bytes(), &Transport::Direct).unwrap();
     socket.send(Message::text(session.ready_json)).unwrap();
     let (seal, open) = host_channel(session.keys);
     let mut channel = Channel(seal, open);
@@ -260,7 +260,7 @@ fn orca_mobile_interop() {
     let mut socket = accept(&listener, &mut node);
     let legacy = socket.read().unwrap().into_text().unwrap();
     assert!(matches!(
-        respond(&host, legacy.as_bytes(), random(), &Transport::Direct),
+        respond(&host, legacy.as_bytes(), &Transport::Direct),
         Err(Error::Legacy)
     ));
     close(&mut socket, "legacy handshake");

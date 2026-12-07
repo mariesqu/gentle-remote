@@ -18,6 +18,8 @@ mod no_panic;
 #[path = "../tests/v2_core.rs"]
 mod v2_core;
 
+use crypto_secretbox::aead::{OsRng, rand_core::RngCore};
+
 mod frames;
 mod keys;
 mod proofs;
@@ -58,6 +60,8 @@ pub enum Error {
     TransportMismatch,
     #[error("non-contributory shared secret")]
     WeakSharedKey,
+    #[error("system randomness unavailable for handshake")]
+    Entropy,
     #[error("frame shorter than nonce, mac and header")]
     FrameTruncated,
     #[error("frame rejected (counter, direction, kind, header or authentication)")]
@@ -81,14 +85,47 @@ pub struct Established {
     pub transport: Transport,
 }
 
-/// Host (responder) half: validate the hello, build the ready with the caller's fresh
-/// 32-byte desktop nonce, derive the schedule. `expected_transport` is the channel the
-/// hello arrived on; a hello claiming another context is rejected.
+/// Host (responder) half: validate the hello, build the ready with a fresh 32-byte
+/// desktop nonce from the OS, and derive the schedule. Entropy failure aborts the handshake.
+/// `expected_transport` is the channel the hello arrived on; other contexts are rejected.
+///
+/// Callers cannot supply their own desktop nonce:
+///
+/// ```compile_fail,E0061
+/// use gentle_remote_e2ee::{HostKeys, Transport, respond};
+/// fn reuse(host: &impl HostKeys, hello: &[u8]) {
+///     let _ = respond(host, hello, [0; 32], &Transport::Direct);
+/// }
+/// ```
 pub fn respond(
+    host: &impl HostKeys,
+    hello_json: &[u8],
+    expected_transport: &Transport,
+) -> Result<Established, Error> {
+    respond_with(host, hello_json, expected_transport, |nonce| {
+        OsRng.try_fill_bytes(nonce).map_err(|_| Error::Entropy)
+    })
+}
+
+/// Deterministic responder for golden vectors only.
+#[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+pub fn respond_for_vector(
     host: &impl HostKeys,
     hello_json: &[u8],
     desktop_nonce: [u8; 32],
     expected_transport: &Transport,
+) -> Result<Established, Error> {
+    respond_with(host, hello_json, expected_transport, |nonce| {
+        *nonce = desktop_nonce;
+        Ok(())
+    })
+}
+
+fn respond_with(
+    host: &impl HostKeys,
+    hello_json: &[u8],
+    expected_transport: &Transport,
+    fill: impl FnOnce(&mut [u8; 32]) -> Result<(), Error>,
 ) -> Result<Established, Error> {
     let hello = Hello::parse(hello_json)?;
     if hello.transport != *expected_transport {
@@ -101,6 +138,8 @@ pub fn respond(
             return Err(Error::RelayHostMismatch);
         }
     }
+    let mut desktop_nonce = [0; 32];
+    fill(&mut desktop_nonce)?;
     let ready = Ready {
         desktop_public_key: public,
         client_nonce: hello.client_nonce,
@@ -115,4 +154,30 @@ pub fn respond(
         keys,
         transport: hello.transport,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round2_responder_generates_fresh_nonces_and_fails_closed() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/e2ee-v2-direct.json")).unwrap();
+        let hello = fixture["messages"]["helloJson"]
+            .as_str()
+            .unwrap()
+            .as_bytes();
+        let host = StaticHostKey::from_secret(Zeroizing::new([3; 32]));
+        let outcome = respond_with(&host, hello, &Transport::Direct, |_| Err(Error::Entropy));
+        assert_eq!(outcome.unwrap_err(), Error::Entropy);
+
+        let answer = || {
+            let session = respond(&host, hello, &Transport::Direct).unwrap();
+            Ready::parse(session.ready_json.as_bytes())
+                .unwrap()
+                .desktop_nonce
+        };
+        assert_ne!(answer(), answer());
+    }
 }

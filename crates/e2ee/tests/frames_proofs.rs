@@ -4,7 +4,7 @@ use crypto_secretbox::{AeadInPlace, KeyInit, XSalsa20Poly1305};
 use gentle_remote_e2ee::{
     Clock, Direction, Error, Kind, Opener, Purpose, RelayChallenge, RelayHostContext, Sealer,
     SharedKey, StaticHostKey, Transport, Zeroizing, answer_relay_host_challenge, host_channel,
-    respond, sign_device_proof, verify_device_proof,
+    respond, respond_for_vector, sign_device_proof, verify_device_proof,
 };
 use serde_json::Value;
 
@@ -152,7 +152,7 @@ fn frames_reproduce_the_vectors_through_the_host_channel() {
         let transport = i["relayHostId"]
             .as_str()
             .map_or(Transport::Direct, |s| Transport::Relay(s.to_owned()));
-        let est = respond(
+        let est = respond_for_vector(
             &host,
             m["helloJson"].as_str().unwrap().as_bytes(),
             h(&i["desktopNonceHex"]),
@@ -268,12 +268,7 @@ fn downgrade_to_legacy_is_rejected_at_the_handshake_and_in_the_frame_layer() {
                 hello.as_object_mut().unwrap().remove("v");
             }
         }
-        let got = respond(
-            &host,
-            hello.to_string().as_bytes(),
-            [9; 32],
-            &Transport::Direct,
-        );
+        let got = respond(&host, hello.to_string().as_bytes(), &Transport::Direct);
         assert!(matches!(got, Err(Error::Legacy)), "{legacy:?}");
     }
     // A legacy (random-nonce NaCl box) frame is not a v2 frame, whatever its length.
