@@ -39,6 +39,10 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: No test-support in distributed binaries (T26 A2)
+        run: bash scripts/ci/check-no-test-support.sh
+      - name: The test-support check catches a seeded violation (negative control)
+        run: bash scripts/ci/test-check-no-test-support.sh
         env:
           GENTLE_REMOTE_REQUIRE_NODE: '1'
 
