@@ -9,6 +9,6 @@
       "package": "dev.gentleremote.mobile",
       "allowBackup": false
     },
-    "plugins": ["expo-dev-client"]
+    "plugins": ["expo-dev-client", "./modules/gentle-keystore/with-min-sdk.js"]
   }
 }
