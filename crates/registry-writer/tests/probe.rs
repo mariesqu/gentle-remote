@@ -2,6 +2,9 @@
 //! Independent verifier probes (EPIC-3 T14): chain shape across every change kind, phone-pin
 //! acceptance from genesis, rotation proof binding, refusals byte-identical with no prompt.
 
+#[path = "../../pairing/tests/support/registry_keys.rs"]
+mod registry_keys;
+
 use gentle_remote_host_signer::{
     SignError, Signer, SoftwareSigner, prove_rotation, rotation_challenge,
 };
@@ -16,6 +19,23 @@ use p256::ecdsa::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::path::Path;
+
+#[test]
+fn version_one_header_is_refused_without_rewriting_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry.bin");
+    let signer = SoftwareSigner::generate();
+    RegistryWriter::create(&path, &signer, DeviceList::default()).unwrap();
+    let mut file = std::fs::read(&path).unwrap();
+    assert_eq!(&file[..5], b"GRRG\x02");
+    file[4] = 1;
+    std::fs::write(&path, &file).unwrap();
+    assert!(matches!(
+        load(&path),
+        Err(WriterError::Corrupt("unsupported version"))
+    ));
+    assert!(std::fs::read(&path).unwrap() == file);
+}
 
 struct Count {
     inner: SoftwareSigner,
@@ -42,7 +62,7 @@ impl Signer for Count {
 fn dev(label: &str, names: &[&str], level: ClaimedSecurityLevel, att: bool) -> Device {
     Device::new(
         TrustedDevice {
-            device_key: Sha256::digest(label.as_bytes()).into(),
+            device_key: registry_keys::device_key(&SoftwareSigner::generate().public_key()),
             approval_key: ApprovalKey::from_sec1(&SoftwareSigner::generate().public_key()).unwrap(),
             claimed_level: level,
             label: DeviceLabel::new(label).unwrap(),
@@ -57,7 +77,7 @@ fn dev(label: &str, names: &[&str], level: ClaimedSecurityLevel, att: bool) -> D
 fn adr_encoding(devs: &[Device]) -> Vec<u8> {
     let mut v: Vec<&Device> = devs.iter().collect();
     v.sort_by_key(|d| <[u8; 32]>::from(Sha256::digest(d.device().approval_key.as_bytes())));
-    let mut out = b"gentle-remote/v1/devices-list".to_vec();
+    let mut out = b"gentle-remote/v2/devices-list".to_vec();
     out.extend_from_slice(&(v.len() as u32).to_be_bytes());
     for d in v {
         let t = d.device();
@@ -77,7 +97,7 @@ fn adr_encoding(devs: &[Device]) -> Vec<u8> {
             out.push(n.len() as u8);
             out.extend_from_slice(n.as_bytes());
         }
-        out.extend_from_slice(&t.device_key);
+        out.extend_from_slice(t.device_key.as_bytes());
     }
     out
 }
@@ -90,7 +110,7 @@ fn sec1(k: &VerifyingKey) -> [u8; 65] {
 /// record i-1's key, record 1 self-signed, and the head devices digest = SHA-256(ADR bytes).
 fn check_file(path: &Path, devs: &[Device]) -> Vec<Record> {
     let bytes = std::fs::read(path).unwrap();
-    assert_eq!(&bytes[..5], b"GRRG\x01");
+    assert_eq!(&bytes[..5], b"GRRG\x02");
     let n = u32::from_be_bytes(bytes[5..9].try_into().unwrap()) as usize;
     let recs: Vec<Record> = (0..n)
         .map(|i| Record::decode(&bytes[9 + i * RECORD_LEN..9 + (i + 1) * RECORD_LEN]).unwrap())
@@ -476,7 +496,7 @@ fn a_same_length_fork_is_a_rollback_before_prompt() {
     // Fork: same genesis, different second record (signed by the same key).
     let genesis_bytes = {
         let l = load(&path).unwrap();
-        let mut b = b"GRRG\x01".to_vec();
+        let mut b = b"GRRG\x02".to_vec();
         b.extend_from_slice(&1u32.to_be_bytes());
         b.extend_from_slice(&l.records[0].encode());
         b.extend_from_slice(&DeviceList::default().encode());
@@ -579,7 +599,7 @@ fn fixed_device(secret: u8, label: &str, names: Vec<String>) -> Device {
     let key = SoftwareSigner::from_secret_bytes(&b).unwrap().public_key();
     Device::new(
         TrustedDevice {
-            device_key: b,
+            device_key: registry_keys::device_key(&key),
             approval_key: ApprovalKey::from_sec1(&key).unwrap(),
             claimed_level: ClaimedSecurityLevel::StrongBox,
             label: DeviceLabel::new(label).unwrap(),
@@ -637,7 +657,7 @@ fn list_at_cap(extra: usize) -> DeviceList {
         let key = SoftwareSigner::from_secret_bytes(&b).unwrap().public_key();
         Device::new(
             TrustedDevice {
-                device_key: b,
+                device_key: registry_keys::device_key(&key),
                 approval_key: ApprovalKey::from_sec1(&key).unwrap(),
                 claimed_level: ClaimedSecurityLevel::StrongBox,
                 label: DeviceLabel::new(label).unwrap(),
@@ -655,8 +675,8 @@ fn list_at_cap(extra: usize) -> DeviceList {
         }
         devs = probe;
     }
-    // Fill the rest with one device: the base entry includes the 32-byte device key.
-    let rest = target - file(&DeviceList::new(devs.clone()).unwrap()) - 104;
+    // Fill the rest with one device: the base entry includes the 91-byte P-256 SPKI.
+    let rest = target - file(&DeviceList::new(devs.clone()).unwrap()) - 163;
     let mut names: Vec<String> = Vec::new();
     let mut left = rest;
     let mut i = 0;

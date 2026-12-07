@@ -1,5 +1,8 @@
-use ed25519_dalek::SigningKey;
-use gentle_remote_e2ee::{Purpose, Zeroizing, sign_device_proof};
+use gentle_remote_e2ee::{DEVICE_SPKI_LEN, DeviceKey};
+use p256::ecdsa::SigningKey;
+
+#[path = "../../e2ee/tests/support/connection_keys.rs"]
+mod connection_keys;
 use gentle_remote_host_signer::{Signer as _, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{
@@ -13,16 +16,16 @@ use std::path::{Path, PathBuf};
 const TRANSCRIPT: [u8; 32] = [42; 32];
 
 struct Phone {
-    seed: Zeroizing<[u8; 32]>,
-    public: [u8; 32],
+    seed: SigningKey,
+    public: DeviceKey,
     approval: ApprovalKey,
 }
 
 impl Phone {
     fn new(seed: u8) -> Self {
-        let seed = Zeroizing::new([seed; 32]);
+        let seed = connection_keys::signing_key(seed);
         Self {
-            public: SigningKey::from_bytes(&seed).verifying_key().to_bytes(),
+            public: connection_keys::public_key(&seed),
             seed,
             approval: ApprovalKey::from_sec1(&SoftwareSigner::generate().public_key()).unwrap(),
         }
@@ -46,8 +49,8 @@ impl Phone {
     fn authorize(&self, gate: &RevocationGate) -> Result<DeviceRef, Denied> {
         gate.authorize(
             &TRANSCRIPT,
-            &self.public,
-            &sign_device_proof(&self.seed, Purpose::Auth, &TRANSCRIPT),
+            self.public.as_bytes(),
+            &connection_keys::proof(&self.seed, &TRANSCRIPT),
         )
     }
 }
@@ -78,11 +81,11 @@ fn only_a_paired_device_with_the_current_transcript_proof_authorizes() {
     let gate = RevocationGate::open(&path).unwrap();
 
     let identity = phone.authorize(&gate).unwrap();
-    assert!(identity.device_key().as_bytes() == &phone.public);
+    assert!(identity.device_key() == phone.public);
     assert!(identity.approval_key() == &phone.approval);
-    let wrong_transcript = sign_device_proof(&phone.seed, Purpose::Auth, &[43; 32]);
+    let wrong_transcript = connection_keys::proof(&phone.seed, &[43; 32]);
     assert_eq!(
-        gate.authorize(&TRANSCRIPT, &phone.public, &wrong_transcript),
+        gate.authorize(&TRANSCRIPT, phone.public.as_bytes(), &wrong_transcript),
         Err(Denied)
     );
     assert_eq!(Phone::new(2).authorize(&gate), Err(Denied));
@@ -317,9 +320,9 @@ fn edited_device_key_bytes_fail_closed_without_rewriting_the_registry() {
     let original = std::fs::read(&path).unwrap();
     // Both entries use the same label and an empty allowlist, hence equal widths.
     let end = original.len();
-    let entry = 104 + "phone".len() - 1;
-    let first_key = original[end - entry - 32..end - entry].to_vec();
-    for duplicate in [false, true] {
+    let entry = 163 + "phone".len() - 1;
+    let first_key = original[end - entry - DEVICE_SPKI_LEN..end - entry].to_vec();
+    for edit in ["invalid DER", "different valid SPKI", "duplicate SPKI"] {
         let mut gate = RevocationGate::open(&path).unwrap();
         let mut sessions = MemorySessions::default();
         let ak = a.authorize(&gate).unwrap().device_key();
@@ -327,21 +330,21 @@ fn edited_device_key_bytes_fail_closed_without_rewriting_the_registry() {
         sessions.register(ak, 1);
         sessions.register(bk, 2);
         let mut edited = original.clone();
-        if duplicate {
-            edited[end - 32..].copy_from_slice(&first_key);
-        } else {
-            edited[end - 1] ^= 1;
+        match edit {
+            "invalid DER" => edited[end - DEVICE_SPKI_LEN] ^= 1,
+            "different valid SPKI" => {
+                edited[end - DEVICE_SPKI_LEN..].copy_from_slice(Phone::new(3).public.as_bytes())
+            }
+            _ => edited[end - DEVICE_SPKI_LEN..].copy_from_slice(&first_key),
         }
         std::fs::write(&path, &edited).unwrap();
         let error = gate.reload(&path, &mut sessions).unwrap_err();
-        if duplicate {
-            assert!(matches!(error.source_error(), WriterError::DuplicateDevice));
-        } else {
-            assert!(matches!(
-                error.source_error(),
-                WriterError::DevicesDigestMismatch
-            ));
-        }
+        assert!(matches!(
+            (edit, error.source_error()),
+            ("invalid DER", WriterError::BadList(_))
+                | ("different valid SPKI", WriterError::DevicesDigestMismatch)
+                | ("duplicate SPKI", WriterError::DuplicateDevice)
+        ));
         assert_eq!(error.removed().closed_count(), 2);
         assert!(!sessions.contains(ak, 1));
         assert!(!sessions.contains(bk, 2));

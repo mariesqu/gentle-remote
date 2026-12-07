@@ -1,6 +1,6 @@
 //! E2EE v2 core, wire-compatible with pinned Orca 8e2fc87. v2 only: legacy handshakes are
 //! rejected. Sealed frames, device proofs and the relay host proof sit on top. No custom
-//! crypto: X25519 + HSalsa20, HKDF-SHA256, XSalsa20-Poly1305, HMAC-SHA256 and Ed25519 from
+//! crypto: X25519 + HSalsa20, HKDF-SHA256, XSalsa20-Poly1305, HMAC-SHA256, P-256 and Ed25519 from
 //! audited RustCrypto/dalek crates.
 mod frames;
 mod keys;
@@ -10,7 +10,7 @@ mod wire;
 pub use frames::{Direction, Kind, Opener, Sealer, host_channel};
 pub use keys::{HostKeys, SessionKeys, SharedKey, StaticHostKey, derive_session_keys};
 pub use proofs::{
-    Clock, DeviceKey, Purpose, RelayChallenge, RelayHostContext, SystemClock,
+    Clock, DEVICE_SPKI_LEN, DeviceKey, Purpose, RelayChallenge, RelayHostContext, SystemClock,
     answer_relay_host_challenge, authenticate_device, sign_device_proof, verify_device_proof,
 };
 pub use wire::{Hello, Ready, Transport, relay_host_id, transcript};

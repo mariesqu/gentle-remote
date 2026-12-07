@@ -7,7 +7,7 @@ use gentle_remote_attestation::{
     ChallengeError, ChallengeStore, Clock, Error as AttError, ExpectedApp, RevocationList,
     RevocationSource, Verifier,
 };
-use gentle_remote_e2ee::{Purpose, Transport, Zeroizing, sign_device_proof};
+use gentle_remote_e2ee::{DeviceKey, Transport};
 use gentle_remote_pairing::{
     ActivationError, ApprovalKey, ClaimedSecurityLevel, ConfirmPrompt, DeviceLabel, DeviceState,
     Fingerprint, Grant, METHOD_HOST_INFO, METHOD_REGISTER_APPROVAL_KEY, PendingDevices,
@@ -261,25 +261,25 @@ fn env() -> Env {
     env_with(4)
 }
 
-// RFC 8032 test vector 1 (public test fixture).
-const DEVICE_PUBLIC: [u8; 32] = [
-    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
-    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
-];
+#[path = "../../e2ee/tests/support/connection_keys.rs"]
+mod connection_keys;
 
-fn device_proof(session: &[u8; 32]) -> [u8; 64] {
-    let seed = Zeroizing::new([
-        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
-        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
-        0x7f, 0x60,
-    ]);
-    sign_device_proof(&seed, Purpose::Auth, session)
+fn device_public() -> DeviceKey {
+    connection_keys::public_key(&connection_keys::signing_key(1))
+}
+
+fn device_proof(session: &[u8; 32]) -> Vec<u8> {
+    connection_keys::proof(&connection_keys::signing_key(1), session)
 }
 
 fn admit_authenticated(pending: &mut PendingDevices, session: [u8; 32]) {
     pending.admit(grant(session)).unwrap();
     pending
-        .bind_device(&session, &DEVICE_PUBLIC, &device_proof(&session))
+        .bind_device(
+            &session,
+            device_public().as_bytes(),
+            &device_proof(&session),
+        )
         .unwrap();
 }
 
@@ -381,7 +381,7 @@ async fn challenge_then_register_leaves_a_verified_pending_device() {
     assert_eq!(store.0.len(), 1);
     assert!(store.0[0].attestation_verified);
     assert_eq!(store.0[0].approval_key, expected);
-    assert_eq!(store.0[0].device_key, DEVICE_PUBLIC);
+    assert_eq!(store.0[0].device_key, device_public());
     assert_eq!(store.0[0].label.as_str(), "Pixel 9 (Sam)");
 }
 

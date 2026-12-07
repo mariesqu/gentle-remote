@@ -1,6 +1,9 @@
 //! Behaviour tests for the host identity store and the handover (ADR-0019, EPIC-3 T22),
 //! with the test-support `SoftwareSigner` and real registry chains through registry-writer.
 
+#[path = "../../pairing/tests/support/registry_keys.rs"]
+mod registry_keys;
+
 use gentle_remote_host_identity::{
     HANDOVER_ENTRY_LEN, HANDOVER_LEN, HandoverError, HostIdentityStore, IdentityError,
     MAX_HANDOVERS, PinnedHostKey, SIGNATURE_LEN, handover_statement, verify_handover,
@@ -46,7 +49,7 @@ impl Fixture {
         let device = SoftwareSigner::generate().public_key();
         let device = Device::new(
             TrustedDevice {
-                device_key: [0x42; 32],
+                device_key: registry_keys::device_key(&device),
                 approval_key: ApprovalKey::from_sec1(&device).unwrap(),
                 claimed_level: ClaimedSecurityLevel::StrongBox,
                 label: DeviceLabel::new("phone").unwrap(),

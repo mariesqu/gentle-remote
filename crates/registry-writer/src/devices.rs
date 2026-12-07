@@ -6,7 +6,7 @@
 //! entry = approval key (65, SEC1) || level u8 (1 TrustedEnvironment, 2 StrongBox)
 //!       || attestation_verified u8 (0 or 1) || label len u16 BE || label UTF-8 (<= 256 bytes)
 //!       || allowlist count u16 BE || { name len u8 || name ASCII [a-z0-9._-], 1..=64 }
-//!       || Ed25519 device key (32 bytes)
+//!       || canonical P-256 SPKI (91 bytes)
 //! ```
 //!
 //! Entries are sorted ascending by SHA-256 of the approval key and keys are unique; allowlist
@@ -14,25 +14,26 @@
 //! list has exactly one encoding. A revoked device is simply absent.
 
 use crate::WriterError;
+use gentle_remote_e2ee::{DEVICE_SPKI_LEN, DeviceKey};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// Domain-separation tag, the first bytes of the digest preimage.
-pub const LIST_TAG: &[u8] = b"gentle-remote/v1/devices-list";
+pub const LIST_TAG: &[u8] = b"gentle-remote/v2/devices-list";
 /// Most allowlist names one device may have.
 pub const MAX_ALLOWLIST_ENTRIES: usize = 256;
 /// Most devices one list may hold.
 ///
-/// The bound is part of registry format v1 from the start: no registry file has ever shipped
+/// The bound is part of registry format v2 from the start: no registry file has ever shipped
 /// without it (the format is new and unreleased), so no migration exists or is needed. Raising
-/// it later is a new format version, not a change to v1.
+/// it later is a new format version, not a change to v2.
 pub const MAX_DEVICES: usize = 1024;
 /// Longest stored label (64 characters of at most 4 bytes).
 pub const MAX_LABEL_BYTES: usize = 256;
 const MAX_NAME_BYTES: usize = 64;
 /// Smallest entry has a one-byte label and no allowlist names.
-const MIN_ENTRY: usize = 65 + 1 + 1 + 2 + 1 + 2 + 32;
+const MIN_ENTRY: usize = 65 + 1 + 1 + 2 + 1 + 2 + DEVICE_SPKI_LEN;
 
 /// One paired device and the methods it may call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,7 +121,7 @@ impl Device {
             out.push(u8::try_from(name.len()).expect("name length validated"));
             out.extend_from_slice(name.as_bytes());
         }
-        out.extend_from_slice(&d.device_key);
+        out.extend_from_slice(d.device_key.as_bytes());
     }
 }
 
@@ -225,7 +226,7 @@ impl DeviceList {
                 names.push(String::from_utf8(r.take(l)?.to_vec()).map_err(|_| BAD)?);
             }
             // Structural decode only: registry loading verifies the signed digest before use.
-            let device_key = r.array::<32>()?;
+            let device_key = DeviceKey::from_spki(r.take(DEVICE_SPKI_LEN)?).map_err(|_| BAD)?;
             let device = Device::new(
                 TrustedDevice {
                     device_key,

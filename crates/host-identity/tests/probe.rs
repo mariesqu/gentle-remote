@@ -1,6 +1,9 @@
 //! Independent verifier probes (ADR-0019 T22): out-of-order handovers, a digest mismatch at
 //! the right counter, decode_entry length boundaries, a zero signature, a symlinked identity
 //! file, and file-byte invariants across refused operations.
+#[path = "../../pairing/tests/support/registry_keys.rs"]
+mod registry_keys;
+
 use gentle_remote_host_identity::{
     HANDOVER_ENTRY_LEN, Handover, HandoverError, HostIdentityStore, IdentityError, PinnedHostKey,
     handover_statement, verify_handover,
@@ -38,7 +41,7 @@ impl Fixture {
         let d = SoftwareSigner::generate().public_key();
         let device = Device::new(
             TrustedDevice {
-                device_key: [0x42; 32],
+                device_key: registry_keys::device_key(&d),
                 approval_key: ApprovalKey::from_sec1(&d).unwrap(),
                 claimed_level: ClaimedSecurityLevel::StrongBox,
                 label: DeviceLabel::new("phone").unwrap(),
