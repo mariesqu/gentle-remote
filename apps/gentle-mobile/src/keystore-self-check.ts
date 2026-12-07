@@ -69,6 +69,10 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
     } catch (error) {
       if (keystoreErrorCode(error) !== 'ERR_ALIAS_EXISTS') throw error
     }
+    // A successful generation must report hardware backing itself, not just a consistent value.
+    if (generated.securityLevel !== 'tee' && generated.securityLevel !== 'strongbox') {
+      throw new Error('Generated key is not hardware-backed')
+    }
     if (!generated.spki || !isP256Spki(generated.spki) || await keystore.publicKey(alias) !== generated.spki ||
         await keystore.securityLevel(alias) !== generated.securityLevel) {
       throw new Error('Keystore round trip mismatch')

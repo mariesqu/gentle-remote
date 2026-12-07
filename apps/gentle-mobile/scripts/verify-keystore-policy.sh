@@ -32,9 +32,19 @@ stop_emu() {
 kill_tree() { local child; for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done; kill "$1" 2>/dev/null; }
 cleanup() { [ -n "$metro" ] && kill_tree "$metro"; stop_emu; }
 trap cleanup EXIT
-if lsof -ti tcp:8081 -sTCP:LISTEN >/dev/null 2>&1; then echo 'port 8081 is already in use; stop that server first' >&2; exit 2; fi
-npx expo start --dev-client --port 8081 --localhost >/dev/null 2>&1 & metro=$!
-for _ in $(seq 1 60); do curl -sf http://localhost:8081/status >/dev/null && break; sleep 2; done
+# A dedicated port keeps this run on its own bundler; lsof must work to prove the port is free.
+METRO_PORT=8097
+command -v lsof >/dev/null || { echo 'lsof is required' >&2; exit 2; }
+if lsof -ti tcp:$METRO_PORT -sTCP:LISTEN >/dev/null 2>&1; then echo "port $METRO_PORT is already in use" >&2; exit 2; fi
+npx expo start --dev-client --port $METRO_PORT --localhost >/dev/null 2>&1 & metro=$!
+ready=0
+for _ in $(seq 1 60); do
+  kill -0 "$metro" 2>/dev/null || break
+  curl -sf http://localhost:$METRO_PORT/status >/dev/null && { ready=1; break; }
+  sleep 2
+done
+[ "$ready" = 1 ] || { echo 'this run'"'"'s bundler did not start' >&2; exit 2; }
+metro_alive() { kill -0 "$metro" 2>/dev/null; }
 fail() { echo "FAIL $avd: $1"; failed=1; stop_emu; }
 for avd in "$@"; do
   if "$ADB" devices | grep -q "^$SERIAL[[:space:]]"; then echo "FAIL $avd: $SERIAL already in use"; failed=1; continue; fi
@@ -62,21 +72,24 @@ for avd in "$@"; do
     want='readable=false unlockedDeviceRequired=null'
   fi
   [ "$(A install -r "$APK" 2>&1 | tail -1 | tr -d '\r')" = Success ] || { fail 'APK install failed'; continue; }
-  A reverse tcp:8081 tcp:8081 >/dev/null || { fail 'adb reverse failed'; continue; }
-  for _ in $(seq 1 60); do curl -sf http://localhost:8081/status >/dev/null && break; sleep 2; done
+  metro_alive || { fail 'this run'"'"'s bundler exited'; continue; }
+  A reverse tcp:$METRO_PORT tcp:$METRO_PORT >/dev/null || { fail 'adb reverse failed'; continue; }
   A shell am force-stop dev.gentleremote.mobile || { fail 'could not stop a previous app run'; continue; }
-  A logcat -b all -c || { fail 'could not clear logcat'; continue; }
+  # Logs are not cleared; reads are limited to this launch's process and to lines after this time.
+  since=$(A shell date +%s) || { fail 'could not read the device time'; continue; }
+  since="$(tr -d '\r' <<<"$since").000"
+  [[ "$since" =~ ^[0-9]+\.000$ ]] || { fail 'unexpected device time'; continue; }
   A shell am start -W -a android.intent.action.VIEW \
-    -d "gentle-mobile://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081" dev.gentleremote.mobile \
+    -d "gentle-mobile://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A$METRO_PORT" dev.gentleremote.mobile \
     >/dev/null || { fail 'could not launch the app'; continue; }
   # Only this launch's process counts: logs and crashes are read for its pid.
   pid=$(A shell pidof dev.gentleremote.mobile | tr -d '\r')
   [[ "$pid" =~ ^[0-9]+$ ]] || { fail 'app process not found after launch'; continue; }
   # Wait for the approval profile's terminal line; it is logged after the connection checks.
-  for _ in $(seq 1 60); do A logcat -d --pid="$pid" -s ReactNativeJS:* | grep -q 'GentleKeystore self-check approval: ' && break; sleep 2; done
-  log=$(A logcat -d --pid="$pid" -s ReactNativeJS:* | grep -oE 'GentleKeystore self-check.*')
+  for _ in $(seq 1 60); do A logcat -d -T "$since" --pid="$pid" -s ReactNativeJS:* | grep -q 'GentleKeystore self-check approval: ' && break; sleep 2; done
+  log=$(A logcat -d -T "$since" --pid="$pid" -s ReactNativeJS:* | grep -oE 'GentleKeystore self-check.*')
   # Java crashes land in the crash buffer; native ones log "Fatal signal" (main buffer, libc).
-  crashlog=$(A logcat -d -b crash,main --pid="$pid") || { fail 'could not read the crash and main buffers'; continue; }
+  crashlog=$(A logcat -d -T "$since" -b crash,main --pid="$pid") || { fail 'could not read the crash and main buffers'; continue; }
   crash=$(grep -ciE 'FATAL EXCEPTION|Fatal signal|NoSuchFieldError' <<<"$crashlog")
   # A fresh AVD has no lock screen, so the approval key must be refused for that reason.
   if grep -q 'connection: ERR_SOFTWARE_ONLY' <<<"$log" && grep -q "connection-policy: $want api=" <<<"$log" &&
