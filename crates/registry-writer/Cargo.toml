@@ -10,6 +10,9 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 fd-lock = "4.0.4"
 gentle-remote-e2ee = { path = "../e2ee" }

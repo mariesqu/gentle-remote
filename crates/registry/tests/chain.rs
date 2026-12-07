@@ -292,6 +292,29 @@ fn verified_head_equals_from_pinned_with_same_counter_digest_and_key() {
 }
 
 #[test]
+fn fixture_head_cannot_start_a_production_extension() {
+    let sk = sk(1);
+    let genesis = rec(1, [0; 32], 1, &sk, &sk);
+    let production = verify_chain(std::slice::from_ref(&genesis)).unwrap();
+    assert_eq!(verify_extension(&production, &[]).unwrap(), production);
+
+    let mut genesis = genesis;
+    let domain = SigningDomain::Fixture;
+    let signature: Signature = sk.sign(&domain.signed_bytes(&genesis));
+    genesis.signature = signature.normalize_s().to_bytes().into();
+    let fixture = domain.verify(None, &[genesis]).unwrap();
+    assert_eq!(
+        verify_extension(&fixture, &[]),
+        Err(RegistryError::WrongDomain)
+    );
+    assert_eq!(
+        domain.verify(Some(&production), &[]),
+        Err(RegistryError::WrongDomain)
+    );
+    assert_eq!(domain.verify(Some(&fixture), &[]).unwrap(), fixture);
+}
+
+#[test]
 fn extension_of_a_pin() {
     let c = rotation();
     let pin = pin_of(&c[0]);

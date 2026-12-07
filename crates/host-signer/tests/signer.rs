@@ -94,6 +94,14 @@ fn error_variants_render_without_key_material() {
         SignError::Internal("key derivation failed").to_string(),
         "signing key unavailable: key derivation failed"
     );
+    assert_eq!(
+        SignError::WeakKdfParams.to_string(),
+        "key file KDF parameters are outside the allowed range"
+    );
+    assert_eq!(
+        SignError::UnsupportedKdfParams.to_string(),
+        "unsupported key file KDF parameters for version 1"
+    );
     let io = SignError::from(std::io::Error::other("disk"));
     assert!(matches!(io, SignError::Io(_)));
 }

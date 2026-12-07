@@ -156,7 +156,7 @@ fn every_change_kind_follows_q1_the_signer_rule_and_a_phone_pinned_at_genesis_ac
         "one",
         &["zeta", "alpha.b"],
         ClaimedSecurityLevel::TrustedEnvironment,
-        false,
+        true,
     );
     let (mut w, g) =
         RegistryWriter::create(&path, &a, DeviceList::new(vec![d1.clone()]).unwrap()).unwrap();

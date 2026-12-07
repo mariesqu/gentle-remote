@@ -14,3 +14,7 @@ p256 = { version = "=0.14.0", features = ["ecdsa"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[profile.release]
+# T26 A2: keep the compile-time test-support guards active in release builds.
+debug-assertions = false
