@@ -11,18 +11,42 @@ set -u
 : "${ANDROID_HOME:?set ANDROID_HOME}"
 export EXPO_NO_TELEMETRY=1 CI=1
 ADB=$ANDROID_HOME/platform-tools/adb
-A() { "$ADB" -e "$@"; }
+# Each AVD is launched on a dedicated port, and every adb call is pinned to that serial, so a
+# device or emulator that was already connected is never targeted or shut down.
+PORT=5580
+SERIAL=emulator-$PORT
+A() { "$ADB" -s "$SERIAL" "$@"; }
 cd "$(dirname "$0")/.." || exit 1
 APK=android/app/build/outputs/apk/debug/app-debug.apk
 [ -f "$APK" ] || { echo "missing $APK; run assembleDebug first" >&2; exit 2; }
 metro=""; emu=""; failed=0
-stop_emu() { A emu kill >/dev/null 2>&1; sleep 4; [ -n "$emu" ] && kill "$emu" 2>/dev/null; emu=""; }
-cleanup() { [ -n "$metro" ] && kill "$metro" 2>/dev/null; stop_emu; }
+# Only an emulator launched by this run is ever stopped.
+stop_emu() { [ -n "$emu" ] || return 0; A emu kill >/dev/null 2>&1; sleep 4; kill "$emu" 2>/dev/null; emu=""; }
+# Stop the dev server this run started: npx spawns child processes, so stop the listener too.
+metro_listener=""
+cleanup() {
+  [ -n "$metro_listener" ] && kill $metro_listener 2>/dev/null
+  [ -n "$metro" ] && { pkill -P "$metro" 2>/dev/null; kill "$metro" 2>/dev/null; }
+  stop_emu
+}
 trap cleanup EXIT
+if lsof -ti tcp:8081 -sTCP:LISTEN >/dev/null 2>&1; then echo 'port 8081 is already in use; stop that server first' >&2; exit 2; fi
 npx expo start --dev-client --port 8081 --localhost >/dev/null 2>&1 & metro=$!
+for _ in $(seq 1 60); do curl -sf http://localhost:8081/status >/dev/null && break; sleep 2; done
+metro_listener=$(lsof -ti tcp:8081 -sTCP:LISTEN 2>/dev/null | tr '\n' ' ')
+fail() { echo "FAIL $avd: $1"; failed=1; stop_emu; }
 for avd in "$@"; do
-  "$ANDROID_HOME/emulator/emulator" -avd "$avd" -no-window -no-audio -no-snapshot -no-boot-anim >/dev/null 2>&1 & emu=$!
-  for _ in $(seq 1 120); do [ "$(A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break; sleep 2; done
+  if "$ADB" devices | grep -q "^$SERIAL[[:space:]]"; then echo "FAIL $avd: $SERIAL already in use"; failed=1; continue; fi
+  "$ANDROID_HOME/emulator/emulator" -avd "$avd" -port "$PORT" -no-window -no-audio -no-snapshot -no-boot-anim >/dev/null 2>&1 & emu=$!
+  booted=0
+  for _ in $(seq 1 120); do
+    kill -0 "$emu" 2>/dev/null || break
+    [ "$(A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && { booted=1; break; }
+    sleep 2
+  done
+  [ "$booted" = 1 ] || { fail 'emulator did not boot'; continue; }
+  name=$(A emu avd name 2>/dev/null | head -1 | tr -d '\r')
+  [ "$name" = "$avd" ] || { fail "serial $SERIAL runs '$name', not the requested AVD"; continue; }
   full=$(A shell getprop ro.build.version.sdk_full | tr -d '\r')
   sdk=$(A shell getprop ro.build.version.sdk | tr -d '\r')
   [ -n "$full" ] || full="$sdk.0"
@@ -32,15 +56,19 @@ for avd in "$@"; do
   else
     want='readable=false unlockedDeviceRequired=null'
   fi
-  A install -r "$APK" >/dev/null && A reverse tcp:8081 tcp:8081 >/dev/null
+  [ "$(A install -r "$APK" 2>&1 | tail -1 | tr -d '\r')" = Success ] || { fail 'APK install failed'; continue; }
+  A reverse tcp:8081 tcp:8081 >/dev/null || { fail 'adb reverse failed'; continue; }
   for _ in $(seq 1 60); do curl -sf http://localhost:8081/status >/dev/null && break; sleep 2; done
   A logcat -c
   A shell am start -a android.intent.action.VIEW \
     -d "gentle-mobile://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081" dev.gentleremote.mobile >/dev/null
-  for _ in $(seq 1 60); do [ "$(A logcat -d -s ReactNativeJS:* | grep -c 'GentleKeystore self-check')" -ge 3 ] && break; sleep 2; done
+  # Wait for the approval profile's terminal line; it is logged after the connection checks.
+  for _ in $(seq 1 60); do A logcat -d -s ReactNativeJS:* | grep -q 'GentleKeystore self-check approval: ' && break; sleep 2; done
   log=$(A logcat -d -s ReactNativeJS:* | grep -oE 'GentleKeystore self-check.*')
   crash=$(A logcat -d -b crash | grep -cE 'FATAL|NoSuchField')
-  if grep -q "connection-policy: $want api=" <<<"$log" && grep -q 'connection-policy: PASS(policy-probe)' <<<"$log" &&
+  # A fresh AVD has no lock screen, so the approval key must be refused for that reason.
+  if grep -q 'connection: ERR_SOFTWARE_ONLY' <<<"$log" && grep -q "connection-policy: $want api=" <<<"$log" &&
+     grep -q 'connection-policy: PASS(policy-probe)' <<<"$log" && grep -q 'approval: ERR_NO_SECURE_LOCK' <<<"$log" &&
      [ "$crash" = 0 ]; then
     echo "PASS $avd (sdk_full $full): $want"
   else

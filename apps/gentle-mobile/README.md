@@ -23,7 +23,7 @@ Rebuild the dev client after changing the module or its Expo plugin. Look for `G
 
 After `connection: ERR_SOFTWARE_ONLY`, a debuggable client runs a separate, temporary policy probe. Expect `connection-policy: PASS(policy-probe)` and readback of `readable=false unlockedDeviceRequired=null` on API 34 and 36.0, or `readable=true unlockedDeviceRequired=false` on API 36.1. The probe reserves the `gentle-policy-probe-` alias prefix, deletes its key, and does not relax the hardware requirement for normal generation. Non-debuggable apps cannot run it.
 
-To check the readback against the OS version reported by the image itself (`ro.build.version.sdk_full`) rather than by the module, run `bash scripts/verify-keystore-policy.sh <avd>...` after `assembleDebug`, for example with API 34, 36.0 and 36.1 AVDs. It uses `adb -e`, so an attached phone is not touched, and exits non-zero on any mismatch or crash.
+To check the readback against the OS version reported by the image itself (`ro.build.version.sdk_full`) rather than by the module, run `bash scripts/verify-keystore-policy.sh <avd>...` after `assembleDebug`, for example with API 34, 36.0 and 36.1 AVDs. Each AVD runs on its own serial (`emulator-5580`), whose AVD name is checked before install, so an attached phone or another emulator is never touched. The script requires a successful install, the expected connection refusal and probe readback, and the approval refusal for a fresh AVD without a lock screen, and exits non-zero on any mismatch, boot failure or crash.
 
 ## Orca source and attribution
 
