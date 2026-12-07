@@ -48,7 +48,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T18 | S3, S4, S10, S13 | Specify canonical workspace IDs and signed per-phone workspace entries, with owner-reviewed ADR/schema work as needed; extend the existing registry writer and verified loader, with no shadow store. | writer | ~400 | 0.5–0.75 | EPIC-3 exit, Q6 | pending |
 | T19 | S2, S12 | Prepare a throwaway Android connection-key capability probe and redacted output checks; do not reuse it in production. | writer | ~200 | 0.5–0.75 | T1 | done (this PR) |
 | T20 | S2, S12 | Samsung key capability probe: run T19 on the owner's phone before choosing connection-key storage or proof. | owner | ~0 | 0.25 | T5, T19 | done (`run.sh` exited 0; redacted result and uninstall, [L13](#l13)) |
-| T21 | S2, S10, S14 | Approval-key Expo module, part 1: implement Kotlin Keystore lifecycle (generate P-256, public key, delete), minSdk ≥ 30 and per-use authentication policy. | writer | ~400 | 0.75–1.25 | T2 | pending |
+| T21 | S2, S10, S14 | Approval-key Expo module, part 1: implement Kotlin Keystore lifecycle (generate P-256, public key, delete), minSdk ≥ 30 and per-use authentication policy. | writer | ~400 | 0.75–1.25 | T2 | done (this PR; emulator refusals and A22 TEE PASS, L17) |
 | T22 | S2, S10, S14 | Approval-key Expo module, part 2: bind key generation and returned attestation chain to the real host challenge; pass attested SPKI and chain through EPIC-3 registration and fail closed on invalid proof. | writer | ~400 | 0.75–1.25 | T6, T21 | pending |
 | T23 | S2, S10, S14 | Approval-key Expo module, part 3: BiometricPrompt/CryptoObject-gated signing of a canonical displayed request rebuilt by the module, never intent-supplied bytes; test no-auth refusal, per-use auth and tamper rejection. No remote approval UI or RPC. | writer | ~400 | 1–1.5 | T21 | pending |
 | T24 | S2, S10, S14 | Verify genuine Samsung attestation through the production registrar, terminal fingerprint/security-level prompt, fail-closed negatives and per-use authentication; record sanitized evidence. | verify | ~200 | 0.5–1 | T12, T22, T23, T26 | pending |
@@ -279,3 +279,46 @@ T32 owner decisions (2026-12-07; S2, S12):
 T33b (S2, S12): Added a separate pairing-bound connection challenge, connection-key attestation policy, and exact proof-SPKI binding. Approval-key registration retains its existing policy and challenge window.
 
 T23 uses the release-guarded `test-support` connection-key attestation bypass so the Node stand-in need not generate Android attestation chains; Rust synthetic-chain tests exercise the production path.
+
+### L17
+
+T21 (S2, S10, S14): Added the local Android Keystore lifecycle and a debug-only self-check for separate connection and approval keys. API 31 is the minimum so the module can identify TEE and StrongBox explicitly; software and unknown levels are refused. Signing and attestation remain in T22, T23 and T34.
+
+**Acceptance contract (Astra second opinion, owner-requested, 2026-12-07)**
+
+| Image evidence | Required outcome |
+|---|---|
+| Either adb read fails; `sdk` is not an integer; or a non-empty `sdk_full` is malformed (not `MAJOR.MINOR`) or its major differs from `sdk` | FAIL before the self-check |
+| Empty `sdk_full`, major < 36 | expect `false/null` |
+| Empty `sdk_full`, major = 36 | exit non-zero for that AVD with "unverifiable: cannot distinguish 36.0 from 36.1"; no PASS |
+| Empty `sdk_full`, major > 36 | expect `true/false` |
+| Valid, matching `MAJOR.MINOR` | below 36.1: `false/null`; at or above 36.1: `true/false` |
+
+Report unknown minors as unknown. Use the first approval message only for readiness, verify the launch PID is alive, then force-stop before taking checked final self-check and crash snapshots for that PID and launch window. Accept exactly these four messages in order (no extras):
+
+```
+connection: ERR_SOFTWARE_ONLY
+connection-policy: readable=<r> unlockedDeviceRequired=<u> api=<sdk>
+connection-policy: PASS(policy-probe)
+approval: ERR_NO_SECURE_LOCK
+```
+
+Ordinary generation and deletion must refuse the reserved probe alias prefix; reads remain available for the cleanup assertion.
+
+Verification (2026-12-07, run by the orchestrator; the writer did not build because install and prebuild write ignored outputs): `pnpm install --frozen-lockfile`, `npx expo prebuild --platform android --clean` and `./gradlew assembleDebug -PreactNativeArchitectures=arm64-v8a` succeeded with clean Gradle downloads (APK 92,363,183 bytes). On the headless `gentle-mobile-api34` emulator, with no lock screen: `approval: ERR_NO_SECURE_LOCK`, `connection: ERR_SOFTWARE_ONLY`; with a temporary test PIN (removed afterwards): `approval: ERR_SOFTWARE_ONLY`, `connection: ERR_SOFTWARE_ONLY`, the correct refusals on an emulator without secure hardware. On the owner's Galaxy A22 (SM-A226BR, Android 13, USB, foreground user, no prompt): `Gentle Mobile self-check PASS`, `GentleKeystore self-check approval: PASS (tee)`, `GentleKeystore self-check connection: PASS (tee)`; the test keys were deleted by the self-check. T21 done.
+
+Review advisories (`review-fd560f620133fef5`): the self-check now asserts each generated key's policy via `KeyInfo` (approval: authentication required per use with biometric-strong or device credential; connection: no authentication; `unlockedDeviceRequired` is not readable before API 36.1 and is reported as unknown, not as verified) and uses fixed debug-only aliases, deleting stale entries before each serial run. Re-verified after rebuild: emulator unchanged (`connection: ERR_SOFTWARE_ONLY`; `approval: ERR_NO_SECURE_LOCK`, then `ERR_SOFTWARE_ONLY` with a temporary PIN); Galaxy A22 `connection: PASS (tee)` and `approval: PASS (tee)` with the policy assertions passing.
+
+Further advisories (`review-bd4e9693f6257ee1`, `review-fec93c59390f1f92`, `review-2db1414d9cf7c4ae`): approval keys must not be invalidated by biometric enrollment; the public key must be a 91-byte uncompressed P-256 DER SPKI; the unlock-flag expectation is selected by platform version (API 35 and lower unreadable, API 37 and higher readable, API 36 per the module, which reads `SDK_INT_FULL` defensively so 36.0 cannot throw). Owner decision on the last advisory (2026-12-07): "Download the Android 16 emulators and test now". A debuggable-only `debugPolicyProbe` reads the policy of a throwaway key on software-only emulators (it never relaxes `generate`). Results: API 34 `readable=false unlockedDeviceRequired=null`, API 36.0 (`sdk_full 36.0`) `readable=false unlockedDeviceRequired=null` with no crash, API 36.1 (`sdk_full 36.1`) `readable=true unlockedDeviceRequired=false`, each `PASS(policy-probe)`, with `connection: ERR_SOFTWARE_ONLY` and `approval: ERR_NO_SECURE_LOCK` unchanged. Mutations on the A22 (each reverted) produced `FAIL(policy)` for an enrollment-invalidation expectation and for a forced-readable expectation, and a wrong SPKI prefix failed both profiles. Advisory of `review-23114c69d551c5dc`: `apps/gentle-mobile/scripts/verify-keystore-policy.sh` asserts the logged pair against each image's own `ro.build.version.sdk_full`: PASS on API 34 (34.0), 36.0 and 36.1; with the module forced to report the flag unreadable, the in-app probe still said PASS but the script FAILED on 36.1 (exit 1), the regression it exists to catch (mutation reverted and rebuilt). Slice boundary: about 500 authored lines across the review rounds, over the ~400-line target.
+
+### L18
+
+Owner decision (2026-12-07):
+
+> Q: T21 has had ~9 approved review rounds, each with 2-3 new smaller notes about the debug self-check and verifier; how to continue? A: "Fix these 3, then open the PR (Recommended)". Further native-review advisories on the self-check or verifier are recorded as known limits in the task file and PR; Codex findings are all fixed.
+
+Slice boundary: the branch is about 1,040 lines (21 commits), over the ~400-line slice, because of review-driven hardening of the self-check and verifier. It ships as one PR (#61) because every commit tightens the same module and its proof; splitting now would only re-review the same files.
+
+Known limits (native review `review-6e5454cc5588a975`, approved, recorded under this decision instead of fixed):
+- **Unbounded first inventory.** `verify-keystore-policy.sh` runs the initial `adb devices` inventory without a deadline. A stalled adb server hangs the verifier (and its Metro) instead of failing. Developer tooling only; interrupt and restart adb.
+- **Lost marker after a failed native rollback.** When the ordinary `generate` creates an entry, then fails and its own rollback deletion also throws, the self-check reports a failure but clears the pending marker. That debug-only key under the `gentle-ordinary-check-` prefix then needs manual removal (reinstalling the app clears it). Duplicate refusals still never delete another caller's key.

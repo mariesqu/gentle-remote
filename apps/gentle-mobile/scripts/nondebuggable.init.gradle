@@ -1,0 +1,11 @@
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.layout.buildDirectory.set(new File(System.getProperty('gentle.refusal.buildDir')))
+        project.pluginManager.withPlugin('com.android.application') {
+            project.androidComponents.finalizeDsl { android ->
+                // Keep the debug variant and its dev-client dependencies, but turn off the app flag.
+                android.buildTypes.getByName('debug').debuggable = false
+            }
+        }
+    }
+}
