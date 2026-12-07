@@ -22,9 +22,9 @@ exec 3>&2
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "Build failed. See local log: spikes/06-samsung-keys/build/build.log (do not share raw logs)." >&3; fi' EXIT
 exec 2>/dev/null >build/build.log 2>&1
 mkdir -p build/classes build/dex
-"$bt/aapt2" link --manifest AndroidManifest.xml -I "$jar" --min-sdk-version 34 --target-sdk-version 34 -o build/base.apk
+"$bt/aapt2" link --manifest AndroidManifest.xml -I "$jar" --min-sdk-version 33 --target-sdk-version 34 -o build/base.apk
 javac --release 8 -cp "$jar" -d build/classes ProbeActivity.java KeyStatus.java
-"$bt/d8" --lib "$jar" --min-api 34 --output build/dex build/classes/dev/gentleremote/keyprobe/*.class
+"$bt/d8" --lib "$jar" --min-api 33 --output build/dex build/classes/dev/gentleremote/keyprobe/*.class
 (cd build/dex && zip -q -j ../base.apk classes.dex)
 "$bt/zipalign" -f 4 build/base.apk build/aligned.apk
 if [ ! -f build/spike-signing.p12 ]; then
