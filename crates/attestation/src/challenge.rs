@@ -44,6 +44,10 @@ struct Entry {
     expires: SystemTime,
 }
 
+pub(crate) fn connection_device(session: &[u8; 32]) -> String {
+    format!("connection:{session:02x?}")
+}
+
 /// Longest accepted challenge lifetime.
 const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -60,6 +64,25 @@ impl ChallengeStore {
             max,
             entries: Mutex::new(Vec::new()),
         })
+    }
+
+    /// An independent challenge namespace that shares the clock, lifetime and capacity.
+    pub fn empty_with_same_policy(&self) -> Self {
+        Self {
+            clock: self.clock.clone(),
+            ttl: self.ttl,
+            max: self.max,
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Issue the distinct connection-key challenge for this pairing transcript.
+    pub fn issue_connection(
+        &self,
+        session: &[u8; 32],
+        channel: &str,
+    ) -> Result<[u8; 32], ChallengeError> {
+        self.issue(&connection_device(session), channel)
     }
 
     /// The most live challenges this store holds at once.

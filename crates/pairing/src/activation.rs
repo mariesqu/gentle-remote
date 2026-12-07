@@ -430,6 +430,10 @@ pub enum ActivationError {
     MissingDeviceKey,
     #[error("device proof invalid")]
     BadDeviceProof,
+    #[error("connection-key attestation required")]
+    MissingConnectionAttestation,
+    #[error("connection-key attestation does not match the pairing proof")]
+    ConnectionAttestationMismatch,
     #[error("device key already bound to this session")]
     DeviceKeyAlreadyBound,
 }
@@ -521,9 +525,33 @@ impl PendingDevices {
         Ok(())
     }
 
-    /// Bind the connection's proof once, using the transcript from its invite grant.
-    /// This is a host-side connection operation, not a registration payload field.
+    /// Bind the proof once, only with a verified connection attestation for this exact pairing.
     pub fn bind_device(
+        &mut self,
+        session: &[u8; 32],
+        public_key: &[u8],
+        proof: &[u8],
+        attested: Option<gentle_remote_attestation::VerifiedConnectionKey>,
+    ) -> Result<(), ActivationError> {
+        let attested = attested.ok_or(ActivationError::MissingConnectionAttestation)?;
+        if !attested.matches(session, public_key) {
+            return Err(ActivationError::ConnectionAttestationMismatch);
+        }
+        self.bind_connection_proof(session, public_key, proof)
+    }
+
+    /// Test fixtures only: still verifies the connection proof, but skips Android attestation.
+    #[cfg(feature = "test-support")]
+    pub fn bind_unattested_connection_key_for_tests(
+        &mut self,
+        session: &[u8; 32],
+        public_key: &[u8],
+        proof: &[u8],
+    ) -> Result<(), ActivationError> {
+        self.bind_connection_proof(session, public_key, proof)
+    }
+
+    fn bind_connection_proof(
         &mut self,
         session: &[u8; 32],
         public_key: &[u8],
