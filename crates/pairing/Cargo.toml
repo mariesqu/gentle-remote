@@ -33,5 +33,6 @@ subtle = "2.6.1"
 thiserror = "2.0.21"
 
 [dev-dependencies]
+p256.workspace = true
 # Self dev-dependency: this crate's own integration tests and doc tests get `test-support`.
 gentle-remote-pairing = { path = ".", features = ["test-support"] }

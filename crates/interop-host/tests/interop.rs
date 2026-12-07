@@ -1,8 +1,5 @@
 //! Test-only transport: one scenario, serial admissions, no relay or production listener.
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use gentle_remote_e2ee::{
     DeviceKey, Error, HostKeys, Kind, Opener, Sealer, StaticHostKey, Transport, Zeroizing,
     authenticate_device, host_channel, respond,
@@ -157,29 +154,22 @@ impl Channel {
     }
 }
 
-fn auth(socket: &mut Socket, host: &StaticHostKey) -> (Channel, [u8; 32], [u8; 32], [u8; 64]) {
+fn auth(socket: &mut Socket, host: &StaticHostKey) -> (Channel, [u8; 32], Vec<u8>, Vec<u8>) {
     let hello = socket.read().unwrap().into_text().unwrap();
     let session = respond(host, hello.as_bytes(), random(), &Transport::Direct).unwrap();
     socket.send(Message::text(session.ready_json)).unwrap();
     let (seal, open) = host_channel(&session.keys);
     let mut channel = Channel(seal, open);
     let auth = channel.read(socket);
-    assert_eq!(auth["type"], "e2ee_auth");
-    assert_eq!(auth["v"], 2);
-    assert_eq!(
-        auth["transcriptHashB64"],
-        STANDARD.encode(session.transcript_hash)
-    );
-    let key = URL_SAFE_NO_PAD
-        .decode(auth["deviceId"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let proof = STANDARD
-        .decode(auth["deviceProofB64"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
+    assert_eq!(auth["type"], "gentle_device_proof_p256");
+    let decode = |field: &str| {
+        let encoded = auth[field].as_str().unwrap();
+        let bytes = STANDARD.decode(encoded).unwrap();
+        assert!(STANDARD.encode(&bytes) == encoded, "non-canonical Base64");
+        bytes
+    };
+    let key = decode("spki");
+    let proof = decode("signature");
     (channel, session.transcript_hash, key, proof)
 }
 
@@ -256,7 +246,7 @@ fn orca_mobile_interop() {
 
     let mut socket = accept(&listener, &mut node);
     let (mut channel, transcript, reconnect_key, proof) = auth(&mut socket, &host);
-    assert_eq!(key, reconnect_key);
+    assert!(key == reconnect_key, "reconnect changed the device key");
     authenticate_device(&transcript, &reconnect_key, &proof).unwrap();
     assert!(gate.authorize(&transcript, &reconnect_key, &proof).is_err());
     channel.send(

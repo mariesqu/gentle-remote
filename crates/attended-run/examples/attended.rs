@@ -1,3 +1,6 @@
+#[path = "../../pairing/tests/support/registry_keys.rs"]
+mod registry_keys;
+
 use gentle_remote_host_signer::{
     BlobError, KdfParams, PassphrasePrompt, PassphraseSigner, SignError, Signer, SoftwareSigner,
     TerminalPrompt, prove_rotation, read_blob, write_blob_new,
@@ -113,11 +116,8 @@ impl Ceremony<'_> {
                     if existing.is_some() {
                         return Err("label already paired".into());
                     }
-                    let mut seed = Zeroizing::new([0; 32]);
-                    getrandom::fill(&mut *seed).map_err(io::Error::other)?;
-                    let device_key = ed25519_dalek::SigningKey::from_bytes(&seed)
-                        .verifying_key()
-                        .to_bytes();
+                    let device_key =
+                        registry_keys::device_key(&SoftwareSigner::generate().public_key());
                     let approval_key =
                         ApprovalKey::from_sec1(&SoftwareSigner::generate().public_key())?;
                     println!(

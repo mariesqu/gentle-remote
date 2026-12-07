@@ -93,13 +93,13 @@ pub trait SessionRegistry {
 /// Tracks logical sessions in memory; a transport adapter must also stop real connections.
 #[derive(Default)]
 pub struct MemorySessions {
-    sessions: BTreeMap<[u8; 32], BTreeSet<SessionId>>,
+    sessions: BTreeMap<DeviceKey, BTreeSet<SessionId>>,
 }
 
 impl MemorySessions {
     pub fn contains(&self, device_key: DeviceKey, session_id: SessionId) -> bool {
         self.sessions
-            .get(device_key.as_bytes())
+            .get(&device_key)
             .is_some_and(|ids| ids.contains(&session_id))
     }
 }
@@ -107,14 +107,14 @@ impl MemorySessions {
 impl SessionRegistry for MemorySessions {
     fn register(&mut self, device_key: DeviceKey, session_id: SessionId) {
         self.sessions
-            .entry(*device_key.as_bytes())
+            .entry(device_key)
             .or_default()
             .insert(session_id);
     }
 
     fn unregister(&mut self, device_key: DeviceKey, session_id: SessionId) {
         if let std::collections::btree_map::Entry::Occupied(mut entry) =
-            self.sessions.entry(*device_key.as_bytes())
+            self.sessions.entry(device_key)
         {
             let ids = entry.get_mut();
             ids.remove(&session_id);
@@ -125,9 +125,7 @@ impl SessionRegistry for MemorySessions {
     }
 
     fn close_device(&mut self, device_key: DeviceKey) -> usize {
-        self.sessions
-            .remove(device_key.as_bytes())
-            .map_or(0, |ids| ids.len())
+        self.sessions.remove(&device_key).map_or(0, |ids| ids.len())
     }
 }
 
@@ -140,7 +138,7 @@ struct Head {
 /// An unloaded (default) or empty gate denies every device.
 #[derive(Default)]
 pub struct RevocationGate {
-    devices: BTreeMap<[u8; 32], DeviceRef>,
+    devices: BTreeMap<DeviceKey, DeviceRef>,
     head: Option<Head>,
 }
 
@@ -178,12 +176,12 @@ impl RevocationGate {
     pub fn authorize(
         &self,
         transcript_hash: &[u8; 32],
-        device_public_key: &[u8; 32],
-        proof: &[u8; 64],
+        device_public_key: &[u8],
+        proof: &[u8],
     ) -> Result<DeviceRef, Denied> {
         let key =
             authenticate_device(transcript_hash, device_public_key, proof).map_err(|_| Denied)?;
-        self.devices.get(key.as_bytes()).cloned().ok_or(Denied)
+        self.devices.get(&key).cloned().ok_or(Denied)
     }
 
     /// Verify a fresh snapshot, replace the gate, and close removed devices' sessions.
@@ -216,12 +214,12 @@ impl RevocationGate {
         }
     }
 
-    fn allowed_devices(loaded: Loaded) -> Result<BTreeMap<[u8; 32], DeviceRef>, WriterError> {
+    fn allowed_devices(loaded: Loaded) -> Result<BTreeMap<DeviceKey, DeviceRef>, WriterError> {
         let mut devices = BTreeMap::new();
         for entry in loaded.devices.devices() {
             let device = entry.device();
             let reference = DeviceRef {
-                device_key: DeviceKey::from_trusted_bytes(device.device_key),
+                device_key: device.device_key,
                 approval_key: device.approval_key.clone(),
             };
             // Defence in depth: the loader already refuses duplicate device keys.

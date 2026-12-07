@@ -8,7 +8,8 @@
 //! Method names and the registration request are PROVISIONAL internal types (Q5, L5);
 //! EPIC-5 fixes the wire schema and replaces them. They are defined only here.
 use gentle_remote_attestation::{SecurityLevel, VerifiedKey};
-use gentle_remote_e2ee::{DeviceKey, authenticate_device};
+pub use gentle_remote_e2ee::DeviceKey;
+use gentle_remote_e2ee::authenticate_device;
 use sha2::{Digest, Sha256};
 
 use crate::invite::Grant;
@@ -354,7 +355,7 @@ impl RegistrationRequest {
 #[derive(Clone, PartialEq, Eq)]
 pub struct TrustedDevice {
     /// Ed25519 key authenticated by the granting session, not supplied by registration.
-    pub device_key: [u8; 32],
+    pub device_key: DeviceKey,
     pub approval_key: ApprovalKey,
     pub claimed_level: ClaimedSecurityLevel,
     /// The device's unverified self-chosen name, raw; show it only via `display()`.
@@ -524,8 +525,8 @@ impl PendingDevices {
     pub fn bind_device(
         &mut self,
         session: &[u8; 32],
-        public_key: &[u8; 32],
-        proof: &[u8; 64],
+        public_key: &[u8],
+        proof: &[u8],
     ) -> Result<(), ActivationError> {
         let i = self.position(session).ok_or(ActivationError::NotPending)?;
         let entry = &mut self.entries[i];
@@ -604,7 +605,7 @@ impl PendingDevices {
         }
         store
             .persist(TrustedDevice {
-                device_key: *device_key.as_bytes(),
+                device_key,
                 approval_key: request.approval_key,
                 claimed_level: request.claimed_level,
                 label: request.label,

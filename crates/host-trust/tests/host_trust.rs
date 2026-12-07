@@ -4,6 +4,9 @@
 //! key fingerprint the terminal prints is of the signing key, a different value from the
 //! record digest the phone pins).
 
+#[path = "../../pairing/tests/support/registry_keys.rs"]
+mod registry_keys;
+
 use gentle_remote_host_signer::{Signer as _, SoftwareSigner};
 use gentle_remote_host_trust::{
     PhoneCheckError, PhoneRefusal, StartCheck, StartError, check_phone_pin, check_phone_pin_fresh,
@@ -28,7 +31,7 @@ fn device(label: &str) -> Device {
     let key = SoftwareSigner::generate().public_key();
     Device::new(
         TrustedDevice {
-            device_key: key[1..33].try_into().unwrap(),
+            device_key: registry_keys::device_key(&key),
             approval_key: ApprovalKey::from_sec1(&key).unwrap(),
             claimed_level: ClaimedSecurityLevel::StrongBox,
             label: DeviceLabel::new(label).unwrap(),
