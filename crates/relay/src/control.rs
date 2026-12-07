@@ -37,6 +37,7 @@ use crate::{
 
 pub type DataSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Ws = DataSocket;
+pub type Splice = (DataSocket, Message);
 
 const CAPABILITIES_HEADER: &str = "x-orca-host-capabilities";
 const LEASE_HEADER: &str = "x-orca-relay-assignment-lease";
@@ -508,8 +509,8 @@ fn parse_ack(v: &Value) -> Result<(ActiveInfo, Secret), RelayError> {
 }
 
 impl<P: TokenProvider> ControlSession<P> {
-    /// Open the outbound data leg on this control session's cell and generation.
-    pub async fn attach_data(&self, conn_id: &str, ticket: &str) -> Result<DataSocket, RelayError> {
+    /// Confirm the outbound splice and return its first peer frame for the next protocol layer.
+    pub async fn attach_data(&self, conn_id: &str, ticket: &str) -> Result<Splice, RelayError> {
         if conn_id.is_empty()
             || !conn_id
                 .bytes()
@@ -531,7 +532,15 @@ impl<P: TokenProvider> ControlSession<P> {
             })))
             .await
             .map_err(|_| RelayError::Protocol("data authentication send failed"))?;
-            Ok(ws)
+            // The pinned relay sends relay-hello only to the phone, not a host ACK.
+            while let Some(Ok(frame)) = ws.next().await {
+                match frame {
+                    Message::Text(_) | Message::Binary(_) => return Ok((ws, frame)),
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    _ => break,
+                }
+            }
+            Err(RelayError::Protocol("no peer confirmation"))
         };
         tokio::select! {
             biased;
