@@ -20,20 +20,21 @@ cd "$(dirname "$0")/.." || exit 1
 APK=android/app/build/outputs/apk/debug/app-debug.apk
 [ -f "$APK" ] || { echo "missing $APK; run assembleDebug first" >&2; exit 2; }
 metro=""; emu=""; failed=0
-# Only an emulator launched by this run is ever stopped.
-stop_emu() { [ -n "$emu" ] || return 0; A emu kill >/dev/null 2>&1; sleep 4; kill "$emu" 2>/dev/null; emu=""; }
-# Stop the dev server this run started: npx spawns child processes, so stop the listener too.
-metro_listener=""
-cleanup() {
-  [ -n "$metro_listener" ] && kill $metro_listener 2>/dev/null
-  [ -n "$metro" ] && { pkill -P "$metro" 2>/dev/null; kill "$metro" 2>/dev/null; }
-  stop_emu
+# Only processes this run started are ever signalled. The emulator is stopped through its own
+# process: if that process is gone (for example another emulator held the port and this launch
+# exited), nothing is sent to the serial, which may belong to someone else.
+stop_emu() {
+  [ -n "$emu" ] || return 0
+  if kill -0 "$emu" 2>/dev/null; then kill "$emu" 2>/dev/null; sleep 4; kill -9 "$emu" 2>/dev/null; fi
+  wait "$emu" 2>/dev/null; emu=""
 }
+# Stop the dev server tree this run started (npx spawns nested children), never port listeners.
+kill_tree() { local child; for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done; kill "$1" 2>/dev/null; }
+cleanup() { [ -n "$metro" ] && kill_tree "$metro"; stop_emu; }
 trap cleanup EXIT
 if lsof -ti tcp:8081 -sTCP:LISTEN >/dev/null 2>&1; then echo 'port 8081 is already in use; stop that server first' >&2; exit 2; fi
 npx expo start --dev-client --port 8081 --localhost >/dev/null 2>&1 & metro=$!
 for _ in $(seq 1 60); do curl -sf http://localhost:8081/status >/dev/null && break; sleep 2; done
-metro_listener=$(lsof -ti tcp:8081 -sTCP:LISTEN 2>/dev/null | tr '\n' ' ')
 fail() { echo "FAIL $avd: $1"; failed=1; stop_emu; }
 for avd in "$@"; do
   if "$ADB" devices | grep -q "^$SERIAL[[:space:]]"; then echo "FAIL $avd: $SERIAL already in use"; failed=1; continue; fi
