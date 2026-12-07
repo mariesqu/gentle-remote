@@ -32,6 +32,8 @@ public final class KeyStatusTest {
         expect("retain generated StrongBox result even if signing failed", false, KeyStatus.needsP256Fallback(true, true));
         expect("fallback after StrongBox generation failed", true, KeyStatus.needsP256Fallback(true, false));
         expect("no retry for default backend", false, KeyStatus.needsP256Fallback(false, false));
-        System.out.println("PASS JVM KeyStatus (13 assertions)");
+        expect("failed StrongBox plus unsupported fallback is indeterminate", true, KeyStatus.retainFailure("failed", "unsupported"));
+        expect("retain measurements from generated fallback", true, KeyStatus.useFallbackMeasurements("failed", "unsupported", true));
+        System.out.println("PASS JVM KeyStatus (15 assertions)");
     }
 }

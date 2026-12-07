@@ -34,6 +34,14 @@ final class KeyStatus {
         }
     }
 
+    static boolean retainFailure(String first, String second) {
+        return first.equals("failed") && second.equals("unsupported");
+    }
+
+    static boolean useFallbackMeasurements(String first, String second, boolean generated) {
+        return generated || !retainFailure(first, second);
+    }
+
     static boolean needsP256Fallback(boolean strongBox, boolean generated) {
         return strongBox && !generated;
     }
