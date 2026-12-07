@@ -1,16 +1,32 @@
-import { randomUUID } from 'expo-crypto'
-import { keystore, keystoreErrorCode, type KeyProfile } from './keystore'
+import { keystore, keystoreErrorCode, type KeyPolicy, type KeyProfile } from './keystore'
 
 const tag = 'GentleKeystore self-check'
+let inFlight: Promise<string> | undefined
+
+function hasExpectedPolicy(profile: KeyProfile, policy: KeyPolicy | null): boolean {
+  if (!policy) return false
+  if (profile === 'connection') {
+    // Android < 36.1 cannot read the unlock requirement from KeyInfo.
+    return policy.userAuthenticationRequired === false &&
+      (policy.unlockedDeviceRequired === false || policy.unlockedDeviceRequired === null)
+  }
+  return policy.userAuthenticationRequired === true &&
+    policy.userAuthenticationValidityDurationSeconds === 0 &&
+    policy.authenticators.includes('biometric-strong') &&
+    policy.authenticators.includes('device-credential') &&
+    !policy.authenticators.includes('unknown')
+}
 
 async function checkProfile(profile: KeyProfile): Promise<string> {
-  const alias = `gentle.debug.${profile}.${randomUUID()}`
+  // Reserved for this debug-only check. Never use these aliases for production keys.
+  const alias = `gentle-selfcheck-${profile}`
   const checkAbsent = async () => {
     if (await keystore.publicKey(alias) !== null || await keystore.securityLevel(alias) !== null) {
       throw new Error('Key remains after deletion or refusal')
     }
   }
 
+  await keystore.delete(alias)
   let generated
   try {
     generated = await keystore.generate(profile, alias)
@@ -23,6 +39,7 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
     throw error
   }
 
+  let policyMatches: boolean
   try {
     try {
       await keystore.generate(profile, alias)
@@ -34,14 +51,19 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
         await keystore.securityLevel(alias) !== generated.securityLevel) {
       throw new Error('Keystore round trip mismatch')
     }
+    policyMatches = hasExpectedPolicy(profile, await keystore.policy(alias))
   } finally {
     await keystore.delete(alias)
   }
   await checkAbsent()
-  return `PASS (${generated.securityLevel})`
+  return policyMatches ? `PASS (${generated.securityLevel})` : 'FAIL(policy)'
 }
 
-export async function runKeystoreSelfCheck(): Promise<string> {
+export function runKeystoreSelfCheck(): Promise<string> {
+  return inFlight ??= checkProfiles().finally(() => { inFlight = undefined })
+}
+
+async function checkProfiles(): Promise<string> {
   const results: string[] = []
   for (const profile of ['connection', 'approval'] as const) {
     let result: string
