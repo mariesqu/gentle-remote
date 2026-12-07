@@ -135,6 +135,8 @@ class GentleKeystoreModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("GentleKeystore")
 
+    Function("isDebuggable") { isDebuggable() }
+
     AsyncFunction("generate") { profile: String, alias: String ->
       requireOrdinaryAlias(alias)
       withStore(alias) { store -> generate(store, profileFor(profile), alias) }
@@ -194,11 +196,13 @@ class GentleKeystoreModule : Module() {
     }
   }
 
-  private fun requireDebuggable() {
+  private fun isDebuggable(): Boolean {
     val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
-    if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
-      fail(Failure.ERR_UNSUPPORTED)
-    }
+    return (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+  }
+
+  private fun requireDebuggable() {
+    if (!isDebuggable()) fail(Failure.ERR_UNSUPPORTED)
   }
 
   private fun <T> withStore(alias: String, block: (KeyStore) -> T): T = synchronized(aliasLock) {

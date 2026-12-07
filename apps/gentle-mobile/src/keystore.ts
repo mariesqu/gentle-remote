@@ -22,6 +22,7 @@ export interface KeyPolicy {
 }
 
 interface KeystoreModule {
+  isDebuggable(): boolean
   generate(profile: KeyProfile, alias: string): Promise<GeneratedKey>
   publicKey(alias: string): Promise<string | null>
   delete(alias: string): Promise<void>
