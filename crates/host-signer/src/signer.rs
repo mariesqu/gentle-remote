@@ -38,7 +38,7 @@ pub enum SignError {
     #[error("unsupported key file version {0}")]
     UnsupportedVersion(u8),
     /// The key file's KDF parameters are below the v1 minimum.
-    #[error("key file KDF parameters are below the version 1 minimum")]
+    #[error("key file KDF parameters are outside the allowed range")]
     WeakKdfParams,
     /// The cost meets the minimum but is not the fixed value for this format.
     #[error("unsupported key file KDF parameters for version 1")]

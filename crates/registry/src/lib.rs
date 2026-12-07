@@ -193,8 +193,38 @@ impl Record {
     }
 }
 
+/// Signature context selected by the registry container, not by record contents.
+#[derive(Clone, Copy)]
+pub enum SigningDomain {
+    Production,
+    Fixture,
+}
+
+impl SigningDomain {
+    pub fn signed_bytes(self, rec: &Record) -> [u8; SIGNED_LEN] {
+        let mut bytes = signed_prefix(rec.counter, &rec.prev, &rec.devices, &rec.key);
+        if matches!(self, Self::Fixture) {
+            bytes[..TAG.len()].copy_from_slice(b"gentle-remote/v1/fixture-record!");
+        }
+        bytes
+    }
+
+    pub fn verify(
+        self,
+        start: Option<&VerifiedHead>,
+        records: &[Record],
+    ) -> Result<VerifiedHead, RegistryError> {
+        verify_from(self, start, records)
+    }
+}
+
 /// Check one record against the previous head (`None` for the first record).
-fn check(index: usize, rec: &Record, prev: Option<&VerifiedHead>) -> Result<(), RegistryError> {
+fn check(
+    domain: SigningDomain,
+    index: usize,
+    rec: &Record,
+    prev: Option<&VerifiedHead>,
+) -> Result<(), RegistryError> {
     let (want_counter, want_prev) = match prev {
         None => (1, [0u8; 32]),
         Some(p) => (p.counter.wrapping_add(1), p.digest),
@@ -213,7 +243,7 @@ fn check(index: usize, rec: &Record, prev: Option<&VerifiedHead>) -> Result<(), 
         return Err(RegistryError::HighS { index });
     }
     let signer = prev.map_or(&rec.key, |p| &p.key);
-    let msg = &rec.encode()[..SIGNED_LEN];
+    let msg = &domain.signed_bytes(rec);
     if signer.verify(msg, &sig).is_ok() {
         return Ok(());
     }
@@ -225,12 +255,13 @@ fn check(index: usize, rec: &Record, prev: Option<&VerifiedHead>) -> Result<(), 
 }
 
 fn verify_from(
+    domain: SigningDomain,
     start: Option<&VerifiedHead>,
     records: &[Record],
 ) -> Result<VerifiedHead, RegistryError> {
     let mut head = start.cloned();
     for (index, rec) in records.iter().enumerate() {
-        check(index, rec, head.as_ref())?;
+        check(domain, index, rec, head.as_ref())?;
         head = Some(VerifiedHead::verified(rec));
     }
     head.ok_or(RegistryError::Empty)
@@ -238,7 +269,7 @@ fn verify_from(
 
 /// Verify a full chain from its first record.
 pub fn verify_chain(records: &[Record]) -> Result<VerifiedHead, RegistryError> {
-    verify_from(None, records)
+    SigningDomain::Production.verify(None, records)
 }
 
 /// Verify a full chain, then require its head digest to equal `anchor_digest`.
@@ -262,8 +293,5 @@ pub fn verify_extension(
     pinned: &VerifiedHead,
     records: &[Record],
 ) -> Result<VerifiedHead, RegistryError> {
-    if records.is_empty() {
-        return Ok(pinned.clone());
-    }
-    verify_from(Some(pinned), records)
+    SigningDomain::Production.verify(Some(pinned), records)
 }

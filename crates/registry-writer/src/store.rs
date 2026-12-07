@@ -38,7 +38,7 @@
 //! `LockUnsupported`.
 
 use crate::{DeviceList, WriterError};
-use gentle_remote_registry::{RECORD_LEN, Record, VerifiedHead, verify_chain};
+use gentle_remote_registry::{RECORD_LEN, Record, SigningDomain, VerifiedHead};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -64,6 +64,14 @@ pub(crate) enum Format {
 }
 
 impl Format {
+    pub(crate) fn domain(self) -> SigningDomain {
+        match self {
+            Self::Production => SigningDomain::Production,
+            #[cfg(feature = "test-support")]
+            Self::Fixture => SigningDomain::Fixture,
+        }
+    }
+
     fn magic(self) -> &'static [u8; 4] {
         match self {
             Self::Production => b"GRRG",
@@ -267,7 +275,7 @@ fn decode_file(bytes: &[u8], format: Format) -> Result<Loaded, WriterError> {
         .iter()
         .map(|c| Record::decode(c))
         .collect::<Result<Vec<_>, _>>()?;
-    let head = verify_chain(&records)?;
+    let head = format.domain().verify(None, &records)?;
     let devices = DeviceList::decode_structural(list)?;
     if head.devices() != Some(&devices.digest()) {
         return Err(WriterError::DevicesDigestMismatch);
