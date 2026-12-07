@@ -65,6 +65,9 @@ for avd in "$@"; do
   # A failed adb read fails the run above. An image that reads successfully but reports no
   # sdk_full predates the property (36.1 images define it), so it is treated as minor 0.
   [ -n "$full" ] || full="$sdk.0"
+  # Only a well-formed version whose major matches the separately read SDK selects an expectation.
+  [[ "$sdk" =~ ^[0-9]+$ && "$full" =~ ^[0-9]+\.[0-9]+$ && "${full%%.*}" = "$sdk" ]] ||
+    { fail "unexpected OS version (sdk '$sdk', sdk_full '$full')"; continue; }
   major=${full%%.*}; minor=${full#*.}
   if [ "$major" -gt 36 ] || { [ "$major" -eq 36 ] && [ "$minor" -ge 1 ]; }; then
     want='readable=true unlockedDeviceRequired=false'
