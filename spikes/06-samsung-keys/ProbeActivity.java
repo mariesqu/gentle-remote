@@ -82,7 +82,10 @@ public final class ProbeActivity extends Activity {
             JSONObject p = signing("secp256r1", pStrongBox);
             if (KeyStatus.needsP256Fallback(pStrongBox, p.getBoolean("generated"))) {
                 pStrongBox = false;
-                p = fallback(p, signing("secp256r1", pStrongBox));
+                JSONObject second = signing("secp256r1", pStrongBox);
+                String firstStatus = p.getString("status"), secondStatus = second.getString("status");
+                if (KeyStatus.useFallbackMeasurements(firstStatus, secondStatus, second.getBoolean("generated"))) p = second;
+                p.put("status", KeyStatus.retainFailure(firstStatus, secondStatus) ? firstStatus : secondStatus);
             }
             p.put("perUseAuth", p.getBoolean("generated") && authPolicy(pStrongBox, p.getString("level")));
             p.put("attestation", p.getBoolean("generated") ? attest(pStrongBox) : emptyChain());
@@ -120,7 +123,7 @@ public final class ProbeActivity extends Activity {
 
         private static JSONObject fallback(JSONObject first, JSONObject second) throws Exception {
             // A failed StrongBox test plus an unsupported fallback is still indeterminate.
-            if (first.getString("status").equals("failed") && second.getString("status").equals("unsupported")) return first;
+            if (KeyStatus.retainFailure(first.getString("status"), second.getString("status"))) return first;
             return second;
         }
 

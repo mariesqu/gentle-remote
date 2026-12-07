@@ -25,6 +25,8 @@ fi
 
 In a dedicated terminal, run `cd apps/gentle-mobile && pnpm start --localhost`. In the dev launcher, open the local project; if needed press `a` in the Metro terminal to open the Android client. Stop the named Metro process with Ctrl+C on `FAIL`, timeout, or when the self-check is recorded. T20 does not need Metro or the dev client.
 
+If installation was not confirmed, the runner does not uninstall anything. Check Settings > Apps for "Gentle Key Probe" and remove it only if you recognise it as this run’s.
+
 ## What the probe measures
 
 This is a standalone framework-only Java Activity using the same plain SDK tools as [spike 5](../05-android/RESULT.md#build-approach-q1-prerequisite). No Gradle, Expo, network permission, new SDK packages or production code are needed. Use Android 14+, JDK 17, platform 35, build-tools 35.0.0, `adb` and `jq`. The scripts use the T1 Mac SDK/JDK paths unless `ANDROID_HOME`/`JAVA_HOME` override them. Build outputs, the local diagnostic log `build/build.log`, and evidence are ignored by Git. Do not share raw build logs.

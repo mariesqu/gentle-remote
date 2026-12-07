@@ -4,6 +4,7 @@ serial=PRIVATE_TEST_SERIAL
 status_fixture='{"model":"fixture","android":"14","securityPatch":"2024-01-01","strongBoxFeature":false,"hardwareKeystoreVersion":300,"ed25519":{"generated":false,"level":"unknown","nonExportable":false,"signs":false,"status":"unsupported"},"aes256Gcm":{"level":"software","roundTrip":true,"status":"supported"},"p256":{"generated":false,"level":"unknown","nonExportable":false,"signs":false,"perUseAuth":false,"attestation":{"chainLength":0,"rootSubject":""},"status":"failed"}}'
 collision="An app with the probe's package name is already installed for this user. Stop here and tell the verifier; do not remove it unless you know it is a leftover Gentle Key Probe."
 lost='Lost the connection to the phone while waiting for Gentle Key Probe.'
+manual='Check Settings > Apps for "Gentle Key Probe" and remove it only if you recognise it as this run’s.'
 if [ "${0##*/}" = aapt2 ]; then
     echo "Tool failed under $ANDROID_HOME" >&2
     exit 7
@@ -35,17 +36,21 @@ if [ "${0##*/}" = adb ]; then
             install-error|install-interrupted) echo "Install failed on $serial" >&2; exit 1 ;;
             install-race) echo 'Failure [INSTALL_FAILED_ALREADY_EXISTS]' >&2; exit 1 ;;
             install-signal) kill -TERM "$(< "$scratch/runner.pid")"; sleep 1 ;;
+            collision-interrupt) echo 'Failure [INSTALL_FAILED_ALREADY_EXISTS]' >&2; kill -TERM "$(< "$scratch/runner.pid")"; sleep 1; exit 1 ;;
+            unconfirmed) echo 'Performing Streamed Install'; exit 0 ;;
+            opt-in) echo Success; echo 'Performing Streamed Install' ;;
+            *) echo 'Performing Streamed Install'; echo Success ;;
         esac ;;
-        *uninstall*) [ "$scenario" != install-interrupted ] || { echo "Disconnected: $serial" >&2; exit 1; }; echo Success ;;
+        *uninstall*) echo Success ;;
         *get-current-user*) if [ "$scenario" = secondary-user ]; then echo 10; else echo 0; fi ;;
         *date*) echo '01-01 00:00:00.000' ;;
         *'am start'*) if [ "$scenario" = launch-stall ]; then echo "$serial" >&2; exec sleep 5; fi ;;
-        *pidof*)
-            if [ "$scenario" = pid-disconnect ]; then echo "Disconnected: $serial" >&2; exit 1; fi
-            if [[ "$*" == *'pid-exit:'* ]]; then
-                if [ "$scenario" = pid-pending ] && [ "$(grep -c pidof "$calls")" = 1 ]; then echo pid-exit:1; exit; fi
-                echo 123; echo pid-exit:0
-            else echo 123; fi ;;
+        *'ps -A -o UID,PID,NAME'*)
+            if [ "$scenario" = pid-disconnect ]; then exit 1; fi
+            echo 'UID PID NAME'
+            if [ "$scenario" = pid-pending ] && [ "$(grep -c 'ps -A' "$calls")" = 1 ]; then exit; fi
+            if [ "$scenario" = secondary-user ]; then echo '1012345 123 dev.gentleremote.keyprobe'; fi
+            echo '12345 456 dev.gentleremote.keyprobe' ;;
         *logcat*)
             case "$scenario" in
                 stall) if [ "$(grep -c logcat "$calls")" = 1 ]; then echo "$serial" >&2; exec sleep 5; fi ;;
@@ -76,10 +81,12 @@ run() {
     mkdir "$home"
     cp "$scratch/run.sh" "$home/run.sh"
     cp "$0" "$home/build.sh"
-    /bin/bash "$home/run.sh" "$@" > "$home/out" 2>&1 &
+    /bin/bash "$home/run.sh" "$@" > "$home/out" 2> "$home/err" &
     echo "$!" > "$scratch/runner.pid"
     wait "$!" || rc=$?
-    output=$(< "$home/out")
+    local stdout stderr
+    stdout=$(< "$home/out"); stderr=$(< "$home/err")
+    output=$stdout${stdout:+${stderr:+$'\n'}}$stderr
     local evidence=("$home"/evidence/result-*) trace target=${rows%% *}
     trace=$(< "$calls")
     local pinned="-s $target" install=' install ' launch=' shell am start ' log=' logcat ' uninstall=' uninstall '
@@ -92,7 +99,7 @@ run() {
                 [ "${#evidence[@]}" = 1 ] && [ -f "${evidence[0]}" ] && [ "$(< "${evidence[0]}")" = "$expected" ] &&
                 [[ "$output" == "$expected"$'\nRedacted JSON saved to '* ]] &&
                 { [ "$scenario" = opt-in ] || [ "$(grep -Fxc -- '-d get-serialno' "$calls")" = 2 ]; } &&
-                { [ "$scenario" != pid-pending ] || [ "$(grep -c pidof "$calls")" -ge 2 ]; } &&
+                { [ "$scenario" != pid-pending ] || [ "$(grep -c 'ps -A' "$calls")" -ge 2 ]; } &&
                 ! grep '^-' "$calls" | grep -Fvx -- '-d get-serialno' | grep -qv -- "^$pinned " ;;
         wireless*|usb-mismatch)
             [ "$rc" = 1 ] && [[ "$trace" == $'devices -l\n-d get-serialno' && "$output" == "$refusal" ]] ;;
@@ -109,7 +116,7 @@ run() {
                 esac ;;
         pid-disconnect)
             [ "$rc" = 1 ] && [ ! -e "${evidence[0]}" ] &&
-                [[ "$trace" == *"$launch"*' pidof '*"$uninstall"* && "$trace" != *"$log"* && "$output" == "$lost" ]] ;;
+                [[ "$trace" == *"$launch"*"$uninstall"* && "$trace" != *"$log"* && "$output" == "$lost" ]] ;;
         extra-field|duplicate|unknown-status)
             [ "$rc" = 1 ] && [ ! -e "${evidence[0]}" ] &&
                 [[ "$trace" == *"$install"*"$launch"*"$log"*"$uninstall"* && "$output" == "$timeout" ]] ;;
@@ -117,10 +124,16 @@ run() {
             [ "$rc" = 1 ] && [ "$((SECONDS - start))" -le 4 ] &&
                 [[ "$trace" == *"$install"*"$launch"*"$uninstall"* && "$output" == "$timeout" ]] &&
                 { [ "$scenario" = launch-stall ] || [[ "$trace" == *"$log"*"$uninstall"* ]]; } ;;
-        install-error) [ "$rc" = 1 ] && [[ "$trace" == *"$install"*"$uninstall"* && "$output" == 'Could not install Gentle Key Probe.' ]] ;;
-        secondary-user) [ "$rc" = 0 ] && [[ "$trace" == *"pm path --user 10 "*"install -R --user 10 "*"am start --user 10 "*"uninstall --user 10 "* && "$trace" != *'--user 0 '* ]] ;;
-        install-signal) [ "$rc" = 143 ] && [[ "$trace" == *"$pinned$install"*"$pinned$uninstall"* && "$trace" != *"$launch"* ]] ;;
-        install-interrupted) [ "$rc" = 1 ] && [[ "$trace" == *"$install"*"$uninstall"* && "$output" == $'Could not install Gentle Key Probe.\nCould not confirm cleanup. Check Settings > Apps for "Gentle Key Probe" and uninstall it.' ]] ;;
+        install-error|install-interrupted|unconfirmed|install-signal|collision-interrupt)
+            local wanted_rc=1 wanted_err=$'Could not install Gentle Key Probe.\n'"$manual"
+            case "$scenario" in install-signal|collision-interrupt) wanted_rc=143; wanted_err=$manual ;; esac
+            [ "$rc" = "$wanted_rc" ] && [ -z "$stdout" ] && [ "$stderr" = "$wanted_err" ] &&
+                [ ! -e "${evidence[0]}" ] && [[ "$trace" == *"$install"* && "$trace" != *"$uninstall"* && "$trace" != *"$launch"* ]] ;;
+        secondary-user)
+            [ "$rc" = 0 ] && [ -z "$stderr" ] && [ -f "${evidence[0]}" ] && [ "$(< "${evidence[0]}")" = "$expected" ] &&
+                [ "$stdout" = "$expected"$'\nRedacted JSON saved to spikes/06-samsung-keys/evidence/'"${evidence[0]##*/}" ] &&
+                [[ "$trace" == *"pm path --user 10 "*"install -R --user 10 "*"am start --user 10 "*'--pid=123 '*"uninstall --user 10 "* &&
+                    "$trace" != *'--user 0 '* && "$trace" != *'--pid=456 '* ]] ;;
     esac && [[ "$output" != *"$serial"* ]] && { echo "PASS $scenario"; return; }
     echo "FAIL $scenario (exit $rc, $((SECONDS - start))s): $output"; failed=1
 }
@@ -146,6 +159,8 @@ run launch-stall "$usb" 0
 run install-error "$usb" 0
 run install-interrupted "$usb" 0
 run install-signal "$usb" 0
+run collision-interrupt "$usb" 0
+run unconfirmed "$usb" 0
 run secondary-user "$usb" 0
 run extra-field "$usb" 0
 run duplicate "$usb" 0

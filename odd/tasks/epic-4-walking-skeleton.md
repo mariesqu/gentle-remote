@@ -226,6 +226,10 @@ T3b/T4 (2026-12-06; S8, S16, S17): the agent ran the deployment over owner-autho
 
 ### L12
 
+Owner decision (2026-12-06): "Fix these 3, then record any later ones (Recommended)". Any further review findings on this throwaway probe will be listed as known limits.
+
 T19 (S2, S12): [throwaway Samsung key probe](../../spikes/06-samsung-keys/README.md) built with the installed platform-35 SDK tools. On the headless `gentle-mobile-api34` AVD, the opt-in rerun `bash spikes/06-samsung-keys/run.sh --allow-emulator` exited 0, emitted one schema-checked JSON record and uninstalled the probe. Ed25519 generated a non-exportable API key and signed at the software level; AES-256-GCM completed a software-backed round trip; P-256 generated and signed at the software level, with per-use auth not demonstrated and a three-certificate test chain. Emulator and adb shutdown succeeded. No new SDK packages or production changes. This validates the harness only; T5, T20 and Q5 remain open pending the attended Samsung run.
+
+Final fix-round verification: the stubbed runner and JVM tests passed. The headless emulator attempt stopped at install confirmation and produced no JSON; emulator and adb shutdown succeeded. A subsequent fixture confirmed that an exact `Success` line need not be last. That parser correction passed the stubbed suite but was not rerun on the emulator.
 
 Slice boundary: T19 exceeded the ~400-authored-line batch target (about 612 lines across six commits at `68014d6`) because of review-driven hardening of the throwaway runner; no production scope was added.

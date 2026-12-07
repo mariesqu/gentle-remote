@@ -45,10 +45,12 @@ select_device() {
 serial=$(select_device) || exit 1
 device() { bounded_adb "$1" -s "$serial" "${@:2}"; }
 package=dev.gentleremote.keyprobe
-install_attempted=false
+install_state=none
 cleanup() {
     local status=$? result
-    if $install_attempted; then
+    if [ "$install_state" = pending ]; then
+        echo 'Check Settings > Apps for "Gentle Key Probe" and remove it only if you recognise it as this run’s.' >&2
+    elif [ "$install_state" = confirmed ]; then
         if ! result=$(device 5 uninstall --user "$user" "$package") || [ "${result//$'\r'/}" != Success ]; then
             echo 'Could not confirm cleanup. Check Settings > Apps for "Gentle Key Probe" and uninstall it.' >&2
             [ "$status" -ne 0 ] || status=1
@@ -72,14 +74,15 @@ path_result=$(device 5 shell "pm path --user $user $package 2>&1; echo pm-exit:\
 [[ "$path_result" != package:* ]] || already_installed
 [ "${path_result//$'\r'/}" = pm-exit:1 ] || fail 'Could not confirm Gentle Key Probe is absent.'
 install_status=0
-# Absence is confirmed, so arm cleanup before adb runs: a signal during the
-# install, or a failed adb call, may still have committed this run's install.
-install_attempted=true
+# Absence alone does not establish ownership when another runner races us.
+install_state=pending
 # -R explicitly disables Package Manager replacement; keep raw diagnostics private.
 install_result=$(adb_exec 30 -s "$serial" install -R --user "$user" build/probe.apk 2>&1) || install_status=$?
 case "$install_result" in *INSTALL_FAILED_ALREADY_EXISTS*|*INSTALL_FAILED_UPDATE_INCOMPATIBLE*)
-    install_attempted=false; already_installed ;; esac
-[ "$install_status" -eq 0 ] || fail 'Could not install Gentle Key Probe.'
+    install_state=none; already_installed ;; esac
+[ "$install_status" -eq 0 ] && [[ $'\n'"${install_result//$'\r'/}"$'\n' == *$'\nSuccess\n'* ]] ||
+    fail 'Could not install Gentle Key Probe.'
+install_state=confirmed
 deadline=$((SECONDS + limit))
 timed_out() { fail 'Timed out launching or collecting Gentle Key Probe.'; }
 remaining() {
@@ -96,16 +99,18 @@ since=$(remaining shell "date '+%m-%d %H:%M:%S.000'") || failed_step "$?" 'Could
 remaining shell am start --user "$user" -W -S -n "$package/.ProbeActivity" >/dev/null || failed_step "$?" 'Could not launch Gentle Key Probe.'
 
 while [ "$SECONDS" -lt "$deadline" ]; do
-    reply=$(remaining shell "pidof $package 2>&1; echo pid-exit:\$?") || {
+    reply=$(remaining shell ps -A -o UID,PID,NAME) || {
         [ "$?" -ne 142 ] || timed_out
         fail 'Lost the connection to the phone while waiting for Gentle Key Probe.'
     }
-    reply=${reply//$'\r'/}
-    case "$reply" in
-        pid-exit:1) pid= ;;
-        *$'\npid-exit:0') pid=${reply%$'\npid-exit:0'} ;;
-        *) fail 'Could not query the Gentle Key Probe process.' ;;
-    esac
+    pid=
+    while read -r uid candidate name; do
+        [[ "$name" == "$package" && "$uid" =~ ^[0-9]{1,10}$ && "$candidate" =~ ^[0-9]+$ ]] || continue
+        # Android's per-user UID range is 100000.
+        [ "$((10#$uid / 100000))" = "$user" ] || continue
+        if [ -n "$pid" ]; then pid=; break; fi
+        pid=$candidate
+    done < <(echo "${reply//$'\r'/}")
     if [[ "$pid" =~ ^[0-9]+$ ]]; then
         lines=$(remaining logcat -d -T "${since//$'\r'/}" --pid="$pid" -v raw -s GentleKeyProbe:I) ||
             failed_step "$?" 'Could not read Gentle Key Probe logs.'
