@@ -1,7 +1,7 @@
 # gentle-remote host
 
 `pair` prints an offer and confirms the outbound relay attachment on the phone's
-first handshake frame, within 30 seconds of connection or before the invite
+first data frame (expected E2EE initiator in slice 2), within 30 seconds or before the invite
 expires, whichever comes first.
 It does not register a device, write trust, or grant access. Use Ctrl+C to cancel.
 
