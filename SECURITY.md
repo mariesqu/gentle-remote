@@ -20,7 +20,11 @@ The feed inbox cannot be disabled by an extension and can already be driven by t
 The separate static X25519 host identity is loaded unattended from a private file (0600 plus owner checks on Unix; user-profile protection and no-follow checks on Windows). Same-user malware can read it. Rotation uses the passphrase signer to sign a separate handover binding the old and new public keys to a registry head; phones must verify it against their pinned chain before accepting the new identity and then refuse the old one. No old private key is retained; live sessions are unchanged. Phone wire and app integration is not shipped. Rotation does not add forward secrecy: a leaked static secret can reveal recorded traffic. See [ADR-0019](docs/adr/0019-host-identity-key-storage-and-rotation.md) and [ADR-0009](docs/adr/0009-e2ee.md).
 
 ## Crypto review status
-NCC Group reviewed RustCrypto AES-GCM and ChaCha20-Poly1305 in 2020 on an earlier release line, not the current `chacha20poly1305` 0.11. `argon2` has community reviews but no published formal audit. T26 must cover both current crates; the external review is not yet scheduled. ADR-0017 records that `cargo audit` was unavailable and the lockfile was not scanned.
+NCC Group reviewed RustCrypto AES-GCM and ChaCha20-Poly1305 in 2020 on an earlier release line, not the current `chacha20poly1305` 0.11. `argon2` has community reviews but no published formal audit. T26 assurance is an **AI cross-review (Astra + Grok)**, not a professional human audit. Both current crates remain in scope. ADR-0017 records that `cargo audit` was unavailable and the lockfile was not scanned.
+
+Round 1 disagreed: Astra reported A1 (blocker), A2 (high), A3 (medium), and A4 (low); Grok reported no blockers and raised G1 (medium) and G2 (low). A1 rejects unverified registry entries on write, load and at the session gate; synthetic fixtures use `GRTS`, never accepted by the production `GRRG` loader. G1 pins the production v1 Argon2id cost before prompting or deriving a key. A3 (single-owner E2EE keys), A4 (opaque pairing grants), and G2 (inbound ciphertext limit) remain open. Both models must re-review after all six fixes.
+
+A2 keeps the assertion-based compile-time guards and explicitly disables debug assertions in the release profile. Independently, `bash scripts/ci/check-no-test-support.sh` (Cargo and jq) fails if a normal dependency graph rooted at any workspace binary or library contains `test-support`, including transitive features, or if the release profile loses its explicit setting. Dev-only fixtures are excluded from those graphs. The graph check is independent of the build's assertion setting; CI wiring is pending.
 
 ## Remote permission approvals
 - Each approval is bound to a digest of the exact request displayed on the phone and expires quickly.
@@ -33,4 +37,4 @@ NCC Group reviewed RustCrypto AES-GCM and ChaCha20-Poly1305 in 2020 on an earlie
 - The Gentle Shell status line (via the extension) shows a persistent indicator while a remote device is connected, and the host keeps an audit log of remote actions.
 
 ## Reporting
-Report vulnerabilities privately to the repository owner. No production security claims before audit, external crypto review and tests.
+Report vulnerabilities privately to the repository owner. No production security claims before the required assurance checks and tests are complete.

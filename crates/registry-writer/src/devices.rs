@@ -64,6 +64,18 @@ impl Device {
     /// The only constructor: validates the label and the allowlist (sorted into canonical
     /// order), so every `Device` encodes within the documented bounds.
     pub fn new(device: TrustedDevice, allowlist: Vec<String>) -> Result<Self, WriterError> {
+        if !device.attestation_verified {
+            return Err(WriterError::BadList("device attestation is unverified"));
+        }
+        Self::new_structural(device, allowlist)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn new_fixture(device: TrustedDevice, allowlist: Vec<String>) -> Result<Self, WriterError> {
+        Self::new_structural(device, allowlist)
+    }
+
+    fn new_structural(device: TrustedDevice, allowlist: Vec<String>) -> Result<Self, WriterError> {
         let len = device.label.as_str().len();
         if !(1..=MAX_LABEL_BYTES).contains(&len) {
             return Err(WriterError::BadList("label length out of range"));
@@ -85,12 +97,12 @@ impl Device {
 
     /// The same device with `allowlist` (validated and sorted) in place of the current one.
     pub(crate) fn with_allowlist(&self, allowlist: Vec<String>) -> Result<Self, WriterError> {
-        Self::new(self.device.clone(), allowlist)
+        Self::new_structural(self.device.clone(), allowlist)
     }
 
     /// Re-check the invariants `new` enforces (cheap; defence in depth for `DeviceList::new`).
     fn validate(&self) -> Result<(), WriterError> {
-        Self::new(self.device.clone(), self.allowlist.clone()).and_then(|d| {
+        Self::new_structural(self.device.clone(), self.allowlist.clone()).and_then(|d| {
             (d.allowlist == self.allowlist)
                 .then_some(())
                 .ok_or(WriterError::BadList("allowlist not canonical"))
@@ -131,7 +143,20 @@ pub struct DeviceList(Vec<Device>);
 
 impl DeviceList {
     /// Validates and sorts devices; duplicate approval or connection keys are refused.
-    pub fn new(mut devices: Vec<Device>) -> Result<Self, WriterError> {
+    pub fn new(devices: Vec<Device>) -> Result<Self, WriterError> {
+        let list = Self::new_structural(devices)?;
+        list.require_attested()?;
+        Ok(list)
+    }
+
+    pub(crate) fn require_attested(&self) -> Result<(), WriterError> {
+        if self.0.iter().any(|d| !d.device.attestation_verified) {
+            return Err(WriterError::BadList("device attestation is unverified"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn new_structural(mut devices: Vec<Device>) -> Result<Self, WriterError> {
         if devices.len() > MAX_DEVICES {
             return Err(WriterError::BadList("too many devices"));
         }
@@ -183,6 +208,12 @@ impl DeviceList {
 
     /// Strict inverse of [`DeviceList::encode`]; anything not canonical is refused.
     pub fn decode(bytes: &[u8]) -> Result<Self, WriterError> {
+        let list = Self::decode_structural(bytes)?;
+        list.require_attested()?;
+        Ok(list)
+    }
+
+    pub(crate) fn decode_structural(bytes: &[u8]) -> Result<Self, WriterError> {
         const BAD: WriterError = WriterError::BadList("not the canonical encoding");
         let mut r = Reader(bytes);
         if r.take(LIST_TAG.len())? != LIST_TAG {
@@ -227,7 +258,7 @@ impl DeviceList {
             }
             // Structural decode only: registry loading verifies the signed digest before use.
             let device_key = DeviceKey::from_spki(r.take(DEVICE_SPKI_LEN)?).map_err(|_| BAD)?;
-            let device = Device::new(
+            let device = Device::new_structural(
                 TrustedDevice {
                     device_key,
                     approval_key: key,
