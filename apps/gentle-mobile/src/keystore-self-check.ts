@@ -1,3 +1,4 @@
+import { Platform } from 'react-native'
 import { keystore, keystoreErrorCode, type KeyPolicy, type KeyProfile } from './keystore'
 
 const tag = 'GentleKeystore self-check'
@@ -19,11 +20,15 @@ function isP256Spki(base64: string): boolean {
 function hasExpectedPolicy(profile: KeyProfile, policy: KeyPolicy | null): boolean {
   if (!policy) return false
   if (profile === 'connection') {
-    // Where the OS can read the unlock requirement it must be false; elsewhere it must be absent.
+    // The platform, not the module under test, decides whether the unlock requirement must be
+    // readable: never at API 35 or lower, always at API 37 or higher. API 36 covers both 36.0
+    // (unreadable) and 36.1 (readable), which JS cannot tell apart, so only there the module's
+    // own readability report selects the expectation.
+    const api = typeof Platform.Version === 'number' ? Platform.Version : Number(Platform.Version)
+    const readable = api >= 37 ? true : api <= 35 ? false : policy.unlockedDeviceRequiredReadable
+    if (policy.unlockedDeviceRequiredReadable !== readable) return false
     return policy.userAuthenticationRequired === false &&
-      (policy.unlockedDeviceRequiredReadable
-        ? policy.unlockedDeviceRequired === false
-        : policy.unlockedDeviceRequired === null)
+      (readable ? policy.unlockedDeviceRequired === false : policy.unlockedDeviceRequired === null)
   }
   return policy.userAuthenticationRequired === true &&
     policy.userAuthenticationValidityDurationSeconds === 0 &&
