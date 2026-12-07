@@ -48,7 +48,7 @@ fn untrusted_inputs_never_panic() {
     for s in seeds {
         let _ = Hello::parse(s);
         let _ = Ready::parse(s);
-        let _ = respond(&host, s, [0; 32], &Transport::Direct);
+        let _ = respond(&host, s, &Transport::Direct);
     }
     let ctx = RelayHostContext {
         relay_origin: "",

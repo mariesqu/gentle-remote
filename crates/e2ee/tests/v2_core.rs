@@ -1,7 +1,7 @@
 //! E2EE v2 core against the golden vectors generated from pinned Orca 8e2fc87.
 use gentle_remote_e2ee::{
     Error, Hello, HostKeys, Ready, SharedKey, StaticHostKey, Transport, Zeroizing,
-    derive_session_keys, relay_host_id, respond, transcript,
+    derive_session_keys, relay_host_id, respond, respond_for_vector, transcript,
 };
 use serde_json::Value;
 use std::cell::Cell;
@@ -80,7 +80,7 @@ fn respond_builds_the_vector_ready() {
         let host = sk(h32(&i["hostSecretKeyHex"]));
         let nonce = h32(&i["desktopNonceHex"]);
         let hello_json = m["helloJson"].as_str().unwrap().as_bytes();
-        let out = respond(&host, hello_json, nonce, &channel(f)).unwrap();
+        let out = respond_for_vector(&host, hello_json, nonce, &channel(f)).unwrap();
         assert_eq!(out.transport, channel(f), "{f}");
         assert_eq!(
             serde_json::from_str::<Value>(&out.ready_json).unwrap(),
@@ -160,12 +160,12 @@ fn relay_id_must_match_host_key_and_echoes_must_match() {
     let other = sk([7; 32]);
     let j = hello_json(FILES[1], |_| {});
     assert!(matches!(
-        respond(&other, &j, [9; 32], &channel(FILES[1])),
+        respond(&other, &j, &channel(FILES[1])),
         Err(Error::RelayHostMismatch)
     ));
     let host = sk(h32(&i["hostSecretKeyHex"]));
     let hello = Hello::parse(&j).unwrap();
-    let out = respond(&host, &j, [9; 32], &channel(FILES[1])).unwrap();
+    let out = respond(&host, &j, &channel(FILES[1])).unwrap();
     let mut ready = Ready::parse(out.ready_json.as_bytes()).unwrap();
     ready.check_against(&hello, &host.public_key()).unwrap();
     assert_eq!(
@@ -186,7 +186,7 @@ fn low_order_client_key_is_rejected() {
     });
     let host = sk([7; 32]);
     assert!(matches!(
-        respond(&host, &j, [9; 32], &Transport::Direct),
+        respond(&host, &j, &Transport::Direct),
         Err(Error::WeakSharedKey)
     ));
 }
@@ -202,13 +202,7 @@ fn secrets_are_redacted_in_debug() {
             "{s}"
         );
     }
-    let out = respond(
-        &host,
-        &hello_json(FILES[0], |_| {}),
-        [9; 32],
-        &Transport::Direct,
-    )
-    .unwrap();
+    let out = respond(&host, &hello_json(FILES[0], |_| {}), &Transport::Direct).unwrap();
     assert!(format!("{:?}", out.keys).contains("redacted"));
 }
 
@@ -229,7 +223,7 @@ impl HostKeys for Counting {
 fn handshake_is_generic_over_host_keys() {
     let v = vector(FILES[0]);
     let host = Counting(sk(h32(&v["inputs"]["hostSecretKeyHex"])), Cell::new(0));
-    let out = respond(
+    let out = respond_for_vector(
         &host,
         &hello_json(FILES[0], |_| {}),
         h32(&v["inputs"]["desktopNonceHex"]),
@@ -288,12 +282,12 @@ fn respond_rejects_a_hello_claiming_another_transport_than_its_channel() {
     let relay_id = channel(FILES[1]);
     // Direct channel, relay claim; relay channel, direct claim.
     assert!(matches!(
-        respond(&host, &relay, [9; 32], &Transport::Direct),
+        respond(&host, &relay, &Transport::Direct),
         Err(Error::TransportMismatch)
     ));
     let host_relay = sk(h32(&vector(FILES[1])["inputs"]["hostSecretKeyHex"]));
     assert!(matches!(
-        respond(&host_relay, &direct, [9; 32], &relay_id),
+        respond(&host_relay, &direct, &relay_id),
         Err(Error::TransportMismatch)
     ));
 }
@@ -307,7 +301,7 @@ fn a_relay_hello_for_another_host_is_rejected_and_the_channel_check_wins() {
     // check runs first, so the claim that disagrees with the channel is a TransportMismatch.
     let other_channel = Transport::Relay(relay_host_id(&[7; 32]));
     assert!(matches!(
-        respond(&host, &relay, [9; 32], &other_channel),
+        respond(&host, &relay, &other_channel),
         Err(Error::TransportMismatch)
     ));
     // Channel and hello agree, but both name another host's relay id: the host-key check
@@ -317,12 +311,7 @@ fn a_relay_hello_for_another_host_is_rejected_and_the_channel_check_wins() {
         h["context"]["relayHostId"] = foreign_id.clone().into()
     });
     assert!(matches!(
-        respond(
-            &host,
-            &foreign,
-            [9; 32],
-            &Transport::Relay(foreign_id.clone())
-        ),
+        respond(&host, &foreign, &Transport::Relay(foreign_id.clone())),
         Err(Error::RelayHostMismatch)
     ));
 }

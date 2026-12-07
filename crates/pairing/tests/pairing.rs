@@ -549,7 +549,7 @@ fn hex32(s: &str) -> [u8; 32] {
 }
 
 /// Real host-side handshake on a T1 vector. Returns the channel it arrived on too.
-fn handshake(file: &str, nonce: Option<[u8; 32]>) -> (Established, StaticHostKey) {
+fn handshake(file: &str) -> (Established, StaticHostKey) {
     let v = vector(file);
     let i = &v["inputs"];
     let host = StaticHostKey::from_secret(Zeroizing::new(hex32(
@@ -559,15 +559,14 @@ fn handshake(file: &str, nonce: Option<[u8; 32]>) -> (Established, StaticHostKey
         Some(id) => Transport::Relay(id.to_owned()),
         None => Transport::Direct,
     };
-    let nonce = nonce.unwrap_or_else(|| hex32(i["desktopNonceHex"].as_str().unwrap()));
     let hello = v["messages"]["helloJson"].as_str().unwrap();
-    let est = respond(&host, hello.as_bytes(), nonce, &channel).unwrap();
+    let est = respond(&host, hello.as_bytes(), &channel).unwrap();
     (est, host)
 }
 
 #[test]
 fn invite_is_spent_by_a_real_e2ee_session_and_grant_binds_to_it() {
-    let (est, host) = handshake("e2ee-v2-relay.json", None);
+    let (est, host) = handshake("e2ee-v2-relay.json");
     let Transport::Relay(id) = est.transport.clone() else {
         panic!("relay vector")
     };
@@ -582,8 +581,8 @@ fn invite_is_spent_by_a_real_e2ee_session_and_grant_binds_to_it() {
     assert!(g.is_for_session(&est.transcript_hash));
 
     // A different session (other channel, or same hello with another desktop nonce) differs.
-    let (direct, _) = handshake("e2ee-v2-direct.json", None);
-    let (renonced, _) = handshake("e2ee-v2-relay.json", Some([9; 32]));
+    let (direct, _) = handshake("e2ee-v2-direct.json");
+    let (renonced, _) = handshake("e2ee-v2-relay.json");
     for other in [direct.transcript_hash, renonced.transcript_hash] {
         assert_ne!(other, est.transcript_hash);
         assert!(!g.is_for_session(&other));
