@@ -3,5 +3,7 @@
 # and runtime AVX-512. rust-toolchain.toml pins stable. Patched 5.1.0 is
 # already locked via ed25519-dalek 3; 4.1.3 comes from x25519-dalek 2.0.1
 # and ed25519-dalek 2.2.0.
-# remove when x25519-dalek/ed25519-dalek move to curve25519-dalek 5.x (tracked in T26)
+# Remove when x25519-dalek/ed25519-dalek move to curve25519-dalek 5.x. Tracked in
+# docs/TESTING_STRATEGY.md (Known advisories); the dalek upgrade and this removal are
+# an explicit step of the EPIC-3 T26 crypto fixes.
 ignore = ["RUSTSEC-2026-0620"]
