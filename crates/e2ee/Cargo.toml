@@ -31,7 +31,7 @@ zeroize = "1.9.2"
 
 [dev-dependencies]
 hex = "0.4.3"
-# Default debug CI runs these suites as unit-test modules (see lib.rs).
+# Default debug and release tests run these suites as unit-test modules (see lib.rs).
 # Standalone fixture targets require explicit opt-in.
 [[test]]
 name = "frames_proofs"

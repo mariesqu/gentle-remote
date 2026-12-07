@@ -62,11 +62,11 @@ pub struct SessionKeys {
 }
 
 impl SessionKeys {
-    #[cfg(all(debug_assertions, any(test, feature = "test-support")))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub fn mobile_to_desktop(&self) -> &[u8; 32] {
         &self.m2d
     }
-    #[cfg(all(debug_assertions, any(test, feature = "test-support")))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub fn desktop_to_mobile(&self) -> &[u8; 32] {
         &self.d2m
     }
