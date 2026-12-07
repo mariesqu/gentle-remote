@@ -56,8 +56,12 @@ async function recoverOrdinaryAlias(): Promise<boolean> {
   try {
     const alias = await AsyncStorage.getItem(pendingOrdinaryAlias)
     if (alias !== null) {
-      // Never direct deletion at an arbitrary alias from storage.
-      if (!/^gentle-ordinary-check-(connection|approval)-[0-9a-f]{32}$/.test(alias)) return false
+      // Never direct deletion at an arbitrary alias from storage. A malformed marker is dropped
+      // without touching any key: this run reports the fault, the next run can proceed.
+      if (!/^gentle-ordinary-check-(connection|approval)-[0-9a-f]{32}$/.test(alias)) {
+        await AsyncStorage.removeItem(pendingOrdinaryAlias)
+        return false
+      }
       await clearOrdinaryAlias(alias)
     }
     return true
@@ -76,7 +80,9 @@ async function checkOrdinaryLifecycle(profile: KeyProfile): Promise<boolean> {
     await AsyncStorage.setItem(pendingOrdinaryAlias, alias)
     try {
       const { spki } = await keystore.generate(profile, alias)
-      return !!spki && await keystore.publicKey(alias) === spki
+      // The ordinary bridge must honour the requested profile, not just return a key.
+      return !!spki && await keystore.publicKey(alias) === spki &&
+        hasExpectedPolicy(profile, await keystore.policy(alias))
     } finally {
       await clearOrdinaryAlias(alias)
     }
