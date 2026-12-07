@@ -1,9 +1,9 @@
 use crate::devices::canonical_allowlist;
 use crate::store::{
-    Installed, check_round_trip, encode_file, file_len, load_with_bytes, open_lock, read_registry,
-    sync_dir, try_lock, write_atomic,
+    Format, Installed, check_round_trip, encode_file, file_len, load_with_bytes, open_lock,
+    read_registry, sync_dir, try_lock, write_atomic,
 };
-use crate::{Device, DeviceList, HARD_MAX_FILE_LEN, Loaded, MAX_FILE_LEN, WriterError, load};
+use crate::{Device, DeviceList, HARD_MAX_FILE_LEN, Loaded, MAX_FILE_LEN, WriterError};
 use gentle_remote_host_signer::{Signer, verify_rotation_pop};
 use gentle_remote_pairing::ApprovalKey;
 use gentle_remote_registry::{Record, VerifiedHead, signed_prefix, verify_chain, verify_extension};
@@ -68,6 +68,7 @@ pub struct RegistryWriter<'s> {
     state: Loaded,
     sync: SyncDir,
     limits: Limits,
+    format: Format,
 }
 
 /// The file size limits: `cap` for pair, allowlist and rotate; `hard` for a revocation.
@@ -123,7 +124,28 @@ impl<'s> RegistryWriter<'s> {
         signer: &'s dyn Signer,
         devices: DeviceList,
     ) -> Result<(Self, Applied), WriterError> {
-        Self::create_with(path, signer, devices, Box::new(sync_dir))
+        Self::create_with(
+            path,
+            signer,
+            devices,
+            Box::new(sync_dir),
+            Format::Production,
+        )
+    }
+
+    /// Create a synthetic registry that production loaders will not accept.
+    #[cfg(feature = "test-support")]
+    pub fn create_fixture(
+        path: &Path,
+        signer: &'s dyn Signer,
+    ) -> Result<(Self, Applied), WriterError> {
+        Self::create_with(
+            path,
+            signer,
+            DeviceList::default(),
+            Box::new(sync_dir),
+            Format::Fixture,
+        )
     }
 
     /// `create` with an injectable directory sync, so the `DirSync` outcome is testable.
@@ -132,7 +154,9 @@ impl<'s> RegistryWriter<'s> {
         signer: &'s dyn Signer,
         devices: DeviceList,
         sync: SyncDir,
+        format: Format,
     ) -> Result<(Self, Applied), WriterError> {
+        format.check(&devices)?;
         let mut lock = open_lock(path)?;
         let _guard = try_lock(&mut lock)?;
         // Only a definite "not found" counts as absent; any other error is not an answer.
@@ -146,7 +170,7 @@ impl<'s> RegistryWriter<'s> {
         }
         let key = VerifyingKey::from_sec1_bytes(&signer.public_key())
             .map_err(|_| WriterError::SignerMismatch)?;
-        if DeviceList::decode(&devices.encode())? != devices {
+        if DeviceList::decode_structural(&devices.encode())? != devices {
             return Err(WriterError::BadList("device list does not round-trip"));
         }
         if file_len(1, &devices) > MAX_FILE_LEN {
@@ -155,8 +179,8 @@ impl<'s> RegistryWriter<'s> {
         let record = sign_record(signer, 1, [0; 32], devices.digest(), key)?;
         let records = vec![record];
         let head = verify_chain(&records)?;
-        let bytes = encode_file(&records, &devices);
-        check_round_trip(&bytes, &records, &devices)?;
+        let bytes = encode_file(format, &records, &devices);
+        check_round_trip(format, &bytes, &records, &devices)?;
         let dir_sync = write_atomic(path, &bytes, false, &*sync, &|_| Ok(()))?;
         let applied = Applied {
             fingerprint: fingerprint(&signer.public_key()),
@@ -174,6 +198,7 @@ impl<'s> RegistryWriter<'s> {
             state,
             sync,
             limits: LIMITS,
+            format,
         };
         match dir_sync {
             Installed::Durable => Ok((writer, applied)),
@@ -186,12 +211,22 @@ impl<'s> RegistryWriter<'s> {
 
     /// Load and fully verify the registry; refuses on any failure (fail closed).
     pub fn open(path: &Path, signer: &'s dyn Signer) -> Result<Self, WriterError> {
+        Self::open_with(path, signer, Format::Production)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn open_fixture(path: &Path, signer: &'s dyn Signer) -> Result<Self, WriterError> {
+        Self::open_with(path, signer, Format::Fixture)
+    }
+
+    fn open_with(path: &Path, signer: &'s dyn Signer, format: Format) -> Result<Self, WriterError> {
         Ok(Self {
             path: path.to_owned(),
             signer,
-            state: load(path)?,
+            state: load_with_bytes(path, format)?.1,
             sync: Box::new(sync_dir),
             limits: LIMITS,
+            format,
         })
     }
 
@@ -260,7 +295,7 @@ impl<'s> RegistryWriter<'s> {
     }
 
     fn apply_locked(&mut self, change: Change) -> Result<Applied, WriterError> {
-        let (built_on, loaded) = load_with_bytes(&self.path)?;
+        let (built_on, loaded) = load_with_bytes(&self.path, self.format)?;
         if !extends(&self.state, &loaded) {
             return Err(WriterError::Rollback);
         }
@@ -274,7 +309,12 @@ impl<'s> RegistryWriter<'s> {
         let mut devices = self.state.devices.devices().to_vec();
         let mut key = *head.key();
         match change {
-            Change::Pair(d) => devices.push(d),
+            Change::Pair(d) => {
+                if matches!(self.format, Format::Production) && !d.device().attestation_verified {
+                    return Err(WriterError::BadList("device attestation is unverified"));
+                }
+                devices.push(d);
+            }
             Change::Revoke(k) => {
                 let at = devices.iter().position(|d| d.device().approval_key == k);
                 devices.remove(at.ok_or(WriterError::UnknownDevice)?);
@@ -296,7 +336,8 @@ impl<'s> RegistryWriter<'s> {
                     .map_err(|_| gentle_remote_host_signer::RotationError::BadKey)?;
             }
         }
-        let devices = DeviceList::new(devices)?;
+        let devices = DeviceList::new_structural(devices)?;
+        self.format.check(&devices)?;
         // The size is known before signing (a record is a fixed 233 bytes).
         let limit = if is_revoke {
             self.limits.hard
@@ -313,8 +354,8 @@ impl<'s> RegistryWriter<'s> {
         let new_head = verify_extension(&self.state.head, std::slice::from_ref(&record))?;
         let mut records = self.state.records.clone();
         records.push(record.clone());
-        let bytes = encode_file(&records, &devices);
-        check_round_trip(&bytes, &records, &devices)?;
+        let bytes = encode_file(self.format, &records, &devices);
+        check_round_trip(self.format, &bytes, &records, &devices)?;
 
         // Immediately before the install: the file must still be the bytes this change was built
         // on (the owner may have taken a long time to answer the prompt). A different, deleted,
@@ -373,6 +414,7 @@ fn extends(seen: &Loaded, new: &Loaded) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load;
     use gentle_remote_host_signer::{SignError, SoftwareSigner};
     use gentle_remote_pairing::{ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
     use gentle_remote_registry::RECORD_LEN;
@@ -437,6 +479,7 @@ mod tests {
             &signer,
             DeviceList::default(),
             failing_sync(calls.clone()),
+            Format::Production,
         )
         .err()
         .unwrap();

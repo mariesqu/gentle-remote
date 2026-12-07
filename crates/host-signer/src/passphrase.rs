@@ -121,7 +121,7 @@ pub struct KdfParams {
 }
 
 impl KdfParams {
-    /// ADR-0017: m = 64 MiB, t = 3, p = 1. The minimum a production build accepts.
+    /// Version 1 production cost: m = 64 MiB, t = 3, p = 1.
     pub const DEFAULT: KdfParams = KdfParams {
         m_kib: 64 * 1024,
         t: 3,
@@ -164,6 +164,20 @@ pub fn check_kdf_params(params: KdfParams, allow_weak: bool) -> Result<(), SignE
 /// exercised only in non-test-support builds; tests pin the rule structurally instead
 /// (`allow_weak_is_exactly_the_test_support_feature`, `open_inner` with `false`).
 pub(crate) const ALLOW_WEAK: bool = cfg!(feature = "test-support");
+
+// Header values are unauthenticated until after the KDF. Changing the production cost
+// requires a new file version, not arbitrary parameters in this one.
+fn check_v1_cost(params: KdfParams, allow_weak: bool) -> Result<(), SignError> {
+    if params == KdfParams::DEFAULT {
+        return Ok(());
+    }
+    #[cfg(feature = "test-support")]
+    if allow_weak && params == KdfParams::TEST {
+        return Ok(());
+    }
+    let _ = allow_weak;
+    Err(SignError::WeakKdfParams)
+}
 
 fn derive_key(
     passphrase: &str,
@@ -218,7 +232,7 @@ fn parse(bytes: &[u8], allow_weak: bool) -> Result<Parsed<'_>, SignError> {
         t: be32(&bytes[9..13]),
         p: be32(&bytes[13..17]),
     };
-    check_kdf_params(params, allow_weak)?;
+    check_v1_cost(params, allow_weak)?;
     let public_key: [u8; PUB_LEN] = bytes[57..57 + PUB_LEN]
         .try_into()
         .map_err(|_| SignError::KeyFileCorrupt)?;
@@ -302,7 +316,7 @@ impl PassphraseSigner {
         allow_weak: bool,
         sync: &dyn Fn(&Path) -> std::io::Result<()>,
     ) -> Result<Self, SignError> {
-        check_kdf_params(params, allow_weak)?;
+        check_v1_cost(params, allow_weak)?;
         // Only "not found" means absent; any other error (permissions, not a directory) is
         // returned. This is a courtesy check before the prompts; the no-replace install in
         // `write_blob_new` is what guarantees an existing file is never overwritten.

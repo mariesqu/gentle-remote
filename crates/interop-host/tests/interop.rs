@@ -10,7 +10,7 @@ use gentle_remote_pairing::{
     METHOD_REGISTER_APPROVAL_KEY, PairingOffer, PendingDevices, PromptFailed, StoreFailed,
     TrustStore, TrustedDevice,
 };
-use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter};
+use gentle_remote_registry_writer::{Change, Device, RegistryWriter};
 use gentle_remote_revocation::{RevocationGate, SessionId, SessionRegistry};
 use serde_json::{Value, json};
 use std::{
@@ -83,7 +83,7 @@ impl ConfirmPrompt for LocalConfirm {
 struct Registry<'a, 'b>(&'a mut RegistryWriter<'b>);
 impl TrustStore for Registry<'_, '_> {
     fn persist(&mut self, device: TrustedDevice) -> Result<(), StoreFailed> {
-        let device = Device::new(device, vec![]).map_err(|_| StoreFailed)?;
+        let device = Device::new_fixture(device, vec![]).map_err(|_| StoreFailed)?;
         self.0
             .apply(Change::Pair(device))
             .map_err(|_| StoreFailed)?;
@@ -192,8 +192,8 @@ fn orca_mobile_interop() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("registry.bin");
     let signer = SoftwareSigner::generate();
-    let (mut writer, _) = RegistryWriter::create(&path, &signer, DeviceList::default()).unwrap();
-    let mut gate = RevocationGate::open(&path).unwrap();
+    let (mut writer, _) = RegistryWriter::create_fixture(&path, &signer).unwrap();
+    let mut gate = RevocationGate::open_fixture(&path).unwrap();
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/interop-harness/interop.mjs");
     let mut node = Command::new("node")

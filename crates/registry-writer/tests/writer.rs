@@ -210,7 +210,7 @@ fn pair_appends_a_record_signed_by_the_current_key() {
     let (mut w, g) = RegistryWriter::create(&path, &gate, DeviceList::default()).unwrap();
     let pin = pin_of(&g);
     let dev = Device::new(
-        trusted("Pixel", ClaimedSecurityLevel::TrustedEnvironment, false),
+        trusted("Pixel", ClaimedSecurityLevel::TrustedEnvironment, true),
         vec!["host.info".into()],
     )
     .unwrap();
@@ -610,7 +610,7 @@ fn entry(t: &TrustedDevice, allow: &[&str]) -> Vec<u8> {
 fn the_device_list_encoding_matches_the_documented_bytes() {
     assert_eq!(LIST_TAG, b"gentle-remote/v2/devices-list");
     let a = trusted("Pixel é", ClaimedSecurityLevel::StrongBox, true);
-    let b = trusted("Old", ClaimedSecurityLevel::TrustedEnvironment, false);
+    let b = trusted("Old", ClaimedSecurityLevel::TrustedEnvironment, true);
     let mut want = vec![
         (
             Sha256::digest(a.approval_key.as_bytes()),

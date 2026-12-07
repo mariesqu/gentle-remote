@@ -114,6 +114,23 @@ fn swapped_key_file_is_refused_before_any_prompt() {
     assert_eq!(f.calls(), 0, "nothing is asked for a file that is not ours");
 }
 
+#[test]
+fn tampered_v1_cost_is_rejected_before_the_prompt_or_kdf() {
+    let (_d, p, _) = fresh();
+    let prompt = Fake::default();
+    let signer = PassphraseSigner::open(&p, Box::new(prompt.clone())).unwrap();
+    let mut bytes = fs::read(&p).unwrap();
+    bytes[5..9].copy_from_slice(&(1024_u32 * 1024).to_be_bytes());
+    write_blob(&p, &bytes).unwrap();
+    assert!(matches!(signer.sign(b"m"), Err(SignError::WeakKdfParams)));
+    assert!(matches!(
+        PassphraseSigner::open(&p, Box::new(prompt.clone())),
+        Err(SignError::WeakKdfParams)
+    ));
+    assert_eq!(prompt.calls(), 0);
+    assert_eq!(fs::read(&p).unwrap(), bytes);
+}
+
 /// Kills: the post-decryption scalar/public-key consistency check in `sign` removed.
 #[test]
 fn header_key_that_does_not_match_the_encrypted_scalar_never_signs() {

@@ -356,6 +356,56 @@ fn edited_device_key_bytes_fail_closed_without_rewriting_the_registry() {
 }
 
 #[test]
+fn signed_unverified_registry_fails_startup_and_closes_live_sessions_on_reload() {
+    let (dir, path, signer) = fixture();
+    let phone = Phone::new(1);
+    let mut writer = create(&path, &signer);
+    let negative = dir.path().join("negative.bin");
+    let (mut negative_writer, _) = RegistryWriter::create_fixture(&negative, &signer).unwrap();
+    phone.pair(&mut writer);
+    let mut unverified = writer.devices().devices()[0].device().clone();
+    unverified.attestation_verified = false;
+    assert!(matches!(
+        Device::new(unverified.clone(), vec![]),
+        Err(WriterError::BadList(_))
+    ));
+    let device = Device::new_fixture(unverified, vec![]).unwrap();
+    let verified = std::fs::read(&path).unwrap();
+    let counter = writer.next_counter();
+    assert!(matches!(
+        writer.apply(Change::Pair(device.clone())),
+        Err(WriterError::BadList(_))
+    ));
+    assert_eq!(writer.next_counter(), counter);
+    assert_eq!(std::fs::read(&path).unwrap(), verified);
+    negative_writer.apply(Change::Pair(device)).unwrap();
+    assert!(matches!(load(&negative), Err(WriterError::Corrupt(_))));
+    let mut bytes = std::fs::read(&negative).unwrap();
+    // Exercise a legacy GRRG writer that signed the same unverified list. The
+    // container magic is outside the signed records; the signature stays valid.
+    bytes[..4].copy_from_slice(b"GRRG");
+    std::fs::write(&negative, bytes).unwrap();
+
+    let mut gate = RevocationGate::open(&path).unwrap();
+    let identity = phone.authorize(&gate).unwrap();
+    let mut sessions = MemorySessions::default();
+    sessions.register(identity.device_key(), 1);
+    let before = std::fs::read(&negative).unwrap();
+    assert!(matches!(load(&negative), Err(WriterError::BadList(_))));
+    assert!(matches!(
+        RevocationGate::open(&negative),
+        Err(WriterError::BadList(_))
+    ));
+    let error = gate.reload(&negative, &mut sessions).unwrap_err();
+    assert!(matches!(error.source_error(), WriterError::BadList(_)));
+    assert_eq!(error.removed().devices(), std::slice::from_ref(&identity));
+    assert_eq!(error.removed().closed_count(), 1);
+    assert_eq!(phone.authorize(&gate), Err(Denied));
+    assert!(!sessions.contains(identity.device_key(), 1));
+    assert_eq!(std::fs::read(&negative).unwrap(), before);
+}
+
+#[test]
 fn missing_file_then_higher_fork_cannot_replace_a_retained_head() {
     let (dir, path, signer) = fixture();
     let mut writer = create(&path, &signer);

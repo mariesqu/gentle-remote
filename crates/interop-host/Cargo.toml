@@ -22,8 +22,8 @@ gentle-remote-e2ee = { path = "../e2ee" }
 gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
 gentle-remote-pairing = { path = "../pairing", features = ["test-support"] }
 gentle-remote-registration = { path = "../registration" }
-gentle-remote-registry-writer = { path = "../registry-writer" }
-gentle-remote-revocation = { path = "../revocation" }
+gentle-remote-registry-writer = { path = "../registry-writer", features = ["test-support"] }
+gentle-remote-revocation = { path = "../revocation", features = ["test-support"] }
 getrandom = "0.4.3"
 p256 = "0.14.0"
 serde_json = "1.0.154"

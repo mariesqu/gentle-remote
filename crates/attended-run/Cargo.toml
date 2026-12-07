@@ -22,7 +22,7 @@ gentle-remote-host-signer = { path = "../host-signer", features = ["test-support
 gentle-remote-host-trust = { path = "../host-trust" }
 gentle-remote-pairing = { path = "../pairing" }
 gentle-remote-phone-pin = { path = "../phone-pin" }
-gentle-remote-registry-writer = { path = "../registry-writer" }
+gentle-remote-registry-writer = { path = "../registry-writer", features = ["test-support"] }
 getrandom = "0.4.3"
 tempfile = { version = "3.27.0", default-features = false }
 zeroize = "1.9.2"

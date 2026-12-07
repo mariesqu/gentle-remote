@@ -140,15 +140,25 @@ struct Head {
 pub struct RevocationGate {
     devices: BTreeMap<DeviceKey, DeviceRef>,
     head: Option<Head>,
+    fixture: bool,
 }
 
 impl RevocationGate {
     pub fn open(path: &Path) -> Result<Self, WriterError> {
-        Self::load_snapshot(path, None)
+        Self::load_snapshot(path, None, false)
     }
 
-    fn load_snapshot(path: &Path, seen: Option<Head>) -> Result<Self, WriterError> {
-        let loaded = load(path)?;
+    #[cfg(feature = "test-support")]
+    pub fn open_fixture(path: &Path) -> Result<Self, WriterError> {
+        Self::load_snapshot(path, None, true)
+    }
+
+    fn load_snapshot(path: &Path, seen: Option<Head>, fixture: bool) -> Result<Self, WriterError> {
+        let loaded = match fixture {
+            #[cfg(feature = "test-support")]
+            true => gentle_remote_registry_writer::load_fixture(path),
+            _ => load(path),
+        }?;
         if let Some(seen) = seen {
             // Defence in depth: the indexed record and digest check already imply this counter bound.
             let extends = loaded.head.counter() >= seen.counter
@@ -167,8 +177,9 @@ impl RevocationGate {
             digest: *loaded.head.digest(),
         };
         Ok(Self {
-            devices: Self::allowed_devices(loaded)?,
+            devices: Self::allowed_devices(loaded, fixture)?,
             head: Some(head),
+            fixture,
         })
     }
 
@@ -193,7 +204,7 @@ impl RevocationGate {
         path: &Path,
         sessions: &mut dyn SessionRegistry,
     ) -> Result<Removed, ReloadError> {
-        let (next, error) = match Self::load_snapshot(path, self.head) {
+        let (next, error) = match Self::load_snapshot(path, self.head, self.fixture) {
             Ok(snapshot) => {
                 self.head = snapshot.head;
                 (snapshot.devices, None)
@@ -214,10 +225,16 @@ impl RevocationGate {
         }
     }
 
-    fn allowed_devices(loaded: Loaded) -> Result<BTreeMap<DeviceKey, DeviceRef>, WriterError> {
+    fn allowed_devices(
+        loaded: Loaded,
+        fixture: bool,
+    ) -> Result<BTreeMap<DeviceKey, DeviceRef>, WriterError> {
         let mut devices = BTreeMap::new();
         for entry in loaded.devices.devices() {
             let device = entry.device();
+            if !fixture && !device.attestation_verified {
+                return Err(WriterError::BadList("device attestation is unverified"));
+            }
             let reference = DeviceRef {
                 device_key: device.device_key,
                 approval_key: device.approval_key.clone(),

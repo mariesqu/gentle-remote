@@ -18,6 +18,9 @@
 #[path = "../../pairing/tests/support/registry_keys.rs"]
 mod registry_keys;
 
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("test-support is for tests only");
+
 mod devices;
 mod store;
 mod writer;
@@ -25,6 +28,8 @@ mod writer;
 pub use devices::{
     Device, DeviceList, LIST_TAG, MAX_ALLOWLIST_ENTRIES, MAX_DEVICES, MAX_LABEL_BYTES,
 };
+#[cfg(feature = "test-support")]
+pub use store::load_fixture;
 pub use store::{HARD_MAX_FILE_LEN, Loaded, MAX_FILE_LEN, load};
 pub use writer::{Applied, Change, RegistryWriter, fingerprint};
 
