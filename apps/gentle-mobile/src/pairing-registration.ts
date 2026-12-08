@@ -29,11 +29,27 @@ const pending = (slot: Slot) => ({
 })
 let busy = false
 
+// Aliases the host already activated: never delete them, even if their pending slot survived.
+async function activatedAliases(): Promise<string[]> {
+  const raw = await AsyncStorage.getItem(PAIRED_KEY)
+  if (raw === null) return []
+  try {
+    const marker = JSON.parse(raw) as Record<string, unknown>
+    return [marker.conn, marker.approve].filter((alias): alias is string => typeof alias === 'string')
+  } catch { return [] }
+}
+
 async function cleanupPairingAliases(): Promise<boolean> {
+  let kept: string[]
+  try { kept = await activatedAliases() } catch { return false }
   const results = await Promise.allSettled(slots.map(async slot => {
     const deps = pending(slot)
     const alias = await deps.getItem()
     if (alias === null) return true
+    if (kept.includes(alias)) {
+      await deps.removeItem()
+      return true
+    }
     if (!new RegExp(`^gr-${slot}-[0-9a-f]{32}$`).test(alias)) {
       await deps.removeItem()
       return false
@@ -78,6 +94,15 @@ const challenge = z.strictObject({ challenge: z.string() })
 const bound = z.strictObject({ status: z.literal('connection_bound') })
 const registered = z.strictObject({ status: z.literal('pending'), fingerprint: z.string().regex(/^[0-9a-f]{4}( [0-9a-f]{4}){15}$/) })
 const refusal = z.strictObject({ error: z.literal('unauthorized') })
+const activated = z.strictObject({ result: z.strictObject({
+  status: z.literal('activated'),
+  head: z.strictObject({ counter: z.number().int().nonnegative(), digest: z.string().regex(/^[0-9a-f]{64}$/) }),
+}) })
+// Covers local consent plus the passphrase; the transport also caps it at the offer's validity.
+const CONFIRM_TIMEOUT_MS = 5 * 60_000
+// Aliases and head only, no key material. TODO(A3): pin the head via host.info include_head and
+// replace this marker with the durable pin; until then it only stops launch recovery deleting the keys.
+const PAIRED_KEY = 'gentle-pairing-paired'
 
 export async function pairWithHost(
   code: string, label: string, showStatus: (status: string) => void = () => {},
@@ -118,10 +143,34 @@ export async function pairWithHost(
     const approvalChallenge = bytesToHex(bytes32((await register(challenge, { op: 'challenge' })).challenge))
     if (approvalChallenge === connectionChallenge) throw new RegistrationError('Invalid pairing reply')
     const approval = await generateAttested('approve', approvalChallenge)
+    const aliases = { conn: alias, approve: approval.alias }
     const { fingerprint } = await register(registered, {
       op: 'register', algorithm: 'ecdsa-p256', spki_der: approval.spki_der, chain_der: approval.chain_der, label,
     })
     showStatus(`pending (fingerprint ${fingerprint})`)
+    showStatus('awaiting host confirmation')
+    // The phone sends nothing now: a closed socket here tells the host to refuse activation.
+    let reply: unknown
+    try {
+      reply = await viaTransport(() => channel.receive(options?.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS))
+    } catch (error) {
+      throw new RegistrationError(error instanceof Error && error.message === 'Pairing confirmation timed out'
+        ? 'Host did not confirm in time' : 'Refused or connection lost before confirmation')
+    }
+    if (refusal.safeParse(reply).success) throw new RegistrationError('Host refused activation')
+    const result = activated.safeParse(reply)
+    if (!result.success) throw new RegistrationError('Invalid pairing reply')
+    const { head } = result.data.result
+    // The host already trusts these keys, so nothing below may delete them. Marker and slots are
+    // independent: a surviving slot is shielded by the marker at launch. If the marker write fails
+    // while a slot survives, launch recovery deletes keys the host trusts. TODO(A3): durable pin.
+    const recorded = await Promise.allSettled([
+      AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ ...aliases, head })),
+      ...slots.map(slot => pending(slot).removeItem()),
+    ])
+    showStatus(recorded.every(r => r.status === 'fulfilled')
+      ? `activated (head ${head.counter}, digest ${head.digest.slice(0, 8)})`
+      : 'activated (local record failed; keys kept)')
     return fingerprint
   } catch (error) {
     session?.close()
