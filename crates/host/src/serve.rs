@@ -2,14 +2,25 @@
 //! answer only `host.info`. The relay control loop, the CLI and the token provider are T38b.
 //!
 //! The gate and the live-connection registry share one mutex. Authorize plus register, and
-//! reload plus `close_device`, are each one critical section, and admission first reloads when
-//! the registry file changed on disk, so no connection is admitted on a stale registry.
-//! `close_device` cancels the connection's token; the connection checks it right before every
-//! write, and on the current-thread runtime `serve` uses nothing is written after the reload
-//! returns. The socket itself is dropped when the connection task is next polled.
+//! applying a reload plus `close_device`, are each one critical section, and admission first
+//! reloads when the registry file changed on disk, so no connection is admitted on a stale
+//! registry. The registry is read and verified once per change, outside the lock, and that one
+//! verified load gives both the gate's devices and the served head; the result is applied only
+//! if no other reload applied meanwhile (one retry). The read is a few hundred bytes per record
+//! and runs inline rather than on the blocking pool.
+//!
+//! Closing is runtime-independent: `close_device` cancels the connection's token, and every
+//! write checks the token and enqueues the frame under the same mutex (`reply`), so a reload
+//! that returned can never be followed by a frame for the removed device, on any runtime. The
+//! socket itself is dropped when the connection task is next polled.
+//!
+//! Remaining risk: a peer that knows the relay host ID can hold a slot, unauthenticated, for
+//! `ADMISSION_TIMEOUT`; the relay hides the source, so there is no per-source limit. A device
+//! that reconnects evicts its own older connection, so a stale connection never locks it out.
 //! The wire here is provisional (EPIC-5 owns the final schema): see `docs/PROTOCOL.md`.
 use std::{
     collections::BTreeMap,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -21,20 +32,22 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{Sink, SinkExt, Stream};
 use gentle_remote_e2ee::{
-    DeviceKey, Established, Opener, Sealer, Transport, host_channel, respond,
+    DeviceKey, Established, Kind, Opener, Sealer, Transport, host_channel, respond,
 };
 use gentle_remote_pairing::METHOD_HOST_INFO;
-use gentle_remote_registry_writer::load;
+use gentle_remote_registry_writer::{Loaded, WriterError, load};
 use gentle_remote_relay::HostIdentity;
 use gentle_remote_revocation::{DeviceRef, RevocationGate, SessionId, SessionRegistry};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::{
     pair_session::{recv, send},
@@ -45,8 +58,9 @@ use crate::{
 /// four leaves room for a reconnect overlapping its stale connection and bounds the work an
 /// unauthenticated peer can hold open.
 pub const MAX_CONNECTIONS: usize = 4;
-/// Handshake plus connection-key proof.
-pub const ADMISSION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Handshake plus connection-key proof. Short, because an unauthenticated peer holds a slot
+/// for this long.
+pub const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Close a connection that sends no request for this long.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -81,7 +95,10 @@ pub enum Event {
     Connected(String),
     Refused(Refusal),
     Disconnected(String),
+    /// The first failed reload of a streak; every retry fails quietly.
     ReloadFailed,
+    /// A retry succeeded after `ReloadFailed`.
+    ReloadRecovered,
 }
 
 impl Event {
@@ -91,6 +108,7 @@ impl Event {
             Self::Refused(refusal) => format!("Phone refused: {}", refusal.category()),
             Self::Disconnected(fingerprint) => format!("Phone disconnected: {fingerprint}"),
             Self::ReloadFailed => "Registry reload failed; all phones refused".into(),
+            Self::ReloadRecovered => "Registry reload recovered".into(),
         }
     }
 }
@@ -137,57 +155,74 @@ struct Head {
     record: Vec<u8>,
 }
 
-type Stamp = (SystemTime, u64);
+/// What identifies the registry file's content: inode, mtime and a digest of its bytes, so a
+/// same-length, same-mtime replacement is a change too.
+#[derive(Clone, PartialEq, Eq)]
+struct Stamp {
+    inode: Option<u64>,
+    modified: Option<SystemTime>,
+    digest: Option<[u8; 32]>,
+}
 
+/// A registry is a few hundred bytes per record; never hash more than this.
+const MAX_STAMPED: u64 = 4 << 20;
+
+fn read_stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok();
+    #[cfg(unix)]
+    let inode = meta.as_ref().map(std::os::unix::fs::MetadataExt::ino);
+    #[cfg(not(unix))]
+    let inode = None;
+    let digest = std::fs::File::open(path).ok().and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(MAX_STAMPED).read_to_end(&mut bytes).ok()?;
+        Some(Sha256::digest(&bytes).into())
+    });
+    Stamp {
+        inode,
+        modified: meta.and_then(|meta| meta.modified().ok()),
+        digest,
+    }
+}
+
+/// One verified load: the loader's result and the head `host.info` serves, derived from it.
+/// A registry whose head cannot be derived is a failed load.
+fn load_head(path: &Path) -> Result<(Loaded, Head), WriterError> {
+    let loaded = load(path)?;
+    let record = loaded
+        .records
+        .last()
+        .ok_or(WriterError::BadList("registry has no head record"))?
+        .encode()
+        .to_vec();
+    let head = Head {
+        counter: loaded.head.counter(),
+        digest: *loaded.head.digest(),
+        record,
+    };
+    Ok((loaded, head))
+}
+
+/// What a refresh tells the operator; routine reloads and repeated failures are quiet.
 enum Reload {
-    Unchanged,
-    Done,
+    Quiet,
     Failed,
+    Recovered,
 }
 
 struct State {
     gate: RevocationGate,
     live: Live,
-    path: PathBuf,
+    /// The stamp of the applied load; `None` after a failed reload, so the next refresh retries.
     stamp: Option<Stamp>,
+    /// Set together with the gate's devices, from the same load. `None` only while the gate
+    /// denies everyone.
     head: Option<Head>,
-}
-
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
-}
-
-fn head(path: &Path) -> Option<Head> {
-    let loaded = load(path).ok()?;
-    Some(Head {
-        counter: loaded.head.counter(),
-        digest: *loaded.head.digest(),
-        record: loaded.records.last()?.encode().to_vec(),
-    })
-}
-
-impl State {
-    /// Reload when the file changed. The stamp is read before the load, so a change made
-    /// during the load is seen next time. A failed reload denies everyone and closes everything.
-    fn refresh(&mut self) -> Reload {
-        let seen = stamp(&self.path);
-        if seen == self.stamp {
-            return Reload::Unchanged;
-        }
-        self.stamp = seen;
-        self.head = head(&self.path);
-        match self.gate.reload(&self.path, &mut self.live) {
-            Ok(_) => Reload::Done,
-            Err(_) => {
-                self.head = None;
-                Reload::Failed
-            }
-        }
-    }
+    failed: bool,
 }
 
 pub struct Serve {
+    path: PathBuf,
     host: Arc<HostIdentity>,
     state: Mutex<State>,
     slots: Arc<Semaphore>,
@@ -220,17 +255,21 @@ impl Serve {
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, &'static str> {
         const INVALID: &str = "could not verify approved device registry";
-        let seen = stamp(&registry);
-        let gate = RevocationGate::open(&registry).map_err(|_| INVALID)?;
-        let head = head(&registry).ok_or(INVALID)?;
+        let seen = read_stamp(&registry);
+        let (loaded, head) = load_head(&registry).map_err(|_| INVALID)?;
+        let mut gate = RevocationGate::default();
+        let mut live = Live::default();
+        gate.reload_from(Ok(loaded), &mut live)
+            .map_err(|_| INVALID)?;
         Ok(Arc::new(Self {
+            path: registry,
             host,
             state: Mutex::new(State {
                 gate,
-                live: Live::default(),
-                path: registry,
-                stamp: seen,
+                live,
+                stamp: Some(seen),
                 head: Some(head),
+                failed: false,
             }),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             next_id: AtomicU64::new(1),
@@ -260,12 +299,61 @@ impl Serve {
         slot
     }
 
-    /// Reload if the registry file changed. Run this on a short timer.
+    /// Reload if the registry file changed, or retry after a failure. Run this on a short timer.
     pub fn poll_registry(&self) {
-        let reload = self.lock().refresh();
-        if matches!(reload, Reload::Failed) {
-            self.emit(Event::ReloadFailed);
+        let reload = self.refresh();
+        self.note(reload);
+    }
+
+    fn note(&self, reload: Reload) {
+        match reload {
+            Reload::Quiet => {}
+            Reload::Failed => self.emit(Event::ReloadFailed),
+            Reload::Recovered => self.emit(Event::ReloadRecovered),
         }
+    }
+
+    /// Read, verify and apply the registry if it changed. The I/O is outside the lock; the
+    /// result is applied only if no other reload applied meanwhile, else the load is redone once.
+    /// A failed load denies everyone and closes everything, and is retried at the next call.
+    fn refresh(&self) -> Reload {
+        for _ in 0..2 {
+            let applied = self.lock().stamp.clone();
+            let stamp = read_stamp(&self.path);
+            if applied.as_ref() == Some(&stamp) {
+                return Reload::Quiet;
+            }
+            let (loaded, head) = match load_head(&self.path) {
+                Ok((loaded, head)) => (Ok(loaded), Some(head)),
+                Err(error) => (Err(error), None),
+            };
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            if state.stamp != applied {
+                continue;
+            }
+            return match state.gate.reload_from(loaded, &mut state.live) {
+                Ok(_) => {
+                    state.stamp = Some(stamp);
+                    state.head = head;
+                    if std::mem::take(&mut state.failed) {
+                        Reload::Recovered
+                    } else {
+                        Reload::Quiet
+                    }
+                }
+                Err(_) => {
+                    state.stamp = None;
+                    state.head = None;
+                    if std::mem::replace(&mut state.failed, true) {
+                        Reload::Quiet
+                    } else {
+                        Reload::Failed
+                    }
+                }
+            };
+        }
+        Reload::Quiet
     }
 
     fn authorize(
@@ -274,21 +362,22 @@ impl Serve {
         spki: &[u8],
         proof: &[u8],
     ) -> Result<Registration<'_>, Refusal> {
-        let (reload, found) = {
-            let mut state = self.lock();
-            let reload = state.refresh();
-            let found = state.gate.authorize(hash, spki, proof).map(|device| {
+        let reload = self.refresh();
+        let found = {
+            let mut guard = self.lock();
+            let state = &mut *guard;
+            state.gate.authorize(hash, spki, proof).map(|device| {
+                // A reconnecting phone replaces its older connection instead of queueing
+                // behind it.
+                state.live.close_device(device.device_key());
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                 let token = CancellationToken::new();
                 state.live.tokens.insert(id, token.clone());
                 state.live.register(device.device_key(), id);
                 (device, id, token)
-            });
-            (reload, found)
+            })
         };
-        if matches!(reload, Reload::Failed) {
-            self.emit(Event::ReloadFailed);
-        }
+        self.note(reload);
         let (device, id, token) = found.map_err(|_| Refusal::NotAuthorized)?;
         Ok(Registration {
             serve: self,
@@ -350,9 +439,18 @@ impl Serve {
         match admitted {
             Ok(registration) => {
                 let reply = json!({"result":{"status":"authenticated"}});
-                send(data, &mut seal, reply)
+                // A device removed since admission is told nothing, and is never `Connected`.
+                if !self
+                    .reply(data, &mut seal, &registration.token, reply)
                     .await
-                    .map_err(|_| Refusal::Handshake)?;
+                {
+                    let _ = data.close().await;
+                    return Err(if registration.token.is_cancelled() {
+                        Refusal::NotAuthorized
+                    } else {
+                        Refusal::Handshake
+                    });
+                }
                 Ok((registration, seal, open))
             }
             Err(refusal) => {
@@ -379,16 +477,50 @@ impl Serve {
                 frame = timeout(IDLE_TIMEOUT, recv(data, open)) => frame,
             };
             let Ok(Ok(request)) = frame else { return };
-            let head = self.lock().head.clone();
-            let reply = head.map_or_else(
-                || json!({"error":"unauthorized"}),
-                |head| dispatch(&request, &head),
-            );
-            // Checked right before the write: a removed device gets nothing more.
-            if token.is_cancelled() || send(data, seal, reply).await.is_err() {
+            // The head is set with the gate; it is missing only while everyone is denied, and
+            // then this connection is already closed.
+            let Some(head) = self.lock().head.clone() else {
+                return;
+            };
+            if !self
+                .reply(data, seal, token, dispatch(&request, &head))
+                .await
+            {
                 return;
             }
         }
+    }
+
+    /// Write one sealed reply unless the connection was closed. The token check and the enqueue
+    /// happen under the state lock, which `close_device` also holds, so no frame follows a
+    /// returned reload. Returns whether the reply was written.
+    async fn reply<S>(
+        &self,
+        data: &mut S,
+        seal: &mut Sealer,
+        token: &CancellationToken,
+        reply: Value,
+    ) -> bool
+    where
+        S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
+    {
+        let bytes = Zeroizing::new(reply.to_string());
+        let Ok(frame) = seal.seal(Kind::Binary, bytes.as_bytes()) else {
+            return false;
+        };
+        if std::future::poll_fn(|cx| data.poll_ready_unpin(cx))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        {
+            let _guard = self.lock();
+            if token.is_cancelled() || data.start_send_unpin(Message::binary(frame)).is_err() {
+                return false;
+            }
+        }
+        data.flush().await.is_ok()
     }
 }
 

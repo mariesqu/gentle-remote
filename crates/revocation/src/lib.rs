@@ -154,11 +154,18 @@ impl RevocationGate {
     }
 
     fn load_snapshot(path: &Path, seen: Option<Head>, fixture: bool) -> Result<Self, WriterError> {
-        let loaded = match fixture {
+        Self::from_loaded(Self::read(path, fixture)?, seen, fixture)
+    }
+
+    fn read(path: &Path, fixture: bool) -> Result<Loaded, WriterError> {
+        match fixture {
             #[cfg(feature = "test-support")]
             true => gentle_remote_registry_writer::load_fixture(path),
             _ => load(path),
-        }?;
+        }
+    }
+
+    fn from_loaded(loaded: Loaded, seen: Option<Head>, fixture: bool) -> Result<Self, WriterError> {
         if let Some(seen) = seen {
             // Defence in depth: the indexed record and digest check already imply this counter bound.
             let extends = loaded.head.counter() >= seen.counter
@@ -204,7 +211,20 @@ impl RevocationGate {
         path: &Path,
         sessions: &mut dyn SessionRegistry,
     ) -> Result<Removed, ReloadError> {
-        let (next, error) = match Self::load_snapshot(path, self.head, self.fixture) {
+        self.reload_from(Self::read(path, self.fixture), sessions)
+    }
+
+    /// [`Self::reload`] for a caller that already read and verified the registry with the
+    /// registry-writer loader, so it can derive other state (such as the served head) from the
+    /// same load. An `Err` is a failed load: the gate denies all and closes their sessions.
+    /// The continuity check against the last accepted head is the same.
+    pub fn reload_from(
+        &mut self,
+        loaded: Result<Loaded, WriterError>,
+        sessions: &mut dyn SessionRegistry,
+    ) -> Result<Removed, ReloadError> {
+        let loaded = loaded.and_then(|loaded| Self::from_loaded(loaded, self.head, self.fixture));
+        let (next, error) = match loaded {
             Ok(snapshot) => {
                 self.head = snapshot.head;
                 (snapshot.devices, None)
