@@ -34,6 +34,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Pair an attested phone with local confirmation and a signed trust change.
+    /// Local pairing prompts require Unix.
     Pair {
         /// Canonical HTTPS relay origin, with no path or trailing slash.
         #[arg(long)]
@@ -121,7 +122,7 @@ async fn display_offer(
     }
 }
 
-struct LocalConsent;
+struct LocalConsent(#[cfg(unix)] pair_terminal::PairTerminalPrompt);
 
 impl ConfirmPrompt for LocalConsent {
     fn confirm(
@@ -131,7 +132,6 @@ impl ConfirmPrompt for LocalConsent {
         level: ClaimedSecurityLevel,
         verified: bool,
     ) -> Result<bool, PromptFailed> {
-        use std::io::{BufRead, BufReader, Read};
         if !verified {
             return Err(PromptFailed);
         }
@@ -139,22 +139,14 @@ impl ConfirmPrompt for LocalConsent {
             ClaimedSecurityLevel::TrustedEnvironment => "TEE",
             ClaimedSecurityLevel::StrongBox => "StrongBox",
         };
-        let mut tty = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .map_err(|_| PromptFailed)?;
-        writeln!(tty, "Pair {label} (unverified label)? Approval key: {fingerprint} ({level}). Type yes to confirm:")
-            .and_then(|()| tty.flush()).map_err(|_| PromptFailed)?;
-        let mut line = Vec::new();
-        BufReader::new(tty)
-            .take(5)
-            .read_until(b'\n', &mut line)
-            .map_err(|_| PromptFailed)?;
-        if line.is_empty() || (line.len() < 5 && !line.ends_with(b"\n")) {
-            return Err(PromptFailed);
+        #[cfg(unix)]
+        return self.0.read_terminal(Path::new("/dev/tty"), format_args!("Pair {label} (unverified label)? Approval key: {fingerprint} ({level}). Type yes to confirm:"), false)
+            .map(|line| matches!(line.as_str(), "yes" | "yes\r")).map_err(|_| PromptFailed);
+        #[cfg(not(unix))]
+        {
+            let _ = (fingerprint, label, level);
+            Err(PromptFailed)
         }
-        Ok(line == b"yes\n" || line == b"yes\r\n")
     }
 }
 
@@ -162,7 +154,11 @@ async fn run(
     command: Command,
     slot: &mut Option<ControlSession<FileToken>>,
     installing: &Cell<bool>,
+    terminal_loss: &Cell<Option<&'static str>>,
 ) -> Result<(), String> {
+    if !cfg!(unix) {
+        return Err("pairing prompts are not supported on this platform yet".into());
+    }
     let Command::Pair {
         relay_origin,
         relay_token_file,
@@ -181,9 +177,11 @@ async fn run(
     const INVALID_REGISTRY: &str = "could not verify approved device registry";
     gentle_remote_registry_writer::load(&registry_file).map_err(|_| INVALID_REGISTRY)?;
     #[cfg(unix)]
-    let (passphrase, _restore_terminal) = pair_terminal::PairTerminalPrompt::new();
+    let (passphrase, restore_terminal) = pair_terminal::PairTerminalPrompt::new();
+    #[cfg(unix)]
+    let consent = LocalConsent(passphrase.clone());
     #[cfg(not(unix))]
-    let passphrase = gentle_remote_host_signer::TerminalPrompt;
+    let (passphrase, consent) = (gentle_remote_host_signer::TerminalPrompt, LocalConsent());
     let signer = PassphraseSigner::open(&signer_file, Box::new(passphrase))
         .map_err(|_| "could not open registry signer")?;
     let start =
@@ -238,17 +236,26 @@ async fn run(
         Ok::<_, &'static str>(())
     })
     .await?;
-    let (counter, digest, replied) = pairing
+    let activated = pairing
         .activate(
             session,
             &mut data,
             registry_file,
             signer,
-            LocalConsent,
+            consent,
             installing,
         )
-        .await?;
+        .await;
     drop(data);
+    if let Err(error) = activated.as_ref()
+        && !installing.get()
+    {
+        drop(slot.take());
+        terminal_loss.set(Some(error));
+        #[cfg(unix)]
+        restore_terminal.disconnected().await;
+    }
+    let (counter, digest, replied) = activated?;
     if let Some(control) = slot.take() {
         let _ = timeout(Duration::from_secs(2), control.shutdown()).await;
     }
@@ -307,6 +314,8 @@ async fn main() -> ExitCode {
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     let installing = Cell::new(false);
+    let terminal_loss = Cell::new(None);
+    let mut interrupt_consumed = false;
     let result = {
         let work = async {
             // Test the CLI's actual writer and signal loop without making a network connection.
@@ -319,12 +328,22 @@ async fn main() -> ExitCode {
                 })
                 .await;
             }
-            run(Cli::parse().command, &mut session, &installing).await
+            run(
+                Cli::parse().command,
+                &mut session,
+                &installing,
+                &terminal_loss,
+            )
+            .await
         };
         tokio::pin!(work);
         tokio::select! {
             biased;
-            signal = &mut interrupt => interrupted(&installing, signal, work).await,
+            signal = &mut interrupt => {
+                interrupt_consumed = true;
+                if let Some(error) = terminal_loss.get() { Some(Err(error.into())) }
+                else { interrupted(&installing, signal, work).await }
+            },
             result = &mut work => Some(result),
         }
     };
@@ -335,7 +354,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             drop(session);
-            if installing.get() {
+            if interrupt_consumed || installing.get() {
                 return report_error(message).await;
             }
             tokio::select! {

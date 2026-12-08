@@ -1,6 +1,7 @@
 //! Unlike the blocking TerminalPrompt, pairing needs cancellable reads and must never
 //! accept an unterminated passphrase on EOF. Leave canonical terminal editing enabled.
 use std::{
+    fmt::Arguments,
     fs::OpenOptions,
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -22,16 +23,29 @@ use zeroize::Zeroizing;
 #[derive(Default)]
 struct State {
     cancelled: AtomicBool,
+    disconnected: AtomicBool,
     terminal: Mutex<()>,
 }
 
+#[derive(Clone)]
 pub struct PairTerminalPrompt(Arc<State>);
 pub struct RestoreOnExit(Arc<State>);
+type PromptResult = Result<Zeroizing<String>, SignError>;
 
 impl PairTerminalPrompt {
     pub fn new() -> (Self, RestoreOnExit) {
         let state = Arc::new(State::default());
         (Self(state.clone()), RestoreOnExit(state))
+    }
+}
+
+impl RestoreOnExit {
+    pub async fn disconnected(&self) {
+        use std::sync::TryLockError::WouldBlock;
+        self.0.disconnected.store(true, Ordering::Relaxed);
+        while matches!(self.0.terminal.try_lock(), Err(WouldBlock)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -45,15 +59,17 @@ impl Drop for RestoreOnExit {
 
 impl PassphrasePrompt for PairTerminalPrompt {
     fn passphrase(&mut self, purpose: &str) -> Result<Zeroizing<String>, SignError> {
-        self.read_terminal(Path::new("/dev/tty"), purpose)
+        let tty = Path::new("/dev/tty");
+        self.read_terminal(tty, format_args!("Passphrase to {purpose}:"), true)
     }
 }
 
 impl PairTerminalPrompt {
-    fn read_terminal(&self, path: &Path, purpose: &str) -> Result<Zeroizing<String>, SignError> {
+    pub fn read_terminal(&self, path: &Path, msg: Arguments<'_>, secret: bool) -> PromptResult {
         let _terminal = self.0.terminal.lock().map_err(|_| SignError::Cancelled)?;
         let cancelled = || self.0.cancelled.load(Ordering::Relaxed);
-        if cancelled() {
+        let disconnected = || self.0.disconnected.load(Ordering::Relaxed);
+        if cancelled() || disconnected() {
             return Err(SignError::Cancelled);
         }
         let mut tty = OpenOptions::new()
@@ -63,19 +79,31 @@ impl PairTerminalPrompt {
             .open(path)?;
         let original = tcgetattr(&tty).map_err(std::io::Error::from)?;
         let mut hidden = original.clone();
-        hidden
-            .local_modes
-            .remove(LocalModes::ECHO | LocalModes::ECHONL);
+        if secret {
+            hidden
+                .local_modes
+                .remove(LocalModes::ECHO | LocalModes::ECHONL);
+        }
         hidden
             .local_modes
             .insert(LocalModes::ICANON | LocalModes::ISIG);
         tcsetattr(&tty, OptionalActions::Now, &hidden).map_err(std::io::Error::from)?;
         let result = (|| {
             tcflush(&tty, QueueSelector::IFlush).map_err(std::io::Error::from)?;
-            writeln!(tty, "Passphrase to {purpose}:")?;
+            writeln!(tty, "{msg}")?;
             let mut bytes = Zeroizing::new([0u8; 4096]);
+            let mut notified = false;
             while !cancelled() {
+                if disconnected() && !notified {
+                    if !secret {
+                        return Err(SignError::Cancelled);
+                    }
+                    notified = true;
+                    let notice = "Phone disconnected; the passphrase will not be used.";
+                    let _ = writeln!(tty, "{notice} Press Enter or Ctrl-C.");
+                }
                 match tty.read(&mut *bytes) {
+                    Ok(_) if disconnected() => return Err(SignError::Cancelled),
                     Ok(n) if n > 0 && bytes[n - 1] == b'\n' => {
                         let value = std::str::from_utf8(&bytes[..n - 1])
                             .map_err(|_| SignError::Cancelled)?;
@@ -100,9 +128,15 @@ impl PairTerminalPrompt {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn incomplete_passphrase_eof_restores_terminal_flags() {
+fn pty_prompts_discard_typeahead_and_restore_flags_on_eof_or_peer_loss() {
+    for (secret, lose_peer) in [(true, false), (true, true), (false, false), (false, true)] {
+        exercise_prompt(secret, lose_peer);
+    }
+}
+
+#[cfg(test)]
+fn exercise_prompt(secret: bool, lose_peer: bool) {
     use rustix::{
         fs::fcntl_setfl,
         pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
@@ -110,7 +144,7 @@ fn incomplete_passphrase_eof_restores_terminal_flags() {
     };
     use std::{ffi::OsStr, fs::File, os::unix::ffi::OsStrExt, thread, time::Instant};
 
-    let (prompt, _restore) = PairTerminalPrompt::new();
+    let (prompt, guard) = PairTerminalPrompt::new();
     let mut master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap());
     fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
     grantpt(&master).unwrap();
@@ -129,24 +163,50 @@ fn incomplete_passphrase_eof_restores_terminal_flags() {
     original.special_codes[SpecialCodeIndex::VEOF] = 4;
     tcsetattr(&slave, OptionalActions::Now, &original).unwrap();
 
-    let worker = thread::spawn(move || prompt.read_terminal(&path, "test pairing"));
+    if !secret {
+        master.write_all(b"yes\n").unwrap();
+    }
+    let worker =
+        thread::spawn(move || prompt.read_terminal(&path, format_args!("test pairing"), secret));
     let deadline = Instant::now() + Duration::from_secs(3);
-    // Read the prompt before typing so the initial input flush has completed.
-    while !matches!(master.read(&mut [0; 128]), Ok(n) if n > 0) {
-        assert!(Instant::now() < deadline, "no prompt");
-        thread::sleep(Duration::from_millis(10));
+    let wait_for = |master: &mut File, marker: &str| {
+        let mut output = Vec::new();
+        while !output.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+            assert!(Instant::now() < deadline, "missing prompt or notice");
+            let mut buf = [0; 128];
+            if let Ok(n) = master.read(&mut buf) {
+                output.extend_from_slice(&buf[..n]);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_for(&mut master, "test pairing");
+    if lose_peer {
+        master.write_all(b"partial").unwrap();
+        guard.0.disconnected.store(true, Ordering::Relaxed);
+        if secret {
+            wait_for(&mut master, "the passphrase will not be used");
+            assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));
+            master.write_all(b"remainder\n").unwrap();
+        }
+    } else if secret {
+        assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));
+        master.write_all(b"incomplete\x04").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        master.write_all(b"\x04").unwrap();
+    } else {
+        master.write_all(b"no\n").unwrap();
     }
-    assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));
-    // In canonical mode the first VEOF only releases the buffered bytes; a second VEOF on an
-    // empty line is the end of input on every platform, so send both.
-    master.write_all(b"incomplete\x04").unwrap();
-    thread::sleep(Duration::from_millis(50));
-    master.write_all(b"\x04").unwrap();
     while !worker.is_finished() {
-        assert!(Instant::now() < deadline, "EOF did not end the read");
+        assert!(Instant::now() < deadline, "prompt worker did not stop");
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(matches!(worker.join().unwrap(), Err(SignError::Cancelled)));
+    let result = worker.join().unwrap();
+    if secret || lose_peer {
+        assert!(matches!(result, Err(SignError::Cancelled)));
+    } else {
+        assert!(result.is_ok_and(|answer| answer.as_str() == "no"));
+    }
     let restored = tcgetattr(&slave).unwrap();
     assert_eq!(format!("{restored:?}"), format!("{original:?}"));
 }
