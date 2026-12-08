@@ -67,21 +67,22 @@ fn unavailable(e: String) -> RelayError {
 }
 
 /// The error for a failed WebSocket dial: a certificate rejected by the verifier keeps its
-/// cause as [`RelayError::CertificateRejected`]; anything else is the caller's `other`.
+/// cause through `rejected` (the leg's certificate variant); anything else is the caller's `other`.
 pub(crate) fn dial_error(
     e: &tokio_tungstenite::tungstenite::Error,
     other: impl FnOnce(String) -> RelayError,
+    rejected: fn(String) -> RelayError,
 ) -> RelayError {
     use tokio_tungstenite::tungstenite::Error;
-    let rejected = match e {
+    let is_cert = match e {
         Error::Io(io) => io
             .get_ref()
             .and_then(|i| i.downcast_ref::<rustls::Error>())
             .is_some_and(|r| matches!(r, rustls::Error::InvalidCertificate(_))),
         _ => false,
     };
-    if rejected {
-        RelayError::CertificateRejected(e.to_string())
+    if is_cert {
+        rejected(e.to_string())
     } else {
         other(e.to_string())
     }
