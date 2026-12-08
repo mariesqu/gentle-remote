@@ -1,5 +1,5 @@
 //! One outbound pairing attempt. Dropping it drops the control socket.
-use std::{io, process::ExitCode, sync::Arc, thread::JoinHandle, time::Duration};
+use std::{future::Future, io, process::ExitCode, sync::Arc, thread::JoinHandle, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_pairing::RelayOffer;
@@ -99,6 +99,20 @@ pub async fn attach<P: TokenProvider>(
                 ),
                 _ => error.to_string(),
             })
+}
+
+/// Keep the relay control leg alive for work that is waiting on the attached data leg.
+pub async fn with_live_control<P: TokenProvider, T, E: From<&'static str>>(
+    session: &mut ControlSession<P>,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::select! {
+        biased;
+        () = async {
+            while let ControlEvent::Message(_) = session.next_event().await {}
+        } => Err("relay control connection lost during pairing".into()),
+        result = work => result,
+    }
 }
 
 async fn next_message<P: TokenProvider>(
