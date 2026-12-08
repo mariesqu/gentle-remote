@@ -377,20 +377,10 @@ impl PassphraseSigner {
             prompt: Mutex::new(prompt),
         })
     }
-}
 
-impl Signer for PassphraseSigner {
-    fn public_key(&self) -> [u8; 65] {
-        self.public_key
-    }
-
-    /// Asks the passphrase once, derives the key, decrypts, signs, zeroizes.
-    ///
-    /// The file is read again on every call; if it no longer holds the public key this signer
-    /// was opened with, nothing is signed.
-    fn sign(&self, msg: &[u8]) -> Result<[u8; 64], SignError> {
-        use p256::ecdsa::signature::Signer as _;
-
+    /// Ask for presence and decrypt before taking a registry lock. The returned signer
+    /// can sign once; its signing key zeroizes on drop, even if never used.
+    pub fn unlock(&self) -> Result<impl Signer + use<>, SignError> {
         let bytes = read_blob(&self.path)?;
         let parsed = parse(&bytes, ALLOW_WEAK)?;
         if parsed.public_key != self.public_key {
@@ -414,6 +404,30 @@ impl Signer for PassphraseSigner {
         if public_key_of(&key)? != self.public_key {
             return Err(SignError::KeyFileCorrupt);
         }
+        Ok(Unlocked(self.public_key, std::cell::Cell::new(Some(key))))
+    }
+}
+
+impl Signer for PassphraseSigner {
+    fn public_key(&self) -> [u8; 65] {
+        self.public_key
+    }
+
+    fn sign(&self, msg: &[u8]) -> Result<[u8; 64], SignError> {
+        self.unlock()?.sign(msg)
+    }
+}
+
+struct Unlocked([u8; 65], std::cell::Cell<Option<SigningKey>>);
+
+impl Signer for Unlocked {
+    fn public_key(&self) -> [u8; 65] {
+        self.0
+    }
+
+    fn sign(&self, msg: &[u8]) -> Result<[u8; 64], SignError> {
+        use p256::ecdsa::signature::Signer as _;
+        let key = self.1.take().ok_or(SignError::PresenceNotGiven)?;
         let sig: Signature = key.sign(msg);
         Ok(sig.normalize_s().to_bytes().into())
     }

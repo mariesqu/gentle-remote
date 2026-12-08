@@ -268,6 +268,39 @@ async fn report_error(message: String) -> ExitCode {
     ExitCode::FAILURE
 }
 
+async fn interrupted(
+    installing: &Cell<bool>,
+    signal: io::Result<()>,
+    work: impl Future<Output = Result<(), String>>,
+) -> Option<Result<(), String>> {
+    if installing.get() {
+        Some(work.await)
+    } else {
+        let unavailable = "could not listen for cancellation";
+        signal.err().map(|_| Err(unavailable.into()))
+    }
+}
+
+#[tokio::test]
+async fn interrupt_only_abandons_work_before_the_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry");
+    for authorized in [false, true] {
+        std::fs::write(&path, b"old").unwrap();
+        let installing = Cell::new(authorized);
+        let work = async {
+            tokio::task::yield_now().await;
+            std::fs::write(&path, b"new").map_err(|e| e.to_string())
+        };
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+        let outcome = interrupted(&installing, Ok(()), work).await;
+        assert_eq!(outcome, authorized.then_some(Ok(())));
+        let expected = if authorized { b"new" } else { b"old" };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mut session = None;
@@ -291,15 +324,7 @@ async fn main() -> ExitCode {
         tokio::pin!(work);
         tokio::select! {
             biased;
-            signal = &mut interrupt => {
-                if installing.get() {
-                    Some(work.await)
-                } else if signal.is_ok() {
-                    None
-                } else {
-                    Some(Err("could not listen for cancellation".into()))
-                }
-            }
+            signal = &mut interrupt => interrupted(&installing, signal, work).await,
             result = &mut work => Some(result),
         }
     };

@@ -23,10 +23,12 @@ use gentle_remote_e2ee::{
     derive_session_keys,
 };
 use gentle_remote_host::pair_session::PairSession;
-use gentle_remote_host_signer::{PassphrasePrompt, PassphraseSigner, SignError};
+use gentle_remote_host_signer::{
+    PassphrasePrompt, PassphraseSigner, SignError, Signer, prove_rotation,
+};
 use gentle_remote_pairing::{ClaimedSecurityLevel, ConfirmPrompt, Fingerprint, PromptFailed};
 use gentle_remote_pairing::{Clock, InviteStore, METHOD_REGISTER_APPROVAL_KEY};
-use gentle_remote_registry_writer::{DeviceList, RegistryWriter, load};
+use gentle_remote_registry_writer::{Change, DeviceList, RegistryWriter, load};
 use p256::{ecdsa::SigningKey, pkcs8::DecodePrivateKey};
 use rcgen::{KeyPair, PublicKeyData};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -101,6 +103,7 @@ async fn aborted_prompts_never_activate_or_change_trust() {
         Answer::Wrong,
         Answer::LostConsent,
         Answer::LostPass,
+        Answer::Intervening,
     ] {
         splice(false, false, Some(Attest::Activate(answer))).await;
     }
@@ -117,6 +120,7 @@ enum Answer {
     Wrong,
     LostConsent,
     LostPass,
+    Intervening,
 }
 
 struct Prompt(
@@ -161,7 +165,7 @@ impl PassphrasePrompt for Prompt {
         match self.0 {
             Answer::EofPass | Answer::InterruptPass => Err(SignError::Cancelled),
             Answer::Wrong => Ok(Zeroizing::new("incorrect fixture phrase".into())),
-            Answer::LostPass => {
+            Answer::LostPass | Answer::Intervening => {
                 self.block();
                 Ok(Zeroizing::new("correct fixture phrase".into()))
             }
@@ -348,15 +352,16 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
         match mode {
             Attest::Activate(answer) => {
                 assert_eq!(host_hash, Ok(phone_hash));
-                let before = std::fs::read(&registry).unwrap();
+                let mut before = std::fs::read(&registry).unwrap();
                 let (entered, observed) = tokio::sync::oneshot::channel();
                 let (release, hold) = std::sync::mpsc::channel();
+                let mut release = Some(release);
                 let (consent, pass) = match answer {
                     Answer::LostConsent => (
                         Prompt(answer, Some((entered, hold))),
                         Prompt(Answer::Yes, None),
                     ),
-                    Answer::LostPass => (
+                    Answer::LostPass | Answer::Intervening => (
                         Prompt(Answer::Yes, None),
                         Prompt(answer, Some((entered, hold))),
                     ),
@@ -374,8 +379,22 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                             consent,
                             &installing
                         ),
-                        async move {
-                            if matches!(answer, Answer::LostConsent | Answer::LostPass) {
+                        async {
+                            if answer == Answer::Intervening {
+                                observed.await.unwrap();
+                                let prompt = || Box::new(Prompt(Answer::Yes, None));
+                                let old = PassphraseSigner::open(&signer_path, prompt()).unwrap();
+                                let next = dir.path().join("next");
+                                let next = PassphraseSigner::create(&next, prompt()).unwrap();
+                                let new_key = next.public_key();
+                                let mut w = RegistryWriter::open(&registry, &old).unwrap();
+                                let proof =
+                                    prove_rotation(&next, &old.public_key(), w.next_counter()).ok();
+                                w.apply(Change::Rotate { new_key, proof }).unwrap();
+                                before = std::fs::read(&registry).unwrap();
+                                drop(release.take());
+                                Some(phone)
+                            } else if matches!(answer, Answer::LostConsent | Answer::LostPass) {
                                 observed.await.unwrap();
                                 phone.close(None).await.unwrap();
                                 None
@@ -413,12 +432,18 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                         }
                         Answer::EofPass | Answer::InterruptPass => "passphrase prompt cancelled",
                         Answer::Wrong => "signer could not authenticate the passphrase",
+                        Answer::Intervening => {
+                            "registry changed since the phone was shown it; re-run pair"
+                        }
                         _ => "phone disconnected before registry commit",
                     };
                     assert_eq!(result, Err(expected), "{answer:?}");
                     assert!(!installing.get());
                     assert_eq!(std::fs::read(&registry).unwrap(), before);
-                    assert_eq!(loaded.head.counter(), initial.0);
+                    assert_eq!(
+                        loaded.head.counter(),
+                        initial.0 + u64::from(answer == Answer::Intervening)
+                    );
                     assert!(loaded.devices.devices().is_empty());
                     if let Some(mut phone) = phone {
                         assert!(

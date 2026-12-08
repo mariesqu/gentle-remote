@@ -31,19 +31,20 @@ impl<F: FnOnce() -> bool> Commit<F> {
     }
 
     fn commit(&mut self, device: TrustedDevice) -> Outcome {
-        let mut writer = RegistryWriter::open(&self.registry, &self.signer)
-            .map_err(|_| "could not open verified registry for pairing")?;
-        if self.advertised != (writer.head().counter(), *writer.head().digest()) {
-            return Err("registry head changed since the pairing offer");
-        }
         let device = Device::new(device, vec![]).map_err(|_| "invalid pairing device")?;
+        let signer = self.signer.unlock().map_err(|error| match error {
+            SignError::Cancelled => "passphrase prompt cancelled",
+            SignError::PresenceNotGiven => "signer could not authenticate the passphrase",
+            _ => "could not unlock registry signer",
+        })?;
+        let mut writer = RegistryWriter::open(&self.registry, &signer)
+            .map_err(|_| "could not open verified registry for pairing")?;
         let permit = self
             .permit
             .take()
             .ok_or("pairing install already attempted")?;
-        let applied = writer.apply_if(Change::Pair(device), permit).map_err(|error| match error {
-            WriterError::Sign(SignError::Cancelled) => "passphrase prompt cancelled",
-            WriterError::Sign(SignError::PresenceNotGiven) => "signer could not authenticate the passphrase",
+        let applied = writer.apply_if_head_equals(Change::Pair(device), self.advertised, permit).map_err(|error| match error {
+            WriterError::Conflict => "registry changed since the phone was shown it; re-run pair",
             WriterError::DirSync { .. } => "pairing possibly committed (directory sync failed); check the registry before re-running pair",
             _ => "could not commit pairing registry change",
         })?;
