@@ -27,6 +27,15 @@ const MAX_WIRE_FRAME: usize = 8 * 1024 * 1024;
 /// Text uses padded Base64: four wire bytes per three decoded bytes.
 const MAX_TEXT_FRAME: usize = MAX_WIRE_FRAME / 4 * 3;
 
+impl Kind {
+    fn max_frame(self) -> usize {
+        match self {
+            Self::Binary => MAX_WIRE_FRAME,
+            Self::Text => MAX_TEXT_FRAME,
+        }
+    }
+}
+
 struct Ctx {
     key: Zeroizing<[u8; 32]>,
     sid: [u8; 32],
@@ -73,12 +82,16 @@ impl Sealer {
         Self(Ctx::new(Zeroizing::new(*key), *sid, dir))
     }
 
+    /// Rejects payloads that would exceed the wire limit without spending a counter.
     pub fn seal(&mut self, kind: Kind, payload: &[u8]) -> Result<Vec<u8>, Error> {
         let next = self
             .0
             .counter
             .checked_add(1)
             .ok_or(Error::CounterExhausted)?;
+        if payload.len() > kind.max_frame() - MIN_FRAME {
+            return Err(Error::FrameRejected);
+        }
         let nonce = self.0.nonce(kind);
         let mut buf = Zeroizing::new(self.0.header(kind).to_vec());
         buf.extend_from_slice(payload);
@@ -122,11 +135,7 @@ impl Opener {
         if frame.len() < MIN_FRAME {
             return Err(Error::FrameTruncated);
         }
-        let max = match kind {
-            Kind::Binary => MAX_WIRE_FRAME,
-            Kind::Text => MAX_TEXT_FRAME,
-        };
-        if frame.len() > max {
+        if frame.len() > kind.max_frame() {
             return Err(Error::FrameRejected);
         }
         let nonce = self.0.nonce(kind);
@@ -200,6 +209,25 @@ mod tests {
                 Err(Error::FrameRejected)
             );
             assert!(rx.open(kind, &allowed).unwrap() == payload);
+        }
+    }
+
+    #[test]
+    fn round2_seal_limits_preserve_counter() {
+        for (kind, max) in [(Kind::Binary, 8 << 20), (Kind::Text, 6 << 20)] {
+            let mut tx = Sealer::new(&[3; 32], &[4; 32], Direction::DesktopToMobile);
+            let mut rx = Opener::new(&[3; 32], &[4; 32], Direction::DesktopToMobile);
+            let mut payload = vec![1; max - 82];
+            let frame = tx.seal(kind, &payload).unwrap();
+            assert_eq!(frame.len(), max);
+            assert!(rx.open(kind, &frame).unwrap() == payload);
+            payload.push(1);
+            assert_eq!(
+                tx.seal(kind, &payload).map(|_| ()),
+                Err(Error::FrameRejected)
+            );
+            let next = tx.seal(kind, b"next").unwrap();
+            assert_eq!(rx.open(kind, &next).unwrap(), b"next");
         }
     }
 
