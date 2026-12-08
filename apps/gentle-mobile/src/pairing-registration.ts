@@ -40,24 +40,35 @@ function parseSlot(raw: string | null): { alias: string; phase: Phase } | null {
 }
 
 // TODO(A3): reconcile `unconfirmed` records against host.info include_head: delete the keys absent
-// from the registry, promote the present ones to `activated`, then pin the head.
+// from the registry, promote the present ones to `activated`, then pin the head. Either side of a
+// record may be absent (an adopted one-sided attempt); both are protected from deletion.
 const record = z.object({
-  conn: z.string(), approve: z.string(), state: z.enum(['activated', 'unconfirmed']),
+  conn: z.string().optional(), approve: z.string().optional(), state: z.enum(['activated', 'unconfirmed']),
   head: z.object({ counter: z.number(), digest: z.string() }).optional(),
 })
 type PairedRecord = z.infer<typeof record>
-const parseMarker = (raw: string | null) =>
-  raw === null ? [] : z.object({ v: z.literal(1), records: z.array(record) }).parse(JSON.parse(raw)).records
+const aliasesOf = (records: PairedRecord[]) => records.flatMap(r => [r.conn, r.approve]).filter(a => a !== undefined)
+// An unreadable or unknown-version marker is copied (appended) to the quarantine key BEFORE the reset;
+// if that copy fails nothing is reset. Every alias named anywhere in it stays protected as `unconfirmed`.
+async function loadRecords(): Promise<PairedRecord[]> {
+  const raw = await AsyncStorage.getItem(PAIRED_KEY)
+  if (raw === null) return []
+  try { return z.object({ v: z.literal(1), records: z.array(record) }).parse(JSON.parse(raw)).records } catch { /* quarantine */ }
+  await AsyncStorage.setItem(QUARANTINE_KEY, `${await AsyncStorage.getItem(QUARANTINE_KEY) ?? ''}${raw}\n`)
+  const fresh: PairedRecord[] = [...new Set(raw.match(/gr-(?:conn|approve)-[0-9a-f]{32}/g) ?? [])]
+    .map(alias => ({ [alias.startsWith('gr-conn-') ? 'conn' : 'approve']: alias, state: 'unconfirmed' as const }))
+  await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: fresh }))
+  return fresh
+}
 async function addRecord(entry: PairedRecord) {
-  const records = parseMarker(await AsyncStorage.getItem(PAIRED_KEY))
-  await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: [...records, entry] }))
+  await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: [...await loadRecords(), entry] }))
 }
 
 // Launch recovery keeps post-pending keys: the host may already have committed them.
-// TODO(review R3-002): a corrupt marker currently only makes recovery and adoption refuse.
+// Pre-pending slots are deleted regardless of the marker; an unreadable marker only fails the result.
 async function cleanupPairingAliases(): Promise<boolean> {
-  let kept: string[]
-  try { kept = parseMarker(await AsyncStorage.getItem(PAIRED_KEY)).flatMap(r => [r.conn, r.approve]) } catch { return false }
+  let kept: string[] = [], readable = true
+  try { kept = aliasesOf(await loadRecords()) } catch { readable = false }
   const results = await Promise.allSettled(slots.map(async slot => {
     const deps = pending(slot)
     const found = parseSlot(await deps.getItem())
@@ -75,20 +86,19 @@ async function cleanupPairingAliases(): Promise<boolean> {
     await clearPendingAlias(deps, alias)
     return true
   }))
-  return results.every(result => result.status === 'fulfilled' && result.value)
+  return readable && results.every(result => result.status === 'fulfilled' && result.value)
 }
 
 // Before any new key: record post-pending slots of an earlier attempt (killed, or its record write
 // failed) as unconfirmed, then free the slots. Never overwrite or delete them.
 async function adoptPostPending() {
   try {
-    const kept = parseMarker(await AsyncStorage.getItem(PAIRED_KEY)).flatMap(r => [r.conn, r.approve])
+    const kept = aliasesOf(await loadRecords())
     const found = await Promise.all(slots.map(async slot => ({ slot, found: parseSlot(await pending(slot).getItem()) })))
     const post = found.filter(({ found }) => found?.phase === 'post-pending')
     const orphans = post.filter(({ found }) => !kept.includes(found!.alias))
     if (orphans.length) {
-      const alias = (slot: Slot) => post.find(entry => entry.slot === slot)?.found?.alias ?? ''
-      await addRecord({ conn: alias('conn'), approve: alias('approve'), state: 'unconfirmed' })
+      await addRecord({ ...Object.fromEntries(post.map(({ slot, found }) => [slot, found!.alias])), state: 'unconfirmed' })
     }
     await Promise.all(post.map(({ slot }) => pending(slot).removeItem()))
   } catch { throw new RegistrationError('Earlier pairing keys could not be recorded; restart the app and try again') }
@@ -149,6 +159,7 @@ const CONFIRM_TIMEOUT_MS = 5 * 60_000
 // Versioned list of records: aliases and head only, no key material. Never overwritten; launch
 // recovery never deletes an alias that appears in any record. TODO(A3): replace with the durable pin.
 const PAIRED_KEY = 'gentle-pairing-paired'
+const QUARANTINE_KEY = `${PAIRED_KEY}.quarantine`
 
 const UNCONFIRMED = 'Not confirmed — check the host; if it shows `Committed registry head`, the phone is paired. Otherwise re-pair.'
 
