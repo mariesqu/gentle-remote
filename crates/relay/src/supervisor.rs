@@ -737,6 +737,11 @@ mod tests {
         assert!(RelayError::Transport("x".into()).reached_relay());
         assert!(RelayError::Protocol("x").reached_relay());
         assert!(!RelayError::Dial("x".into()).reached_relay());
+        // Control leg: the hello was never sent. Data leg: it was, on an established session.
+        assert!(!RelayError::TrustStore("x".into()).reached_relay());
+        assert!(!RelayError::CertificateRejected("x".into()).reached_relay());
+        assert!(RelayError::DataTrustStore("x".into()).reached_relay());
+        assert!(RelayError::DataCertificateRejected("x".into()).reached_relay());
         assert!(!RelayError::AssignStatus(500).reached_relay());
     }
 
