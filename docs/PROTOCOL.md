@@ -54,6 +54,23 @@ The bridge extension is authoritative for permission responses: it verifies the 
 ## Local host–bridge channel
 The local host–bridge channel uses the implemented, mandatory [ADR-0018 shared-secret handshake](adr/0018-local-channel-handshake.md) on native macOS, Linux and Windows: both ends prove knowledge of a fresh per-session secret before the bridge hello. macOS and Linux use per-session Unix sockets with directory/socket ownership and mode checks (0700/0600) and retain the OS peer-UID check. The Windows named-pipe transport (W4/W5) is planned and not yet built. Once built, it will stay off by default until the W8 run on real Windows hardware passes, verifying remote-client rejection and user-only secret-file access. The planned transport has no OS peer-identity check: any local user could attempt to connect to the pipe, and a same-user process could read the secret and impersonate a local peer. The handshake grants no application authorization.
 
+## Provisional pairing envelope (T6 slice 2)
+
+This envelope is only for the outbound pairing attempt; it is **not** the final EPIC-5 schema. The preserved first data frame is the Orca E2EE v2 hello; the host replies with the v2 ready text frame. Subsequent messages are E2EE v2 binary frames, with incoming sealed frames capped at 256 KiB. The invite deadline bounds the attempt. The first sealed payload is the app invite token as UTF-8, not the relay routing credential. Spending it binds the pending device to the E2EE transcript. The host replies with `{"result":{"status":"admitted"}}` or closes on invalid admission.
+
+Send one UTF-8 JSON request at a time: `{"method":"…","params":{…}}`. The reply is `{"result":…}` or `{"error":"unauthorized"}` for refused calls. Pending `host.info` ignores its parameters and returns `versions`, `features`, and only the approved registry `head` (`counter` and lowercase hex `digest`), never any records. No session method is reachable.
+
+`device.registerApprovalKey` carries two distinct exchanges via `params.op`:
+
+| Operation | Other parameters | Result |
+|---|---|---|
+| `connection_challenge` | none | `challenge` |
+| `bind_connection` | `spki_der`, `proof_der`, `chain_der` | `status: connection_bound` |
+| `challenge` | none; only after connection binding | `challenge` |
+| `register` | `algorithm: ecdsa-p256`, `spki_der`, `chain_der`, `label` | `status: pending`, `fingerprint` |
+
+Challenges and DER fields use padded standard Base64, with `chain_der` an array of certificates, leaf first. Challenges are separate, single-use and expire after two minutes. The transcript proof uses the attested connection key; approval-key registration uses its own attestation policy. The host ends the attempt once both keys are attested, without activating the device or writing trust.
+
 ## Approval-key registration
 The phone sends approval-key registration at the application layer over the established E2EE v2 channel after it sends the connection-key exchange described above (the Orca pairing wire is unchanged). Fields: algorithm `ecdsa-p256`, SPKI public key, **Android key attestation certificate chain (required)**, label; exact method name and schema are fixed in EPIC-5. The host advertises the capability in `host.info`; until local terminal confirmation the device is pending and only `host.info` and registration are accepted (pre-activation allowlist above).
 
