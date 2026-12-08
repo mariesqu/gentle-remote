@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta name="color-scheme" content="dark light"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gentle Remote · Mix</title><style>
-.btn.disabled{flex:none;background:var(--surf2);color:var(--muted);opacity:.6;margin-top:6px}
+.fp.small{font-size:15px;display:grid;gap:2px;justify-items:center;padding:12px}.fp.small b{font-size:30px}.fp.small mark{background:var(--tint);color:var(--accent);border-radius:4px;padding:0 3px}.btn.disabled{flex:none;background:var(--surf2);color:var(--muted);opacity:.6;margin-top:6px}
 .lk{opacity:.85}.lk .rail{background:transparent;border-left:3px dashed var(--line);width:0;margin-right:4px}.lkhead{display:flex;align-items:center;gap:8px;padding:12px 16px 8px;font-size:12px;color:var(--muted);letter-spacing:.06em;text-transform:uppercase;font-weight:650}.lkhead .i{width:14px;height:14px}.nostore{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;color:var(--muted);padding:0 36px;font-size:13.5px}.nostore b{color:var(--fg);font-size:15px}
 
 :root{--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
@@ -128,7 +128,7 @@ small{display:block;color:var(--muted);font-size:12px;font-weight:400}
 <p><b>Type and touch.</b> System font, 200% scale reflows, 44 px targets, text + icon with every colour state.</p>
 <p><b>Motion.</b> Live pulse and spinners stop under reduced motion.</p></div>
 
-<section aria-labelledby="s1"><h2 id="s1"><span>1</span>Pairing</h2><p class="desc">Scan, compare fingerprints, wait for the Mac, then success or a clear dead end. The phone grants itself nothing; every state says so.</p><div class="row">
+<section aria-labelledby="s1"><h2 id="s1"><span>1</span>Pairing</h2><p class="desc">Scan, compare fingerprints, wait for the Mac, confirm its trust list, then success or a clear dead end. The phone grants itself nothing; every state says so.</p><div class="row">
 <figure class="cell">
   <div class="phone " role="img" aria-label="1a · Scan the QR: Full-bleed viewfinder, always dark. Camera permission is asked here, in context; a denial falls back to paste. Scanning only prefills: the user still taps Connect.">
     <div class="sb"><span>12:41</span><span class="sbi"><i></i><i></i><i class="bat"></i></span></div>
@@ -160,20 +160,39 @@ small{display:block;color:var(--muted);font-size:12px;font-weight:400}
   <figcaption><b>1b · Fingerprint comparison</b>The waiting state is the comparison screen. Large mono fingerprint, grouped for reading aloud. The phone never grants itself access; copy says so.</figcaption>
 </figure>
 <figure class="cell">
-  <div class="phone " role="img" aria-label="1c · Activated: Success haptic (CONFIRM). Shows what the Mac allows, not what the phone asked for. The pinned registry head is confirmed once here.">
+  <div class="phone " role="img" aria-label="1c · Activated: Success haptic (CONFIRM). Shows what the Mac allows. Nothing is pinned yet: the phone now fetches the new registry head, and Open sessions stays disabled until 1d is confirmed.">
     <div class="sb"><span>12:41</span><span class="sbi"><i></i><i></i><i class="bat"></i></span></div>
 
 <main class="center"><div class="badge ok"><svg class="i " viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 10 17l9-10"/></svg></div>
-<h2 class="h">Paired with MacBook Pro</h2>
-<p class="m">This phone can now see live sessions and, with your fingerprint, approve and reply.</p>
-<dl class="kv wide"><dt>Registry</dt><dd>Pinned · #7</dd><dt>Workspaces</dt><dd>~/projects/app, +2</dd></dl></main>
-<footer class="foot"><span class="btn primary"><svg class="i " viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg>Open sessions</span></footer>
+<h2 class="h">Your Mac approved this phone</h2>
+<p class="m">One more check before it can see sessions: confirming your Mac's trust list.</p>
+<ol class="steps"><li class="now"><svg class="i spin" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" opacity=".25"/><path d="M21 12a9 9 0 0 0-9-9"/></svg><span><b>Fetching your Mac's trust list…</b></span></li></ol>
+<dl class="kv wide"><dt>Workspaces</dt><dd>~/projects/app, +2</dd></dl></main>
+<footer class="foot"><span class="btn disabled" aria-disabled="true"><svg class="i " viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg>Open sessions</span><p class="fine">Available after you confirm the trust list.</p></footer>
     <div class="gest"></div>
   </div>
-  <figcaption><b>1c · Activated</b>Success haptic (CONFIRM). Shows what the Mac allows, not what the phone asked for. The pinned registry head is confirmed once here.</figcaption>
+  <figcaption><b>1c · Activated</b>Success haptic (CONFIRM). Shows what the Mac allows. Nothing is pinned yet: the phone now fetches the new registry head, and Open sessions stays disabled until 1d is confirmed.</figcaption>
 </figure>
 <figure class="cell">
-  <div class="phone " role="img" aria-label="1d · Unconfirmed: Timeout or the user left the terminal prompt. Calm amber, one clear recovery. Never reuse the old code (single-use).">
+  <div class="phone " role="img" aria-label="1d · Confirm trust list: Required by PROTOCOL.md (pin at pairing): after activation the phone fetches the registry head and pins it only once the user confirms it against the terminal line. The earlier fingerprint check (1b) authenticates a different value. They match: pins and enables Open sessions. They don’t match: pins nothing, goes to 6e.">
+    <div class="sb"><span>12:41</span><span class="sbi"><i></i><i></i><i class="bat"></i></span></div>
+
+
+<header class="bar"><span class="ib" aria-label="Back"><svg class="i " viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></span>
+<div class="bt"><h3>Pair with Mac</h3><p>Step 3 of 3</p></div></header>
+<main class="body">
+<h2 class="h">Confirm your Mac's trust list</h2>
+<p class="m">Check that this counter and digest match the <b>Committed registry head</b> line in your Mac terminal. Nothing is pinned until you confirm.</p>
+<div class="fp small" aria-label="Registry head counter and digest"><span class="eyebrow">Counter</span><b>7</b><span class="eyebrow">Digest</span><span><mark>9C2E41A0</mark> 7B3D58F1<br>E0A4C6D2 1F9B7730<br>A5C8E214 6D0F93BB<br>38E7A1C5 42D9B60E</span></div>
+<p class="fine mono" style="text-align:left">Committed registry head: 7 9c2e41a0</p>
+<p class="fine" style="text-align:left">The terminal shows the first part of the digest (highlighted).</p>
+</main><footer class="foot"><span class="btn primary"><svg class="i " viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 10 17l9-10"/></svg>They match</span><span class="btn outline"><svg class="i " viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>They don't match</span></footer>
+    <div class="gest"></div>
+  </div>
+  <figcaption><b>1d · Confirm trust list</b>Required by PROTOCOL.md (pin at pairing): after activation the phone fetches the registry head and pins it only once the user confirms it against the terminal line. The earlier fingerprint check (1b) authenticates a different value. They match: pins and enables Open sessions. They don’t match: pins nothing, goes to 6e.</figcaption>
+</figure>
+<figure class="cell">
+  <div class="phone " role="img" aria-label="1e · Unconfirmed: Timeout or the user left the terminal prompt. Calm amber, one clear recovery. Never reuse the old code (single-use).">
     <div class="sb"><span>12:41</span><span class="sbi"><i></i><i></i><i class="bat"></i></span></div>
 
 
@@ -185,10 +204,10 @@ small{display:block;color:var(--muted);font-size:12px;font-weight:400}
 <footer class="foot"><span class="btn primary"><svg class="i " viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><path d="M8 12h8"/></svg>Scan a new code</span><span class="btn text">Why did this happen?</span></footer>
     <div class="gest"></div>
   </div>
-  <figcaption><b>1d · Unconfirmed</b>Timeout or the user left the terminal prompt. Calm amber, one clear recovery. Never reuse the old code (single-use).</figcaption>
+  <figcaption><b>1e · Unconfirmed</b>Timeout or the user left the terminal prompt. Calm amber, one clear recovery. Never reuse the old code (single-use).</figcaption>
 </figure>
 <figure class="cell">
-  <div class="phone " role="img" aria-label="1e · Refused: Reject haptic. Neutral wording: the phone cannot tell whether the user pressed no or the check failed, so it never blames.">
+  <div class="phone " role="img" aria-label="1f · Refused: Reject haptic. Neutral wording: the phone cannot tell whether the user pressed no or the check failed, so it never blames.">
     <div class="sb"><span>12:41</span><span class="sbi"><i></i><i></i><i class="bat"></i></span></div>
 
 
@@ -200,7 +219,7 @@ small{display:block;color:var(--muted);font-size:12px;font-weight:400}
 <footer class="foot"><span class="btn primary"><svg class="i " viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><path d="M8 12h8"/></svg>Start over</span></footer>
     <div class="gest"></div>
   </div>
-  <figcaption><b>1e · Refused</b>Reject haptic. Neutral wording: the phone cannot tell whether the user pressed no or the check failed, so it never blames.</figcaption>
+  <figcaption><b>1f · Refused</b>Reject haptic. Neutral wording: the phone cannot tell whether the user pressed no or the check failed, so it never blames.</figcaption>
 </figure></div></section>
 <section aria-labelledby="s2"><h2 id="s2"><span>2</span>Session list</h2><p class="desc">Every live Gentle Shell session on the paired Mac (host.session.list). State, folder, last activity, approval badge; plus empty and offline.</p><div class="row">
 <figure class="cell">
