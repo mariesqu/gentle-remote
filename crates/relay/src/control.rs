@@ -333,7 +333,7 @@ async fn dial<P: TokenProvider>(
     let work = async {
         let (mut ws, _) = connect_async_tls_with_config(req, Some(ws_cfg), true, Some(connector))
             .await
-            .map_err(|e| RelayError::Dial(e.to_string()))?;
+            .map_err(|e| crate::tls::dial_error(&e, RelayError::Dial))?;
         upgraded.store(true, Ordering::Relaxed);
         let active = handshake(
             &mut ws,
@@ -572,15 +572,14 @@ impl<P: TokenProvider> ControlSession<P> {
             return Err(RelayError::Protocol("invalid data attachment"));
         }
         let url = ws_url(&self.cell_url, &format!("/v1/host/data/{conn_id}"))?;
-        // A TLS configuration failure is a data-upgrade failure on this leg, as a refused upgrade.
-        let connector = crate::tls::connector().map_err(|_| RelayError::DataUpgrade)?;
+        let connector = crate::tls::connector()?;
         let cfg = WebSocketConfig::default()
             .max_message_size(Some(self.cfg.max_frame_bytes))
             .max_frame_size(Some(self.cfg.max_frame_bytes));
         let upgrade = async {
             let (mut ws, _) = connect_async_tls_with_config(url, Some(cfg), true, Some(connector))
                 .await
-                .map_err(|_| RelayError::DataUpgrade)?;
+                .map_err(|e| crate::tls::dial_error(&e, |_| RelayError::DataUpgrade))?;
             ws.send(text_frame(&json!({
                 "type": "host-data-auth", "v": 1, "connTicket": ticket, "generation": self.generation()
             })))
@@ -775,7 +774,9 @@ impl<P: TokenProvider> ControlSession<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::testkit::{Injected, config_with_extra_roots, new_ca, wss_server};
+    use crate::tls::testkit::{
+        Injected, config_with_extra_roots, new_ca, wss_server, wss_server_seen,
+    };
 
     use crate::tls::testkit::TokenStub as NoTokens;
 
@@ -844,6 +845,17 @@ mod tests {
         .expect_err("no relay answers, so this always fails")
     }
 
+    /// Waits (bounded) for the local server to record a completed TLS handshake and upgrade.
+    async fn completed(seen: &std::sync::atomic::AtomicBool) -> bool {
+        for _ in 0..100 {
+            if seen.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
     /// Both relay legs must dial through the shared connector: a private CA known only to the
     /// injected configuration is accepted on each, and the production configuration rejects it.
     #[tokio::test]
@@ -855,36 +867,55 @@ mod tests {
         let url = |port| format!("https://localhost:{port}");
         {
             let _trusted = Injected::new(Ok(config));
-            // Past TLS: the failure is the missing relay protocol, not the certificate.
-            let c = control(url(wss_server(&ca).await)).await;
+            let (port, seen) = wss_server_seen(&ca).await;
+            let c = control(url(port)).await;
+            assert!(completed(&seen).await, "control leg: no TLS upgrade ({c})");
             assert!(!matches!(c, RelayError::Dial(_)), "control leg: {c}");
-            let s = session(url(wss_server(&ca).await)).await;
+            let (port, seen) = wss_server_seen(&ca).await;
+            let s = session(url(port)).await;
             let d = attach(&s).await;
+            assert!(completed(&seen).await, "data leg: no TLS upgrade ({d})");
             assert!(!matches!(d, RelayError::DataUpgrade), "data leg: {d}");
         }
         if crate::tls::client_config().is_err() {
-            eprintln!("SKIPPED rejection half: no platform verifier on this host");
+            crate::tls::testkit::skip("rejection half: no platform verifier on this host");
             return;
         }
-        let c = control(url(wss_server(&ca).await)).await;
+        let (port, seen) = wss_server_seen(&ca).await;
+        let c = control(url(port)).await;
         assert!(
-            matches!(&c, RelayError::Dial(m) if m.to_lowercase().contains("certificate")),
+            matches!(&c, RelayError::CertificateRejected(m) if m.to_lowercase().contains("certificate")),
             "control leg: {c}"
         );
         let s = session(url(wss_server(&ca).await)).await;
-        assert!(matches!(attach(&s).await, RelayError::DataUpgrade));
+        let d = attach(&s).await;
+        assert!(
+            matches!(&d, RelayError::CertificateRejected(m) if m.to_lowercase().contains("certificate")),
+            "data leg: {d}"
+        );
+        assert!(!seen.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    /// A TLS configuration failure on the data leg is a data-upgrade failure, not a dial failure.
+    /// A TLS configuration failure keeps its cause on both legs and is neither a dial nor an
+    /// upgrade failure.
     #[tokio::test]
-    async fn data_leg_tls_configuration_failure_is_a_data_upgrade_error() {
+    async fn tls_configuration_failure_keeps_its_cause_on_both_legs() {
         let _broken = Injected::new(Err("no trust store".into()));
         let s = session("https://localhost:1".into()).await;
-        assert!(matches!(attach(&s).await, RelayError::DataUpgrade));
-        assert!(matches!(
-            control("https://localhost:1".into()).await,
-            RelayError::Dial(m) if m.contains("trust store unavailable")
-        ));
+        let d = attach(&s).await;
+        assert!(
+            matches!(&d, RelayError::TrustStore(m) if m == "no trust store"),
+            "{d}"
+        );
+        let c = control("https://localhost:1".into()).await;
+        assert!(
+            matches!(&c, RelayError::TrustStore(m) if m == "no trust store"),
+            "{c}"
+        );
+        assert_eq!(
+            c.to_string(),
+            "relay TLS trust store unavailable: no trust store"
+        );
     }
 
     #[tokio::test(start_paused = true)]
