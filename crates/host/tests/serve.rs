@@ -455,6 +455,31 @@ async fn a_reconnecting_device_evicts_its_older_connection() {
         newer.call(json!({"method":"host.info"})).await["result"]["head"]["counter"],
         2
     );
+    // The replaced connection is reported as such, never as a refusal or a plain disconnect.
+    let mut lines = env.lines();
+    lines.sort();
+    let (connected, replaced) = (
+        format!("Phone connected: {}", phone.prefix()),
+        format!("Phone replaced by a newer connection: {}", phone.prefix()),
+    );
+    assert_eq!(lines, [connected.clone(), connected, replaced]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_admission_deadline_is_ten_seconds_from_the_hello() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut in_time = dial(&env).await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(
+        in_time.prove(&phone.key, None).await,
+        json!({"result":{"status":"authenticated"}})
+    );
+    let mut late = dial(&env).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    late.closed().await;
+    assert_eq!(env.lines()[1], "Phone refused: handshake timed out");
 }
 
 /// Holds the host's second write-readiness (the `authenticated` reply) until released.
