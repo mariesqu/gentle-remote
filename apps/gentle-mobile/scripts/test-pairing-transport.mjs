@@ -97,7 +97,14 @@ function fixture(mode, change = {}, respond) {
       }
     },
   }
+  const seal = (reply) => sealMobileE2EEV2Frame({
+    payload: new TextEncoder().encode(JSON.stringify(reply)), key: keys.desktopToMobileKey, sessionId: keys.sessionId,
+    direction: 'desktop-to-mobile', payloadKind: 'binary', counter: BigInt(step - 2), sealSecretbox: crypto.sealSecretbox,
+  }).buffer
   return {
+    // Host-initiated sealed frame and close, as sent after local consent.
+    push: (reply) => emit(seal(reply)),
+    hangup: (code) => queueMicrotask(() => socket.onclose?.({ code })),
     code, get dials() { return dials }, get closes() { return closes }, get step() { return step },
     hash: () => crypto.encodeBase64(keys.transcriptHash),
     options: {
@@ -199,6 +206,18 @@ test('a missing application reply times out and closes the session', async () =>
   assert.equal(f.closes, 1)
 })
 
+test('receive(timeoutMs) waits for one unsolicited frame; bare receive still needs a request', async () => {
+  const f = fixture()
+  const session = await connectPairing(f.code, f.options)
+  await assert.rejects(session.receive(), { message: 'No pairing reply available' })
+  const frame = session.receive(1000)
+  f.push({ result: { status: 'activated' } })
+  assert.deepEqual(await frame, { result: { status: 'activated' } })
+  assert.equal(f.closes, 0)
+  session.close()
+  assert.equal(f.closes, 1)
+})
+
 const fingerprint = Array(16).fill('abcd').join(' ')
 const challenges = [Buffer.alloc(32, 251), Buffer.alloc(32, 255)]
 const fixtureKey = i => ({
@@ -216,7 +235,12 @@ globalThis.pairingKeys = {
   delete: async alias => { aliases.delete(alias) },
 }
 
-for (const mode of ['pending', 'version', 'malformed', 'reused', 'refused', 'badFingerprint', 'software', 'retryCleanup']) {
+const activation = { result: { status: 'activated', head: { counter: 43, digest: '08'.repeat(32) } } }
+const confirmFailures = {
+  lost: 'Refused or connection lost before confirmation', silent: 'Host did not confirm in time',
+  declined: 'Host refused activation', retryCleanup: 'Restart the app to clear pending pairing keys',
+}
+for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'badFingerprint', 'software', 'retryCleanup', 'lost', 'silent', 'declined', 'late', 'markerFails', 'slotsFail']) {
   test(`attested registration: ${mode}`, async t => {
     const { pairWithHost, recoverPairingAliases } = await import('../src/pairing-registration.ts')
     const requests = [], statuses = [], generated = [], deleted = []
@@ -242,7 +266,9 @@ for (const mode of ['pending', 'version', 'malformed', 'reused', 'refused', 'bad
       assert.equal(hash, Buffer.from(f.hash(), 'base64').toString('hex'))
       return '3006020101020101'
     }
-    const f = fixture(undefined, {}, (request, step) => {
+    // The invite is spent at admission: an offer that expires right after pending must not cut the wait.
+    const relay = { ...JSON.parse(Buffer.from(fixture().code, 'base64url')).relay, inviteExpiresAt: Date.now() + 400 }
+    const f = fixture(undefined, mode === 'late' ? { relay } : {}, (request, step) => {
       requests.push(request)
       if (mode === 'refused' && step === 4) return refusal
       return { result: [
@@ -253,14 +279,62 @@ for (const mode of ['pending', 'version', 'malformed', 'reused', 'refused', 'bad
         { status: 'pending', fingerprint: mode === 'badFingerprint' ? 'private\ninvalid' : fingerprint },
       ][step] }
     })
-    const flow = pairWithHost(f.code, 'Fixture phone', status => statuses.push(status), f.options)
-    if (mode === 'pending' || mode === 'retryCleanup') {
+    const afterConfirm = {
+      activated: () => { f.push(activation); f.hangup(1005) }, lost: () => f.hangup(1005),
+      late: () => { f.push(activation); f.hangup(1005) }, markerFails: () => f.push(activation), slotsFail: () => f.push(activation),
+      retryCleanup: () => f.hangup(1005), declined: () => f.push(refusal),
+    }[mode]
+    const originalSet = globalThis.pairingStorage.setItem
+    if (mode === 'markerFails') {
+      t.mock.method(globalThis.pairingStorage, 'setItem', async (key, value) => {
+        if (key === 'gentle-pairing-paired') throw new Error('storage detail')
+        return originalSet(key, value)
+      })
+    }
+    const failSlots = mode === 'slotsFail' && t.mock.method(globalThis.pairingStorage, 'removeItem', async key => {
+      if (key.startsWith('gentle-pairing-pending-') && statuses.includes('awaiting host confirmation')) throw new Error('storage detail')
+      journal.delete(key)
+    })
+    const flow = pairWithHost(f.code, 'Fixture phone', status => {
+      statuses.push(status)
+      if (status === 'awaiting host confirmation' && afterConfirm) setTimeout(afterConfirm, mode === 'late' ? 600 : 5)
+    }, mode === 'silent' ? { ...f.options, confirmTimeoutMs: 25 } : f.options)
+    const prelude = ['admitted', 'connection_bound', `pending (fingerprint ${fingerprint})`, 'awaiting host confirmation']
+    if (mode === 'markerFails' || mode === 'slotsFail') {
+      // The host already trusts these keys: never delete them, whatever the local record does.
       assert.equal(await flow, fingerprint)
-      assert.equal(aliases.size, 2)
-      assert.deepEqual([...journal.values()], generated)
+      assert.deepEqual(statuses, [...prelude, 'activated (local record failed; keys kept)'])
       assert.deepEqual(deleted, [])
-      assert.deepEqual(statuses, ['admitted', 'connection_bound', `pending (fingerprint ${fingerprint})`])
-      assert.equal(await recoverPairingAliases(), mode === 'pending')
+      assert.equal(aliases.size, 2)
+      if (mode === 'markerFails') assert.equal(journal.size, 0)
+      else {
+        failSlots.mock.restore() // Next launch: slots still name the keys, the marker protects them.
+        assert.equal(journal.size, 3)
+        assert.equal(await recoverPairingAliases(), true)
+        assert.deepEqual(deleted, [])
+        assert.equal(aliases.size, 2)
+        assert.deepEqual([...journal.keys()], ['gentle-pairing-paired'])
+      }
+      aliases.clear()
+      journal.clear()
+    } else if (mode === 'activated' || mode === 'late') {
+      assert.equal(await flow, fingerprint)
+      assert.deepEqual(statuses, [...prelude, `activated (head 43, digest ${'08'.repeat(4)})`])
+      assert.deepEqual(deleted, [])
+      assert.equal(aliases.size, 2)
+      // Pending slots are cleared; the only record is a marker holding aliases and head, no key material.
+      assert.deepEqual(JSON.parse(journal.get('gentle-pairing-paired')), {
+        conn: generated[0], approve: generated[1], head: { counter: 43, digest: '08'.repeat(32) },
+      })
+      assert.equal(journal.size, 1)
+      assert.equal(await recoverPairingAliases(), true)
+      assert.equal(aliases.size, 2)
+      aliases.clear() // Kept keys must not leak into later cases.
+      journal.clear()
+    }
+    else if (mode in confirmFailures) {
+      await assert.rejects(flow, { message: confirmFailures[mode] })
+      assert.deepEqual(statuses, prelude)
       if (mode === 'retryCleanup') {
         assert.deepEqual([...aliases.keys()], [generated[0]])
         assert.deepEqual([...journal.values()], [generated[0]])

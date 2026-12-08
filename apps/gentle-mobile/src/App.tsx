@@ -7,7 +7,7 @@ function PairingDebug({ ready }: { ready: boolean | null }) {
   const [label, setLabel] = useState('')
   const [status, setStatus] = useState('')
   const [connecting, setConnecting] = useState(false)
-  const locked = ready !== true || connecting || status.startsWith('pending (')
+  const locked = ready !== true || connecting || status.startsWith('activated (')
   async function pair() {
     setCode('')
     setConnecting(true)
