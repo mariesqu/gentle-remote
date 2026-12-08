@@ -353,7 +353,7 @@ mod init_supervision {
     use std::sync::{Arc, atomic::AtomicBool};
 
     /// Stands in for the terminal prompt: blocks until its guard is dropped.
-    struct Blocked(Arc<AtomicBool>);
+    struct Blocked(Arc<AtomicBool>, std::sync::mpsc::Sender<()>);
     struct Guard(Arc<AtomicBool>);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -362,6 +362,8 @@ mod init_supervision {
     }
     impl PassphrasePrompt for Blocked {
         fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+            // Tell the test the prompt is open; only then does the interrupt fire.
+            let _ = self.1.send(());
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while !self.0.load(std::sync::atomic::Ordering::SeqCst) {
                 assert!(
@@ -381,6 +383,7 @@ mod init_supervision {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let released = Arc::new(AtomicBool::new(false));
         let control = Control::default();
+        let (entered, prompt_open) = std::sync::mpsc::channel();
         let worker = tokio::task::spawn_blocking({
             let (control, released, dir) =
                 (control.clone(), released.clone(), dir.path().to_owned());
@@ -389,12 +392,14 @@ mod init_supervision {
                     &dir.join("id"),
                     &dir.join("signer"),
                     &dir.join("registry"),
-                    Box::new(Blocked(released)),
+                    Box::new(Blocked(released, entered)),
                     &control,
                 )
             }
         });
-        let interrupt = tokio::time::sleep(Duration::from_millis(50));
+        let interrupt = async move {
+            let _ = tokio::task::spawn_blocking(move || prompt_open.recv()).await;
+        };
         let result = timeout(
             Duration::from_secs(5),
             supervise(worker, &control, Guard(released), interrupt),

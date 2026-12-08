@@ -138,6 +138,31 @@ fn existing_targets_are_refused_unchanged_before_prompting() {
     }
 }
 
+#[test]
+fn unwritable_identity_directory_fails_the_identity_step_and_cleans_up() {
+    if rustix::process::geteuid().is_root() {
+        return; // root ignores directory modes
+    }
+    let dir = private_dir();
+    let identity_dir = dir.path().join("identity-dir");
+    fs::create_dir(&identity_dir).unwrap();
+    fs::set_permissions(&identity_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let error = init(
+        &identity_dir.join("id"),
+        &dir.path().join("signer"),
+        &dir.path().join("registry"),
+        Box::new(Script(vec![PHRASE, PHRASE])),
+    )
+    .unwrap_err();
+    fs::set_permissions(&identity_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        error,
+        "init failed: could not create host identity; the files it created were removed"
+    );
+    assert_eq!(names(dir.path()), ["identity-dir"]);
+    assert!(names(&identity_dir).is_empty());
+}
+
 struct StopAfterConfirm(Control);
 
 impl PassphrasePrompt for StopAfterConfirm {
