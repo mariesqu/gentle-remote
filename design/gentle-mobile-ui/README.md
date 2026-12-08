@@ -61,8 +61,8 @@ In `03-mix.html`, 2c, 6b and 6c show the last-known list (name, folder, state, t
 Settled: 1 (T39 is the signed reply, T41 the signed approval), 2 (the mix, following the phone's theme), 4 (disabled "New session" with "coming soon"), 5 (last-known list, no transcript), 6 (short trust-list warning with "Re-pair after checking"), 7 (notification tap opens the approval sheet) and 8 (no Stop or steer until after the demo); the app name part of 9 ("Gentle Remote", in 03-mix only). 3 was settled earlier (below).
 
 3. List scope: settled. A paired phone lists every live session on its Mac, with no per-folder allowlist (ADR-0024, owner L29).
-9. App icon: the app name is settled ("Gentle Remote"); the icon and any replacement for the inline placeholder icons are still placeholders.
-10. The last-known list means the phone keeps session names and folder paths between launches. Current default in the design: names, folders, state and time are kept between launches; no transcript. Still open: confirm that is acceptable (paths can be sensitive) or make it memory-only and cleared on exit.
+9. App icon: settled for the demo. The owner chose the official Gentle Shell pixel rose ("use the same icon as gentle-shell-gpui the official gentle flower"). It is Alan Buscaglia's trademark, so it is used only in the private demo build, marked "pending Alan's OK", and nothing is published with it until Alan agrees in writing (task file L31). The inline placeholder icons are still placeholders.
+10. Settled: the last-known list (names, folders, state, time; no transcript) is kept between launches. Clearing it would not change notifications, which carry no content and reconnect on tap (L31).
 
 ## Notes
 
