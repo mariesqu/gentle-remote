@@ -572,7 +572,8 @@ impl<P: TokenProvider> ControlSession<P> {
             return Err(RelayError::Protocol("invalid data attachment"));
         }
         let url = ws_url(&self.cell_url, &format!("/v1/host/data/{conn_id}"))?;
-        let connector = crate::tls::connector()?;
+        // A TLS configuration failure is a data-upgrade failure on this leg, as a refused upgrade.
+        let connector = crate::tls::connector().map_err(|_| RelayError::DataUpgrade)?;
         let cfg = WebSocketConfig::default()
             .max_message_size(Some(self.cfg.max_frame_bytes))
             .max_frame_size(Some(self.cfg.max_frame_bytes));
@@ -774,6 +775,117 @@ impl<P: TokenProvider> ControlSession<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::testkit::{Injected, config_with_extra_roots, new_ca, wss_server};
+
+    use crate::tls::testkit::TokenStub as NoTokens;
+
+    /// A control session over a plain loopback socket, enough to call `attach_data`.
+    async fn session(cell_url: String) -> ControlSession<NoTokens> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        let now = Instant::now();
+        ControlSession {
+            ws,
+            cell_url,
+            provider: Arc::new(NoTokens),
+            identity: TokenIdentity {
+                sub: "s".into(),
+                prof: "p".into(),
+                org: None,
+                exp: 0,
+                iat: None,
+            },
+            cfg: ControlConfig::default(),
+            cancel: CancellationToken::new(),
+            active: ActiveInfo {
+                generation: 1,
+                lease_expires_at: 0,
+                active_conn_ids: vec![],
+                pending_conns: vec![],
+            },
+            resume: None,
+            rebound: false,
+            next_refresh: now,
+            last_token_at: now,
+            fetch: None,
+            floor_warned_for: None,
+            last_rx: now,
+        }
+    }
+
+    async fn attach(s: &ControlSession<NoTokens>) -> RelayError {
+        let end = Instant::now() + Duration::from_secs(5);
+        s.attach_data("c1", "ticket", end, Duration::from_secs(5), None)
+            .await
+            .expect_err("no relay answers, so this always fails")
+    }
+
+    async fn control(cell_url: String) -> RelayError {
+        let host = HostIdentity::generate();
+        let provider = Arc::new(NoTokens);
+        connect(
+            &host,
+            &Assignment::new(cell_url, 1, "lease"),
+            provider,
+            &mut None,
+            &ControlConfig::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("no relay answers, so this always fails")
+    }
+
+    /// Both relay legs must dial through the shared connector: a private CA known only to the
+    /// injected configuration is accepted on each, and the production configuration rejects it.
+    #[tokio::test]
+    async fn control_and_data_legs_use_the_shared_connector() {
+        let ca = new_ca("Private Relay CA");
+        let Some(config) = config_with_extra_roots(vec![ca.root()]) else {
+            return;
+        };
+        let url = |port| format!("https://localhost:{port}");
+        {
+            let _trusted = Injected::new(Ok(config));
+            // Past TLS: the failure is the missing relay protocol, not the certificate.
+            let c = control(url(wss_server(&ca).await)).await;
+            assert!(!matches!(c, RelayError::Dial(_)), "control leg: {c}");
+            let s = session(url(wss_server(&ca).await)).await;
+            let d = attach(&s).await;
+            assert!(!matches!(d, RelayError::DataUpgrade), "data leg: {d}");
+        }
+        if crate::tls::client_config().is_err() {
+            eprintln!("SKIPPED rejection half: no platform verifier on this host");
+            return;
+        }
+        let c = control(url(wss_server(&ca).await)).await;
+        assert!(
+            matches!(&c, RelayError::Dial(m) if m.to_lowercase().contains("certificate")),
+            "control leg: {c}"
+        );
+        let s = session(url(wss_server(&ca).await)).await;
+        assert!(matches!(attach(&s).await, RelayError::DataUpgrade));
+    }
+
+    /// A TLS configuration failure on the data leg is a data-upgrade failure, not a dial failure.
+    #[tokio::test]
+    async fn data_leg_tls_configuration_failure_is_a_data_upgrade_error() {
+        let _broken = Injected::new(Err("no trust store".into()));
+        let s = session("https://localhost:1".into()).await;
+        assert!(matches!(attach(&s).await, RelayError::DataUpgrade));
+        assert!(matches!(
+            control("https://localhost:1".into()).await,
+            RelayError::Dial(m) if m.contains("trust store unavailable")
+        ));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn slow_upgrade_leaves_only_the_remaining_frame_budget() {

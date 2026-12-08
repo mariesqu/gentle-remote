@@ -4,7 +4,7 @@ Assets: source, prompts, credentials, agent control, session state, device keys,
 | Threat | Mitigation |
 |---|---|
 | Malicious relay/MITM | authenticated E2EE v2, pinned host identity from QR |
-| TLS-inspecting corporate proxy (for example Zscaler) whose root the OS trusts | Relay TLS verifies against the OS trust store, so pairing works behind inspection. The proxy sees only the outer connection (relay address and short-lived routing token). Session content stays E2EE v2, device trust stays hardware-attested and the host proof prevents impersonating the host. Accepted residual: it can observe metadata and block traffic |
+| TLS-inspecting corporate proxy (for example Zscaler) whose root the OS trusts | Relay TLS verifies against the OS trust store (widened from the Mozilla roots to enterprise and user roots, at the owner's request), so pairing works behind inspection. The proxy terminates TLS and reads the bearer credentials on the control dial and data legs (routing token and assignment lease) and can replay them against the relay while valid; replay is limited to routing, with no session content and no trust change. Session content stays E2EE v2, the host proof prevents impersonating the host and device trust stays hardware-attested. Accepted residual: it can observe metadata, replay routing credentials and block traffic |
 | Protocol downgrade to legacy E2EE | v2 only; legacy handshakes rejected and tested |
 | Compromised or misconfigured token issuer | issuer only grants relay routing, never E2EE trust; host identity pinned independently; signing key in secure storage with rotation procedure (EPIC-2) |
 | Stolen or shoulder-surfed invitation QR | expiry, single use, local host confirmation before trust is persisted |
