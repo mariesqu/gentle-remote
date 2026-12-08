@@ -403,3 +403,13 @@ Decision: every relay TLS connection (WSS control and data legs; reqwest HTTPS a
 Pending follow-ups (not done here):
 - Explicit proxy support (`HTTPS_PROXY` with HTTP CONNECT) for networks that require a proxy rather than transparently inspect.
 - An Android network-security-config option for managed phones with user-installed CAs.
+
+### L25
+
+Owner review cap for `gentle-remote init` (2026-12-08), asked after three review rounds that each produced new, smaller notes: "Fix round 3 and have 3 more rounds to avoid missing bugs, if the findings are low or not substancial then we move forward".
+
+Outcome: round 3 was fixed (`5bfc8f2`). The next review (`review-c2885700cad11d89`, first of the three allowed extra rounds) approved with two SUGGESTION-level, test-only notes, so per the cap the PR moves forward and they are recorded here as known limits:
+- The lock-creation-failure test relies on a 255-byte `NAME_MAX` (true on Linux and macOS) rather than a seam.
+- The unwritable-identity-directory test returns early, as a silent pass, when run as root.
+
+Slice boundary: `init` landed as one PR of about 1,070 authored lines (4 commits, three review rounds), over the ~400-line target. It was kept whole because the cleanup and interrupt fixes all touch the same create-and-roll-back path; the record lives here and in the PR.
