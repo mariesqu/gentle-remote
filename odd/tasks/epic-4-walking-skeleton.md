@@ -65,6 +65,10 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T35 | S1, S5, S7, S15 | **Native UI reference from Gentle Shell Desktop's PWA** — port the inbox, transcript, composer, pending-question and reconnect flows into the T12/T13 design. Use the upstream web event-folding tests as reference cases; the walking skeleton remains read-only with no new transport. | writer | PROPOSED ~150–250 | PROPOSED 0.5–1 | T12 | pending |
 | T36 | S5, S8, S13–S15 | **Desktop session source** — add a read-only Rust host adapter for the Desktop local server (list, attach, snapshot, events), translating to our revision/epoch DTOs. Local socket only; no hub, web, SSH, Tailscale or pairing listeners. | writer | PROPOSED ~300–400 | PROPOSED 1–2 | T10, T11; after walking skeleton | pending |
 | T37 | S8, S13 | **Optional content-free push** — send a generic wake signal through an optional self-hosted ntfy-style service. Fetch details over E2EE; no title, machine name, session or question ID, deep link, action or other identifying content in the payload. | writer | PROPOSED ~200–300 | PROPOSED 1–2 | after walking skeleton | pending |
+| T38 | S13, L23, L28 | **`gentle-remote serve`, slice 1** — foreground host command: outbound relay control, a paired phone reconnects and proves its connection key through the revocation gate, and an activated device gets `host.info` with the registry head (`include_head`). Every other method is `unauthorized`; unknown, pending and revoked devices are refused, and a reload that removes a device closes its connection. `host.info` is exempt from the allowlist, so this precedes T18/T7. Host side of T8, T9 and T25; unblocks A3b. | writer | ~400 | 1–2 | T6 | pending |
+| T39 | L23, L28 | **Signed reply** — the phone signs `session.prompt` with the biometric approval key (T23); the host verifies signature, freshness, nonce and allowlist before writing to the Gentle Shell feed inbox. | writer | PROPOSED ~400 | PROPOSED 1–2 | T11, T23 | pending |
+| T40 | L23, L28 | **Gentle Shell approval hook** — on a local gentle-shell branch (never pushed without owner approval), a tool-confirmation hook pauses for a remote answer; bridge M2 exposes pending confirmations. Then proposed to Alan. | writer | PROPOSED ~300 | PROPOSED 1–2 | T11 | pending |
+| T41 | L23, L28 | **Signed approval** — the phone rebuilds and shows the canonical tool request, signs `permission.respond` with the biometric approval key; the host verifies it and answers the T40 hook. | writer | PROPOSED ~400 | PROPOSED 1–2 | T23, T40 | pending |
 
 **T28:** `node scripts/vendor/orca.mjs verify` checks the snapshot without an upstream checkout. CI wiring pending owner decision.
 
@@ -441,3 +445,13 @@ Blockers hit, in order:
 A3 is split. **A3a** (this batch): the debug pairing screen scans the host QR with `expo-camera` (QR only, no microphone) and prefills the code from a `gentle-remote://pair` or `orca://pair` deep link; neither ever connects automatically, the user taps CONNECT. **A3b** (head pinning and reconciling `unconfirmed` keys against `host.info` with `include_head`) waits for a post-pairing host session (T8+).
 
 Phone check (2026-12-08, A22, Wi-Fi, self-hosted relay): the operator ran `gentle-remote pair`, tapped Scan QR on the phone and pointed it at the host's QR on screen. The code field filled, CONNECT reached `awaiting host confirmation`, and the operator confirmed, so the phone activated again (`activated (head 3, digest …)`). No pairing link or code appeared in the app log. Follow-up: the registry now holds two entries for the same A22 (heads 2 and 3); remove the older one once a revoke command exists.
+
+### L28
+
+Owner decisions for the live-session demo path (2026-12-08), asked after pairing by QR passed (L27):
+- Command name: "gentle-remote serve (Recommended)".
+- Run mode: "Foreground in a terminal (Recommended)". A background service comes later.
+- Reply and approve: "Add them to this epic, signed (Recommended)". New tasks T39 and T41; replies and approvals are signed by the biometric approval key, as PROTOCOL.md specifies, and the host verifies them before anything reaches Gentle Shell. This supersedes the read-only wording of the slice for these two flows only.
+- Approval hook: "A local Gentle Shell branch (Recommended)". Task T40; never pushed without owner approval, then proposed to Alan.
+
+Sequencing: T38 (`serve` slice 1) goes first. `host.info` is exempt from the allowlist (S13), so it does not wait for T18/T7. Then T10/T11, T13/T14, T23, T39, T40 and T41. Still open: the canonical workspace ID (Q6, blocks T18), the UI scope (T35), and whether `revoke` is needed before the demo (the registry holds two A22 entries, L27).
