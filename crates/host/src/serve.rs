@@ -23,13 +23,12 @@
 //! The wire here is provisional (EPIC-5 owns the final schema): see `docs/PROTOCOL.md`.
 use std::{
     collections::BTreeMap,
-    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -38,7 +37,7 @@ use gentle_remote_e2ee::{
     DeviceKey, Established, Kind, Opener, Sealer, Transport, host_channel, respond,
 };
 use gentle_remote_pairing::METHOD_HOST_INFO;
-use gentle_remote_registry_writer::{HARD_MAX_FILE_LEN, Loaded, WriterError, load};
+use gentle_remote_registry_writer::{Loaded, WriterError, load_bytes, read_registry};
 use gentle_remote_relay::HostIdentity;
 use gentle_remote_revocation::{DeviceRef, RevocationGate, SessionId, SessionRegistry};
 use serde::Deserialize;
@@ -66,6 +65,9 @@ pub const MAX_CONNECTIONS: usize = 4;
 /// peer holds a slot for this long.
 /// The phone's own dial and the relay's attach come before this clock starts.
 pub const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// One reply must be written (ready, enqueued and flushed) within this long, or the
+/// connection is closed.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Close a connection that sends no request for this long.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -105,6 +107,8 @@ pub enum Event {
     Disconnected(String),
     /// The same device connected again and this older connection was closed.
     Replaced(String),
+    /// A reply could not be written within `WRITE_TIMEOUT`; the connection was closed.
+    WriteStalled,
     /// The first failed reload of a streak; every retry fails quietly.
     ReloadFailed,
     /// A retry succeeded after `ReloadFailed`.
@@ -120,6 +124,7 @@ impl Event {
             Self::Replaced(fingerprint) => {
                 format!("Phone replaced by a newer connection: {fingerprint}")
             }
+            Self::WriteStalled => "Phone connection closed: write timed out".into(),
             Self::ReloadFailed => "Registry reload failed; all phones refused".into(),
             Self::ReloadRecovered => "Registry reload recovered".into(),
         }
@@ -209,43 +214,21 @@ struct Head {
     record: Vec<u8>,
 }
 
-/// What identifies the registry file's content: inode, mtime and a digest of its bytes, so a
-/// same-length, same-mtime replacement is a change too.
-#[derive(Clone, PartialEq, Eq)]
-struct Stamp {
-    inode: Option<u64>,
-    modified: Option<SystemTime>,
-    digest: Option<[u8; 32]>,
-}
+/// What identifies the registry's content: the SHA-256 of the exact bytes that are verified.
+type Stamp = [u8; 32];
 
-fn read_stamp(path: &Path) -> Stamp {
-    let meta = std::fs::metadata(path).ok();
-    #[cfg(unix)]
-    let inode = meta.as_ref().map(std::os::unix::fs::MetadataExt::ino);
-    #[cfg(not(unix))]
-    let inode = None;
-    // Hash the whole file, up to the loader's own size limit; a larger file is never loaded,
-    // so it is never hashed (its inode and mtime still mark a change).
-    let digest = meta
-        .as_ref()
-        .filter(|meta| meta.len() <= HARD_MAX_FILE_LEN)
-        .and_then(|_| std::fs::File::open(path).ok())
-        .and_then(|file| {
-            let mut bytes = Vec::new();
-            file.take(HARD_MAX_FILE_LEN).read_to_end(&mut bytes).ok()?;
-            Some(Sha256::digest(&bytes).into())
-        });
-    Stamp {
-        inode,
-        modified: meta.and_then(|meta| meta.modified().ok()),
-        digest,
-    }
+/// Read the registry with the loader's own checked read (a FIFO, a symlink or any other
+/// non-regular file is refused, nothing blocks, and a file above the loader's size limit is
+/// refused) and stamp the bytes. The same bytes are then verified, so there is one read.
+fn read_stamped(path: &Path) -> Result<(Stamp, Vec<u8>), WriterError> {
+    let bytes = read_registry(path)?;
+    Ok((Sha256::digest(&bytes).into(), bytes))
 }
 
 /// One verified load: the loader's result and the head `host.info` serves, derived from it.
 /// A registry whose head cannot be derived is a failed load.
-fn load_head(path: &Path) -> Result<(Loaded, Head), WriterError> {
-    let loaded = load(path)?;
+fn load_head(bytes: &[u8]) -> Result<(Loaded, Head), WriterError> {
+    let loaded = load_bytes(bytes)?;
     let record = loaded
         .records
         .last()
@@ -314,8 +297,8 @@ impl Serve {
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, &'static str> {
         const INVALID: &str = "could not verify approved device registry";
-        let seen = read_stamp(&registry);
-        let (loaded, head) = load_head(&registry).map_err(|_| INVALID)?;
+        let (seen, bytes) = read_stamped(&registry).map_err(|_| INVALID)?;
+        let (loaded, head) = load_head(&bytes).map_err(|_| INVALID)?;
         let mut gate = RevocationGate::default();
         let mut live = Live::default();
         gate.reload_from(Ok(loaded), &mut live)
@@ -388,15 +371,18 @@ impl Serve {
         for _ in 0..2 {
             let (applied, generation) = {
                 let state = self.lock();
-                (state.stamp.clone(), state.generation)
+                (state.stamp, state.generation)
             };
-            let stamp = read_stamp(&self.path);
-            if applied.as_ref() == Some(&stamp) {
-                return Reload::Quiet;
-            }
-            let (loaded, head) = match load_head(&self.path) {
-                Ok((loaded, head)) => (Ok(loaded), Some(head)),
-                Err(error) => (Err(error), None),
+            let read = read_stamped(&self.path).and_then(|(stamp, bytes)| {
+                if applied == Some(stamp) {
+                    return Ok(None);
+                }
+                load_head(&bytes).map(|(loaded, head)| Some((stamp, loaded, head)))
+            });
+            let (stamp, loaded, head) = match read {
+                Ok(None) => return Reload::Quiet,
+                Ok(Some((stamp, loaded, head))) => (Some(stamp), Ok(loaded), Some(head)),
+                Err(error) => (None, Err(error), None),
             };
             after_load();
             let mut guard = self.lock();
@@ -407,7 +393,7 @@ impl Serve {
             state.generation += 1;
             return match state.gate.reload_from(loaded, &mut state.live) {
                 Ok(_) => {
-                    state.stamp = Some(stamp);
+                    state.stamp = stamp;
                     state.head = head;
                     if std::mem::take(&mut state.failed) {
                         Reload::Recovered
@@ -566,7 +552,9 @@ impl Serve {
 
     /// Write one sealed reply unless the connection was closed. The token check and the enqueue
     /// happen under the state lock, which `close_device` also holds, so no frame follows a
-    /// returned reload. Returns whether the reply was written.
+    /// returned reload. The whole write (readiness, enqueue, flush) ends at once when the
+    /// connection is cancelled, and after `WRITE_TIMEOUT` otherwise, so a phone that stops
+    /// reading cannot hold its socket and slot. Returns whether the reply was written.
     async fn reply<S>(&self, data: &mut S, seal: &mut Sealer, token: &Cancel, reply: Value) -> bool
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
@@ -575,19 +563,29 @@ impl Serve {
         let Ok(frame) = seal.seal(Kind::Binary, bytes.as_bytes()) else {
             return false;
         };
-        if std::future::poll_fn(|cx| data.poll_ready_unpin(cx))
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        {
-            let _guard = self.lock();
-            if token.is_cancelled() || data.start_send_unpin(Message::binary(frame)).is_err() {
-                return false;
+        let write = async {
+            std::future::poll_fn(|cx| data.poll_ready_unpin(cx))
+                .await
+                .ok()?;
+            {
+                let _guard = self.lock();
+                if token.is_cancelled() || data.start_send_unpin(Message::binary(frame)).is_err() {
+                    return None;
+                }
             }
+            data.flush().await.ok()
+        };
+        tokio::select! {
+            biased;
+            () = token.cancelled() => false,
+            written = timeout(WRITE_TIMEOUT, write) => match written {
+                Ok(written) => written.is_some(),
+                Err(_) => {
+                    self.emit(Event::WriteStalled);
+                    false
+                }
+            },
         }
-        data.flush().await.is_ok()
     }
 }
 
@@ -663,22 +661,20 @@ mod tests {
         (dir, Serve::open(path, host, |_| {}).unwrap())
     }
 
-    /// Replace the registry with identical bytes in a new file (a new inode, a new stamp).
-    fn replace(serve: &Serve) {
-        let bytes = std::fs::read(&serve.path).unwrap();
-        let next = serve.path.with_extension("next");
-        std::fs::write(&next, bytes).unwrap();
-        std::fs::rename(next, &serve.path).unwrap();
+    /// What a failure streak leaves behind: nothing applied, so the next refresh must load.
+    fn forget_stamp(serve: &Serve) {
+        serve.lock().stamp = None;
     }
 
     #[test]
     fn a_load_that_lost_a_race_is_discarded_even_when_the_stamp_looks_unchanged() {
         let (_dir, serve) = serve();
-        let before = serve.lock().stamp.clone();
-        replace(&serve);
+        forget_stamp(&serve);
         let mut races = 0;
         // A competing apply (here only its generation bump) lands between load and apply, both
-        // times: nothing is applied, and the result is quiet.
+        // times: nothing is applied, and the result is quiet. The stamp is `None` before and
+        // after, so only the generation can tell the load is stale.
+
         let reload = serve.refresh_with(&mut || {
             races += 1;
             serve.lock().generation += 1;
@@ -686,21 +682,20 @@ mod tests {
         assert!(matches!(reload, Reload::Quiet));
         assert_eq!(races, 2);
         let state = serve.lock();
-        assert!(state.stamp == before && state.head.is_some() && !state.failed);
+        assert!(state.stamp.is_none() && state.head.is_some() && !state.failed);
         assert_eq!(state.generation, 2);
         drop(state);
-        // Without a race the same change applies, and bumps the generation.
+        // Without a race the same load applies, and bumps the generation.
         serve.refresh();
         let state = serve.lock();
-        assert!(state.stamp != before);
+        assert!(state.stamp.is_some());
         assert_eq!(state.generation, 3);
     }
 
     #[test]
     fn a_race_lost_once_is_retried_and_the_second_load_applies() {
         let (_dir, serve) = serve();
-        let before = serve.lock().stamp.clone();
-        replace(&serve);
+        forget_stamp(&serve);
         let mut races = 0;
         serve.refresh_with(&mut || {
             races += 1;
@@ -709,7 +704,7 @@ mod tests {
             }
         });
         assert_eq!(races, 2);
-        assert!(serve.lock().stamp != before);
+        assert!(serve.lock().stamp.is_some());
     }
 
     #[test]
@@ -722,14 +717,13 @@ mod tests {
             *bytes.last_mut().unwrap() = last;
             std::fs::write(path, bytes).unwrap();
         }
-        assert!(read_stamp(&a).digest != read_stamp(&b).digest);
-        // Above the loader's limit nothing is hashed, and the load is refused as too large.
+        assert!(read_stamped(&a).unwrap().0 != read_stamped(&b).unwrap().0);
+        // Above the loader's limit the read itself is refused as too large.
         let big = dir.path().join("big");
         std::fs::File::create(&big)
             .unwrap()
             .set_len(HARD_MAX_FILE_LEN + 1)
             .unwrap();
-        assert!(read_stamp(&big).digest.is_none());
-        assert!(matches!(load_head(&big), Err(WriterError::TooLarge)));
+        assert!(matches!(read_stamped(&big), Err(WriterError::TooLarge)));
     }
 }

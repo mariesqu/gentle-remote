@@ -14,7 +14,7 @@ use gentle_remote_e2ee::{
     Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, Zeroizing,
     derive_session_keys,
 };
-use gentle_remote_host::serve::{ADMISSION_TIMEOUT, IDLE_TIMEOUT, Serve};
+use gentle_remote_host::serve::{ADMISSION_TIMEOUT, IDLE_TIMEOUT, Serve, WRITE_TIMEOUT};
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter, load};
@@ -175,12 +175,16 @@ where
 }
 
 impl Conn {
-    async fn call(&mut self, request: Value) -> Value {
+    async fn send_request(&mut self, request: Value) {
         let frame = self
             .seal
             .seal(Kind::Binary, request.to_string().as_bytes())
             .unwrap();
         self.ws.send(Message::binary(frame)).await.unwrap();
+    }
+
+    async fn call(&mut self, request: Value) -> Value {
+        self.send_request(request).await;
         let reply = self.ws.next().await.unwrap().unwrap().into_data();
         serde_json::from_slice(&self.open.open(Kind::Binary, &reply).unwrap()).unwrap()
     }
@@ -443,6 +447,41 @@ async fn a_transient_load_failure_is_retried_and_reported_once() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fifo_in_place_of_the_registry_fails_the_reload_without_blocking() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    std::fs::remove_file(&env.path).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&env.path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (done, finished) = std::sync::mpsc::channel();
+    let serve = env.serve.clone();
+    let poll = std::thread::spawn(move || {
+        serve.poll_registry();
+        let _ = done.send(());
+    });
+    if finished.recv_timeout(Duration::from_secs(5)).is_err() {
+        // Release the blocked open so the test fails instead of hanging.
+        drop(std::fs::OpenOptions::new().write(true).open(&env.path));
+        poll.join().unwrap();
+        panic!("poll_registry blocked on a FIFO");
+    }
+    poll.join().unwrap();
+    conn.closed().await;
+    assert!(
+        env.lines()
+            .contains(&"Registry reload failed; all phones refused".to_owned())
+    );
+}
+
 #[tokio::test]
 async fn a_reconnecting_device_evicts_its_older_connection() {
     let env = Env::new();
@@ -493,6 +532,8 @@ struct Hold {
 struct Held {
     inner: Ws,
     ready: usize,
+    /// Stall once this many write-readinesses have completed.
+    stall: usize,
     hold: Arc<Hold>,
 }
 
@@ -506,7 +547,7 @@ impl Stream for Held {
 impl Sink<Message> for Held {
     type Error = WsError;
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-        if self.ready == 1 && !self.hold.released.load(Ordering::SeqCst) {
+        if self.ready == self.stall && !self.hold.released.load(Ordering::SeqCst) {
             *self.hold.waker.lock().unwrap() = Some(cx.waker().clone());
             self.hold.reached.notify_one();
             return Poll::Pending;
@@ -536,6 +577,7 @@ async fn a_device_revoked_before_the_authenticated_reply_is_told_nothing() {
     let mut conn = dial_via(&env, move |inner| Held {
         inner,
         ready: 0,
+        stall: 1,
         hold: held,
     })
     .await;
@@ -548,6 +590,71 @@ async fn a_device_revoked_before_the_authenticated_reply_is_told_nothing() {
     hold.waker.lock().unwrap().take().unwrap().wake();
     conn.closed().await;
     assert_eq!(env.lines(), ["Phone refused: device not authorized"]);
+}
+
+/// An admitted phone whose socket never becomes writable once it asks `host.info`: the
+/// host's reply is stuck, and nothing but cancellation or the write deadline can end it.
+async fn stuck_reply(env: &Env, phone: &Phone) -> Conn {
+    let hold = Arc::new(Hold::default());
+    let held = hold.clone();
+    let mut conn = dial_via(env, move |inner| Held {
+        inner,
+        ready: 0,
+        stall: 2,
+        hold: held,
+    })
+    .await;
+    let reply = conn.prove(&phone.key, None).await;
+    assert_eq!(reply, json!({"result":{"status":"authenticated"}}));
+    conn.send_request(json!({"method":"host.info"})).await;
+    hold.reached.notified().await;
+    conn
+}
+
+fn all_slots_are_free(env: &Env) -> bool {
+    let slots: Vec<_> = (0..4).filter_map(|_| env.serve.try_slot()).collect();
+    slots.len() == 4
+}
+
+#[tokio::test(start_paused = true)]
+async fn revocation_ends_a_connection_stuck_in_a_reply_and_frees_its_slot() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = stuck_reply(&env, &phone).await;
+    env.apply(Change::Revoke(phone.approval.clone()));
+    env.serve.poll_registry();
+    conn.closed().await;
+    assert!(all_slots_are_free(&env));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_connection_ends_one_stuck_in_a_reply() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut stuck = stuck_reply(&env, &phone).await;
+    let _newer = admitted(&env, &phone).await;
+    stuck.closed().await;
+    assert!(env.lines().contains(&format!(
+        "Phone replaced by a newer connection: {}",
+        phone.prefix()
+    )));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_cannot_be_written_ends_at_the_write_deadline() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = stuck_reply(&env, &phone).await;
+    tokio::time::sleep(WRITE_TIMEOUT + Duration::from_secs(1)).await;
+    conn.closed().await;
+    assert!(
+        env.lines()
+            .contains(&"Phone connection closed: write timed out".to_owned())
+    );
+    assert!(all_slots_are_free(&env));
 }
 
 #[tokio::test(start_paused = true)]
