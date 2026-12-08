@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react'
-import { Button, Text, TextInput, View } from 'react-native'
+import { useEffect, useRef, useState } from 'react'
+import { Button, Linking, Text, TextInput, View } from 'react-native'
+import { CameraView, useCameraPermissions } from 'expo-camera'
+import { linkGate, oneShot, pairingLinkFrom } from './pairing-link'
 import { runSelfCheck } from './self-check'
 
 function PairingDebug({ ready }: { ready: boolean | null }) {
@@ -9,6 +11,40 @@ function PairingDebug({ ready }: { ready: boolean | null }) {
   const [connecting, setConnecting] = useState(false)
   const [paired, setPaired] = useState(false)
   const locked = ready !== true || connecting || paired
+  const [scanning, setScanning] = useState(false)
+  const [permission, requestPermission] = useCameraPermissions()
+  const takeScan = useRef(oneShot())
+  const gate = useRef(linkGate())
+  const stateRef = useRef({ ready, busy: connecting || paired })
+  stateRef.current = { ready, busy: connecting || paired }
+  const received = 'Pairing link received. Check the device label, then tap CONNECT.'
+  // Prefill only; a link or scan never connects. Values are never logged.
+  function show(link: string | null, message: string) {
+    if (!link) return
+    setCode(link)
+    setStatus(message)
+  }
+  function prefill(value: string, message: string) {
+    show(gate.current.offer(value, stateRef.current), message)
+  }
+  useEffect(() => {
+    void Linking.getInitialURL().then((url) => url && prefill(url, received), () => undefined)
+    const sub = Linking.addEventListener('url', ({ url }) => prefill(url, received))
+    return () => sub.remove()
+  }, [])
+  // A link held during launch recovery is shown once recovery has finished.
+  useEffect(() => show(gate.current.release(stateRef.current), received), [ready])
+  async function scan() {
+    const granted = permission?.granted || (await requestPermission()).granted
+    if (!granted) return setStatus('Camera permission denied. Paste the pairing code instead.')
+    takeScan.current = oneShot()
+    setScanning(true)
+  }
+  function scanned(data: string) {
+    if (!pairingLinkFrom(data) || !takeScan.current()) return
+    setScanning(false)
+    prefill(data, 'QR scanned. Check the device label, then tap CONNECT.')
+  }
   async function pair() {
     setCode('')
     setConnecting(true)
@@ -26,6 +62,15 @@ function PairingDebug({ ready }: { ready: boolean | null }) {
   return (
     <View style={{ width: '90%', gap: 4 }}>
       <Text accessibilityRole="header">Debug: host pairing</Text>
+      {scanning ? (
+        <>
+          <CameraView style={{ height: 240 }} facing="back" barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+            onBarcodeScanned={({ data }) => scanned(data)} />
+          <Button title="Cancel" onPress={() => setScanning(false)} />
+        </>
+      ) : (
+        <Button title="Scan QR" disabled={locked} onPress={() => void scan()} />
+      )}
       <TextInput
         accessibilityLabel="Paste pairing code"
         placeholder="Paste pairing code"
