@@ -30,12 +30,17 @@ export type PairingSession = {
 function socketInbox(socket: PairingSocket) {
   const opened = Symbol('opened')
   let closed: PairingError | undefined
-  let queued: { data: unknown } | undefined
-  let waiter: { timer: ReturnType<typeof setTimeout>; resolve: (data: unknown) => void; reject: (error: Error) => void } | undefined
-  function close(error = new PairingError('Pairing connection closed')) {
-    if (closed) return
+  let orderly = false
+  let queued: { data: unknown; arrivedAt: number } | undefined
+  let waiter: { timer: ReturnType<typeof setTimeout>; deadline: number; timeout: string; resolve: (data: unknown) => void; reject: (error: Error) => void } | undefined
+  function close(error = new PairingError('Pairing connection closed'), drain = false) {
+    if (closed) {
+      if (orderly && !drain) { orderly = false; closed = error; queued = undefined }
+      return
+    }
     closed = error
-    queued = undefined
+    orderly = drain
+    if (!orderly) queued = undefined
     if (waiter) {
       clearTimeout(waiter.timer)
       waiter.reject(error)
@@ -46,32 +51,36 @@ function socketInbox(socket: PairingSocket) {
   }
   function push(data: unknown) {
     if (closed) return
+    const arrivedAt = Date.now()
     if (waiter) {
+      if (arrivedAt > waiter.deadline) return close(new PairingError(waiter.timeout))
       clearTimeout(waiter.timer)
       const { resolve } = waiter
       waiter = undefined
       resolve(data)
-    } else if (!queued) queued = { data }
+    } else if (!queued) queued = { data, arrivedAt }
     else close(new PairingError('Unexpected pairing frame'))
   }
   socket.onopen = () => push(opened)
   socket.onmessage = event => push(event.data)
-  socket.onclose = () => close()
+  // Android's WebSocket event omits wasClean; use the normal closure code.
+  socket.onclose = event => close(undefined, event.code === 1000)
   socket.onerror = () => close(new PairingError('Pairing connection failed'))
   return {
     opened, close,
-    check() { if (closed) throw closed },
+    check(allowDrain = false) { if (closed && !(allowDrain && orderly)) throw closed },
     async next(deadline: number, timeout: string) {
+      if (queued) {
+        const { data, arrivedAt } = queued
+        queued = undefined
+        if (arrivedAt > deadline) throw new PairingError(timeout)
+        return data
+      }
       if (closed) throw closed
       const delay = deadline - Date.now()
       if (delay <= 0) throw new PairingError(timeout)
-      if (queued) {
-        const { data } = queued
-        queued = undefined
-        return data
-      }
       return new Promise<unknown>((resolve, reject) => {
-        waiter = { resolve, reject, timer: setTimeout(() => close(new PairingError(timeout)), delay) }
+        waiter = { resolve, reject, deadline, timeout, timer: setTimeout(() => close(new PairingError(timeout)), delay) }
       })
     },
   }
@@ -114,7 +123,7 @@ export async function connectPairing(input: string, options: Options = {}): Prom
       // We asked for ArrayBuffer; don't accept text or unbounded async Blob conversion.
       const bytes = raw instanceof ArrayBuffer || raw instanceof Uint8Array
         ? await websocketPayloadToUint8(raw) : null
-      wire.check()
+      wire.check(true)
       const plaintext = bytes && bytes.length <= MAX_FRAME ? session.openBinary(bytes) : null
       if (!plaintext) throw new PairingError('Invalid encrypted pairing frame')
       return parseJson(new TextDecoder('utf-8', { fatal: true }).decode(plaintext), 'Invalid pairing JSON')
@@ -136,6 +145,7 @@ export async function connectPairing(input: string, options: Options = {}): Prom
     if (!admitted.safeParse(await openJson(await nextHandshakeFrame())).success) {
       throw new PairingError('Host refused pairing admission')
     }
+    wire.check()
 
     let replyDeadline: number | undefined
     let receiving = false
@@ -157,8 +167,10 @@ export async function connectPairing(input: string, options: Options = {}): Prom
         }
       },
       async receive() {
-        wire.check()
-        if (replyDeadline === undefined || receiving) throw new PairingError('No pairing reply available')
+        if (replyDeadline === undefined || receiving) {
+          wire.check()
+          throw new PairingError('No pairing reply available')
+        }
         receiving = true
         try {
           return await openJson(await wire.next(replyDeadline, 'Pairing reply timed out'))
