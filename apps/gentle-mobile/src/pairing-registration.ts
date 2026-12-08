@@ -53,9 +53,9 @@ async function addRecord(entry: PairedRecord) {
   await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: [...records, entry] }))
 }
 
-// `force` is only for an attempt that provably failed in this process (refusal, pre-pending error);
-// launch recovery must keep post-pending keys because the host may already have committed them.
-async function cleanupPairingAliases(force = false): Promise<boolean> {
+// Launch recovery keeps post-pending keys: the host may already have committed them.
+// TODO(review R3-002): a corrupt marker currently only makes recovery and adoption refuse.
+async function cleanupPairingAliases(): Promise<boolean> {
   let kept: string[]
   try { kept = parseMarker(await AsyncStorage.getItem(PAIRED_KEY)).flatMap(r => [r.conn, r.approve]) } catch { return false }
   const results = await Promise.allSettled(slots.map(async slot => {
@@ -67,7 +67,7 @@ async function cleanupPairingAliases(force = false): Promise<boolean> {
       await deps.removeItem()
       return true
     }
-    if (phase === 'post-pending' && !force) return true
+    if (phase === 'post-pending') return true
     if (!new RegExp(`^gr-${slot}-[0-9a-f]{32}$`).test(alias)) {
       await deps.removeItem()
       return false
@@ -78,6 +78,33 @@ async function cleanupPairingAliases(force = false): Promise<boolean> {
   return results.every(result => result.status === 'fulfilled' && result.value)
 }
 
+// Before any new key: record post-pending slots of an earlier attempt (killed, or its record write
+// failed) as unconfirmed, then free the slots. Never overwrite or delete them.
+async function adoptPostPending() {
+  try {
+    const kept = parseMarker(await AsyncStorage.getItem(PAIRED_KEY)).flatMap(r => [r.conn, r.approve])
+    const found = await Promise.all(slots.map(async slot => ({ slot, found: parseSlot(await pending(slot).getItem()) })))
+    const post = found.filter(({ found }) => found?.phase === 'post-pending')
+    const orphans = post.filter(({ found }) => !kept.includes(found!.alias))
+    if (orphans.length) {
+      const alias = (slot: Slot) => post.find(entry => entry.slot === slot)?.found?.alias ?? ''
+      await addRecord({ conn: alias('conn'), approve: alias('approve'), state: 'unconfirmed' })
+    }
+    await Promise.all(post.map(({ slot }) => pending(slot).removeItem()))
+  } catch { throw new RegistrationError('Earlier pairing keys could not be recorded; restart the app and try again') }
+}
+
+// Delete only the keys this attempt generated, and only slots still naming them.
+async function deleteOwn(own: string[]): Promise<boolean> {
+  const results = await Promise.allSettled(own.map(async alias => {
+    const deps = pending(alias.startsWith('gr-conn-') ? 'conn' : 'approve')
+    await clearPendingAlias({ ...deps, removeItem: async () => {
+      if (parseSlot(await deps.getItem())?.alias === alias) await deps.removeItem()
+    } }, alias)
+  }))
+  return results.every(result => result.status === 'fulfilled')
+}
+
 /** At app launch, clear any attempt that never became an activated pairing. */
 export async function recoverPairingAliases(): Promise<boolean> {
   if (busy) return false
@@ -85,8 +112,9 @@ export async function recoverPairingAliases(): Promise<boolean> {
   try { return await cleanupPairingAliases() } finally { busy = false }
 }
 
-async function generateAttested(slot: Slot, challenge: string) {
+async function generateAttested(slot: Slot, challenge: string, own: string[]) {
   const alias = `gr-${slot}-${bytesToHex(getRandomBytes(16))}`
+  own.push(alias)
   const deps = pending(slot)
   if (await deps.publicKey(alias) !== null) throw new RegistrationError('ERR_ALIAS_EXISTS')
   await AsyncStorage.setItem(storageKey(slot), alias)
@@ -139,6 +167,8 @@ async function confirmActivation(
       return true
     } catch { return false }
   }
+  const unconfirmed = async () =>
+    showStatus(UNCONFIRMED + (await keep('unconfirmed') ? '' : ' (local record failed; keys kept)'))
   let reply: unknown
   try {
     await Promise.all(slots.map(slot => AsyncStorage.setItem(
@@ -146,8 +176,7 @@ async function confirmActivation(
     showStatus('awaiting host confirmation')
     reply = await viaTransport(() => channel.receive(timeoutMs))
   } catch {
-    await keep('unconfirmed')
-    return showStatus(UNCONFIRMED)
+    return unconfirmed()
   }
   if (refusal.safeParse(reply).success) {
     // Provably not committed: make the slots deletable again so cleanup can finish after a failure.
@@ -155,10 +184,7 @@ async function confirmActivation(
     throw new RegistrationError('Host refused activation')
   }
   const result = activated.safeParse(reply)
-  if (!result.success) {
-    await keep('unconfirmed')
-    return showStatus(UNCONFIRMED)
-  }
+  if (!result.success) return unconfirmed()
   const { head } = result.data.result
   showStatus(await keep('activated', head)
     ? `activated (head ${head.counter}, digest ${head.digest.slice(0, 8)})`
@@ -173,7 +199,9 @@ export async function pairWithHost(
   busy = true
   let session: Awaited<ReturnType<typeof connectPairing>> | undefined
   let ownsAttempt = false
+  const own: string[] = []
   try {
+    await adoptPostPending()
     if ((await Promise.all(slots.map(slot => pending(slot).getItem()))).some(raw => parseSlot(raw)?.phase === 'pre')) {
       throw new RegistrationError('Restart the app to clear pending pairing keys')
     }
@@ -196,14 +224,14 @@ export async function pairWithHost(
     if (!versions.includes('pairing-provisional-1')) throw new RegistrationError('Unsupported pairing protocol')
     const transcriptHash = bytes32(channel.transcriptHash)
     const connectionChallenge = bytesToHex(bytes32((await register(challenge, { op: 'connection_challenge' })).challenge))
-    const { alias, ...connection } = await generateAttested('conn', connectionChallenge)
+    const { alias, ...connection } = await generateAttested('conn', connectionChallenge, own)
     const proof_der = encodeBase64Bytes(hexToBytes(await connectionProof(alias, transcriptHash)))
     await register(bound, { op: 'bind_connection', ...connection, proof_der })
     showStatus('connection_bound')
 
     const approvalChallenge = bytesToHex(bytes32((await register(challenge, { op: 'challenge' })).challenge))
     if (approvalChallenge === connectionChallenge) throw new RegistrationError('Invalid pairing reply')
-    const approval = await generateAttested('approve', approvalChallenge)
+    const approval = await generateAttested('approve', approvalChallenge, own)
     const aliases = { conn: alias, approve: approval.alias }
     const { fingerprint } = await register(registered, {
       op: 'register', algorithm: 'ecdsa-p256', spki_der: approval.spki_der, chain_der: approval.chain_der, label,
@@ -213,7 +241,7 @@ export async function pairWithHost(
     return fingerprint
   } catch (error) {
     session?.close()
-    if (ownsAttempt && !await cleanupPairingAliases(true)) {
+    if (ownsAttempt && !await deleteOwn(own)) {
       throw new RegistrationError('Restart the app to clear pending pairing keys')
     }
     // Surface only locally defined messages, never peer or provider exception details.
