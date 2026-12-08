@@ -5,14 +5,14 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use gentle_remote_attestation::{ChallengeStore, ExpectedApp, SystemClock, Verifier};
+use gentle_remote_attestation::{ChallengeStore, Error, ExpectedApp, SystemClock, Verifier};
 use gentle_remote_e2ee::{Established, Kind, Opener, Sealer, Transport, host_channel, respond};
 use gentle_remote_pairing::{
     AdmitError, Clock, DeviceState, InviteStore, METHOD_HOST_INFO, PendingDevices, gate,
 };
 use gentle_remote_registration::{
     Registrar,
-    provisional::{RegistrationCall, RegistrationReply},
+    provisional::{RegistrationCall, RegistrationReply, Reject},
 };
 use gentle_remote_relay::{HostIdentity, control::DataSocket};
 use serde_json::{Value, json};
@@ -25,6 +25,7 @@ pub struct PairSession {
     pending: Arc<Mutex<PendingDevices>>,
     registrar: Registrar,
     head: Value,
+    last_rejection: Option<&'static str>,
 }
 
 impl PairSession {
@@ -42,12 +43,17 @@ impl PairSession {
         Ok(Self {
             pending,
             registrar,
+            last_rejection: None,
             head: json!({
                 "versions": ["pairing-provisional-1"],
                 "features": gentle_remote_registration::capabilities(),
                 "head": {"counter": counter, "digest": hex::encode(digest)},
             }),
         })
+    }
+
+    pub fn failure_reason(&self, fallback: &'static str) -> &'static str {
+        self.last_rejection.unwrap_or(fallback)
     }
 
     /// Return only after both keys are verified. The registration stays pending in `self`.
@@ -58,6 +64,7 @@ impl PairSession {
         host: &HostIdentity,
         invites: &mut InviteStore<C>,
     ) -> Result<[u8; 32], &'static str> {
+        self.last_rejection = None;
         let channel = host.relay_host_id();
         let transport = Transport::Relay(channel.to_owned());
         let Established {
@@ -88,11 +95,13 @@ impl PairSession {
 
         let mut bound = false;
         loop {
-            let bytes = recv(data, &mut open).await?;
-            let request: Request<'_> =
-                serde_json::from_slice(&bytes).map_err(|_| "invalid pairing request")?;
+            let bytes = recv(data, &mut open)
+                .await
+                .map_err(|cause| self.failure_reason(cause))?;
+            let request: Request = serde_json::from_slice(&bytes)
+                .map_err(|_| self.failure_reason("invalid pairing request"))?;
             let mut done = false;
-            let result = if gate(DeviceState::Pending, request.method).is_err() {
+            let result = if gate(DeviceState::Pending, &request.method).is_err() {
                 None
             } else if request.method == METHOD_HOST_INFO {
                 Some(self.head.clone())
@@ -106,8 +115,11 @@ impl PairSession {
                             ) =>
                     {
                         self.registrar
-                            .handle(&transcript_hash, channel, call)
+                            .handle_detailed(&transcript_hash, channel, call)
                             .await
+                            .inspect_err(|reject| {
+                                self.last_rejection = Some(rejection_category(reject));
+                            })
                             .ok()
                             .map(|reply| {
                                 bound |= reply == RegistrationReply::ConnectionBound;
@@ -122,11 +134,26 @@ impl PairSession {
                 Some(result) => json!({"result": result}),
                 None => json!({"error": "unauthorized"}),
             };
-            send(data, &mut seal, reply).await?;
+            send(data, &mut seal, reply)
+                .await
+                .map_err(|cause| self.failure_reason(cause))?;
             if done {
+                self.last_rejection = None;
                 return Ok(transcript_hash);
             }
         }
+    }
+}
+
+// Do not format registrar errors or their source detail; emit only these static categories.
+fn rejection_category(reject: &Reject) -> &'static str {
+    match reject {
+        Reject::Attestation(Error::Challenge(_)) => "attestation challenge rejected",
+        Reject::Challenge(_) => "could not issue attestation challenge",
+        Reject::Attestation(_) => "attestation certificate verification failed",
+        Reject::Authz(_) => "attestation key policy rejected",
+        Reject::Activation(_) => "registration key binding rejected",
+        _ => "registration rejected",
     }
 }
 

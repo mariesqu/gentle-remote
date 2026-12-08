@@ -169,7 +169,7 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
         pairing.attest(&mut data, first, &host, &mut invites),
     )
     .await
-    .map_err(|_| "pairing invite expired")??;
+    .map_err(|_| pairing.failure_reason("pairing invite expired"))??;
     // Keep the attested device pending until the command ends. Slice 3 adds consent.
     let result = timeout(
         Duration::from_secs(2),

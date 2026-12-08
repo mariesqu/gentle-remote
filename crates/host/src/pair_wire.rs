@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 pub const MAX_REQUEST: usize = 256 * 1024;
 
 #[derive(Deserialize)]
-pub struct Request<'a> {
-    pub method: &'a str,
+pub struct Request {
+    pub method: String,
     #[serde(default)]
     pub params: Value,
 }
