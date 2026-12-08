@@ -2,43 +2,45 @@ import { useEffect, useState } from 'react'
 import { Button, Text, TextInput, View } from 'react-native'
 import { runSelfCheck } from './self-check'
 
-function PairingDebug() {
+function PairingDebug({ ready }: { ready: boolean | null }) {
   const [code, setCode] = useState('')
+  const [label, setLabel] = useState('')
   const [status, setStatus] = useState('')
-  const connecting = status === 'connecting'
+  const [connecting, setConnecting] = useState(false)
+  const locked = ready !== true || connecting || status.startsWith('pending (')
   async function pair() {
     setCode('')
+    setConnecting(true)
     setStatus('connecting')
-    const transport = await import('./pairing-transport').catch(() => null)
-    if (!transport) {
-      setStatus('Could not load pairing transport')
-      return
-    }
+    const registration = await import('./pairing-registration').catch(() => null)
     try {
-      const session = await transport.connectPairing(code)
-      // This check stops at admission. Registration will own the session in A2.
-      session.close()
-      setStatus('admitted')
+      if (!registration) setStatus('Could not load pairing registration')
+      else await registration.pairWithHost(code, label.trim(), setStatus)
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not establish secure pairing')
+      setStatus(error instanceof Error ? error.message : 'Could not complete pairing')
+    } finally {
+      setConnecting(false)
     }
   }
   return (
     <View style={{ width: '90%', gap: 4 }}>
-      <Text accessibilityRole="header">Debug: pairing transport</Text>
+      <Text accessibilityRole="header">Debug: host pairing</Text>
       <TextInput
         accessibilityLabel="Paste pairing code"
         placeholder="Paste pairing code"
         value={code}
         onChangeText={setCode}
-        editable={!connecting}
+        editable={!locked}
         autoCapitalize="none"
         autoComplete="off"
         autoCorrect={false}
         secureTextEntry
       />
-      <Button title="Connect" disabled={connecting || !code.trim()} onPress={() => void pair()} />
-      <Text accessibilityLiveRegion="polite">{status}</Text>
+      <TextInput accessibilityLabel="Device label" placeholder="Device label" value={label}
+        onChangeText={setLabel} editable={!locked} autoComplete="off" />
+      <Button title="Connect" disabled={locked || !code.trim() || !label.trim()} onPress={() => void pair()} />
+      <Text accessibilityLiveRegion="polite">{ready === null ? 'Checking pending keys…'
+        : !ready ? 'Restart the app to clear pending pairing keys' : status}</Text>
     </View>
   )
 }
@@ -46,7 +48,11 @@ function PairingDebug() {
 export function App() {
   const [status, setStatus] = useState('Checking…')
   const [keystoreStatus, setKeystoreStatus] = useState('Checking…')
+  const [pairingReady, setPairingReady] = useState<boolean | null>(null)
   useEffect(() => {
+    void import('./pairing-registration')
+      .then(({ recoverPairingAliases }) => recoverPairingAliases())
+      .then(setPairingReady, () => setPairingReady(false))
     void runSelfCheck().then(setStatus)
     if (__DEV__) {
       void import('./keystore-self-check')
@@ -67,7 +73,7 @@ export function App() {
           <Text accessibilityLiveRegion="polite">{keystoreStatus}</Text>
         </View>
       )}
-      {__DEV__ && <PairingDebug />}
+      {__DEV__ && <PairingDebug ready={pairingReady} />}
     </View>
   )
 }
