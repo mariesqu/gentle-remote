@@ -33,6 +33,12 @@ impl Clock for FixedClock {
 fn untrusted_inputs_never_panic_and_junk_never_spends_a_live_invite() {
     for s in [
         "orca://",
+        "gentle-remote://",
+        "gentle-remote://pαir?code=x",
+        "GENTLE-REMOTE://PAIR#",
+        "gentle-remote://pair?code=a&code=b#c",
+        "gentle-remote://pair\u{1F600}?code=x",
+        " \u{2028}gentle-remote://pair?code=e30 ",
         "orca://pαir?code=x",
         "orcä://pair",
         "ORCA://PAIR#",
