@@ -9,6 +9,15 @@ import { clearPendingAlias } from './pending-alias'
 
 class RegistrationError extends Error {}
 
+// Transport errors carry only locally defined messages (offer, relay, admission, timeout, close).
+const transportErrors = new WeakSet<object>()
+async function viaTransport<T>(run: () => T | Promise<T>): Promise<T> {
+  try { return await run() } catch (error) {
+    if (typeof error === 'object' && error !== null) transportErrors.add(error)
+    throw error
+  }
+}
+
 const slots = ['conn', 'approve'] as const
 type Slot = typeof slots[number]
 const storageKey = (slot: Slot) => `gentle-pairing-pending-${slot}`
@@ -82,13 +91,12 @@ export async function pairWithHost(
     if ((await Promise.all(slots.map(slot => pending(slot).getItem()))).some(alias => alias !== null)) {
       throw new RegistrationError('Restart the app to clear pending pairing keys')
     }
-    session = await connectPairing(code, options)
+    session = await viaTransport(() => connectPairing(code, options))
     ownsAttempt = true
     showStatus('admitted')
     const channel = session
     async function call<T>(schema: z.ZodType<T>, request: unknown): Promise<T> {
-      channel.send(request)
-      const reply = await channel.receive()
+      const reply = await viaTransport(async () => { channel.send(request); return channel.receive() })
       if (refusal.safeParse(reply).success) throw new RegistrationError('Host refused key registration')
       const parsed = z.strictObject({ result: schema }).safeParse(reply)
       if (!parsed.success) throw new RegistrationError('Invalid pairing reply')
@@ -121,7 +129,7 @@ export async function pairWithHost(
       throw new RegistrationError('Restart the app to clear pending pairing keys')
     }
     // Surface only locally defined messages, never peer or provider exception details.
-    throw error instanceof RegistrationError ? error : new RegistrationError(keystoreErrorCode(error))
+    throw error instanceof RegistrationError || (typeof error === 'object' && error !== null && transportErrors.has(error)) ? error : new RegistrationError(keystoreErrorCode(error))
   } finally {
     session?.close()
     busy = false

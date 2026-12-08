@@ -16,6 +16,8 @@ export interface AttestedKey extends GeneratedKey {
   attestationChain: string[]
 }
 
+export type AttestedConnectionKey = AttestedKey
+
 export interface KeyPolicy {
   userAuthenticationRequired: boolean
   /** Per-use authentication is reported as 0. */

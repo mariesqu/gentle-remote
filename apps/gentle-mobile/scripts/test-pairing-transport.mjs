@@ -287,3 +287,9 @@ for (const mode of ['pending', 'version', 'malformed', 'reused', 'refused', 'bad
     assert.equal(journal.size, 0)
   })
 }
+
+test('pairWithHost surfaces the transport diagnostic for a refused offer', async () => {
+  const { pairWithHost } = await import('../src/pairing-registration.ts')
+  const f = fixture('refused')
+  await assert.rejects(pairWithHost(f.code, 'Fixture phone', () => {}, f.options), { message: 'Host refused pairing admission' })
+})
