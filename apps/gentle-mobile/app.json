@@ -9,6 +9,15 @@
       "package": "dev.gentleremote.mobile",
       "allowBackup": false
     },
-    "plugins": ["expo-dev-client", "./modules/gentle-keystore/with-min-sdk.js"]
+    "plugins": [
+      "expo-dev-client",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Gentle Mobile uses the camera only to scan the pairing QR code.",
+          "recordAudioAndroid": false
+        }
+      ],
+      "./modules/gentle-keystore/with-min-sdk.js"]
   }
 }
