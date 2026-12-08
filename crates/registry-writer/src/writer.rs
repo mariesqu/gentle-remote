@@ -292,13 +292,41 @@ impl<'s> RegistryWriter<'s> {
     /// `DirSync` means the change landed (the new registry is in place and this writer's state
     /// is updated) but the directory fsync failed; the error carries the [`Applied`] result.
     pub fn apply(&mut self, change: Change) -> Result<Applied, WriterError> {
-        let mut lock = open_lock(&self.path)?;
-        let _guard = try_lock(&mut lock)?;
-        self.apply_locked(change)
+        self.apply_if(change, || true)
     }
 
-    fn apply_locked(&mut self, change: Change) -> Result<Applied, WriterError> {
+    /// Like `apply`, but authorize staging the signed candidate before any temporary
+    /// registry is written. The writer still checks for conflicts just before install.
+    pub fn apply_if(
+        &mut self,
+        change: Change,
+        authorize_install: impl FnOnce() -> bool,
+    ) -> Result<Applied, WriterError> {
+        self.apply_locked(change, None, authorize_install)
+    }
+
+    /// Like `apply_if`, but require the locked reload to match the advertised head.
+    pub fn apply_if_head_equals(
+        &mut self,
+        change: Change,
+        expected: (u64, [u8; 32]),
+        authorize_install: impl FnOnce() -> bool,
+    ) -> Result<Applied, WriterError> {
+        self.apply_locked(change, Some(expected), authorize_install)
+    }
+
+    fn apply_locked(
+        &mut self,
+        change: Change,
+        expected: Option<(u64, [u8; 32])>,
+        authorize_install: impl FnOnce() -> bool,
+    ) -> Result<Applied, WriterError> {
+        let mut lock = open_lock(&self.path)?;
+        let _guard = try_lock(&mut lock)?;
         let (built_on, loaded) = load_with_bytes(&self.path, self.format)?;
+        if expected.is_some_and(|head| head != (loaded.head.counter(), *loaded.head.digest())) {
+            return Err(WriterError::Conflict);
+        }
         if !extends(&self.state, &loaded) {
             return Err(WriterError::Rollback);
         }
@@ -377,6 +405,9 @@ impl<'s> RegistryWriter<'s> {
             Err(e @ (WriterError::Io(_) | WriterError::TooLarge)) => Err(e),
             Err(_) => Err(WriterError::Conflict),
         };
+        if !authorize_install() {
+            return Err(WriterError::InstallCancelled);
+        }
         let dir_sync_failure = write_atomic(&self.path, &bytes, true, &*self.sync, &unchanged)?;
         let applied = Applied {
             fingerprint: fingerprint(
@@ -464,6 +495,44 @@ mod tests {
             self.calls.set(self.calls.get() + 1);
             self.inner.sign(msg)
         }
+    }
+
+    #[test]
+    fn advertised_head_refuses_a_concurrent_append_before_signing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry");
+        let signer = Counting::new();
+        let (mut pairing, initial) =
+            RegistryWriter::create(&path, &signer, DeviceList::default()).unwrap();
+        let expected = (initial.head.counter(), *initial.head.digest());
+        let mut other = RegistryWriter::open(&path, &signer).unwrap();
+        other.apply(Change::Pair(phone("other"))).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let result = pairing.apply_if_head_equals(Change::Pair(phone("p")), expected, || true);
+        assert!(matches!(result, Err(WriterError::Conflict)));
+        assert_eq!(signer.calls.get(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(load(&path).unwrap().head.counter(), expected.0 + 1);
+    }
+
+    #[test]
+    fn matching_head_still_requires_install_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry");
+        let signer = Counting::new();
+        let (mut writer, initial) =
+            RegistryWriter::create(&path, &signer, DeviceList::default()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let expected = (initial.head.counter(), *initial.head.digest());
+        let called = Cell::new(false);
+        let result = writer.apply_if_head_equals(Change::Pair(phone("p")), expected, || {
+            called.set(true);
+            false
+        });
+        assert!(called.get());
+        assert!(matches!(result, Err(WriterError::InstallCancelled)));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(load(&path).unwrap().head, initial.head);
     }
 
     fn failing_sync(calls: Rc<Cell<usize>>) -> SyncDir {

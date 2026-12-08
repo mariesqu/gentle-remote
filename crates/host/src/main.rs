@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -10,7 +11,13 @@ use clap::{Parser, Subcommand};
 use gentle_remote_attestation::{ExpectedApp, HttpRevocationSource, SystemClock, Verifier};
 use gentle_remote_host::{issue_offer, pair_session::PairSession, pair_transport};
 use gentle_remote_host_identity::HostIdentityStore;
-use gentle_remote_pairing::Clock;
+use gentle_remote_host_signer::{PassphraseSigner, Signer};
+#[cfg(unix)]
+mod pair_terminal;
+use gentle_remote_host_trust::{StartCheck, StartError};
+use gentle_remote_pairing::{
+    ClaimedSecurityLevel, Clock, ConfirmPrompt, Fingerprint, PromptFailed,
+};
 use gentle_remote_relay::{
     ControlConfig, ControlSession, HostIdentity, TokenError, TokenIdentity, TokenProvider,
 };
@@ -26,7 +33,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show a pairing offer and attest both phone keys without activating the device.
+    /// Pair an attested phone with local confirmation and a signed trust change.
+    /// Local pairing prompts require Linux or macOS.
     Pair {
         /// Canonical HTTPS relay origin, with no path or trailing slash.
         #[arg(long)]
@@ -37,9 +45,12 @@ enum Command {
         /// Existing private host identity file.
         #[arg(long)]
         identity_file: PathBuf,
-        /// Existing approved-device registry file (read only).
+        /// Existing approved-device registry file (updated on successful pairing).
         #[arg(long)]
         registry_file: PathBuf,
+        /// Existing passphrase-protected registry signing key file.
+        #[arg(long)]
+        signer_file: PathBuf,
         /// Expected Android application package name.
         #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         app_package: String,
@@ -111,12 +122,47 @@ async fn display_offer(
     }
 }
 
-async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> Result<(), String> {
+struct LocalConsent(#[cfg(unix)] pair_terminal::PairTerminalPrompt);
+
+impl ConfirmPrompt for LocalConsent {
+    fn confirm(
+        &mut self,
+        fingerprint: &Fingerprint,
+        label: &str,
+        level: ClaimedSecurityLevel,
+        verified: bool,
+    ) -> Result<bool, PromptFailed> {
+        if !verified {
+            return Err(PromptFailed);
+        }
+        let level = match level {
+            ClaimedSecurityLevel::TrustedEnvironment => "TEE",
+            ClaimedSecurityLevel::StrongBox => "StrongBox",
+        };
+        #[cfg(unix)]
+        return self.0.read_terminal(Path::new("/dev/tty"), format_args!("Pair {label} (unverified label)? Approval key: {fingerprint} ({level}). Type yes to confirm:"), false)
+            .map(|line| matches!(line.as_str(), "yes" | "yes\r")).map_err(|_| PromptFailed);
+        #[cfg(not(unix))]
+        {
+            let _ = (fingerprint, label, level);
+            Err(PromptFailed)
+        }
+    }
+}
+
+async fn run(
+    command: Command,
+    slot: &mut Option<ControlSession<FileToken>>,
+    installing: &Cell<bool>,
+    terminal_loss: &Cell<Option<&'static str>>,
+) -> Result<(), String> {
+    check_platform(cfg!(unix) && prompts_supported())?;
     let Command::Pair {
         relay_origin,
         relay_token_file,
         identity_file,
         registry_file,
+        signer_file,
         app_package,
         app_cert_sha256,
     } = command;
@@ -126,9 +172,22 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
         return Err("relay origin must be a canonical HTTPS origin".into());
     }
     let provider = Arc::new(load_token(&relay_token_file)?);
-    let head = gentle_remote_registry_writer::load(&registry_file)
-        .map_err(|_| "could not verify approved device registry")?
-        .head;
+    const INVALID_REGISTRY: &str = "could not verify approved device registry";
+    gentle_remote_registry_writer::load(&registry_file).map_err(|_| INVALID_REGISTRY)?;
+    #[cfg(unix)]
+    let (passphrase, restore_terminal) = pair_terminal::PairTerminalPrompt::new();
+    #[cfg(unix)]
+    let consent = LocalConsent(passphrase.clone());
+    #[cfg(not(unix))]
+    let (passphrase, consent) = (gentle_remote_host_signer::TerminalPrompt, LocalConsent());
+    let signer = PassphraseSigner::open(&signer_file, Box::new(passphrase))
+        .map_err(|_| "could not open registry signer")?;
+    let start =
+        StartCheck::run(&registry_file, &signer.public_key()).map_err(|error| match error {
+            StartError::SignerKeyMismatch => "approved device registry does not match signer",
+            _ => INVALID_REGISTRY,
+        })?;
+    let head = start.head;
     let verifier = Verifier::new(
         Box::new(HttpRevocationSource::new()?),
         Arc::new(SystemClock),
@@ -152,6 +211,7 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
     let (terminal, mut invites, deadline) = issue_offer(WallClock, offer, host.public_key())?;
     display_offer(deadline, move || {
         let mut out = io::stdout().lock();
+        writeln!(out, "Registry key: {}", start.fingerprint)?;
         out.write_all(terminal.as_bytes())?;
         out.flush()
     })
@@ -164,32 +224,67 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
         pair_transport::HANDSHAKE_TIMEOUT,
     )
     .await?;
-    let result = pair_transport::with_live_control(session, async {
+    pair_transport::with_live_control(session, async {
         tokio::time::timeout_at(
             deadline,
             pairing.attest(&mut data, first, &host, &mut invites),
         )
         .await
         .map_err(|_| pairing.failure_reason("pairing invite expired"))??;
-        // Keep the attested device pending until the command ends. Slice 3 adds consent.
-        timeout(
-            Duration::from_secs(2),
-            pair_transport::display(|| {
-                writeln!(
-                    io::stdout(),
-                    "attested; awaiting local confirmation (slice 3)"
-                )
-            }),
-        )
-        .await
-        .map_err(|_| "pairing status output timed out")?
-        .map_err(|_| "could not display pairing status".into())
+        Ok::<_, &'static str>(())
     })
-    .await;
-    drop(pairing);
+    .await?;
+    let activated = pairing
+        .activate(
+            session,
+            &mut data,
+            registry_file,
+            signer,
+            consent,
+            installing,
+        )
+        .await;
     drop(data);
-    drop(slot.take());
-    result
+    if let Err(error) = activated.as_ref()
+        && !installing.get()
+    {
+        drop(slot.take());
+        terminal_loss.set(Some(error));
+        #[cfg(unix)]
+        restore_terminal.disconnected().await;
+    }
+    let (counter, digest, replied) = activated?;
+    if let Some(control) = slot.take() {
+        let _ = timeout(Duration::from_secs(2), control.shutdown()).await;
+    }
+    timeout(Duration::from_secs(2), pair_transport::display(move || {
+        io::stdout().write_all(pairing_report(counter, &digest, replied).as_bytes())
+    })).await.ok().and_then(Result::ok)
+        .ok_or("pairing committed but could not print registry head; check the registry before re-running pair")?;
+    if !replied {
+        return Err("pairing committed but activation reply delivery is uncertain; check the registry before re-running pair".into());
+    }
+    Ok(())
+}
+
+fn check_platform(supported: bool) -> Result<(), String> {
+    if supported {
+        return Ok(());
+    }
+    Err("pairing prompts are not supported on this platform yet".into())
+}
+
+// Writing the sealed reply proves only a local write, so never claim phone delivery.
+fn pairing_report(counter: u64, digest: &str, replied: bool) -> String {
+    let head = format!("Committed registry head: {counter} {}\n", &digest[..12]);
+    let sent =
+        "Activation sent. Delivery is confirmed only when the phone shows its paired state.\n";
+    if replied { head + sent } else { head }
+}
+
+/// Hidden prompts need the Linux or macOS VEOL disable value (rustix lacks _POSIX_VDISABLE).
+fn prompts_supported() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 async fn report_error(message: String) -> ExitCode {
@@ -198,20 +293,87 @@ async fn report_error(message: String) -> ExitCode {
     ExitCode::FAILURE
 }
 
+async fn interrupted(
+    installing: &Cell<bool>,
+    signal: io::Result<()>,
+    work: impl Future<Output = Result<(), String>>,
+) -> Option<Result<(), String>> {
+    if installing.get() {
+        Some(work.await)
+    } else {
+        let unavailable = "could not listen for cancellation";
+        signal.err().map(|_| Err(unavailable.into()))
+    }
+}
+
+#[test]
+fn pairing_reports_activation_as_sent_not_confirmed() {
+    let digest = "ab".repeat(32);
+    assert_eq!(
+        pairing_report(7, &digest, true),
+        "Committed registry head: 7 abababababab\nActivation sent. Delivery is confirmed only when the phone shows its paired state.\n"
+    );
+    assert_eq!(
+        pairing_report(7, &digest, false),
+        "Committed registry head: 7 abababababab\n"
+    );
+}
+
+#[test]
+fn unsupported_platforms_are_refused_with_the_same_message() {
+    assert_eq!(check_platform(true), Ok(()));
+    assert_eq!(
+        check_platform(false),
+        Err("pairing prompts are not supported on this platform yet".into())
+    );
+}
+
+#[tokio::test]
+async fn interrupt_only_abandons_work_before_the_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("registry");
+    for authorized in [false, true] {
+        std::fs::write(&path, b"old").unwrap();
+        let installing = Cell::new(authorized);
+        let work = async {
+            tokio::task::yield_now().await;
+            std::fs::write(&path, b"new").map_err(|e| e.to_string())
+        };
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+        let outcome = interrupted(&installing, Ok(()), work).await;
+        assert_eq!(outcome, authorized.then_some(Ok(())));
+        let expected = if authorized { b"new" } else { b"old" };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+}
+
+async fn cancellation() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+            _ = hangup.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mut session = None;
-    let interrupt = tokio::signal::ctrl_c();
+    let interrupt = cancellation();
     tokio::pin!(interrupt);
-    let result = tokio::select! {
-        biased;
-        signal = &mut interrupt => {
-            if signal.is_ok() {
-                return pair_transport::cancel(session).await;
-            }
-            return report_error("could not listen for cancellation".into()).await;
-        }
-        result = async {
+    let installing = Cell::new(false);
+    let terminal_loss = Cell::new(None);
+    let mut interrupt_consumed = false;
+    let result = {
+        let work = async {
             // Test the CLI's actual writer and signal loop without making a network connection.
             #[cfg(all(unix, debug_assertions, feature = "cli-test-transport"))]
             if let Some(mode) = std::env::var_os("GENTLE_REMOTE_TEST_BLOCKED_OFFER") {
@@ -219,15 +381,38 @@ async fn main() -> ExitCode {
                 return display_offer(Instant::now() + Duration::from_millis(ms), || {
                     eprintln!("writing test offer");
                     io::stdout().lock().write_all(&vec![b'x'; 1 << 20])
-                }).await;
+                })
+                .await;
             }
-            run(Cli::parse().command, &mut session).await
-        } => result,
+            run(
+                Cli::parse().command,
+                &mut session,
+                &installing,
+                &terminal_loss,
+            )
+            .await
+        };
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            signal = &mut interrupt => {
+                interrupt_consumed = true;
+                if let Some(error) = terminal_loss.get() { Some(Err(error.into())) }
+                else { interrupted(&installing, signal, work).await }
+            },
+            result = &mut work => Some(result),
+        }
+    };
+    let Some(result) = result else {
+        return pair_transport::cancel(session).await;
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             drop(session);
+            if interrupt_consumed || installing.get() {
+                return report_error(message).await;
+            }
             tokio::select! {
                 biased;
                 _ = &mut interrupt => ExitCode::from(130),
