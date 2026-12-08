@@ -33,7 +33,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T3b | S8, S16, S17 | Docker Compose deployment behind an existing Traefik (owner VPS path) | writer | ~400 | — | T3 | done (Compose render, image builds, rollback and activation verified on the owner's VPS; [L11](#l11)) |
 | T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3b (existing Traefik), otherwise T3 | done (TLS/WSS and no new relay/issuer exposure verified; pre-existing Coolify listener noted in [L11](#l11)) |
 | T5 | S1, S7 | Enable USB debugging on the Samsung and authorize the Mac; install and launch the T1 dev client with the owner. | owner | ~0 | 0.25 | T1 | done (physical Samsung; logcat self-check PASS, [L13](#l13)) |
-| T6 | S2, S4, S10, S14 | Add native `gentle-remote pair`: terminal offer v2 QR, expiring single-use invite, real registration and attestation, local approval-key fingerprint/security-level confirmation and passphrase before signing trust; test refusal and cancellation. Acceptance ([L20](#l20)): generate the T34 connection key with the host's live pairing challenge, send its attestation chain with the proof, and confirm the host admits it. | writer | ~400 | 0.75–1 | EPIC-3 exit | host slices 1–3 done ([L21](#l21)); attended A22 acceptance pending ([L20](#l20), T22) |
+| T6 | S2, S4, S10, S14 | Add native `gentle-remote pair`: terminal offer v2 QR, expiring single-use invite, real registration and attestation, local approval-key fingerprint/security-level confirmation and passphrase before signing trust; test refusal and cancellation. Acceptance ([L20](#l20)): generate the T34 connection key with the host's live pairing challenge, send its attestation chain with the proof, and confirm the host admits it. | writer | ~400 | 0.75–1 | EPIC-3 exit | host slices 1–3 done ([L21](#l21)); `gentle-remote init` creates the identity, signer and registry for the A22 run; attended A22 acceptance pending ([L20](#l20), T22) |
 | T7 | S3, S4, S10, S13 | Implement `gentle-remote allow <workspace> [--device <name>]` over the signed per-phone registry schema (T18). Select the sole paired phone automatically; require a unique name when multiple phones are paired. Refuse zero phones, unknown or ambiguous names, and invalid workspaces without changing trust; test isolation and persistence. | writer | ~350 | 0.5–0.75 | T6, T18 | pending |
 | T8 | S2, S8, S10, S12 | Wire outbound relay control and data attach to `relay`, `host-identity`, `host-trust` and `e2ee`; exercise E2EE v2 only over the pinned relay, with no inbound listener. | writer | ~400 | 0.75–1 | T3, T6 | pending |
 | T9 | S2, S10, S12, S14 | Wire transcript-bound connection-device proof (distinct from the approval key) to real revocation and connection closure; serialize admission and registry reload, and test invalid proof, live closure and denied reconnect. | writer | ~400 | 0.75–1 | T7, T8, T33 | pending |
@@ -403,3 +403,13 @@ Decision: every relay TLS connection (WSS control and data legs; reqwest HTTPS a
 Pending follow-ups (not done here):
 - Explicit proxy support (`HTTPS_PROXY` with HTTP CONNECT) for networks that require a proxy rather than transparently inspect.
 - An Android network-security-config option for managed phones with user-installed CAs.
+
+### L25
+
+Owner review cap for `gentle-remote init` (2026-12-08), asked after three review rounds that each produced new, smaller notes: "Fix round 3 and have 3 more rounds to avoid missing bugs, if the findings are low or not substancial then we move forward".
+
+Outcome: round 3 was fixed (`5bfc8f2`). The next review (`review-c2885700cad11d89`, first of the three allowed extra rounds) approved with two SUGGESTION-level, test-only notes, so per the cap the PR moves forward and they are recorded here as known limits:
+- The lock-creation-failure test relies on a 255-byte `NAME_MAX` (true on Linux and macOS) rather than a seam.
+- The unwritable-identity-directory test returns early, as a silent pass, when run as root.
+
+Slice boundary: `init` landed as one PR of about 1,070 authored lines (4 commits, three review rounds), over the ~400-line target. It was kept whole because the cleanup and interrupt fixes all touch the same create-and-roll-back path; the record lives here and in the PR.

@@ -58,6 +58,20 @@ enum Command {
         #[arg(long, required = true, value_parser = parse_digest)]
         app_cert_sha256: Vec<[u8; 32]>,
     },
+    /// Create the host identity, passphrase-protected registry signer and empty device
+    /// registry that `pair` needs. Each path must be new, in a private directory you own.
+    /// Requires Linux or macOS (hidden passphrase prompt).
+    Init {
+        /// New host identity file.
+        #[arg(long)]
+        identity_file: PathBuf,
+        /// New passphrase-protected registry signing key file.
+        #[arg(long)]
+        signer_file: PathBuf,
+        /// New approved-device registry file.
+        #[arg(long)]
+        registry_file: PathBuf,
+    },
 }
 
 fn parse_digest(value: &str) -> Result<[u8; 32], &'static str> {
@@ -156,6 +170,17 @@ async fn run(
     installing: &Cell<bool>,
     terminal_loss: &Cell<Option<&'static str>>,
 ) -> Result<(), String> {
+    let command = match command {
+        Command::Init {
+            identity_file,
+            signer_file,
+            registry_file,
+        } => {
+            check_init_platform(cfg!(unix) && prompts_supported())?;
+            return run_init(identity_file, signer_file, registry_file, installing).await;
+        }
+        pair => pair,
+    };
     check_platform(cfg!(unix) && prompts_supported())?;
     let Command::Pair {
         relay_origin,
@@ -165,7 +190,10 @@ async fn run(
         signer_file,
         app_package,
         app_cert_sha256,
-    } = command;
+    } = command
+    else {
+        unreachable!()
+    };
     if !url::Url::parse(&relay_origin).is_ok_and(|url| {
         url.scheme() == "https" && url.origin().ascii_serialization() == relay_origin
     }) {
@@ -267,6 +295,154 @@ async fn run(
     Ok(())
 }
 
+#[cfg(unix)]
+async fn run_init(
+    identity: PathBuf,
+    signer: PathBuf,
+    registry: PathBuf,
+    installing: &Cell<bool>,
+) -> Result<(), String> {
+    use gentle_remote_host::init::{Control, init_with};
+    // Once the worker runs, an interrupt waits for it: it must stop at a step boundary and
+    // clean up before the process exits.
+    installing.set(true);
+    let control = Control::default();
+    let (prompt, restore) = pair_terminal::PairTerminalPrompt::new();
+    let worker = tokio::task::spawn_blocking({
+        let control = control.clone();
+        move || init_with(&identity, &signer, &registry, Box::new(prompt), &control)
+    });
+    let created = supervise(worker, &control, restore, cancellation()).await?;
+    writeln!(
+        io::stdout(),
+        "Relay host ID: {}\nRegistry head: {} {}",
+        created.relay_host_id,
+        created.counter,
+        created.digest_prefix
+    )
+    .map_err(|_| "init succeeded but could not print the result; the files were kept".into())
+}
+
+/// Wait for the init worker. On `interrupt`, ask it to stop at its next step boundary, drop
+/// `restore` (which cancels a pending hidden prompt) and wait for it to finish and clean up.
+/// If the worker panicked, clean up from here.
+#[cfg(unix)]
+async fn supervise<R>(
+    mut worker: tokio::task::JoinHandle<Result<gentle_remote_host::init::Created, String>>,
+    control: &gentle_remote_host::init::Control,
+    restore: R,
+    interrupt: impl Future,
+) -> Result<gentle_remote_host::init::Created, String> {
+    tokio::pin!(interrupt);
+    let joined = tokio::select! {
+        joined = &mut worker => joined,
+        _ = &mut interrupt => {
+            control.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(restore);
+            worker.await
+        }
+    };
+    joined.map_err(|_| format!("init failed: internal error; {}", control.cleanup()))?
+}
+
+#[cfg(all(test, unix))]
+mod init_supervision {
+    use super::*;
+    use gentle_remote_host::init::{Control, init_with};
+    use gentle_remote_host_signer::{PassphrasePrompt, SignError};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    /// Stands in for the terminal prompt: blocks until its guard is dropped.
+    struct Blocked(Arc<AtomicBool>, std::sync::mpsc::Sender<()>);
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl PassphrasePrompt for Blocked {
+        fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+            // Tell the test the prompt is open; only then does the interrupt fire.
+            let _ = self.1.send(());
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "prompt never released"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(SignError::Cancelled)
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_stops_the_worker_unblocks_the_prompt_and_reports_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let control = Control::default();
+        let (entered, prompt_open) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking({
+            let (control, released, dir) =
+                (control.clone(), released.clone(), dir.path().to_owned());
+            move || {
+                init_with(
+                    &dir.join("id"),
+                    &dir.join("signer"),
+                    &dir.join("registry"),
+                    Box::new(Blocked(released, entered)),
+                    &control,
+                )
+            }
+        });
+        let interrupt = async move {
+            let _ = tokio::task::spawn_blocking(move || prompt_open.recv()).await;
+        };
+        let result = timeout(
+            Duration::from_secs(5),
+            supervise(worker, &control, Guard(released), interrupt),
+        )
+        .await
+        .expect("interrupt did not unblock the prompt");
+        assert!(control.stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            result.unwrap_err(),
+            "init failed: passphrase prompt cancelled; no files were created"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_worker_panic_runs_cleanup_from_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("created");
+        std::fs::write(&file, b"x").unwrap();
+        let control = Control::default();
+        control.created.lock().unwrap().push(file.clone());
+        let worker = tokio::task::spawn_blocking(|| -> Result<_, String> { panic!("worker") });
+        let result = supervise(worker, &control, (), std::future::pending::<()>()).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "init failed: internal error; the files it created were removed"
+        );
+        assert!(!file.exists());
+    }
+}
+
+#[cfg(not(unix))]
+async fn run_init(_: PathBuf, _: PathBuf, _: PathBuf, _: &Cell<bool>) -> Result<(), String> {
+    check_init_platform(false)
+}
+
+fn check_init_platform(supported: bool) -> Result<(), String> {
+    if supported {
+        return Ok(());
+    }
+    Err("init is not supported on this platform yet; it needs the hidden passphrase prompt".into())
+}
+
 fn check_platform(supported: bool) -> Result<(), String> {
     if supported {
         return Ok(());
@@ -325,6 +501,18 @@ fn unsupported_platforms_are_refused_with_the_same_message() {
     assert_eq!(
         check_platform(false),
         Err("pairing prompts are not supported on this platform yet".into())
+    );
+}
+
+#[test]
+fn unsupported_platforms_are_told_init_is_unsupported() {
+    assert_eq!(check_init_platform(true), Ok(()));
+    assert_eq!(
+        check_init_platform(false),
+        Err(
+            "init is not supported on this platform yet; it needs the hidden passphrase prompt"
+                .into()
+        )
     );
 }
 
