@@ -2,7 +2,13 @@
 
 ## Provision once
 
-- On the host, provision the existing host identity and a separate, passphrase-encrypted registry signing key in a private directory. Initialize the signed GRRG v2 device registry with that signer. `pair` does not create or repair any of these files.
+- On the host (Linux or macOS), run `gentle-remote init` once, in a directory you own that is not group- or world-writable (for example `mkdir -m 700 ~/.config/gentle-remote`). It creates the host identity, a separate passphrase-encrypted registry signing key and the signed GRRG v2 device registry (empty, counter 1). Every target must be a new path: `init` refuses to overwrite any existing file. If it fails, or you press Ctrl-C (or it receives SIGTERM or SIGHUP), it finishes its current step, stops, removes only the files it created and prints what it removed and any file it could not remove (delete those by hand before retrying); it then exits non-zero. The `<registry>.lock` file next to the registry is permanent by design: `init` never removes it, and it is safe to leave and never blocks a retry. Type the new passphrase (at least the minimum length) twice at the hidden prompt; it is never printed. `pair` does not create or repair any of these files.
+
+  ```sh
+  gentle-remote init --identity-file '<host-identity-file>' --signer-file '<registry-signer-file>' --registry-file '<approved-device-registry>'
+  ```
+
+  It prints `Relay host ID: <id>` and `Registry head: 1 <digest-prefix>`. The relay host ID is derived from the host identity; copy it for `--host-id` below. Back up the three files; losing the signer or registry means re-pairing every phone.
 - Record the canonical HTTPS relay origin (no path or trailing slash), the Android application package, and the SHA-256 digest of the app's signing certificate (64 hex digits, not the APK digest).
 - On the VPS, use the deployed issuer to mint a fresh routing JWT scoped to the host's relay ID. For an installation using a key file:
 
