@@ -30,7 +30,7 @@ pub use devices::{
 };
 #[cfg(feature = "test-support")]
 pub use store::load_fixture;
-pub use store::{HARD_MAX_FILE_LEN, Loaded, MAX_FILE_LEN, load};
+pub use store::{HARD_MAX_FILE_LEN, Loaded, MAX_FILE_LEN, load, load_bytes, read_registry};
 pub use writer::{Applied, Change, RegistryWriter, fingerprint};
 
 use gentle_remote_host_signer::{RotationError, SignError};

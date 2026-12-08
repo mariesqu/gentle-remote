@@ -8,7 +8,7 @@ use gentle_remote_host_signer::{SignError, Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{
     Change, Device, DeviceList, HARD_MAX_FILE_LEN, LIST_TAG, MAX_ALLOWLIST_ENTRIES, MAX_FILE_LEN,
-    MAX_LABEL_BYTES, RegistryWriter, WriterError, load,
+    MAX_LABEL_BYTES, RegistryWriter, WriterError, load, load_bytes, read_registry,
 };
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -330,6 +330,28 @@ fn a_fifo_registry_is_refused_without_hanging() {
         Err(e) => panic!("cannot run mkfifo: {e}"),
     }
     assert!(matches!(load(&path).unwrap_err(), WriterError::NotRegular));
+    assert!(matches!(
+        read_registry(&path).unwrap_err(),
+        WriterError::NotRegular
+    ));
+}
+
+#[test]
+fn read_registry_and_load_bytes_are_the_two_halves_of_load() {
+    let (_d, path) = paths();
+    assert!(matches!(
+        read_registry(&path).unwrap_err(),
+        WriterError::Missing
+    ));
+    let signer = SoftwareSigner::generate();
+    RegistryWriter::create(&path, &signer, DeviceList::default()).unwrap();
+    let bytes = read_registry(&path).unwrap();
+    assert_eq!(bytes, std::fs::read(&path).unwrap());
+    assert_eq!(load_bytes(&bytes).unwrap().head, load(&path).unwrap().head);
+    assert!(matches!(
+        load_bytes(b"not a registry"),
+        Err(WriterError::Corrupt(_))
+    ));
 }
 
 // ---- 7. lock path and pre-install check ---------------------------------------------------

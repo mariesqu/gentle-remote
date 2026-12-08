@@ -23,3 +23,4 @@ Target decisions (ADR-0004, 0005 and 0006 are superseded by ADR-0015); implement
 - [Orca module reuse for Gentle Mobile and interop CI](0021-orca-module-reuse.md) (Accepted 2026-12-06; effective at merge; EPIC-4 T2)
 - [Selective reuse of Gentle Shell Desktop remote work](0022-reuse-gentle-shell-remote.md) (Accepted 2026-12-07)
 - [`gentle-remote://` pairing scheme](0023-gentle-remote-pairing-scheme.md) (Accepted 2026-12-08)
+- [A paired phone sees all live sessions on its host](0024-all-sessions-for-a-paired-phone.md) (Proposed 2026-12-08; owner accepts at merge; supersedes the ADR-0010 workspace allowlist for v1)
