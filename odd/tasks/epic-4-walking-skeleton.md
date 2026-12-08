@@ -439,3 +439,5 @@ Blockers hit, in order:
 ### L27
 
 A3 is split. **A3a** (this batch): the debug pairing screen scans the host QR with `expo-camera` (QR only, no microphone) and prefills the code from a `gentle-remote://pair` or `orca://pair` deep link; neither ever connects automatically, the user taps CONNECT. **A3b** (head pinning and reconciling `unconfirmed` keys against `host.info` with `include_head`) waits for a post-pairing host session (T8+).
+
+Phone check (2026-12-08, A22, Wi-Fi, self-hosted relay): the operator ran `gentle-remote pair`, tapped Scan QR on the phone and pointed it at the host's QR on screen. The code field filled, CONNECT reached `awaiting host confirmation`, and the operator confirmed, so the phone activated again (`activated (head 3, digest …)`). No pairing link or code appeared in the app log. Follow-up: the registry now holds two entries for the same A22 (heads 2 and 3); remove the older one once a revoke command exists.
