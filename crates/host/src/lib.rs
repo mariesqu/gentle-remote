@@ -1,3 +1,4 @@
+pub mod init;
 mod pair_commit;
 pub mod pair_session;
 pub mod pair_transport;

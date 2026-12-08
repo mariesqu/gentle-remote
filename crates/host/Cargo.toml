@@ -41,7 +41,7 @@ url = "2"
 zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "termios"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "termios"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["process", "pty"] }
@@ -49,6 +49,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["process", "
 [dev-dependencies]
 gentle-remote-attestation = { path = "../attestation", features = ["test-support"] }
 gentle-remote-e2ee = { path = "../e2ee", features = ["test-support"] }
+gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
 gentle-remote-issuer = { path = "../issuer", features = ["test-helpers"] }
 p256.workspace = true
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring"] }

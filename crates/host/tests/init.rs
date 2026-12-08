@@ -1,0 +1,156 @@
+#![cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+use gentle_remote_host::init::init;
+use gentle_remote_host_identity::HostIdentityStore;
+use gentle_remote_host_signer::{PassphrasePrompt, PassphraseSigner, SignError, Signer};
+use gentle_remote_host_trust::StartCheck;
+use zeroize::Zeroizing;
+
+const PHRASE: &str = "correct fixture phrase";
+
+struct Script(Vec<&'static str>);
+
+impl PassphrasePrompt for Script {
+    fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+        if self.0.is_empty() {
+            return Err(SignError::Cancelled);
+        }
+        Ok(Zeroizing::new(self.0.remove(0).into()))
+    }
+}
+
+fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn init_creates_files_that_pairs_start_check_accepts() {
+    let dir = private_dir();
+    let (id, signer, registry) = (
+        dir.path().join("id"),
+        dir.path().join("signer"),
+        dir.path().join("registry"),
+    );
+    // Two answers only: the genesis signature reuses the confirmed passphrase.
+    let created = init(
+        &id,
+        &signer,
+        &registry,
+        Box::new(Script(vec![PHRASE, PHRASE])),
+    )
+    .unwrap();
+    let opened = PassphraseSigner::open(&signer, Box::new(Script(vec![]))).unwrap();
+    let start = StartCheck::run(&registry, &opened.public_key()).unwrap();
+    assert_eq!(start.head.counter(), created.counter);
+    assert_eq!(created.counter, 1);
+    assert_eq!(
+        created.digest_prefix,
+        hex::encode(start.head.digest())[..12]
+    );
+    let keys = HostIdentityStore::new(&id).load().unwrap();
+    let relay = gentle_remote_relay::HostIdentity::from_keys(keys);
+    assert_eq!(created.relay_host_id, relay.relay_host_id());
+    for path in [&id, &signer, &registry] {
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        assert!(
+            !fs::read(path)
+                .unwrap()
+                .windows(PHRASE.len())
+                .any(|w| w == PHRASE.as_bytes())
+        );
+    }
+    assert!(!format!("{created:?}").contains(PHRASE));
+    assert_eq!(
+        names(dir.path()),
+        ["id", "registry", "registry.lock", "signer"]
+    );
+}
+
+#[test]
+fn mismatched_confirmation_leaves_no_files() {
+    let dir = private_dir();
+    let error = init(
+        &dir.path().join("id"),
+        &dir.path().join("signer"),
+        &dir.path().join("registry"),
+        Box::new(Script(vec![PHRASE, "another fixture phrase"])),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "init failed: passphrases did not match; no files were created"
+    );
+    assert!(names(dir.path()).is_empty());
+}
+
+#[test]
+fn failure_after_signer_creation_removes_only_created_files() {
+    let dir = private_dir();
+    // A directory at the registry's lock path fails the second step, after the signer exists.
+    let blocker = dir.path().join("registry.lock");
+    fs::create_dir(&blocker).unwrap();
+    let error = init(
+        &dir.path().join("id"),
+        &dir.path().join("signer"),
+        &dir.path().join("registry"),
+        Box::new(Script(vec![PHRASE, PHRASE])),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "init failed: could not create approved device registry; the files it created were removed"
+    );
+    assert_eq!(names(dir.path()), ["registry.lock"]);
+    assert!(blocker.is_dir());
+}
+
+#[test]
+fn existing_targets_are_refused_unchanged_before_prompting() {
+    for existing in ["id", "signer", "registry"] {
+        let dir = private_dir();
+        let path = dir.path().join(existing);
+        fs::write(&path, b"trust").unwrap();
+        let error = init(
+            &dir.path().join("id"),
+            &dir.path().join("signer"),
+            &dir.path().join("registry"),
+            Box::new(Script(vec![])),
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("refusing to overwrite existing file"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"trust");
+        assert_eq!(names(dir.path()), [existing]);
+    }
+}
+
+#[test]
+fn loose_parent_directory_is_refused() {
+    for mode in [0o770, 0o707, 0o777] {
+        let dir = private_dir();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        let error = init(
+            &dir.path().join("id"),
+            &dir.path().join("signer"),
+            &dir.path().join("registry"),
+            Box::new(Script(vec![])),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("target directory must"), "{error}");
+        assert!(names(dir.path()).is_empty());
+    }
+}

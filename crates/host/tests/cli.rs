@@ -199,3 +199,63 @@ async fn blocked_stderr_after_offer_timeout_is_bounded_and_cancellable() {
         assert_eq!(status.code(), Some(code));
     }
 }
+
+#[cfg(unix)]
+fn init_args(dir: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gentle-remote"));
+    cmd.arg("init")
+        .arg("--identity-file")
+        .arg(dir.join("identity"))
+        .arg("--signer-file")
+        .arg(dir.join("signer"))
+        .arg("--registry-file")
+        .arg(dir.join("registry"));
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn init_refuses_existing_target_leaving_it_unchanged() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.path().join("signer"), b"trust").unwrap();
+    let out = init_args(dir.path()).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let expected = format!(
+        "refusing to overwrite existing file: {}\n",
+        dir.path().join("signer").display()
+    );
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), expected);
+    assert_eq!(fs::read(dir.path().join("signer")).unwrap(), b"trust");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn init_refuses_loose_parent_directory() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+    let out = init_args(dir.path()).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"target directory must exist, be owned by you and not be group- or world-writable\n"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn init_requires_every_path_argument() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+        .args(["init", "--identity-file", "a", "--signer-file", "b"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.starts_with("error: the following required arguments were not provided:\n  --registry-file <REGISTRY_FILE>\n"), "{stderr}");
+}
