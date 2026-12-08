@@ -1,6 +1,47 @@
 import { useEffect, useState } from 'react'
-import { Text, View } from 'react-native'
+import { Button, Text, TextInput, View } from 'react-native'
 import { runSelfCheck } from './self-check'
+
+function PairingDebug() {
+  const [code, setCode] = useState('')
+  const [status, setStatus] = useState('')
+  const connecting = status === 'connecting'
+  async function pair() {
+    setCode('')
+    setStatus('connecting')
+    const transport = await import('./pairing-transport').catch(() => null)
+    if (!transport) {
+      setStatus('Could not load pairing transport')
+      return
+    }
+    try {
+      const session = await transport.connectPairing(code)
+      // This check stops at admission. Registration will own the session in A2.
+      session.close()
+      setStatus('admitted')
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not establish secure pairing')
+    }
+  }
+  return (
+    <View style={{ width: '90%', gap: 4 }}>
+      <Text accessibilityRole="header">Debug: pairing transport</Text>
+      <TextInput
+        accessibilityLabel="Paste pairing code"
+        placeholder="Paste pairing code"
+        value={code}
+        onChangeText={setCode}
+        editable={!connecting}
+        autoCapitalize="none"
+        autoComplete="off"
+        autoCorrect={false}
+        secureTextEntry
+      />
+      <Button title="Connect" disabled={connecting || !code.trim()} onPress={() => void pair()} />
+      <Text accessibilityLiveRegion="polite">{status}</Text>
+    </View>
+  )
+}
 
 export function App() {
   const [status, setStatus] = useState('Checking…')
@@ -26,6 +67,7 @@ export function App() {
           <Text accessibilityLiveRegion="polite">{keystoreStatus}</Text>
         </View>
       )}
+      {__DEV__ && <PairingDebug />}
     </View>
   )
 }
