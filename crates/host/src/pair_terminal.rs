@@ -143,15 +143,21 @@ impl PairTerminalPrompt {
     }
 }
 
-#[test]
-fn pty_prompts_discard_typeahead_and_restore_flags_on_eof_or_peer_loss() {
+#[cfg(test)]
+use rustix::process::Signal;
+
+#[tokio::test]
+async fn pty_prompts_discard_typeahead_and_restore_flags_on_abort() {
     for (secret, lose_peer) in [(true, false), (true, true), (false, false), (false, true)] {
-        exercise_prompt(secret, lose_peer);
+        exercise_prompt(secret, lose_peer, None).await;
+    }
+    for signal in [Signal::TERM, Signal::HUP] {
+        exercise_prompt(true, false, Some(signal)).await;
     }
 }
 
 #[cfg(test)]
-fn exercise_prompt(secret: bool, lose_peer: bool) {
+async fn exercise_prompt(secret: bool, lose_peer: bool, termination: Option<Signal>) {
     use rustix::{
         fs::fcntl_setfl,
         pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
@@ -197,7 +203,28 @@ fn exercise_prompt(secret: bool, lose_peer: bool) {
         }
     };
     wait_for(&mut master, "test pairing");
-    if lose_peer {
+    if let Some(signal) = termination {
+        use rustix::process::{getpid, kill_process};
+        use tokio::signal::unix::{SignalKind, signal as listen};
+        assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));
+        let _prevent_default = listen(SignalKind::from_raw(signal.as_raw())).unwrap();
+        let stop = super::cancellation();
+        tokio::pin!(stop);
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        master.write_all(b"partial").unwrap();
+        kill_process(getpid(), signal).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), stop)
+            .await
+            .expect("termination not routed");
+        let installing = std::cell::Cell::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        std::fs::write(&registry, b"original").unwrap();
+        let work = async { std::fs::write(&registry, b"changed").map_err(|e| e.to_string()) };
+        assert!(super::interrupted(&installing, event, work).await.is_none());
+        assert_eq!(std::fs::read(&registry).unwrap(), b"original");
+        drop(guard);
+    } else if lose_peer {
         master.write_all(b"partial").unwrap();
         guard.0.disconnected.store(true, Ordering::Relaxed);
         if secret {

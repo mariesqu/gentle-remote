@@ -160,6 +160,24 @@ impl ConfirmPrompt for Prompt {
         }
     }
 }
+// The activation thread owns the consent prompt until it leaves the worker closure.
+struct TrackedConsent {
+    prompt: Prompt,
+    _worker: tokio::sync::oneshot::Sender<()>,
+}
+
+impl ConfirmPrompt for TrackedConsent {
+    fn confirm(
+        &mut self,
+        fingerprint: &Fingerprint,
+        label: &str,
+        level: ClaimedSecurityLevel,
+        verified: bool,
+    ) -> Result<bool, PromptFailed> {
+        self.prompt.confirm(fingerprint, label, level, verified)
+    }
+}
+
 impl PassphrasePrompt for Prompt {
     fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
         match self.0 {
@@ -367,6 +385,11 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                     ),
                     _ => (Prompt(answer, None), Prompt(answer, None)),
                 };
+                let (worker, done) = tokio::sync::oneshot::channel();
+                let consent = TrackedConsent {
+                    prompt: consent,
+                    _worker: worker,
+                };
                 let signer = PassphraseSigner::open(&signer_path, Box::new(pass)).unwrap();
                 let installing = std::cell::Cell::new(false);
                 let (result, phone) = within(10, "activate pairing", async {
@@ -406,6 +429,9 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                 })
                 .await;
                 drop(release);
+                within(10, "activation worker shutdown", done)
+                    .await
+                    .unwrap_err();
                 let loaded = load(&registry).unwrap();
                 drop(data);
                 if answer == Answer::Yes {
@@ -444,6 +470,9 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                         loaded.head.counter(),
                         initial.0 + u64::from(answer == Answer::Intervening)
                     );
+                    if answer != Answer::Intervening {
+                        assert_eq!(loaded.head.digest(), &initial.1);
+                    }
                     assert!(loaded.devices.devices().is_empty());
                     if let Some(mut phone) = phone {
                         assert!(
