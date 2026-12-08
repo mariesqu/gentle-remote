@@ -120,10 +120,16 @@ function fixture(mode, change = {}, respond) {
   }
 }
 
-for (const format of ['raw', 'orca://pair']) {
+const wrap = {
+  raw: (code) => code,
+  'orca://pair': (code) => `orca://pair?code=${code}`,
+  'gentle-remote://pair': (code) => `gentle-remote://pair?code=${code}`,
+  'GENTLE-REMOTE://pair (padded)': (code) => `  GENTLE-REMOTE://pair?code=${code}  `,
+}
+for (const format of Object.keys(wrap)) {
   test(`admits a ${format} offer and exchanges sealed binary JSON`, async () => {
     const f = fixture()
-    const session = await connectPairing(format === 'raw' ? f.code : `orca://pair?code=${f.code}`, f.options)
+    const session = await connectPairing(wrap[format](f.code), f.options)
     try {
       assert.equal(session.transcriptHash, f.hash())
       session.send({ method: 'host.info' })
@@ -135,6 +141,19 @@ for (const format of ['raw', 'orca://pair']) {
     await assert.rejects(session.receive(), { message: 'Pairing connection closed' })
   })
 }
+
+test('rejects a gentle-remote URL with a wrong host or a bad leading code before dialing', async () => {
+  const f = fixture()
+  for (const input of [
+    `gentle-remote://pairing?code=${f.code}`,
+    `gentle-remote://pair/x?code=${f.code}`,
+    `gentle-remote://pair?code=!!!&code=${f.code}`,
+    'gentle-remote://pair',
+  ]) {
+    await assert.rejects(connectPairing(input, f.options), { message: 'Invalid or expired mobile relay pairing code' }, input)
+  }
+  assert.equal(f.dials, 0)
+})
 
 for (const change of [{ v: 1 }, { relay: undefined }, { scope: 'runtime' }, { scope: undefined }]) {
   test(`rejects unsupported offer ${JSON.stringify(Object.keys(change))}: ${Object.values(change)[0]}`, async () => {

@@ -56,6 +56,8 @@ The local host–bridge channel uses the implemented, mandatory [ADR-0018 shared
 
 ## Provisional pairing envelope (T6)
 
+The pairing link is `gentle-remote://pair?code=<Orca v2 offer code>` ([ADR-0023](adr/0023-gentle-remote-pairing-scheme.md)); the offer payload is Orca's, unchanged, and parsers also accept legacy `orca://pair?code=` and a raw code.
+
 This envelope is only for the outbound pairing attempt; it is **not** the final EPIC-5 schema. The preserved first data frame is the Orca E2EE v2 hello; the host replies with the v2 ready text frame. Subsequent messages are E2EE v2 binary frames, with incoming sealed frames capped at 256 KiB. The invite deadline bounds admission and attestation. The first sealed payload is the app invite token as UTF-8, not the relay routing credential. Spending it binds the pending device to the E2EE transcript. The host replies with `{"result":{"status":"admitted"}}` or closes on invalid admission.
 
 Send one UTF-8 JSON request at a time: `{"method":"…","params":{…}}`. The reply is `{"result":…}` or `{"error":"unauthorized"}` for refused calls. Pending `host.info` ignores its parameters and returns `versions`, `features`, and only the approved registry `head` (`counter` and lowercase hex `digest`), never any records. No session method is reachable.

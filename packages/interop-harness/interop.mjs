@@ -41,7 +41,11 @@ try {
     'mobile/src/transport/encryption/mobile-paired-e2ee-primitives.ts')
   const { createPairedE2EEClientHandshake } = await load(
     'src/shared/remote-runtime/e2ee/paired-e2ee-client-handshake.ts')
-  const offer = parsePairingCode(process.env.GENTLE_REMOTE_TEST_OFFER)
+  // ADR-0023: the host wraps the unchanged Orca v2 offer in gentle-remote://; as the app does,
+  // rewrite only that scheme so Orca's own parser still validates the URL and the payload.
+  const link = process.env.GENTLE_REMOTE_TEST_OFFER ?? ''
+  assert.match(link, /^gentle-remote:\/\//i, 'the Rust host must emit the gentle-remote:// wrapper')
+  const offer = parsePairingCode(`orca://${link.slice('gentle-remote://'.length)}`)
   assert.ok(offer, 'Orca must parse the Rust offer')
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
   const spki = publicKey.export({ format: 'der', type: 'spki' }).toString('base64')
