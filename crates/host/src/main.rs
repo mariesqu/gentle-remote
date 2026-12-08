@@ -34,7 +34,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Pair an attested phone with local confirmation and a signed trust change.
-    /// Local pairing prompts require Unix.
+    /// Local pairing prompts require Linux or macOS.
     Pair {
         /// Canonical HTTPS relay origin, with no path or trailing slash.
         #[arg(long)]
@@ -156,9 +156,7 @@ async fn run(
     installing: &Cell<bool>,
     terminal_loss: &Cell<Option<&'static str>>,
 ) -> Result<(), String> {
-    if !cfg!(unix) {
-        return Err("pairing prompts are not supported on this platform yet".into());
-    }
+    check_platform(cfg!(unix) && prompts_supported())?;
     let Command::Pair {
         relay_origin,
         relay_token_file,
@@ -260,13 +258,33 @@ async fn run(
         let _ = timeout(Duration::from_secs(2), control.shutdown()).await;
     }
     timeout(Duration::from_secs(2), pair_transport::display(move || {
-        writeln!(io::stdout(), "Committed registry head: {counter} {}", &digest[..12])
+        io::stdout().write_all(pairing_report(counter, &digest, replied).as_bytes())
     })).await.ok().and_then(Result::ok)
         .ok_or("pairing committed but could not print registry head; check the registry before re-running pair")?;
     if !replied {
         return Err("pairing committed but activation reply delivery is uncertain; check the registry before re-running pair".into());
     }
     Ok(())
+}
+
+fn check_platform(supported: bool) -> Result<(), String> {
+    if supported {
+        return Ok(());
+    }
+    Err("pairing prompts are not supported on this platform yet".into())
+}
+
+// Writing the sealed reply proves only a local write, so never claim phone delivery.
+fn pairing_report(counter: u64, digest: &str, replied: bool) -> String {
+    let head = format!("Committed registry head: {counter} {}\n", &digest[..12]);
+    let sent =
+        "Activation sent. Delivery is confirmed only when the phone shows its paired state.\n";
+    if replied { head + sent } else { head }
+}
+
+/// Hidden prompts need the Linux or macOS VEOL disable value (rustix lacks _POSIX_VDISABLE).
+fn prompts_supported() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 async fn report_error(message: String) -> ExitCode {
@@ -286,6 +304,28 @@ async fn interrupted(
         let unavailable = "could not listen for cancellation";
         signal.err().map(|_| Err(unavailable.into()))
     }
+}
+
+#[test]
+fn pairing_reports_activation_as_sent_not_confirmed() {
+    let digest = "ab".repeat(32);
+    assert_eq!(
+        pairing_report(7, &digest, true),
+        "Committed registry head: 7 abababababab\nActivation sent. Delivery is confirmed only when the phone shows its paired state.\n"
+    );
+    assert_eq!(
+        pairing_report(7, &digest, false),
+        "Committed registry head: 7 abababababab\n"
+    );
+}
+
+#[test]
+fn unsupported_platforms_are_refused_with_the_same_message() {
+    assert_eq!(check_platform(true), Ok(()));
+    assert_eq!(
+        check_platform(false),
+        Err("pairing prompts are not supported on this platform yet".into())
+    );
 }
 
 #[tokio::test]

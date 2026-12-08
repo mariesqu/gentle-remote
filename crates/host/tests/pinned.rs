@@ -103,6 +103,7 @@ async fn aborted_prompts_never_activate_or_change_trust() {
         Answer::Wrong,
         Answer::LostConsent,
         Answer::LostPass,
+        Answer::LostControl,
         Answer::Intervening,
     ] {
         splice(false, false, Some(Attest::Activate(answer))).await;
@@ -120,6 +121,7 @@ enum Answer {
     Wrong,
     LostConsent,
     LostPass,
+    LostControl,
     Intervening,
 }
 
@@ -183,7 +185,7 @@ impl PassphrasePrompt for Prompt {
         match self.0 {
             Answer::EofPass | Answer::InterruptPass => Err(SignError::Cancelled),
             Answer::Wrong => Ok(Zeroizing::new("incorrect fixture phrase".into())),
-            Answer::LostPass | Answer::Intervening => {
+            Answer::LostPass | Answer::LostControl | Answer::Intervening => {
                 self.block();
                 Ok(Zeroizing::new("correct fixture phrase".into()))
             }
@@ -207,7 +209,7 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
     let provider = common::KeyProvider::new(&fx.issuer.store, &host, ttl);
     let cfg = ControlConfig {
         silence_timeout: Duration::from_secs(match attestation {
-            Some(Attest::LoseControl) => 4,
+            Some(Attest::LoseControl | Attest::Activate(Answer::LostControl)) => 4,
             _ => 17,
         }),
         refresh_min_interval: Duration::from_secs(1),
@@ -379,7 +381,7 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                         Prompt(answer, Some((entered, hold))),
                         Prompt(Answer::Yes, None),
                     ),
-                    Answer::LostPass | Answer::Intervening => (
+                    Answer::LostPass | Answer::LostControl | Answer::Intervening => (
                         Prompt(Answer::Yes, None),
                         Prompt(answer, Some((entered, hold))),
                     ),
@@ -416,6 +418,10 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                                 w.apply(Change::Rotate { new_key, proof }).unwrap();
                                 before = std::fs::read(&registry).unwrap();
                                 drop(release.take());
+                                Some(phone)
+                            } else if answer == Answer::LostControl {
+                                // Control dies by silence while the prompt is held; data stays open.
+                                observed.await.unwrap();
                                 Some(phone)
                             } else if matches!(answer, Answer::LostConsent | Answer::LostPass) {
                                 observed.await.unwrap();
@@ -457,6 +463,8 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                             "confirmation prompt failed"
                         }
                         Answer::EofPass | Answer::InterruptPass => "passphrase prompt cancelled",
+                        // The passphrase prompt is still held when activation returns.
+                        Answer::LostControl => "relay control connection lost during pairing",
                         Answer::Wrong => "signer could not authenticate the passphrase",
                         Answer::Intervening => {
                             "registry changed since the phone was shown it; re-run pair"
