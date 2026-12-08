@@ -22,3 +22,4 @@ Target decisions (ADR-0004, 0005 and 0006 are superseded by ADR-0015); implement
 - [Device authentication and revocation](0020-device-authentication-and-revocation.md) (Proposed; owner accepts at merge; host libraries implemented in this PR. [Amendment 1](0020-device-authentication-and-revocation.md#amendment-1-2026-12-07-epic-4-q5-p-256-connection-device-proof): Accepted 2026-12-07, effective at merge.)
 - [Orca module reuse for Gentle Mobile and interop CI](0021-orca-module-reuse.md) (Accepted 2026-12-06; effective at merge; EPIC-4 T2)
 - [Selective reuse of Gentle Shell Desktop remote work](0022-reuse-gentle-shell-remote.md) (Accepted 2026-12-07)
+- [`gentle-remote://` pairing scheme](0023-gentle-remote-pairing-scheme.md) (Accepted 2026-12-08)

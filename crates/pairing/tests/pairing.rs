@@ -49,8 +49,9 @@ fn fixture_host_id_matches_e2ee_derivation() {
 
 #[test]
 fn encodes_byte_identical_to_orca() {
+    // Only the URL wrapper is Gentle's; the payload is Orca's v2 offer.
     let url = fixture_offer().encode().unwrap();
-    assert_eq!(url, format!("orca://pair?code={FIXTURE_CODE}"));
+    assert_eq!(url, format!("gentle-remote://pair?code={FIXTURE_CODE}"));
 }
 
 #[test]
@@ -690,4 +691,30 @@ fn canonical_ipv4_origins_are_accepted_and_other_numeric_hosts_rejected() {
         );
     }
     assert!(mutated(|v| v["relay"]["cellUrl"] = "https://127.0.0.1:443".into()).is_err());
+}
+
+#[test]
+fn gentle_remote_scheme_is_strict_like_orca() {
+    let want = fixture_offer();
+    for input in [
+        format!("gentle-remote://pair?code={FIXTURE_CODE}"),
+        format!("gentle-remote://pair/?code={FIXTURE_CODE}"),
+        format!("gentle-remote://pair#{FIXTURE_CODE}"),
+        format!("gentle-remote://pair?code={FIXTURE_CODE}&code=!!!"),
+        format!("GENTLE-REMOTE://PAIR?code={FIXTURE_CODE}"),
+        format!("  gentle-remote://pair?code={FIXTURE_CODE}  "),
+    ] {
+        assert_eq!(parse_pairing_code(&input, NOW).unwrap(), want, "{input}");
+    }
+    for input in [
+        format!("gentle-remote://pairing?code={FIXTURE_CODE}"),
+        format!("gentle-remote://pair/x?code={FIXTURE_CODE}"),
+        format!("gentle-remote://pair?code=!!!#{FIXTURE_CODE}"),
+        "gentle-remote://pair".to_string(),
+        "gentle-remote://".to_string(),
+        "gentle-remote://pair#".to_string(),
+        "gentle-remote://pair?code=".to_string(),
+    ] {
+        assert!(parse_pairing_code(&input, NOW).is_err(), "{input}");
+    }
 }

@@ -215,7 +215,8 @@ impl PairingOffer {
         }
     }
 
-    /// `orca://pair?code=<unpadded base64url JSON>`. Like Orca's encoder this validates
+    /// `gentle-remote://pair?code=<unpadded base64url JSON>` (ADR-0023: only the wrapper
+    /// differs from Orca's `orca://`; the payload is unchanged). Like Orca's encoder this validates
     /// first; the expiry window is not checked here (a host builds it from its own clock).
     pub fn encode(&self) -> Result<String, OfferError> {
         self.validate(None)?;
@@ -224,7 +225,7 @@ impl PairingOffer {
         if code.len() > CODE_MAX {
             return bad("offer exceeds safe size");
         }
-        Ok(format!("orca://pair?code={code}"))
+        Ok(format!("{GENTLE_SCHEME}pair?code={code}"))
     }
 
     fn validate(&self, now_ms: Option<u64>) -> Result<(), OfferError> {
@@ -361,18 +362,28 @@ fn is_canonical_https_origin(s: &str) -> bool {
     host_ok && port_ok
 }
 
-/// Accepts `orca://pair?code=...`, `orca://pair/?code=...`, the `#code` fragment form and
-/// a bare code, as the Orca mobile app does (`mobile/src/pairing/pairing.ts:55-71`).
+const GENTLE_SCHEME: &str = "gentle-remote://";
+const ORCA_SCHEME: &str = "orca://";
+
+/// Accepts `gentle-remote://pair?code=...`, the legacy `orca://pair?code=...`,
+/// `.../pair/?code=...`, the `#code` fragment form and a bare code, as the Orca mobile app
+/// does for its scheme (`mobile/src/pairing/pairing.ts:55-71`). Both schemes are matched
+/// case-insensitively, like Orca's `/^orca:\/\//i`, and share one strict URL parser.
 pub fn parse_pairing_code(input: &str, now_ms: u64) -> Result<PairingOffer, OfferError> {
     if input.len() > INPUT_MAX {
         return bad("input exceeds safe size");
     }
     let trimmed = input.trim();
-    let code = match trimmed
-        .get(..7)
-        .filter(|p| p.eq_ignore_ascii_case("orca://"))
-    {
-        Some(_) => extract_code(&trimmed[7..])?,
+    let prefix_len = [GENTLE_SCHEME, ORCA_SCHEME]
+        .into_iter()
+        .find(|s| {
+            trimmed
+                .get(..s.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(s))
+        })
+        .map(str::len);
+    let code = match prefix_len {
+        Some(n) => extract_code(&trimmed[n..])?,
         None => trimmed,
     };
     decode_code(code, now_ms)
@@ -382,7 +393,7 @@ fn extract_code(rest: &str) -> Result<&str, OfferError> {
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (host, tail) = rest.split_at(auth_end);
     if !host.eq_ignore_ascii_case("pair") {
-        return bad("not an orca://pair url");
+        return bad("not a pairing url");
     }
     let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
     if !matches!(&tail[..path_end], "" | "/") {
