@@ -16,7 +16,9 @@ use std::{
 use gentle_remote_host_signer::{PassphrasePrompt, SignError};
 use rustix::{
     fs::OFlags,
-    termios::{LocalModes, OptionalActions, QueueSelector, tcflush, tcgetattr, tcsetattr},
+    termios::{
+        LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, tcflush, tcgetattr, tcsetattr,
+    },
 };
 use zeroize::Zeroizing;
 
@@ -80,6 +82,14 @@ impl PairTerminalPrompt {
         let original = tcgetattr(&tty).map_err(std::io::Error::from)?;
         let mut hidden = original.clone();
         if secret {
+            // rustix does not expose _POSIX_VDISABLE. Fail closed on other targets.
+            let disabled = match std::env::consts::OS {
+                "linux" => 0,
+                "macos" => 0xff,
+                _ => return Err(SignError::Io(std::io::ErrorKind::Unsupported.into())),
+            };
+            hidden.special_codes[SpecialCodeIndex::VEOL] = disabled;
+            hidden.special_codes[SpecialCodeIndex::VEOL2] = disabled;
             hidden
                 .local_modes
                 .remove(LocalModes::ECHO | LocalModes::ECHONL);
@@ -103,12 +113,17 @@ impl PairTerminalPrompt {
                     let _ = writeln!(tty, "{notice} Press Enter or Ctrl-C.");
                 }
                 match tty.read(&mut *bytes) {
-                    Ok(_) if disconnected() => return Err(SignError::Cancelled),
-                    Ok(n) if n > 0 && bytes[n - 1] == b'\n' => {
+                    Ok(0) => return Err(SignError::Cancelled),
+                    Ok(n) if bytes[n - 1] == b'\n' => {
+                        if disconnected() {
+                            return Err(SignError::Cancelled);
+                        }
                         let value = std::str::from_utf8(&bytes[..n - 1])
                             .map_err(|_| SignError::Cancelled)?;
                         return Ok(Zeroizing::new(value.to_owned()));
                     }
+                    // A canonical read can return a partial chunk without ending the input.
+                    Ok(_) if disconnected() => continue,
                     Ok(_) => return Err(SignError::Cancelled),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(20))
@@ -140,7 +155,6 @@ fn exercise_prompt(secret: bool, lose_peer: bool) {
     use rustix::{
         fs::fcntl_setfl,
         pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
-        termios::SpecialCodeIndex,
     };
     use std::{ffi::OsStr, fs::File, os::unix::ffi::OsStrExt, thread, time::Instant};
 
@@ -161,6 +175,8 @@ fn exercise_prompt(secret: bool, lose_peer: bool) {
     let echo = LocalModes::ECHO | LocalModes::ECHONL;
     original.local_modes.insert(echo);
     original.special_codes[SpecialCodeIndex::VEOF] = 4;
+    original.special_codes[SpecialCodeIndex::VEOL] = b'#';
+    original.special_codes[SpecialCodeIndex::VEOL2] = b'@';
     tcsetattr(&slave, OptionalActions::Now, &original).unwrap();
 
     if !secret {
@@ -187,7 +203,21 @@ fn exercise_prompt(secret: bool, lose_peer: bool) {
         if secret {
             wait_for(&mut master, "the passphrase will not be used");
             assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));
-            master.write_all(b"remainder\n").unwrap();
+            master.write_all(b"abc#def@ghi").unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                !worker.is_finished(),
+                "alternate EOL ended the hidden prompt"
+            );
+            // A VEOF with buffered bytes can release a nonempty partial read.
+            master.write_all(b"\x04").unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                !worker.is_finished(),
+                "partial read ended the hidden prompt"
+            );
+            assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));
+            master.write_all(b"\n").unwrap();
         }
     } else if secret {
         assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));
@@ -208,5 +238,7 @@ fn exercise_prompt(secret: bool, lose_peer: bool) {
         assert!(result.is_ok_and(|answer| answer.as_str() == "no"));
     }
     let restored = tcgetattr(&slave).unwrap();
+    assert_eq!(restored.special_codes[SpecialCodeIndex::VEOL], b'#');
+    assert_eq!(restored.special_codes[SpecialCodeIndex::VEOL2], b'@');
     assert_eq!(format!("{restored:?}"), format!("{original:?}"));
 }
