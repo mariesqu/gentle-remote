@@ -1,7 +1,7 @@
 #![cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-use gentle_remote_host::init::init;
+use gentle_remote_host::init::{Control, init, init_with};
 use gentle_remote_host_identity::HostIdentityStore;
 use gentle_remote_host_signer::{PassphrasePrompt, PassphraseSigner, SignError, Signer};
 use gentle_remote_host_trust::StartCheck;
@@ -136,6 +136,53 @@ fn existing_targets_are_refused_unchanged_before_prompting() {
         assert_eq!(fs::read(&path).unwrap(), b"trust");
         assert_eq!(names(dir.path()), [existing]);
     }
+}
+
+#[test]
+fn identity_step_failure_removes_signer_registry_and_lock() {
+    let dir = private_dir();
+    // The identity's temp name is longer than the file system allows; the name itself is not.
+    let long = dir.path().join("i".repeat(240));
+    let error = init(
+        &long,
+        &dir.path().join("signer"),
+        &dir.path().join("registry"),
+        Box::new(Script(vec![PHRASE, PHRASE])),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "init failed: could not create host identity; the files it created were removed"
+    );
+    assert!(names(dir.path()).is_empty());
+}
+
+struct StopAfterConfirm(Control);
+
+impl PassphrasePrompt for StopAfterConfirm {
+    fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+        self.0.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(Zeroizing::new(PHRASE.into()))
+    }
+}
+
+#[test]
+fn stop_request_ends_at_the_next_step_and_cleans_up() {
+    let dir = private_dir();
+    let control = Control::default();
+    let error = init_with(
+        &dir.path().join("id"),
+        &dir.path().join("signer"),
+        &dir.path().join("registry"),
+        Box::new(StopAfterConfirm(control.clone())),
+        &control,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "init failed: interrupted; the files it created were removed"
+    );
+    assert!(names(dir.path()).is_empty());
 }
 
 #[test]
