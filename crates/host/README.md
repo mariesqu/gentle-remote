@@ -36,3 +36,7 @@ Scan the QR or enter its text below it. Treat both as credentials: do not pipe
 or record this output. The app invite is single-use and valid for at most five
 minutes, limited by the relay deadline. Once finished, dispose of the token file
 privately. For the ignored integration test, see [relay-it](../relay-it/README.md).
+
+Behind a corporate TLS-inspecting proxy (for example Zscaler), relay TLS trusts the
+operating system store, so no extra configuration is needed when the proxy's root is
+installed in the OS. Explicit `HTTPS_PROXY` support is not implemented yet.
