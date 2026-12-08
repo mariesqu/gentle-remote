@@ -11,13 +11,14 @@ registerHooks({
   resolve(name, context, next) {
     if (name.startsWith('@orca-mobile/')) return next(new URL(name.slice(13) + '.ts', mobile).href, context)
     if (name.startsWith('@orca-shared/')) return next(new URL(name.slice(13) + '.ts', shared).href, context)
-    if (!context.parentURL?.startsWith(pin.href)) return next(name, context)
+    if (name === 'expo-modules-core') return next('data:text/javascript,export const requireNativeModule = () => globalThis.pairingKeys', context)
+    if (name === '@react-native-async-storage/async-storage') return next('data:text/javascript,export default globalThis.pairingStorage', context)
     if (name === 'expo-crypto') {
       return next('data:text/javascript,export { randomBytes as getRandomBytes } from "node:crypto"', context)
     }
-    if (!name.startsWith('.')) return next(name, { ...context, parentURL: import.meta.url })
+    if (!name.startsWith('.')) return next(name, context.parentURL?.startsWith(pin.href) ? { ...context, parentURL: import.meta.url } : context)
     try { return next(name, context) } catch (error) {
-      if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || name.endsWith('.ts')) throw error
       return next(name + '.ts', context)
     }
   },
@@ -30,7 +31,7 @@ const { openMobileE2EEV2Frame, sealMobileE2EEV2Frame } = await import('@orca-sha
 const admission = { result: { status: 'admitted' } }
 const refusal = { error: 'unauthorized' }
 const key = crypto.generateKeyPair()
-function fixture(mode, change = {}) {
+function fixture(mode, change = {}, respond) {
   const offer = {
     v: 2, scope: 'mobile', endpoint: 'https://unused.example', deviceToken: 'app-invite-fixture',
     publicKeyB64: crypto.encodeBase64(key.publicKey),
@@ -81,9 +82,13 @@ function fixture(mode, change = {}) {
           frame: new Uint8Array(frame), key: keys.mobileToDesktopKey, sessionId: keys.sessionId,
           direction: 'mobile-to-desktop', payloadKind: 'binary', expectedCounter: counter, openSecretbox: crypto.openSecretbox,
         })
-        assert.equal(new TextDecoder().decode(plaintext), current === 2 ? offer.deviceToken : '{"method":"host.info"}')
+        const request = new TextDecoder().decode(plaintext)
+        if (current === 2) assert.equal(request, offer.deviceToken)
+        else if (!respond) assert.equal(request, '{"method":"host.info"}')
         if (current > 2 && mode === 'replyTimeout') return
-        const payload = new TextEncoder().encode(JSON.stringify(current === 2 && mode !== 'refused' ? admission : refusal))
+        const reply = current > 2 && respond ? respond(JSON.parse(request), current - 3)
+          : current === 2 && mode !== 'refused' ? admission : refusal
+        const payload = new TextEncoder().encode(JSON.stringify(reply))
         emit(sealMobileE2EEV2Frame({
           payload, key: keys.desktopToMobileKey, sessionId: keys.sessionId, direction: 'desktop-to-mobile',
           payloadKind: 'binary', counter, sealSecretbox: crypto.sealSecretbox,
@@ -193,3 +198,92 @@ test('a missing application reply times out and closes the session', async () =>
   await assert.rejects(session.receive(), { message: 'Pairing reply timed out' })
   assert.equal(f.closes, 1)
 })
+
+const fingerprint = Array(16).fill('abcd').join(' ')
+const challenges = [Buffer.alloc(32, 251), Buffer.alloc(32, 255)]
+const fixtureKey = i => ({
+  spki: i ? '/w==' : '+w==', securityLevel: 'tee',
+  attestationChain: i ? ['Aw==', 'BA=='] : ['AQ==', 'Ag=='],
+})
+const journal = new Map(), aliases = new Map()
+globalThis.pairingStorage = {
+  getItem: async key => journal.get(key) ?? null,
+  setItem: async (key, value) => { journal.set(key, value) },
+  removeItem: async key => { journal.delete(key) },
+}
+globalThis.pairingKeys = {
+  publicKey: async alias => aliases.get(alias)?.spki ?? null,
+  delete: async alias => { aliases.delete(alias) },
+}
+
+for (const mode of ['pending', 'version', 'malformed', 'reused', 'refused', 'badFingerprint', 'software', 'retryCleanup']) {
+  test(`attested registration: ${mode}`, async t => {
+    const { pairWithHost, recoverPairingAliases } = await import('../src/pairing-registration.ts')
+    const requests = [], statuses = [], generated = [], deleted = []
+    for (const [index, name, prefix] of [[0, 'generateConnection', 'conn'], [1, 'generateApproval', 'approve']]) {
+      globalThis.pairingKeys[name] = async (alias, hex) => {
+        assert.match(alias, new RegExp(`^gr-${prefix}-[a-f0-9]{32}$`))
+        assert.ok([...journal.values()].includes(alias))
+        assert.equal(hex, challenges[index].toString('hex'))
+        if (mode === 'software') throw { code: 'ERR_SOFTWARE_ONLY' }
+        generated.push(alias)
+        const key = fixtureKey(index)
+        aliases.set(alias, key)
+        return key
+      }
+    }
+    t.mock.method(globalThis.pairingKeys, 'delete', async alias => {
+      deleted.push(alias)
+      if (mode === 'retryCleanup' && alias === generated[0] && deleted.length === 1) throw new Error('provider detail')
+      aliases.delete(alias)
+    })
+    globalThis.pairingKeys.signConnection = async (alias, hash) => {
+      assert.equal(alias, generated[0])
+      assert.equal(hash, Buffer.from(f.hash(), 'base64').toString('hex'))
+      return '3006020101020101'
+    }
+    const f = fixture(undefined, {}, (request, step) => {
+      requests.push(request)
+      if (mode === 'refused' && step === 4) return refusal
+      return { result: [
+        { versions: [mode === 'version' ? 'other' : 'pairing-provisional-1'], features: [], head: { counter: 42, digest: '07'.repeat(32) } },
+        { challenge: mode === 'malformed' ? challenges[0].toString('base64url') : challenges[0].toString('base64') },
+        { status: 'connection_bound' },
+        { challenge: challenges[mode === 'reused' ? 0 : 1].toString('base64') },
+        { status: 'pending', fingerprint: mode === 'badFingerprint' ? 'private\ninvalid' : fingerprint },
+      ][step] }
+    })
+    const flow = pairWithHost(f.code, 'Fixture phone', status => statuses.push(status), f.options)
+    if (mode === 'pending' || mode === 'retryCleanup') {
+      assert.equal(await flow, fingerprint)
+      assert.equal(aliases.size, 2)
+      assert.deepEqual([...journal.values()], generated)
+      assert.deepEqual(deleted, [])
+      assert.deepEqual(statuses, ['admitted', 'connection_bound', `pending (fingerprint ${fingerprint})`])
+      assert.equal(await recoverPairingAliases(), mode === 'pending')
+      if (mode === 'retryCleanup') {
+        assert.deepEqual([...aliases.keys()], [generated[0]])
+        assert.deepEqual([...journal.values()], [generated[0]])
+        assert.equal(await recoverPairingAliases(), true)
+      }
+    } else {
+      await assert.rejects(flow, { message: {
+        version: 'Unsupported pairing protocol', malformed: 'Invalid pairing reply', reused: 'Invalid pairing reply',
+        refused: 'Host refused key registration', badFingerprint: 'Invalid pairing reply', software: 'ERR_SOFTWARE_ONLY',
+      }[mode] })
+      const bound = ['refused', 'reused', 'badFingerprint'].includes(mode)
+      assert.deepEqual(statuses, bound ? ['admitted', 'connection_bound'] : ['admitted'])
+      assert.deepEqual(deleted.filter(alias => generated.includes(alias)), generated)
+    }
+    const register = params => ({ method: 'device.registerApprovalKey', params })
+    assert.deepEqual(requests, [
+      { method: 'host.info' }, register({ op: 'connection_challenge' }),
+      register({ op: 'bind_connection', spki_der: '+w==', proof_der: 'MAYCAQECAQE=', chain_der: ['AQ==', 'Ag=='] }),
+      register({ op: 'challenge' }),
+      register({ op: 'register', algorithm: 'ecdsa-p256', spki_der: '/w==', chain_der: ['Aw==', 'BA=='], label: 'Fixture phone' }),
+    ].slice(0, ({ version: 1, malformed: 2, reused: 4, software: 2 })[mode] ?? 5))
+    assert.equal(f.closes, 1)
+    assert.equal(aliases.size, 0)
+    assert.equal(journal.size, 0)
+  })
+}

@@ -1,6 +1,6 @@
 # Gentle Mobile
 
-Android Expo **development client**, not Expo Go. The placeholder opens no network connection and uses no stored credentials. It checks that the Orca transport, E2EE, credential, pairing and reconnect modules load, then encrypts and decrypts a local fixture through the native libsodium API. The screen shows `PASS` or `FAIL`; Android logs `Gentle Mobile self-check PASS` or `Gentle Mobile self-check FAIL`.
+Android Expo **development client**, not Expo Go. The startup self-check opens no network connection; debug pairing only connects after you tap **Connect**. It checks that the Orca transport, E2EE, credential, pairing and reconnect modules load, then encrypts and decrypts a local fixture through the native libsodium API. The screen shows `PASS` or `FAIL`; Android logs `Gentle Mobile self-check PASS` or `Gentle Mobile self-check FAIL`.
 
 ## Build from this directory
 
@@ -37,11 +37,15 @@ The ordinary `generateConnection(alias, challengeHex)` accepts a 16–128 byte h
 
 For the optional locked-sign probe, start Metro with `EXPO_PUBLIC_GENTLE_LOCKED_PROBE=1 pnpm start --localhost`. With a secure lock configured, open the debug client unlocked, wait for the normal Keystore lines, then lock the phone within 90 seconds. Keep it locked and read `adb logcat -d -s GentleKeystoreLocked` over USB. Expect `locked-sign: locked=true spki=<hex> transcript=<hex> sig=<raw DER hex>` or `locked-sign: ERROR <code>` (`ERR_LOCK_TIMEOUT` if no lock was observed in time). The probe deletes its test key before reporting success. That native line contains raw JCA DER and is early evidence only. Read `adb logcat -d -s ReactNativeJS` for `GentleKeystore self-check locked-proof: locked=true spki=<hex> transcript=<hex> sig=<low-S DER hex> verified=true`. Feed the values from this normalized `locked-proof` line to the Rust verifier above.
 
-## Debug pairing transport (admission only)
+## Debug host pairing (attestation, no activation)
 
-With the existing Android dev client, start `pnpm start --localhost` from this directory, run `adb -s <serial> reverse tcp:8081 tcp:8081`, and reload the Metro project. No native rebuild is needed for this check. Start a fresh [`gentle-remote pair`](../../crates/host/README.md) attempt against the deployed relay. In **Debug: pairing transport**, paste only the code below the terminal QR (or an `orca://pair` URL) and tap **Connect**. Expect `connecting` then `admitted` within 20 seconds. The debug UI closes that connection immediately; the host will report closure rather than ask for confirmation. `admitted` is not registration, activation, or permission to view sessions.
+1. Rebuild the Android dev client using the commands above; `generateApproval(alias, challengeHex)` is a new native entry point. It applies the ordinary hardware-only, per-use authentication policy and returns DER SPKI and the leaf-first attestation chain as standard Base64. Configure a secure screen lock on the A22.
+2. Start `pnpm start --localhost` here. For the selected device, run `adb -s <serial> install -r android/app/build/outputs/apk/debug/app-debug.apk` and `adb -s <serial> reverse tcp:8081 tcp:8081`, then open the local Metro project.
+3. Start a fresh [`gentle-remote pair`](../../crates/host/README.md) against the deployed relay, using this build's package and signing certificate digest. In **Debug: host pairing**, enter a device label, paste the code below the terminal QR (or an `orca://pair` URL), and tap **Connect**.
+4. Expect `connecting` then `admitted` within 20 seconds. On a software-backed emulator, expect `ERR_SOFTWARE_ONLY` at connection-key generation, with no `connection_bound`. On the A22, expect `connection_bound` then `pending (fingerprint …)`. The host exits with `attested; awaiting local confirmation (slice 3)`; this slice does not prompt, write trust, pin the pending head or grant session access.
+5. For another attempt, run `adb -s <serial> shell am force-stop dev.gentleremote.mobile`, reopen the app to clear pending keys, and start the host with a fresh offer. Stop the host with Ctrl+C on unexpected results or if the app has not reached a terminal status within two minutes. Clear the clipboard and record only redacted results, never the code, QR or wire data.
 
-Try reusing that consumed code or pasting an expired code; neither may show `admitted`. Use a fresh offer for each positive attempt on the emulator or A22. Stop the host attempt if it hangs or gives an unexpected result. Clear the clipboard afterwards and record only the redacted status, never the code or QR. Offline coverage is included in `pnpm test`; it does not establish stock Android WebSocket interoperability.
+`pnpm test` exercises registration over real Orca v2 framing with a fake relay/host and mocked Keystore, including refusal and restart cleanup. It does not establish Android WebSocket interoperability or verify real attestation chains.
 
 ## Orca source and attribution
 
