@@ -174,8 +174,11 @@ async function keep(aliases: Aliases, state: PairedRecord['state'], head?: Paire
     return true
   } catch { return false }
 }
-const keepUnconfirmed = async (aliases: Aliases, showStatus: (status: string) => void) =>
+type Outcome = 'activated' | 'unconfirmed'
+async function keepUnconfirmed(aliases: Aliases, showStatus: (status: string) => void): Promise<Outcome> {
   showStatus(UNCONFIRMED + (await keep(aliases, 'unconfirmed') ? '' : ' (local record failed; keys kept)'))
+  return 'unconfirmed'
+}
 
 // From the moment `register` is sent the host may commit at any time, so only an explicit refusal
 // deletes the keys. A close, timeout, transport error or malformed frame is ambiguous: keep both keys,
@@ -183,7 +186,7 @@ const keepUnconfirmed = async (aliases: Aliases, showStatus: (status: string) =>
 async function confirmActivation(
   channel: Awaited<ReturnType<typeof connectPairing>>, aliases: Aliases,
   timeoutMs: number, showStatus: (status: string) => void,
-) {
+): Promise<Outcome> {
   const unconfirmed = () => keepUnconfirmed(aliases, showStatus)
   let reply: unknown
   try {
@@ -199,12 +202,13 @@ async function confirmActivation(
   showStatus(await keep(aliases, 'activated', head)
     ? `activated (head ${head.counter}, digest ${head.digest.slice(0, 8)})`
     : 'activated (local record failed; keys kept)')
+  return 'activated'
 }
 
 export async function pairWithHost(
   code: string, label: string, showStatus: (status: string) => void = () => {},
   options?: Parameters<typeof connectPairing>[1],
-): Promise<string> {
+): Promise<{ fingerprint: string | null; outcome: Outcome }> {
   if (busy) throw new RegistrationError('Pairing already in progress')
   busy = true
   let session: Awaited<ReturnType<typeof connectPairing>> | undefined
@@ -213,7 +217,7 @@ export async function pairWithHost(
   // True once `register` may reach the host: from then on keys are deleted only after an explicit refusal.
   let committable = false
   let aliases: Aliases | undefined
-  let fingerprint = ''
+  let fingerprint: string | null = null // null: no valid `pending` reply was parsed
   try {
     await adoptPostPending()
     if ((await Promise.all(slots.map(slot => pending(slot).getItem()))).some(raw => parseSlot(raw)?.phase === 'pre')) {
@@ -256,17 +260,16 @@ export async function pairWithHost(
       op: 'register', algorithm: 'ecdsa-p256', spki_der: approval.spki_der, chain_der: approval.chain_der, label,
     }))
     showStatus(`pending (fingerprint ${fingerprint})`)
-    await confirmActivation(channel, aliases, options?.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS, showStatus)
-    return fingerprint
+    return { fingerprint, outcome: await confirmActivation(channel, aliases, options?.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS, showStatus) }
   } catch (error) {
     session?.close()
     if (committable && aliases && !(error instanceof Refused)) {
       // Even a malformed `pending` reply does not prove the host refused: keep the keys.
-      await keepUnconfirmed(aliases, showStatus)
-      return fingerprint
+      return { fingerprint, outcome: await keepUnconfirmed(aliases, showStatus) }
     }
-    if (committable && aliases) {
-      // Provably not committed: make the slots deletable again so cleanup can finish after a failure.
+    if (aliases) {
+      // Provably not committed (explicit refusal, or `register` never sent after a partial protect
+      // write): make both slots deletable again so cleanup can finish after a failure. Best effort.
       const plain = aliases
       await Promise.allSettled(slots.map(slot => AsyncStorage.setItem(storageKey(slot), plain[slot])))
     }

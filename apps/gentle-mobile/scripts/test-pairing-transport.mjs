@@ -240,7 +240,7 @@ const activation = { result: { status: 'activated', head: { counter: 43, digest:
 const confirmFailures = { declined: 'Host refused activation', retryCleanup: 'Restart the app to clear pending pairing keys' }
 const unconfirmed = 'Not confirmed — check the host; if it shows `Committed registry head`, the phone is paired. Otherwise re-pair.'
 const earlier = { conn: 'gr-conn-' + '1'.repeat(32), approve: 'gr-approve-' + '2'.repeat(32), state: 'activated' }
-for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'badFingerprint', 'software', 'retryCleanup', 'lost', 'silent', 'badFrame', 'declined', 'late', 'markerFails', 'slotsFail', 'unrecorded', 'killed', 'killedOne', 'corrupt', 'dropAfterRegister', 'protectFails']) {
+for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'badFingerprint', 'software', 'retryCleanup', 'lost', 'silent', 'badFrame', 'declined', 'late', 'markerFails', 'slotsFail', 'unrecorded', 'killed', 'killedOne', 'corrupt', 'dropAfterRegister', 'protectFails', 'protectOne']) {
   test(`attested registration: ${mode}`, async t => {
     const { pairWithHost, recoverPairingAliases } = await import('../src/pairing-registration.ts')
     let snapshot
@@ -259,7 +259,7 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
     }
     t.mock.method(globalThis.pairingKeys, 'delete', async alias => {
       deleted.push(alias)
-      if (mode === 'retryCleanup' && alias === generated[0] && deleted.length === 1) throw new Error('provider detail')
+      if ((mode === 'retryCleanup' || mode === 'protectOne') && alias === generated[0] && deleted.length === 1) throw new Error('provider detail')
       aliases.delete(alias)
     })
     globalThis.pairingKeys.signConnection = async (alias, hash) => {
@@ -306,10 +306,10 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
     }
     if (mode === 'late') journal.set('gentle-pairing-paired', JSON.stringify({ v: 1, records: [earlier] }))
     const originalSet = globalThis.pairingStorage.setItem
-    if (mode === 'protectFails') {
+    if (mode === 'protectFails' || mode === 'protectOne') {
       const set = globalThis.pairingStorage.setItem
       t.mock.method(globalThis.pairingStorage, 'setItem', async (key, value) => {
-        if (value.includes('post-pending')) throw new Error('storage detail')
+        if (value.includes('post-pending') && (mode === 'protectFails' || key.endsWith('approve'))) throw new Error('storage detail')
         return set(key, value)
       })
     }
@@ -341,7 +341,7 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       journal.clear()
     } else if (mode === 'markerFails' || mode === 'slotsFail' || mode === 'unrecorded') {
       // The host already trusts these keys: never delete them, whatever the local record does.
-      assert.equal(await flow, fingerprint)
+      assert.deepEqual(await flow, { fingerprint, outcome: mode === 'unrecorded' ? 'unconfirmed' : 'activated' })
       assert.deepEqual(statuses, [...prelude, mode === 'unrecorded' ? `${unconfirmed} (local record failed; keys kept)`
         : 'activated (local record failed; keys kept)'])
       assert.deepEqual(deleted, [])
@@ -356,8 +356,16 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       assert.equal(journal.size, mode === 'slotsFail' ? 1 : 2)
       aliases.clear()
       journal.clear()
+    } else if (mode === 'protectOne') {
+      // Only one protect write landed and `register` was never sent: the keys are provably uncommitted,
+      // so no slot may stay post-pending even though the first key delete failed.
+      await assert.rejects(flow, { message: confirmFailures.retryCleanup })
+      assert.equal(journal.get('gentle-pairing-pending-conn'), generated[0])
+      assert.equal(journal.has('gentle-pairing-paired'), false)
+      assert.equal(await recoverPairingAliases(), true)
+      assert.equal(journal.size, 0)
     } else if (mode === 'activated' || mode === 'late' || mode === 'corrupt') {
-      assert.equal(await flow, fingerprint)
+      assert.deepEqual(await flow, { fingerprint, outcome: 'activated' })
       assert.deepEqual(statuses, [...prelude, `activated (head 43, digest ${'08'.repeat(4)})`])
       assert.deepEqual(deleted, [])
       assert.equal(aliases.size, 2)
@@ -376,7 +384,7 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       // Ambiguous: the host may have committed, so keep both keys as `unconfirmed`. A malformed or
       // missing reply to `register` does not prove the host refused, and has no fingerprint to return.
       const early = mode === 'badFingerprint' || mode === 'dropAfterRegister'
-      assert.equal(await flow, early ? '' : fingerprint)
+      assert.deepEqual(await flow, { fingerprint: early ? null : fingerprint, outcome: 'unconfirmed' })
       assert.deepEqual(statuses, [...(early ? prelude.slice(0, 2) : prelude), unconfirmed])
       if (mode === 'dropAfterRegister') {
         for (const slot of ['conn', 'approve']) assert.equal(JSON.parse(snapshot.get(`gentle-pairing-pending-${slot}`)).phase, 'post-pending')
@@ -420,7 +428,7 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       register({ op: 'bind_connection', spki_der: '+w==', proof_der: 'MAYCAQECAQE=', chain_der: ['AQ==', 'Ag=='] }),
       register({ op: 'challenge' }),
       register({ op: 'register', algorithm: 'ecdsa-p256', spki_der: '/w==', chain_der: ['Aw==', 'BA=='], label: 'Fixture phone' }),
-    ].slice(0, ({ version: 1, malformed: 2, reused: 4, software: 2, protectFails: 4 })[mode] ?? 5))
+    ].slice(0, ({ version: 1, malformed: 2, reused: 4, software: 2, protectFails: 4, protectOne: 4 })[mode] ?? 5))
     assert.equal(f.closes, 1)
     assert.equal(aliases.size, 0)
     assert.equal(journal.size, 0)
