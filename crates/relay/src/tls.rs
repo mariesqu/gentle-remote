@@ -40,15 +40,16 @@ fn cached(
     slot: &Mutex<Option<Arc<ClientConfig>>>,
     build: impl FnOnce() -> Result<Arc<ClientConfig>, String>,
 ) -> Result<Arc<ClientConfig>, String> {
-    let mut slot = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(c) = slot.as_ref() {
+    let lock = || {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(c) = lock().as_ref() {
         return Ok(Arc::clone(c));
     }
+    // Built outside the lock, so a slow or failing build never blocks other dials.
     let c = build()?;
-    *slot = Some(Arc::clone(&c));
-    Ok(c)
+    Ok(Arc::clone(lock().get_or_insert(c)))
 }
 
 /// The shared client configuration, built once on success: OS trust store, no client auth.
@@ -62,7 +63,28 @@ pub(crate) fn client_config() -> Result<Arc<ClientConfig>, RelayError> {
 }
 
 fn unavailable(e: String) -> RelayError {
-    RelayError::Dial(format!("TLS trust store unavailable: {e}"))
+    RelayError::TrustStore(e)
+}
+
+/// The error for a failed WebSocket dial: a certificate rejected by the verifier keeps its
+/// cause as [`RelayError::CertificateRejected`]; anything else is the caller's `other`.
+pub(crate) fn dial_error(
+    e: &tokio_tungstenite::tungstenite::Error,
+    other: impl FnOnce(String) -> RelayError,
+) -> RelayError {
+    use tokio_tungstenite::tungstenite::Error;
+    let rejected = match e {
+        Error::Io(io) => io
+            .get_ref()
+            .and_then(|i| i.downcast_ref::<rustls::Error>())
+            .is_some_and(|r| matches!(r, rustls::Error::InvalidCertificate(_))),
+        _ => false,
+    };
+    if rejected {
+        RelayError::CertificateRejected(e.to_string())
+    } else {
+        other(e.to_string())
+    }
 }
 
 /// The connector every WebSocket dial passes to `connect_async_tls_with_config`.
@@ -103,6 +125,15 @@ pub(crate) mod testkit {
         }
     }
 
+    /// A visible skip, or a failure when `GENTLE_REMOTE_REQUIRE_PLATFORM_TLS=1` (CI sets it).
+    pub(crate) fn skip(why: &str) {
+        assert!(
+            std::env::var_os("GENTLE_REMOTE_REQUIRE_PLATFORM_TLS").is_none_or(|v| v != "1"),
+            "platform TLS required but unavailable: {why}"
+        );
+        eprintln!("SKIPPED: {why}");
+    }
+
     /// The OS trust store plus `roots`. `None` (with a message) when the platform verifier cannot
     /// be built here, e.g. a minimal CI image with no system CA bundle.
     pub(crate) fn config_with_extra_roots(
@@ -111,7 +142,7 @@ pub(crate) mod testkit {
         let v = match Verifier::new_with_extra_roots(roots, provider()) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("SKIPPED: platform verifier unavailable on this host: {e}");
+                skip(&format!("platform verifier unavailable on this host: {e}"));
                 return None;
             }
         };
@@ -164,6 +195,13 @@ pub(crate) mod testkit {
 
     /// Serves one WSS handshake on localhost with a leaf signed by `ca`; returns the port.
     pub(crate) async fn wss_server(ca: &Ca) -> u16 {
+        wss_server_seen(ca).await.0
+    }
+
+    /// Like [`wss_server`], plus a flag set once a TLS handshake and WebSocket upgrade completed.
+    pub(crate) async fn wss_server_seen(ca: &Ca) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&seen);
         let issuer = rcgen::Issuer::new(ca.params.clone(), &ca.pair);
         let leaf_pair = KeyPair::generate().unwrap();
         let leaf = CertificateParams::new(vec!["localhost".into()])
@@ -185,11 +223,12 @@ pub(crate) mod testkit {
         tokio::spawn(async move {
             if let Ok((tcp, _)) = listener.accept().await
                 && let Ok(tls) = acceptor.accept(tcp).await
+                && tokio_tungstenite::accept_async(tls).await.is_ok()
             {
-                let _ = tokio_tungstenite::accept_async(tls).await;
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        port
+        (port, seen)
     }
 }
 
@@ -235,7 +274,7 @@ mod tests {
             asserted += 1;
         }
         if asserted == 0 {
-            eprintln!("SKIPPED: no TLS verifier could be built on this host");
+            skip("no TLS verifier could be built on this host");
         }
     }
 

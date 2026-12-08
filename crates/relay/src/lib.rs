@@ -92,6 +92,12 @@ pub enum RelayError {
     /// before the upgrade finished): the host hello was never sent.
     #[error("could not open the control socket: {0}")]
     Dial(String),
+    /// The TLS configuration (OS trust store) could not be built; nothing was dialled.
+    #[error("relay TLS trust store unavailable: {0}")]
+    TrustStore(String),
+    /// The relay's certificate failed verification against the OS trust store.
+    #[error("relay certificate rejected: {0}")]
+    CertificateRejected(String),
     #[error(transparent)]
     Proof(#[from] ProofError),
     #[error("protocol violation: {0}")]
@@ -124,6 +130,8 @@ impl RelayError {
         !matches!(
             self,
             Self::Dial(_)
+                | Self::TrustStore(_)
+                | Self::CertificateRejected(_)
                 | Self::Token(_)
                 | Self::MalformedToken(_)
                 | Self::InsecureOrigin(_)
