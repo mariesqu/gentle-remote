@@ -462,3 +462,62 @@ fn missing_file_then_higher_fork_cannot_replace_a_retained_head() {
     gate.reload(&path, &mut sessions).unwrap();
     assert_eq!(a.authorize(&gate).unwrap().device_key(), key);
 }
+
+#[test]
+fn reload_from_follows_the_load_it_is_given_not_the_file() {
+    let (_dir, path, signer) = fixture();
+    let mut writer = create(&path, &signer);
+    let (a, b) = (Phone::new(1), Phone::new(2));
+    a.pair(&mut writer);
+    b.pair(&mut writer);
+    let older = load(&path).unwrap();
+    let mut gate = RevocationGate::open(&path).unwrap();
+    let (a_ref, b_ref) = (a.authorize(&gate).unwrap(), b.authorize(&gate).unwrap());
+    let mut sessions = MemorySessions::default();
+    sessions.register(a_ref.device_key(), 1);
+    sessions.register(b_ref.device_key(), 2);
+
+    writer.apply(Change::Revoke(a.approval.clone())).unwrap();
+    let newer = load(&path).unwrap();
+    // The file changes after the load; the gate must apply the load, never re-read the file.
+    std::fs::write(&path, b"not a registry").unwrap();
+    let removed = gate.reload_from(Ok(newer), &mut sessions).unwrap();
+    assert_eq!(removed.devices(), std::slice::from_ref(&a_ref));
+    assert_eq!(removed.closed_count(), 1);
+    assert_eq!(a.authorize(&gate), Err(Denied));
+    assert_eq!(b.authorize(&gate), Ok(b_ref.clone()));
+    assert!(sessions.contains(b_ref.device_key(), 2));
+
+    // A load that does not extend the last accepted head is refused like a file would be.
+    let failure = gate.reload_from(Ok(older), &mut sessions).unwrap_err();
+    assert!(matches!(failure.source_error(), WriterError::Rollback));
+    assert_eq!(failure.removed().closed_count(), 1);
+    assert_eq!(b.authorize(&gate), Err(Denied));
+    assert!(!sessions.contains(b_ref.device_key(), 2));
+}
+
+#[test]
+fn reload_from_a_failed_load_denies_everyone_and_closes_every_session() {
+    let (_dir, path, signer) = fixture();
+    let mut writer = create(&path, &signer);
+    let phone = Phone::new(1);
+    phone.pair(&mut writer);
+    let mut gate = RevocationGate::open(&path).unwrap();
+    let identity = phone.authorize(&gate).unwrap();
+    let mut sessions = MemorySessions::default();
+    sessions.register(identity.device_key(), 1);
+
+    let failure = gate
+        .reload_from(Err(WriterError::Missing), &mut sessions)
+        .unwrap_err();
+    assert!(matches!(failure.source_error(), WriterError::Missing));
+    assert_eq!(failure.removed().devices(), std::slice::from_ref(&identity));
+    assert_eq!(failure.removed().closed_count(), 1);
+    assert_eq!(phone.authorize(&gate), Err(Denied));
+    // The head survives the failure: the same chain loads again.
+    let removed = gate
+        .reload_from(Ok(load(&path).unwrap()), &mut sessions)
+        .unwrap();
+    assert!(removed.devices().is_empty());
+    assert_eq!(phone.authorize(&gate), Ok(identity));
+}

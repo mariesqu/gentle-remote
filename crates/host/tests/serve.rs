@@ -9,22 +9,28 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use gentle_remote_e2ee::{
     Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, Zeroizing,
     derive_session_keys,
 };
-use gentle_remote_host::serve::Serve;
+use gentle_remote_host::serve::{ADMISSION_TIMEOUT, IDLE_TIMEOUT, Serve};
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter, load};
 use gentle_remote_relay::HostIdentity;
 use p256::ecdsa::SigningKey;
 use serde_json::{Value, json};
+use std::{
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll, Waker},
+};
+use tokio::sync::Notify;
 use tokio::{io::DuplexStream, task::JoinHandle, time::timeout};
 use tokio_tungstenite::{
     WebSocketStream,
-    tungstenite::{Message, protocol::Role},
+    tungstenite::{Error as WsError, Message, protocol::Role},
 };
 
 const UNAUTHORIZED: &str = r#"{"error":"unauthorized"}"#;
@@ -118,12 +124,19 @@ struct Conn {
 
 /// Dial the serve core with a real E2EE v2 hello and stop after the ready frame.
 async fn dial(env: &Env) -> Conn {
+    dial_via(env, |ws| ws).await
+}
+
+/// `dial` with the host's end of the connection wrapped by `wrap`.
+async fn dial_via<S>(env: &Env, wrap: impl FnOnce(Ws) -> S) -> Conn
+where
+    S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
+{
     let (a, b) = tokio::io::duplex(1 << 20);
-    let (mut phone, host_side) = (
+    let (mut phone, mut host_side) = (
         WebSocketStream::from_raw_socket(a, Role::Client, None).await,
         WebSocketStream::from_raw_socket(b, Role::Server, None).await,
     );
-    let mut host_side = host_side;
     let slot = env.serve.try_slot().expect("free slot");
     let mobile = StaticHostKey::from_secret(Zeroizing::new([11; 32]));
     let host_pk = *env.host.public_key();
@@ -137,6 +150,7 @@ async fn dial(env: &Env) -> Conn {
     .to_string();
     phone.send(Message::text(hello.clone())).await.unwrap();
     let first = host_side.next().await.unwrap().unwrap();
+    let host_side = wrap(host_side);
     let serve = env.serve.clone();
     let task = tokio::spawn(async move { serve.serve_connection(slot, first, host_side).await });
     let ready = Ready::parse(&phone.next().await.unwrap().unwrap().into_data()).unwrap();
@@ -177,6 +191,16 @@ impl Conn {
         self.call(json!({"proof":{
             "spki_der": STANDARD.encode(spki.as_bytes()), "proof_der": STANDARD.encode(proof)}}))
             .await
+    }
+
+    /// Send the proof without waiting for the reply.
+    async fn send_proof(&mut self, key: &SigningKey) {
+        let proof = connection_keys::proof(key, &self.hash);
+        let spki = connection_keys::public_key(key);
+        let body = json!({"proof":{
+            "spki_der": STANDARD.encode(spki.as_bytes()), "proof_der": STANDARD.encode(proof)}});
+        let frame = self.seal.seal(Kind::Binary, body.to_string().as_bytes());
+        self.ws.send(Message::binary(frame.unwrap())).await.unwrap();
     }
 
     /// The next frame must be a close (or the end of the stream), never application data.
@@ -354,4 +378,188 @@ async fn a_change_is_noticed_at_admission_without_the_timer() {
         conn.prove(&phone.key, None).await,
         json!({"result":{"status":"authenticated"}})
     );
+}
+
+#[tokio::test]
+async fn a_same_length_replacement_with_the_same_mtime_is_still_noticed() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let modified = std::fs::metadata(&env.path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&env.path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&env.path, &bytes).unwrap();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&env.path)
+        .unwrap();
+    file.set_modified(modified).unwrap();
+    assert_eq!(
+        std::fs::metadata(&env.path).unwrap().modified().unwrap(),
+        modified
+    );
+    env.serve.poll_registry();
+    conn.closed().await;
+    assert!(
+        env.lines()
+            .contains(&"Registry reload failed; all phones refused".to_owned())
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_transient_load_failure_is_retried_and_reported_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let mode = std::fs::metadata(&env.path).unwrap().permissions();
+    std::fs::set_permissions(&env.path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&env.path).is_ok() {
+        return; // running as a user that ignores file modes
+    }
+    env.serve.poll_registry();
+    env.serve.poll_registry();
+    conn.closed().await;
+    // The file never changes from here on; only the transient failure goes away.
+    std::fs::set_permissions(&env.path, mode).unwrap();
+    env.serve.poll_registry();
+    env.serve.poll_registry();
+    let again = admitted(&env, &phone).await;
+    drop(again);
+    let notes: Vec<_> = env
+        .lines()
+        .into_iter()
+        .filter(|l| l.starts_with("Registry"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "Registry reload failed; all phones refused",
+            "Registry reload recovered"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_reconnecting_device_evicts_its_older_connection() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut older = admitted(&env, &phone).await;
+    let mut newer = admitted(&env, &phone).await;
+    older.closed().await;
+    assert_eq!(
+        newer.call(json!({"method":"host.info"})).await["result"]["head"]["counter"],
+        2
+    );
+}
+
+/// Holds the host's second write-readiness (the `authenticated` reply) until released.
+#[derive(Default)]
+struct Hold {
+    reached: Notify,
+    released: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+struct Held {
+    inner: Ws,
+    ready: usize,
+    hold: Arc<Hold>,
+}
+
+impl Stream for Held {
+    type Item = Result<Message, WsError>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+impl Sink<Message> for Held {
+    type Error = WsError;
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        if self.ready == 1 && !self.hold.released.load(Ordering::SeqCst) {
+            *self.hold.waker.lock().unwrap() = Some(cx.waker().clone());
+            self.hold.reached.notify_one();
+            return Poll::Pending;
+        }
+        let ready = Pin::new(&mut self.inner).poll_ready(cx);
+        self.ready += usize::from(ready.is_ready());
+        ready
+    }
+    fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), WsError> {
+        Pin::new(&mut self.inner).start_send(item)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
+
+#[tokio::test]
+async fn a_device_revoked_before_the_authenticated_reply_is_told_nothing() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let hold = Arc::new(Hold::default());
+    let held = hold.clone();
+    let mut conn = dial_via(&env, move |inner| Held {
+        inner,
+        ready: 0,
+        hold: held,
+    })
+    .await;
+    conn.send_proof(&phone.key).await;
+    // The host has admitted the device and is about to write `authenticated`.
+    hold.reached.notified().await;
+    env.apply(Change::Revoke(phone.approval.clone()));
+    env.serve.poll_registry();
+    hold.released.store(true, Ordering::SeqCst);
+    hold.waker.lock().unwrap().take().unwrap().wake();
+    conn.closed().await;
+    assert_eq!(env.lines(), ["Phone refused: device not authorized"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_phone_that_never_proves_is_dropped_at_the_admission_deadline() {
+    let env = Env::new();
+    let mut conn = dial(&env).await;
+    tokio::time::sleep(ADMISSION_TIMEOUT + Duration::from_secs(1)).await;
+    conn.closed().await;
+    assert_eq!(env.lines(), ["Phone refused: handshake timed out"]);
+    assert!(env.serve.try_slot().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_admitted_phone_that_goes_quiet_is_closed_at_the_idle_deadline() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    tokio::time::sleep(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    conn.closed().await;
+    assert_eq!(
+        env.lines(),
+        [
+            format!("Phone connected: {}", phone.prefix()),
+            format!("Phone disconnected: {}", phone.prefix())
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bad_first_frame_is_a_handshake_refusal() {
+    let env = Env::new();
+    let (_phone, host_side) = tokio::io::duplex(1 << 10);
+    let host_side = WebSocketStream::from_raw_socket(host_side, Role::Server, None).await;
+    let slot = env.serve.try_slot().unwrap();
+    env.serve
+        .serve_connection(slot, Message::text("not a hello"), host_side)
+        .await;
+    assert_eq!(env.lines(), ["Phone refused: secure handshake rejected"]);
 }
