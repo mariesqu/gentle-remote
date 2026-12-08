@@ -35,7 +35,7 @@ pub async fn begin<P: TokenProvider>(
     .map_err(|_| "relay assignment failed")?;
     let mut session = connect(host, &assignment, provider, &mut None, cfg, &cancel)
         .await
-        .map_err(|_| "relay control connection failed")?;
+        .map_err(|e| control_failure(&e))?;
 
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|_| "randomness unavailable")?;
@@ -65,6 +65,24 @@ pub async fn begin<P: TokenProvider>(
         ),
         request,
     ))
+}
+
+/// A fixed message for a failed control connection; never formats peer detail.
+fn control_failure(error: &RelayError) -> &'static str {
+    match error {
+        _ if error.likely_proxy_block() => match error {
+            RelayError::HttpAnswer { status: 407, .. } => {
+                "relay control connection failed: the relay URL answered with HTTP 407 and an HTML page, which usually means a proxy or firewall blocked it (see Troubleshooting in docs/runbooks/pair.md)"
+            }
+            _ => {
+                "relay control connection failed: the relay URL answered with HTTP 403 and an HTML page, which usually means a proxy or firewall blocked it (see Troubleshooting in docs/runbooks/pair.md)"
+            }
+        },
+        RelayError::HttpAnswer { .. } => {
+            "relay control connection failed: the relay URL answered with an unexpected HTTP status instead of the relay"
+        }
+        _ => "relay control connection failed",
+    }
 }
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -142,6 +160,27 @@ fn matches_message(v: &Value, kind: &str, correlation: &str) -> bool {
         } else {
             v["reqId"] == correlation
         }
+}
+
+#[test]
+fn proxy_blocks_get_a_plain_message_and_never_peer_detail() {
+    let answer = |status, html| RelayError::HttpAnswer { status, html };
+    let blocked = control_failure(&answer(403, true));
+    assert_eq!(
+        blocked,
+        "relay control connection failed: the relay URL answered with HTTP 403 and an HTML page, which usually means a proxy or firewall blocked it (see Troubleshooting in docs/runbooks/pair.md)"
+    );
+    assert!(control_failure(&answer(407, true)).contains("HTTP 407 and an HTML page"));
+    let other = control_failure(&answer(503, false));
+    assert_eq!(
+        other,
+        "relay control connection failed: the relay URL answered with an unexpected HTTP status instead of the relay"
+    );
+    assert_eq!(control_failure(&answer(403, false)), other);
+    assert_eq!(
+        control_failure(&RelayError::Dial("secret.example".into())),
+        "relay control connection failed"
+    );
 }
 
 #[test]
