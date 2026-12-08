@@ -34,6 +34,7 @@ pub mod identity;
 pub mod origin;
 pub mod proof;
 pub mod supervisor;
+mod tls;
 
 pub use assign::{Assignment, assign, http_client};
 pub use backoff::BackoffConfig;
@@ -91,6 +92,18 @@ pub enum RelayError {
     /// before the upgrade finished): the host hello was never sent.
     #[error("could not open the control socket: {0}")]
     Dial(String),
+    /// The TLS configuration (OS trust store) could not be built; nothing was dialled.
+    #[error("relay TLS trust store unavailable: {0}")]
+    TrustStore(String),
+    /// The relay's certificate failed verification against the OS trust store.
+    #[error("relay certificate rejected: {0}")]
+    CertificateRejected(String),
+    /// Data leg: the trust store failed AFTER the control hello, on an established session.
+    #[error("relay data leg: TLS trust store unavailable: {0}")]
+    DataTrustStore(String),
+    /// Data leg: the relay's certificate was rejected AFTER the control hello.
+    #[error("relay data leg: certificate rejected: {0}")]
+    DataCertificateRejected(String),
     #[error(transparent)]
     Proof(#[from] ProofError),
     #[error("protocol violation: {0}")]
@@ -117,12 +130,15 @@ pub enum RelayError {
 
 impl RelayError {
     /// Whether a connect failing with this error got as far as the relay seeing our hello (or
-    /// the handshake stalling there). Dial-level failures, token trouble and cancellation say
-    /// nothing about whether the relay would accept a rebind.
+    /// the handshake stalling there). Dial-level failures (including control-leg TLS failures),
+    /// token trouble and cancellation say nothing about whether the relay would accept a rebind.
+    /// The data-leg variants occur on an established session, so the hello was sent: `true`.
     pub fn reached_relay(&self) -> bool {
         !matches!(
             self,
             Self::Dial(_)
+                | Self::TrustStore(_)
+                | Self::CertificateRejected(_)
                 | Self::Token(_)
                 | Self::MalformedToken(_)
                 | Self::InsecureOrigin(_)
