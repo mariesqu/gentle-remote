@@ -46,6 +46,19 @@ impl HostIdentity {
     }
 }
 
+impl HostKeys for HostIdentity {
+    fn public_key(&self) -> [u8; 32] {
+        self.public
+    }
+
+    fn shared_key(
+        &self,
+        client_public_key: &[u8; 32],
+    ) -> Result<gentle_remote_e2ee::SharedKey, gentle_remote_e2ee::Error> {
+        self.keys.shared_key(client_public_key)
+    }
+}
+
 impl fmt::Debug for HostIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostIdentity")
