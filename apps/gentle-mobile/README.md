@@ -15,6 +15,8 @@ npx expo prebuild --platform android
 
 Use `pnpm start --localhost` for the debug client's JS bundle. With an ARM64 emulator running and selected in adb, install `android/app/build/outputs/apk/debug/app-debug.apk`, run `adb reverse tcp:8081 tcp:8081`, and open the local Metro project from the dev launcher. Read the result with `adb logcat -d -s ReactNativeJS`. The debug client is not the offline distribution build. Generated `android/` is ignored because Expo prebuild regenerates it from the app config.
 
+Behind a TLS-inspecting proxy, Gradle downloads can fail with PKIX errors. Build a truststore from your JDK `cacerts` plus the proxy's root or intermediate certificate, keep it inside the ignored `android/.gradle-user`, and point to it with `systemProp.javax.net.ssl.trustStore` (and `systemProp.javax.net.ssl.trustStorePassword`) in `android/.gradle-user/gradle.properties`, using `GRADLE_USER_HOME` set to that directory. If the generated `android/` is stale (for example after a config plugin change such as the minSdk), re-run `npx expo prebuild --platform android`.
+
 ## Android Keystore self-check (debug builds only)
 
 The local `GentleKeystore` Expo module requires Android 12 (API 31) so it can distinguish TEE and StrongBox using `KeyInfo.securityLevel` instead of guessing from the legacy hardware flag. The `connection` key does not require user authentication or an unlocked device. The `approval` key requires strong biometrics or device credentials on each use. With credential fallback, the approval key is bound to the secure user ID; enrolling biometrics alone does not invalidate it, but removing or forcibly resetting the secure lock does.
