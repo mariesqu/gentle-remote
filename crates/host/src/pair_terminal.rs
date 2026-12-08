@@ -134,7 +134,11 @@ fn incomplete_passphrase_eof_restores_terminal_flags() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));
+    // In canonical mode the first VEOF only releases the buffered bytes; a second VEOF on an
+    // empty line is the end of input on every platform, so send both.
     master.write_all(b"incomplete\x04").unwrap();
+    thread::sleep(Duration::from_millis(50));
+    master.write_all(b"\x04").unwrap();
     while !worker.is_finished() {
         assert!(Instant::now() < deadline, "EOF did not end the read");
         thread::sleep(Duration::from_millis(10));
