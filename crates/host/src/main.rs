@@ -164,25 +164,28 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
         pair_transport::HANDSHAKE_TIMEOUT,
     )
     .await?;
-    tokio::time::timeout_at(
-        deadline,
-        pairing.attest(&mut data, first, &host, &mut invites),
-    )
-    .await
-    .map_err(|_| pairing.failure_reason("pairing invite expired"))??;
-    // Keep the attested device pending until the command ends. Slice 3 adds consent.
-    let result = timeout(
-        Duration::from_secs(2),
-        pair_transport::display(|| {
-            writeln!(
-                io::stdout(),
-                "attested; awaiting local confirmation (slice 3)"
-            )
-        }),
-    )
-    .await
-    .map_err(|_| "pairing status output timed out")?
-    .map_err(|_| "could not display pairing status".into());
+    let result = pair_transport::with_live_control(session, async {
+        tokio::time::timeout_at(
+            deadline,
+            pairing.attest(&mut data, first, &host, &mut invites),
+        )
+        .await
+        .map_err(|_| pairing.failure_reason("pairing invite expired"))??;
+        // Keep the attested device pending until the command ends. Slice 3 adds consent.
+        timeout(
+            Duration::from_secs(2),
+            pair_transport::display(|| {
+                writeln!(
+                    io::stdout(),
+                    "attested; awaiting local confirmation (slice 3)"
+                )
+            }),
+        )
+        .await
+        .map_err(|_| "pairing status output timed out")?
+        .map_err(|_| "could not display pairing status".into())
+    })
+    .await;
     drop(pairing);
     drop(data);
     drop(slot.take());

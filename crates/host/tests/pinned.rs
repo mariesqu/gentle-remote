@@ -57,16 +57,29 @@ async fn attached_but_idle_phone_times_out() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build"]
 async fn live_attestation_keeps_both_keys_pending() {
-    splice(false, false, Some(true)).await;
+    splice(false, false, Some(Attest::Complete)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build"]
 async fn failed_attestation_reports_local_challenge_category_at_attempt_end() {
-    splice(false, false, Some(false)).await;
+    splice(false, false, Some(Attest::Reject)).await;
 }
 
-async fn splice(stale: bool, idle: bool, finish_registration: Option<bool>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attest {
+    Complete,
+    Reject,
+    LoseControl,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn pending_pairing_fails_when_control_times_out() {
+    splice(false, false, Some(Attest::LoseControl)).await;
+}
+
+async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
     require_env!();
     let fx = Fixture::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -74,8 +87,17 @@ async fn splice(stale: bool, idle: bool, finish_registration: Option<bool>) {
     let store = HostIdentityStore::new(&identity_path);
     let public = *store.create().unwrap().public_key();
     let host = HostIdentity::from_keys(store.load().unwrap());
-    let provider = common::KeyProvider::new(&fx.issuer.store, &host, 600);
+    let ttl = match attestation {
+        Some(Attest::Complete) => 20,
+        _ => 600,
+    };
+    let provider = common::KeyProvider::new(&fx.issuer.store, &host, ttl);
     let cfg = ControlConfig {
+        silence_timeout: Duration::from_secs(match attestation {
+            Some(Attest::LoseControl) => 4,
+            _ => 17,
+        }),
+        refresh_min_interval: Duration::from_secs(1),
         transport: TransportPolicy {
             allow_insecure_loopback: true,
             ..TransportPolicy::default()
@@ -85,7 +107,7 @@ async fn splice(stale: bool, idle: bool, finish_registration: Option<bool>) {
     let (mut session, offer, device) = within(
         30,
         "create relay invite",
-        pair_transport::begin(&fx.relay.origin, &host, provider, &cfg),
+        pair_transport::begin(&fx.relay.origin, &host, provider.clone(), &cfg),
     )
     .await
     .unwrap();
@@ -165,7 +187,7 @@ async fn splice(stale: bool, idle: bool, finish_registration: Option<bool>) {
                 .unwrap();
             let frame: Value = serde_json::from_str(relay_hello.to_text().unwrap()).unwrap();
             assert!(frame["type"] == "relay-hello" && frame["ok"] == true);
-            if finish_registration.is_some() {
+            if attestation.is_some() {
                 phone.send(Message::text(hello.clone())).await.unwrap();
             } else if !idle {
                 phone.send(Message::binary(b"peer".to_vec())).await.unwrap();
@@ -180,7 +202,7 @@ async fn splice(stale: bool, idle: bool, finish_registration: Option<bool>) {
         return;
     }
     let (mut data, first) = result.unwrap();
-    if let Some(finish) = finish_registration {
+    if let Some(mode) = attestation {
         let root = attestation::root();
         let (verifier, expected) = attestation::verifier(&root);
         let mut pairing = PairSession::new(verifier, expected, 42, &[7; 32]).unwrap();
@@ -193,11 +215,17 @@ async fn splice(stale: bool, idle: bool, finish_registration: Option<bool>) {
         let mut invites = InviteStore::new(Now, 1);
         let transport = Transport::Relay(host_id.into());
         let invite = invites.issue(transport.clone(), 60_000).unwrap();
-        let (host_hash, phone_hash) = within(20, "attest both keys", async {
+        let minted_before = provider.minted().len();
+        let budget = if mode == Attest::LoseControl { 6 } else { 25 };
+        let (host_hash, phone_hash) = within(budget, "attest both keys", async {
             tokio::join!(
                 async {
-                    let result = pairing.attest(&mut data, first, &host, &mut invites).await;
-                    if finish {
+                    let result = pair_transport::with_live_control(
+                        &mut session,
+                        pairing.attest(&mut data, first, &host, &mut invites),
+                    )
+                    .await;
+                    if mode == Attest::Complete {
                         assert!(result.is_ok(), "{result:?}");
                     }
                     result
@@ -209,16 +237,25 @@ async fn splice(stale: bool, idle: bool, finish_registration: Option<bool>) {
                     &hello,
                     &invite.token,
                     &root,
-                    finish
+                    mode
                 ),
             )
         })
         .await;
-        if finish {
-            assert_eq!(host_hash, Ok(phone_hash));
-        } else {
-            assert_eq!(host_hash, Err("attestation challenge rejected"));
-            return;
+        match mode {
+            Attest::Complete => {
+                assert_eq!(host_hash, Ok(phone_hash));
+                assert!(provider.minted().len() > minted_before, "no refresh");
+            }
+            Attest::Reject => {
+                assert_eq!(host_hash, Err("attestation challenge rejected"));
+                return;
+            }
+            Attest::LoseControl => {
+                let lost = "relay control connection lost during pairing";
+                assert_eq!(host_hash, Err(lost));
+                return;
+            }
         }
         assert!(
             invites
@@ -263,7 +300,7 @@ async fn phone_attest(
     hello: &str,
     invite: &str,
     root: &rcgen::CertifiedIssuer<'_, KeyPair>,
-    finish: bool,
+    mode: Attest,
 ) -> [u8; 32] {
     let ready = Ready::parse(&phone.next().await.unwrap().unwrap().into_data()).unwrap();
     let hello = Hello::parse(hello.as_bytes()).unwrap();
@@ -313,7 +350,14 @@ async fn phone_attest(
         info,
         json!({"result":{"versions":["pairing-provisional-1"],"features":gentle_remote_registration::capabilities(),"head":{"counter":42,"digest":"07".repeat(32)}}})
     );
-    if finish {
+    if mode == Attest::LoseControl {
+        let reply = registration!(json!({"op":"connection_challenge"}));
+        assert!(reply["result"]["challenge"].is_string());
+        return hash;
+    }
+    if mode == Attest::Complete {
+        // Key generation spans the relay's 15 s control ping interval.
+        tokio::time::sleep(Duration::from_secs(18)).await;
         let escaped = br#"{"method":"host\u002einfo"}"#;
         assert_eq!(exchange(phone, &mut seal, &mut open, escaped).await, info);
     }
@@ -374,7 +418,7 @@ async fn phone_attest(
         );
         if wrong {
             assert_eq!(reply, denied);
-            if !finish {
+            if mode == Attest::Reject {
                 let frame = seal.seal(Kind::Binary, b"{").unwrap();
                 phone.send(Message::binary(frame)).await.unwrap();
                 break;
