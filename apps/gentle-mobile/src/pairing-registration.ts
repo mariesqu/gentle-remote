@@ -8,6 +8,8 @@ import { connectPairing } from './pairing-transport'
 import { clearPendingAlias } from './pending-alias'
 
 class RegistrationError extends Error {}
+// An explicit `unauthorized` frame: the only proof, after `register` is sent, that nothing was committed.
+class Refused extends RegistrationError {}
 
 // Transport errors carry only locally defined messages (offer, relay, admission, timeout, close).
 const transportErrors = new WeakSet<object>()
@@ -29,11 +31,56 @@ const pending = (slot: Slot) => ({
 })
 let busy = false
 
+type Phase = 'pre' | 'post-pending'
+// Plain alias = pre-pending; JSON once the host has replied `pending` and may commit at any time.
+function parseSlot(raw: string | null): { alias: string; phase: Phase } | null {
+  if (raw === null) return null
+  try {
+    const slot = z.object({ alias: z.string(), phase: z.literal('post-pending') }).parse(JSON.parse(raw))
+    return { alias: slot.alias, phase: slot.phase }
+  } catch { return { alias: raw, phase: 'pre' } }
+}
+
+// TODO(A3): reconcile `unconfirmed` records against host.info include_head: delete the keys absent
+// from the registry, promote the present ones to `activated`, then pin the head. Either side of a
+// record may be absent (an adopted one-sided attempt); both are protected from deletion.
+const record = z.object({
+  conn: z.string().optional(), approve: z.string().optional(), state: z.enum(['activated', 'unconfirmed']),
+  head: z.object({ counter: z.number(), digest: z.string() }).optional(),
+})
+type PairedRecord = z.infer<typeof record>
+const aliasesOf = (records: PairedRecord[]) => records.flatMap(r => [r.conn, r.approve]).filter(a => a !== undefined)
+// An unreadable or unknown-version marker is copied (appended) to the quarantine key BEFORE the reset;
+// if that copy fails nothing is reset. Every alias named anywhere in it stays protected as `unconfirmed`.
+async function loadRecords(): Promise<PairedRecord[]> {
+  const raw = await AsyncStorage.getItem(PAIRED_KEY)
+  if (raw === null) return []
+  try { return z.object({ v: z.literal(1), records: z.array(record) }).parse(JSON.parse(raw)).records } catch { /* quarantine */ }
+  await AsyncStorage.setItem(QUARANTINE_KEY, `${await AsyncStorage.getItem(QUARANTINE_KEY) ?? ''}${raw}\n`)
+  const fresh: PairedRecord[] = [...new Set(raw.match(/gr-(?:conn|approve)-[0-9a-f]{32}/g) ?? [])]
+    .map(alias => ({ [alias.startsWith('gr-conn-') ? 'conn' : 'approve']: alias, state: 'unconfirmed' as const }))
+  await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: fresh }))
+  return fresh
+}
+async function addRecord(entry: PairedRecord) {
+  await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: [...await loadRecords(), entry] }))
+}
+
+// Launch recovery keeps post-pending keys: the host may already have committed them.
+// Pre-pending slots are deleted regardless of the marker; an unreadable marker only fails the result.
 async function cleanupPairingAliases(): Promise<boolean> {
+  let kept: string[] = [], readable = true
+  try { kept = aliasesOf(await loadRecords()) } catch { readable = false }
   const results = await Promise.allSettled(slots.map(async slot => {
     const deps = pending(slot)
-    const alias = await deps.getItem()
-    if (alias === null) return true
+    const found = parseSlot(await deps.getItem())
+    if (found === null) return true
+    const { alias, phase } = found
+    if (kept.includes(alias)) {
+      await deps.removeItem()
+      return true
+    }
+    if (phase === 'post-pending') return true
     if (!new RegExp(`^gr-${slot}-[0-9a-f]{32}$`).test(alias)) {
       await deps.removeItem()
       return false
@@ -41,7 +88,33 @@ async function cleanupPairingAliases(): Promise<boolean> {
     await clearPendingAlias(deps, alias)
     return true
   }))
-  return results.every(result => result.status === 'fulfilled' && result.value)
+  return readable && results.every(result => result.status === 'fulfilled' && result.value)
+}
+
+// Before any new key: record post-pending slots of an earlier attempt (killed, or its record write
+// failed) as unconfirmed, then free the slots. Never overwrite or delete them.
+async function adoptPostPending() {
+  try {
+    const kept = aliasesOf(await loadRecords())
+    const found = await Promise.all(slots.map(async slot => ({ slot, found: parseSlot(await pending(slot).getItem()) })))
+    const post = found.filter(({ found }) => found?.phase === 'post-pending')
+    const orphans = post.filter(({ found }) => !kept.includes(found!.alias))
+    if (orphans.length) {
+      await addRecord({ ...Object.fromEntries(post.map(({ slot, found }) => [slot, found!.alias])), state: 'unconfirmed' })
+    }
+    await Promise.all(post.map(({ slot }) => pending(slot).removeItem()))
+  } catch { throw new RegistrationError('Earlier pairing keys could not be recorded; restart the app and try again') }
+}
+
+// Delete only the keys this attempt generated, and only slots still naming them.
+async function deleteOwn(own: string[]): Promise<boolean> {
+  const results = await Promise.allSettled(own.map(async alias => {
+    const deps = pending(alias.startsWith('gr-conn-') ? 'conn' : 'approve')
+    await clearPendingAlias({ ...deps, removeItem: async () => {
+      if (parseSlot(await deps.getItem())?.alias === alias) await deps.removeItem()
+    } }, alias)
+  }))
+  return results.every(result => result.status === 'fulfilled')
 }
 
 /** At app launch, clear any attempt that never became an activated pairing. */
@@ -51,8 +124,9 @@ export async function recoverPairingAliases(): Promise<boolean> {
   try { return await cleanupPairingAliases() } finally { busy = false }
 }
 
-async function generateAttested(slot: Slot, challenge: string) {
+async function generateAttested(slot: Slot, challenge: string, own: string[]) {
   const alias = `gr-${slot}-${bytesToHex(getRandomBytes(16))}`
+  own.push(alias)
   const deps = pending(slot)
   if (await deps.publicKey(alias) !== null) throw new RegistrationError('ERR_ALIAS_EXISTS')
   await AsyncStorage.setItem(storageKey(slot), alias)
@@ -78,17 +152,76 @@ const challenge = z.strictObject({ challenge: z.string() })
 const bound = z.strictObject({ status: z.literal('connection_bound') })
 const registered = z.strictObject({ status: z.literal('pending'), fingerprint: z.string().regex(/^[0-9a-f]{4}( [0-9a-f]{4}){15}$/) })
 const refusal = z.strictObject({ error: z.literal('unauthorized') })
+const activated = z.strictObject({ result: z.strictObject({
+  status: z.literal('activated'),
+  head: z.strictObject({ counter: z.number().int().nonnegative(), digest: z.string().regex(/^[0-9a-f]{64}$/) }),
+}) })
+// Covers local consent plus the passphrase; not capped by the offer's validity (the invite is spent).
+const CONFIRM_TIMEOUT_MS = 5 * 60_000
+// Versioned list of records: aliases and head only, no key material. Never overwritten; launch
+// recovery never deletes an alias that appears in any record. TODO(A3): replace with the durable pin.
+const PAIRED_KEY = 'gentle-pairing-paired'
+const QUARANTINE_KEY = `${PAIRED_KEY}.quarantine`
+
+const UNCONFIRMED = 'Not confirmed — check the host; if it shows `Committed registry head`, the phone is paired. Otherwise re-pair.'
+
+type Aliases = { conn: string; approve: string }
+// Marker first; the slots are cleared only after it is durable, so a double failure keeps the keys.
+async function keep(aliases: Aliases, state: PairedRecord['state'], head?: PairedRecord['head']) {
+  try {
+    await addRecord({ ...aliases, state, ...(head && { head }) })
+    await Promise.all(slots.map(slot => pending(slot).removeItem()))
+    return true
+  } catch { return false }
+}
+type Outcome = 'activated' | 'unconfirmed'
+async function keepUnconfirmed(aliases: Aliases, showStatus: (status: string) => void): Promise<Outcome> {
+  showStatus(UNCONFIRMED + (await keep(aliases, 'unconfirmed') ? '' : ' (local record failed; keys kept)'))
+  return 'unconfirmed'
+}
+
+// From the moment `register` is sent the host may commit at any time, so only an explicit refusal
+// deletes the keys. A close, timeout, transport error or malformed frame is ambiguous: keep both keys,
+// recorded as `unconfirmed`. The phone sends nothing here: a closed socket tells the host to refuse.
+async function confirmActivation(
+  channel: Awaited<ReturnType<typeof connectPairing>>, aliases: Aliases,
+  timeoutMs: number, showStatus: (status: string) => void, fingerprint: string,
+): Promise<Outcome> {
+  const unconfirmed = () => keepUnconfirmed(aliases, showStatus)
+  let reply: unknown
+  try {
+    // Replaces the `pending` status, so it must keep the fingerprint the operator compares on the host.
+    showStatus(`awaiting host confirmation (fingerprint ${fingerprint})`)
+    reply = await viaTransport(() => channel.receive(timeoutMs))
+  } catch {
+    return unconfirmed()
+  }
+  if (refusal.safeParse(reply).success) throw new Refused('Host refused activation')
+  const result = activated.safeParse(reply)
+  if (!result.success) return unconfirmed()
+  const { head } = result.data.result
+  showStatus(await keep(aliases, 'activated', head)
+    ? `activated (head ${head.counter}, digest ${head.digest.slice(0, 8)})`
+    : 'activated (local record failed; keys kept)')
+  return 'activated'
+}
 
 export async function pairWithHost(
   code: string, label: string, showStatus: (status: string) => void = () => {},
   options?: Parameters<typeof connectPairing>[1],
-): Promise<string> {
+): Promise<{ fingerprint: string | null; outcome: Outcome }> {
   if (busy) throw new RegistrationError('Pairing already in progress')
   busy = true
   let session: Awaited<ReturnType<typeof connectPairing>> | undefined
   let ownsAttempt = false
+  const own: string[] = []
+  // True once `register` may reach the host: from then on keys are deleted only after an explicit refusal.
+  let committable = false
+  let aliases: Aliases | undefined
+  let fingerprint: string | null = null // null: no valid `pending` reply was parsed
   try {
-    if ((await Promise.all(slots.map(slot => pending(slot).getItem()))).some(alias => alias !== null)) {
+    await adoptPostPending()
+    if ((await Promise.all(slots.map(slot => pending(slot).getItem()))).some(raw => parseSlot(raw)?.phase === 'pre')) {
       throw new RegistrationError('Restart the app to clear pending pairing keys')
     }
     session = await viaTransport(() => connectPairing(code, options))
@@ -97,7 +230,7 @@ export async function pairWithHost(
     const channel = session
     async function call<T>(schema: z.ZodType<T>, request: unknown): Promise<T> {
       const reply = await viaTransport(async () => { channel.send(request); return channel.receive() })
-      if (refusal.safeParse(reply).success) throw new RegistrationError('Host refused key registration')
+      if (refusal.safeParse(reply).success) throw new Refused('Host refused key registration')
       const parsed = z.strictObject({ result: schema }).safeParse(reply)
       if (!parsed.success) throw new RegistrationError('Invalid pairing reply')
       return parsed.data.result
@@ -110,22 +243,38 @@ export async function pairWithHost(
     if (!versions.includes('pairing-provisional-1')) throw new RegistrationError('Unsupported pairing protocol')
     const transcriptHash = bytes32(channel.transcriptHash)
     const connectionChallenge = bytesToHex(bytes32((await register(challenge, { op: 'connection_challenge' })).challenge))
-    const { alias, ...connection } = await generateAttested('conn', connectionChallenge)
+    const { alias, ...connection } = await generateAttested('conn', connectionChallenge, own)
     const proof_der = encodeBase64Bytes(hexToBytes(await connectionProof(alias, transcriptHash)))
     await register(bound, { op: 'bind_connection', ...connection, proof_der })
     showStatus('connection_bound')
 
     const approvalChallenge = bytesToHex(bytes32((await register(challenge, { op: 'challenge' })).challenge))
     if (approvalChallenge === connectionChallenge) throw new RegistrationError('Invalid pairing reply')
-    const approval = await generateAttested('approve', approvalChallenge)
-    const { fingerprint } = await register(registered, {
+    const approval = await generateAttested('approve', approvalChallenge, own)
+    aliases = { conn: alias, approve: approval.alias }
+    // Protect both slots durably BEFORE `register`: if this write fails, `register` is never sent.
+    const protectedAliases = aliases
+    await Promise.all(slots.map(slot => AsyncStorage.setItem(
+      storageKey(slot), JSON.stringify({ alias: protectedAliases[slot], phase: 'post-pending' }))))
+    committable = true
+    ;({ fingerprint } = await register(registered, {
       op: 'register', algorithm: 'ecdsa-p256', spki_der: approval.spki_der, chain_der: approval.chain_der, label,
-    })
+    }))
     showStatus(`pending (fingerprint ${fingerprint})`)
-    return fingerprint
+    return { fingerprint, outcome: await confirmActivation(channel, aliases, options?.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS, showStatus, fingerprint) }
   } catch (error) {
     session?.close()
-    if (ownsAttempt && !await cleanupPairingAliases()) {
+    if (committable && aliases && !(error instanceof Refused)) {
+      // Even a malformed `pending` reply does not prove the host refused: keep the keys.
+      return { fingerprint, outcome: await keepUnconfirmed(aliases, showStatus) }
+    }
+    if (aliases) {
+      // Provably not committed (explicit refusal, or `register` never sent after a partial protect
+      // write): make both slots deletable again so cleanup can finish after a failure. Best effort.
+      const plain = aliases
+      await Promise.allSettled(slots.map(slot => AsyncStorage.setItem(storageKey(slot), plain[slot])))
+    }
+    if (ownsAttempt && !await deleteOwn(own)) {
       throw new RegistrationError('Restart the app to clear pending pairing keys')
     }
     // Surface only locally defined messages, never peer or provider exception details.
