@@ -170,6 +170,17 @@ async fn run(
     installing: &Cell<bool>,
     terminal_loss: &Cell<Option<&'static str>>,
 ) -> Result<(), String> {
+    let command = match command {
+        Command::Init {
+            identity_file,
+            signer_file,
+            registry_file,
+        } => {
+            check_init_platform(cfg!(unix) && prompts_supported())?;
+            return run_init(identity_file, signer_file, registry_file, installing).await;
+        }
+        pair => pair,
+    };
     check_platform(cfg!(unix) && prompts_supported())?;
     let Command::Pair {
         relay_origin,
@@ -181,15 +192,7 @@ async fn run(
         app_cert_sha256,
     } = command
     else {
-        let Command::Init {
-            identity_file,
-            signer_file,
-            registry_file,
-        } = command
-        else {
-            unreachable!()
-        };
-        return run_init(identity_file, signer_file, registry_file).await;
+        unreachable!()
     };
     if !url::Url::parse(&relay_origin).is_ok_and(|url| {
         url.scheme() == "https" && url.origin().ascii_serialization() == relay_origin
@@ -293,14 +296,35 @@ async fn run(
 }
 
 #[cfg(unix)]
-async fn run_init(identity: PathBuf, signer: PathBuf, registry: PathBuf) -> Result<(), String> {
-    // Keep the guard here: dropping this future on interrupt cancels the blocking prompt.
-    let (prompt, _restore) = pair_terminal::PairTerminalPrompt::new();
-    let created = tokio::task::spawn_blocking(move || {
-        gentle_remote_host::init::init(&identity, &signer, &registry, Box::new(prompt))
-    })
-    .await
-    .map_err(|_| "init failed")??;
+async fn run_init(
+    identity: PathBuf,
+    signer: PathBuf,
+    registry: PathBuf,
+    installing: &Cell<bool>,
+) -> Result<(), String> {
+    use gentle_remote_host::init::{Control, init_with};
+    // Once the worker runs, an interrupt waits for it: it must stop at a step boundary and
+    // clean up before the process exits.
+    installing.set(true);
+    let control = Control::default();
+    let (prompt, restore) = pair_terminal::PairTerminalPrompt::new();
+    let mut worker = tokio::task::spawn_blocking({
+        let control = control.clone();
+        move || init_with(&identity, &signer, &registry, Box::new(prompt), &control)
+    });
+    let interrupt = cancellation();
+    tokio::pin!(interrupt);
+    let joined = tokio::select! {
+        joined = &mut worker => joined,
+        _ = &mut interrupt => {
+            control.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Cancels a pending hidden prompt; a running step finishes first.
+            drop(restore);
+            worker.await
+        }
+    };
+    let created =
+        joined.map_err(|_| format!("init failed: internal error; {}", control.cleanup()))??;
     writeln!(
         io::stdout(),
         "Relay host ID: {}\nRegistry head: {} {}",
@@ -312,8 +336,15 @@ async fn run_init(identity: PathBuf, signer: PathBuf, registry: PathBuf) -> Resu
 }
 
 #[cfg(not(unix))]
-async fn run_init(_: PathBuf, _: PathBuf, _: PathBuf) -> Result<(), String> {
-    Err("pairing prompts are not supported on this platform yet".into())
+async fn run_init(_: PathBuf, _: PathBuf, _: PathBuf, _: &Cell<bool>) -> Result<(), String> {
+    check_init_platform(false)
+}
+
+fn check_init_platform(supported: bool) -> Result<(), String> {
+    if supported {
+        return Ok(());
+    }
+    Err("init is not supported on this platform yet; it needs the hidden passphrase prompt".into())
 }
 
 fn check_platform(supported: bool) -> Result<(), String> {
@@ -374,6 +405,18 @@ fn unsupported_platforms_are_refused_with_the_same_message() {
     assert_eq!(
         check_platform(false),
         Err("pairing prompts are not supported on this platform yet".into())
+    );
+}
+
+#[test]
+fn unsupported_platforms_are_told_init_is_unsupported() {
+    assert_eq!(check_init_platform(true), Ok(()));
+    assert_eq!(
+        check_init_platform(false),
+        Err(
+            "init is not supported on this platform yet; it needs the hidden passphrase prompt"
+                .into()
+        )
     );
 }
 

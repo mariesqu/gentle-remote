@@ -3,9 +3,13 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use gentle_remote_host_identity::HostIdentityStore;
+use gentle_remote_host_identity::{HostIdentityStore, IdentityError};
 use gentle_remote_host_signer::{BlobError, PassphrasePrompt, PassphraseSigner, SignError, Signer};
 use gentle_remote_host_trust::StartCheck;
 use gentle_remote_registry_writer::{DeviceList, RegistryWriter, WriterError};
@@ -64,17 +68,46 @@ fn check_parent(_: &Path) -> Result<(), &'static str> {
     Err("init requires Unix directory permissions")
 }
 
-/// Remove only what this invocation created.
-fn cleanup(created: &[PathBuf]) -> String {
-    let failed: Vec<_> = created
-        .iter()
-        .filter(|path| fs::remove_file(path).is_err_and(|e| e.kind() != ErrorKind::NotFound))
-        .map(|path| path.display().to_string())
-        .collect();
-    match (created.is_empty(), failed.is_empty()) {
-        (true, _) => "no files were created".into(),
-        (_, true) => "the files it created were removed".into(),
-        _ => format!("could not remove: {}", failed.join(", ")),
+/// Shared between the blocking worker and its parent: the stop request and the paths this
+/// run created, so the parent can still clean up after a worker panic.
+#[derive(Clone, Default)]
+pub struct Control {
+    pub stop: Arc<AtomicBool>,
+    pub created: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl Control {
+    fn record(&self, f: impl FnOnce(&mut Vec<PathBuf>)) {
+        f(&mut self.created.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Remove only what this invocation created, once, and say what was and was not removed.
+    pub fn cleanup(&self) -> String {
+        let created =
+            std::mem::take(&mut *self.created.lock().unwrap_or_else(PoisonError::into_inner));
+        let (mut removed, mut failed) = (Vec::new(), Vec::new());
+        for path in &created {
+            let shown = path.display().to_string();
+            match fs::remove_file(path) {
+                Ok(()) => removed.push(shown),
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(_) => failed.push(shown),
+            }
+        }
+        match (created.is_empty(), failed.is_empty()) {
+            (true, _) => "no files were created".into(),
+            (_, true) => "the files it created were removed".into(),
+            _ if removed.is_empty() => format!("could not remove: {}", failed.join(", ")),
+            _ => format!(
+                "could not remove: {} (removed: {})",
+                failed.join(", "),
+                removed.join(", ")
+            ),
+        }
     }
 }
 
@@ -88,6 +121,33 @@ fn lock_path(registry: &Path) -> PathBuf {
 fn track_signer_failure(created: &mut Vec<PathBuf>, path: &Path, error: &SignError) {
     if matches!(error, SignError::KeyFile(BlobError::DirSync(_))) {
         created.push(path.to_owned());
+    }
+}
+
+/// An identity whose only failure is the directory sync is already in place.
+fn track_identity_failure(created: &mut Vec<PathBuf>, path: &Path, error: &IdentityError) {
+    if matches!(error, IdentityError::DirSync(_)) {
+        created.push(path.to_owned());
+    }
+}
+
+/// After a failed registry create: a DirSync failure left the registry in place; any other
+/// failure leaves behind only a lock file this run made, or a registry that appeared.
+fn track_registry_failure(
+    created: &mut Vec<PathBuf>,
+    registry: &Path,
+    lock_existed: bool,
+    error: &WriterError,
+) {
+    if matches!(error, WriterError::DirSync { .. }) {
+        return track_registry(created, registry, lock_existed);
+    }
+    if !lock_existed && fs::symlink_metadata(lock_path(registry)).is_ok() {
+        created.push(lock_path(registry));
+    }
+    // Never remove a registry that another process created first.
+    if !matches!(error, WriterError::AlreadyExists) && fs::symlink_metadata(registry).is_ok() {
+        created.push(registry.to_owned());
     }
 }
 
@@ -105,6 +165,23 @@ pub fn init(
     registry_file: &Path,
     prompt: Box<dyn PassphrasePrompt + Send>,
 ) -> Result<Created, String> {
+    init_with(
+        identity_file,
+        signer_file,
+        registry_file,
+        prompt,
+        &Control::default(),
+    )
+}
+
+/// `init` with a stop flag checked at each step boundary and a shared list of created paths.
+pub fn init_with(
+    identity_file: &Path,
+    signer_file: &Path,
+    registry_file: &Path,
+    prompt: Box<dyn PassphrasePrompt + Send>,
+    control: &Control,
+) -> Result<Created, String> {
     for path in [identity_file, signer_file, registry_file] {
         check_parent(path)?;
         match fs::symlink_metadata(path) {
@@ -118,15 +195,8 @@ pub fn init(
             Err(_) => return Err("could not inspect target path".into()),
         }
     }
-    let mut created = Vec::new();
-    create_all(
-        identity_file,
-        signer_file,
-        registry_file,
-        prompt,
-        &mut created,
-    )
-    .map_err(|reason| format!("init failed: {reason}; {}", cleanup(&created)))
+    create_all(identity_file, signer_file, registry_file, prompt, control)
+        .map_err(|reason| format!("init failed: {reason}; {}", control.cleanup()))
 }
 
 fn create_all(
@@ -134,15 +204,19 @@ fn create_all(
     signer_file: &Path,
     registry_file: &Path,
     prompt: Box<dyn PassphrasePrompt + Send>,
-    created: &mut Vec<PathBuf>,
+    control: &Control,
 ) -> Result<Created, &'static str> {
+    const STOPPED: &str = "interrupted";
+    if control.stopped() {
+        return Err(STOPPED);
+    }
     let prompt = ConfirmedOnce {
         inner: prompt,
         asked: 0,
         first: None,
     };
     let signer = PassphraseSigner::create(signer_file, Box::new(prompt)).map_err(|e| {
-        track_signer_failure(created, signer_file, &e);
+        control.record(|created| track_signer_failure(created, signer_file, &e));
         match e {
             SignError::PassphraseMismatch => "passphrases did not match",
             SignError::PassphraseTooShort => "passphrase is too short",
@@ -150,21 +224,28 @@ fn create_all(
             _ => "could not create registry signer",
         }
     })?;
-    created.push(signer_file.to_owned());
+    control.record(|created| created.push(signer_file.to_owned()));
+    if control.stopped() {
+        return Err(STOPPED);
+    }
     let lock_existed = fs::symlink_metadata(lock_path(registry_file)).is_ok();
     RegistryWriter::create(registry_file, &signer, DeviceList::default()).map_err(|e| {
-        if matches!(e, WriterError::DirSync { .. }) {
-            track_registry(created, registry_file, lock_existed);
-        }
+        control.record(|created| track_registry_failure(created, registry_file, lock_existed, &e));
         "could not create approved device registry"
     })?;
-    track_registry(created, registry_file, lock_existed);
+    control.record(|created| track_registry(created, registry_file, lock_existed));
     let start = StartCheck::run(registry_file, &signer.public_key())
         .map_err(|_| "created registry failed verification")?;
+    if control.stopped() {
+        return Err(STOPPED);
+    }
     let keys = HostIdentityStore::new(identity_file)
         .create()
-        .map_err(|_| "could not create host identity")?;
-    created.push(identity_file.to_owned());
+        .map_err(|e| {
+            control.record(|created| track_identity_failure(created, identity_file, &e));
+            "could not create host identity"
+        })?;
+    control.record(|created| created.push(identity_file.to_owned()));
     Ok(Created {
         relay_host_id: HostIdentity::from_keys(keys).relay_host_id().to_owned(),
         counter: start.head.counter(),
@@ -203,5 +284,51 @@ mod tests {
         let mut created = Vec::new();
         track_signer_failure(&mut created, path, &SignError::PassphraseMismatch);
         assert!(created.is_empty());
+    }
+
+    #[test]
+    fn an_identity_that_failed_only_its_directory_sync_is_removed() {
+        let path = Path::new("/d/id");
+        let sync = IdentityError::DirSync(std::io::Error::other("fsync"));
+        let mut created = Vec::new();
+        track_identity_failure(&mut created, path, &sync);
+        assert_eq!(created, [PathBuf::from("/d/id")]);
+    }
+
+    #[test]
+    fn a_failed_registry_create_removes_the_lock_this_run_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        fs::write(lock_path(&registry), b"").unwrap();
+        let mut created = Vec::new();
+        track_registry_failure(&mut created, &registry, false, &WriterError::TooLarge);
+        assert_eq!(created, [lock_path(&registry)]);
+        // A lock that already existed is not ours; a registry that appeared is.
+        fs::write(&registry, b"").unwrap();
+        let mut created = Vec::new();
+        track_registry_failure(&mut created, &registry, true, &WriterError::TooLarge);
+        assert_eq!(created, std::slice::from_ref(&registry));
+        let mut created = Vec::new();
+        track_registry_failure(&mut created, &registry, true, &WriterError::AlreadyExists);
+        assert!(created.is_empty());
+    }
+
+    #[test]
+    fn cleanup_lists_what_it_could_not_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, stuck) = (dir.path().join("file"), dir.path().join("stuck"));
+        fs::write(&file, b"").unwrap();
+        fs::create_dir(&stuck).unwrap();
+        let control = Control::default();
+        control.record(|created| created.extend([file.clone(), stuck.clone()]));
+        assert_eq!(
+            control.cleanup(),
+            format!(
+                "could not remove: {} (removed: {})",
+                stuck.display(),
+                file.display()
+            )
+        );
+        assert_eq!(control.cleanup(), "no files were created");
     }
 }
