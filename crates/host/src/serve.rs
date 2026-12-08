@@ -10,9 +10,12 @@
 //! and runs inline rather than on the blocking pool.
 //!
 //! Closing is runtime-independent: `close_device` cancels the connection's token, and every
-//! write checks the token and enqueues the frame under the same mutex (`reply`), so a reload
-//! that returned can never be followed by a frame for the removed device, on any runtime. The
-//! socket itself is dropped when the connection task is next polled.
+//! write checks the token and enqueues the frame under the same mutex (`reply`), so on any
+//! runtime no frame is enqueued for a removed device after the reload returns. At most one frame
+//! enqueued before it may still be transmitted: the flush can wait on the socket, and a std
+//! mutex cannot be held across that await, so transmission is not covered by the lock. The
+//! socket itself is dropped when the connection task is next polled. A connection closed
+//! because the same device connected again is reported as replaced, not as a refusal.
 //!
 //! Remaining risk: a peer that knows the relay host ID can hold a slot, unauthenticated, for
 //! `ADMISSION_TIMEOUT`; the relay hides the source, so there is no per-source limit. A device
@@ -23,7 +26,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
@@ -35,7 +38,7 @@ use gentle_remote_e2ee::{
     DeviceKey, Established, Kind, Opener, Sealer, Transport, host_channel, respond,
 };
 use gentle_remote_pairing::METHOD_HOST_INFO;
-use gentle_remote_registry_writer::{Loaded, WriterError, load};
+use gentle_remote_registry_writer::{HARD_MAX_FILE_LEN, Loaded, WriterError, load};
 use gentle_remote_relay::HostIdentity;
 use gentle_remote_revocation::{DeviceRef, RevocationGate, SessionId, SessionRegistry};
 use serde::Deserialize;
@@ -58,8 +61,10 @@ use crate::{
 /// four leaves room for a reconnect overlapping its stale connection and bounds the work an
 /// unauthenticated peer can hold open.
 pub const MAX_CONNECTIONS: usize = 4;
-/// Handshake plus connection-key proof. Short, because an unauthenticated peer holds a slot
-/// for this long.
+/// From the phone's hello being handed to `serve_connection` until the `authenticated` reply
+/// is written: handshake, connection-key proof and reply. Short, because an unauthenticated
+/// peer holds a slot for this long.
+/// The phone's own dial and the relay's attach come before this clock starts.
 pub const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Close a connection that sends no request for this long.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -74,6 +79,8 @@ pub enum Refusal {
     NotAuthorized,
     Timeout,
     Busy,
+    /// Replaced by a newer connection of the same device before admission finished.
+    Replaced,
 }
 
 impl Refusal {
@@ -84,6 +91,7 @@ impl Refusal {
             Self::NotAuthorized => "device not authorized",
             Self::Timeout => "handshake timed out",
             Self::Busy => "host busy",
+            Self::Replaced => "replaced by a newer connection",
         }
     }
 }
@@ -95,6 +103,8 @@ pub enum Event {
     Connected(String),
     Refused(Refusal),
     Disconnected(String),
+    /// The same device connected again and this older connection was closed.
+    Replaced(String),
     /// The first failed reload of a streak; every retry fails quietly.
     ReloadFailed,
     /// A retry succeeded after `ReloadFailed`.
@@ -107,16 +117,66 @@ impl Event {
             Self::Connected(fingerprint) => format!("Phone connected: {fingerprint}"),
             Self::Refused(refusal) => format!("Phone refused: {}", refusal.category()),
             Self::Disconnected(fingerprint) => format!("Phone disconnected: {fingerprint}"),
+            Self::Replaced(fingerprint) => {
+                format!("Phone replaced by a newer connection: {fingerprint}")
+            }
             Self::ReloadFailed => "Registry reload failed; all phones refused".into(),
             Self::ReloadRecovered => "Registry reload recovered".into(),
         }
     }
 }
 
+/// Why a live connection was closed from the host side.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closed {
+    /// The device left the registry (or the registry could not be verified).
+    Removed,
+    /// The same device connected again.
+    Replaced,
+}
+
+/// A connection's cancel token and the reason it was cancelled for.
+#[derive(Clone, Default)]
+struct Cancel {
+    token: CancellationToken,
+    why: Arc<OnceLock<Closed>>,
+}
+
+impl Cancel {
+    fn close(&self, why: Closed) {
+        let _ = self.why.set(why);
+        self.token.cancel();
+    }
+
+    fn why(&self) -> Option<Closed> {
+        self.why.get().copied()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    async fn cancelled(&self) {
+        self.token.cancelled().await;
+    }
+}
+
 #[derive(Default)]
 struct Live {
     by_device: BTreeMap<DeviceKey, Vec<SessionId>>,
-    tokens: BTreeMap<SessionId, CancellationToken>,
+    tokens: BTreeMap<SessionId, Cancel>,
+}
+
+impl Live {
+    fn close(&mut self, device_key: DeviceKey, why: Closed) -> usize {
+        let ids = self.by_device.remove(&device_key).unwrap_or_default();
+        for id in &ids {
+            if let Some(cancel) = self.tokens.remove(id) {
+                cancel.close(why);
+            }
+        }
+        ids.len()
+    }
 }
 
 impl SessionRegistry for Live {
@@ -138,13 +198,7 @@ impl SessionRegistry for Live {
     }
 
     fn close_device(&mut self, device_key: DeviceKey) -> usize {
-        let ids = self.by_device.remove(&device_key).unwrap_or_default();
-        for id in &ids {
-            if let Some(token) = self.tokens.remove(id) {
-                token.cancel();
-            }
-        }
-        ids.len()
+        self.close(device_key, Closed::Removed)
     }
 }
 
@@ -164,20 +218,23 @@ struct Stamp {
     digest: Option<[u8; 32]>,
 }
 
-/// A registry is a few hundred bytes per record; never hash more than this.
-const MAX_STAMPED: u64 = 4 << 20;
-
 fn read_stamp(path: &Path) -> Stamp {
     let meta = std::fs::metadata(path).ok();
     #[cfg(unix)]
     let inode = meta.as_ref().map(std::os::unix::fs::MetadataExt::ino);
     #[cfg(not(unix))]
     let inode = None;
-    let digest = std::fs::File::open(path).ok().and_then(|file| {
-        let mut bytes = Vec::new();
-        file.take(MAX_STAMPED).read_to_end(&mut bytes).ok()?;
-        Some(Sha256::digest(&bytes).into())
-    });
+    // Hash the whole file, up to the loader's own size limit; a larger file is never loaded,
+    // so it is never hashed (its inode and mtime still mark a change).
+    let digest = meta
+        .as_ref()
+        .filter(|meta| meta.len() <= HARD_MAX_FILE_LEN)
+        .and_then(|_| std::fs::File::open(path).ok())
+        .and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(HARD_MAX_FILE_LEN).read_to_end(&mut bytes).ok()?;
+            Some(Sha256::digest(&bytes).into())
+        });
     Stamp {
         inode,
         modified: meta.and_then(|meta| meta.modified().ok()),
@@ -219,6 +276,8 @@ struct State {
     /// denies everyone.
     head: Option<Head>,
     failed: bool,
+    /// Bumped by every apply and every failed reload; see `refresh_with`.
+    generation: u64,
 }
 
 pub struct Serve {
@@ -235,7 +294,7 @@ struct Registration<'a> {
     serve: &'a Serve,
     device: DeviceRef,
     id: SessionId,
-    token: CancellationToken,
+    token: Cancel,
 }
 
 impl Drop for Registration<'_> {
@@ -270,6 +329,7 @@ impl Serve {
                 stamp: Some(seen),
                 head: Some(head),
                 failed: false,
+                generation: 0,
             }),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             next_id: AtomicU64::new(1),
@@ -317,8 +377,19 @@ impl Serve {
     /// result is applied only if no other reload applied meanwhile, else the load is redone once.
     /// A failed load denies everyone and closes everything, and is retried at the next call.
     fn refresh(&self) -> Reload {
+        self.refresh_with(&mut || {})
+    }
+
+    /// `refresh`, with `after_load` run between each load and its apply (a seam for tests to
+    /// land a competing apply there). A load applies only if the generation, which every apply
+    /// and every failure bumps, is the one it started from; comparing stamps is not enough,
+    /// since a failure resets the stamp to `None`.
+    fn refresh_with(&self, after_load: &mut dyn FnMut()) -> Reload {
         for _ in 0..2 {
-            let applied = self.lock().stamp.clone();
+            let (applied, generation) = {
+                let state = self.lock();
+                (state.stamp.clone(), state.generation)
+            };
             let stamp = read_stamp(&self.path);
             if applied.as_ref() == Some(&stamp) {
                 return Reload::Quiet;
@@ -327,11 +398,13 @@ impl Serve {
                 Ok((loaded, head)) => (Ok(loaded), Some(head)),
                 Err(error) => (Err(error), None),
             };
+            after_load();
             let mut guard = self.lock();
             let state = &mut *guard;
-            if state.stamp != applied {
+            if state.generation != generation {
                 continue;
             }
+            state.generation += 1;
             return match state.gate.reload_from(loaded, &mut state.live) {
                 Ok(_) => {
                     state.stamp = Some(stamp);
@@ -369,9 +442,9 @@ impl Serve {
             state.gate.authorize(hash, spki, proof).map(|device| {
                 // A reconnecting phone replaces its older connection instead of queueing
                 // behind it.
-                state.live.close_device(device.device_key());
+                state.live.close(device.device_key(), Closed::Replaced);
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                let token = CancellationToken::new();
+                let token = Cancel::default();
                 state.live.tokens.insert(id, token.clone());
                 state.live.register(device.device_key(), id);
                 (device, id, token)
@@ -405,8 +478,13 @@ impl Serve {
         self.session(&mut data, &mut seal, &mut open, &registration.token)
             .await;
         let _ = timeout(Duration::from_secs(1), data.close()).await;
+        let replaced = registration.token.why() == Some(Closed::Replaced);
         drop(registration);
-        self.emit(Event::Disconnected(prefix));
+        self.emit(if replaced {
+            Event::Replaced(prefix)
+        } else {
+            Event::Disconnected(prefix)
+        });
     }
 
     async fn admit<S>(
@@ -445,10 +523,10 @@ impl Serve {
                     .await
                 {
                     let _ = data.close().await;
-                    return Err(if registration.token.is_cancelled() {
-                        Refusal::NotAuthorized
-                    } else {
-                        Refusal::Handshake
+                    return Err(match registration.token.why() {
+                        Some(Closed::Replaced) => Refusal::Replaced,
+                        Some(Closed::Removed) => Refusal::NotAuthorized,
+                        None => Refusal::Handshake,
                     });
                 }
                 Ok((registration, seal, open))
@@ -461,13 +539,8 @@ impl Serve {
         }
     }
 
-    async fn session<S>(
-        &self,
-        data: &mut S,
-        seal: &mut Sealer,
-        open: &mut Opener,
-        token: &CancellationToken,
-    ) where
+    async fn session<S>(&self, data: &mut S, seal: &mut Sealer, open: &mut Opener, token: &Cancel)
+    where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
     {
         loop {
@@ -494,13 +567,7 @@ impl Serve {
     /// Write one sealed reply unless the connection was closed. The token check and the enqueue
     /// happen under the state lock, which `close_device` also holds, so no frame follows a
     /// returned reload. Returns whether the reply was written.
-    async fn reply<S>(
-        &self,
-        data: &mut S,
-        seal: &mut Sealer,
-        token: &CancellationToken,
-        reply: Value,
-    ) -> bool
+    async fn reply<S>(&self, data: &mut S, seal: &mut Sealer, token: &Cancel, reply: Value) -> bool
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
     {
@@ -579,4 +646,90 @@ fn dispatch(request: &[u8], head: &Head) -> Value {
         result["head_record"] = json!(STANDARD.encode(&head.record));
     }
     json!({"result": result})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gentle_remote_host_signer::SoftwareSigner;
+    use gentle_remote_registry_writer::{DeviceList, HARD_MAX_FILE_LEN, RegistryWriter};
+
+    fn serve() -> (tempfile::TempDir, Arc<Serve>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry");
+        let signer = SoftwareSigner::generate();
+        RegistryWriter::create(&path, &signer, DeviceList::default()).unwrap();
+        let host = Arc::new(HostIdentity::generate());
+        (dir, Serve::open(path, host, |_| {}).unwrap())
+    }
+
+    /// Replace the registry with identical bytes in a new file (a new inode, a new stamp).
+    fn replace(serve: &Serve) {
+        let bytes = std::fs::read(&serve.path).unwrap();
+        let next = serve.path.with_extension("next");
+        std::fs::write(&next, bytes).unwrap();
+        std::fs::rename(next, &serve.path).unwrap();
+    }
+
+    #[test]
+    fn a_load_that_lost_a_race_is_discarded_even_when_the_stamp_looks_unchanged() {
+        let (_dir, serve) = serve();
+        let before = serve.lock().stamp.clone();
+        replace(&serve);
+        let mut races = 0;
+        // A competing apply (here only its generation bump) lands between load and apply, both
+        // times: nothing is applied, and the result is quiet.
+        let reload = serve.refresh_with(&mut || {
+            races += 1;
+            serve.lock().generation += 1;
+        });
+        assert!(matches!(reload, Reload::Quiet));
+        assert_eq!(races, 2);
+        let state = serve.lock();
+        assert!(state.stamp == before && state.head.is_some() && !state.failed);
+        assert_eq!(state.generation, 2);
+        drop(state);
+        // Without a race the same change applies, and bumps the generation.
+        serve.refresh();
+        let state = serve.lock();
+        assert!(state.stamp != before);
+        assert_eq!(state.generation, 3);
+    }
+
+    #[test]
+    fn a_race_lost_once_is_retried_and_the_second_load_applies() {
+        let (_dir, serve) = serve();
+        let before = serve.lock().stamp.clone();
+        replace(&serve);
+        let mut races = 0;
+        serve.refresh_with(&mut || {
+            races += 1;
+            if races == 1 {
+                serve.lock().generation += 1;
+            }
+        });
+        assert_eq!(races, 2);
+        assert!(serve.lock().stamp != before);
+    }
+
+    #[test]
+    fn the_stamp_digest_covers_files_up_to_the_loaders_hard_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        // Same length and zeros everywhere but the last byte, past the old 4 MiB cap.
+        for (path, last) in [(&a, 0), (&b, 1)] {
+            let mut bytes = vec![0; 5 << 20];
+            *bytes.last_mut().unwrap() = last;
+            std::fs::write(path, bytes).unwrap();
+        }
+        assert!(read_stamp(&a).digest != read_stamp(&b).digest);
+        // Above the loader's limit nothing is hashed, and the load is refused as too large.
+        let big = dir.path().join("big");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(HARD_MAX_FILE_LEN + 1)
+            .unwrap();
+        assert!(read_stamp(&big).digest.is_none());
+        assert!(matches!(load_head(&big), Err(WriterError::TooLarge)));
+    }
 }
