@@ -43,4 +43,12 @@ gentle-remote pair \
 3. Enter the signing passphrase locally (not echoed). No workspace is allowed by pairing. Success prints `Committed registry head:` with the counter and digest prefix, then `Activation sent.` The encrypted activation result is written to the same connection before it closes, which proves only a local write: delivery is confirmed only when the phone shows its paired state. If the phone does not, verify the registry before retrying (step 4).
 4. If the host says the write may have committed or the reply was not delivered, **do not blindly retry**. Verify the registry chain and look for the expected phone entry and head first. An unchanged, verified registry allows a new attempt with a new offer; an existing entry is not undone by a missing reply. Do not overwrite or reinitialize trust to recover from an ambiguous outcome.
 
-The host flow is implemented. The attended Galaxy A22 live-challenge acceptance still needs the app pairing client (T6/T22).
+The host flow is implemented. The first real-device pairing passed on 2026-12-08: a Galaxy A22 5G completed the live challenge and attestation chain, and the phone's activated head and digest prefix matched the host's (Wi-Fi, self-hosted relay; the cellular check is deferred).
+
+## Troubleshooting
+
+- **"relay control connection failed" behind a corporate proxy:** a TLS-inspecting proxy may category-block the relay domain with an HTML 403 caution page. Accepting it in a browser does not help the command line. Ask for `<relay-origin>` to be categorized or allowlisted, or run the host on an unmanaged machine.
+- **`attestation key policy rejected: device boot is not verified and locked`:** the phone's bootloader is unlocked. Relock it (this wipes the phone); there is no override.
+- **`ERR_NO_SECURE_LOCK`:** the phone has no screen lock. Set a PIN, password or pattern, then retry.
+- **Relay token expired:** the routing token TTL is at most 600 s. Mint it right before `pair`.
+- **Phone says "Invalid or expired mobile relay pairing code":** the offer is single-use and expires within 5 minutes; run `pair` again for a new one. When typing the code over adb, send it in chunks of about 100 characters, since one long `input text` can garble it.
