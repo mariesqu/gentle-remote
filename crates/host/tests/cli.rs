@@ -17,6 +17,17 @@ fn unknown_command_is_a_usage_error() {
 #[cfg(unix)]
 #[test]
 fn invalid_registry_is_refused_without_output_or_changes() {
+    check_registry(false, b"could not verify approved device registry\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn mismatched_registry_signer_is_refused_without_output_or_changes() {
+    check_registry(true, b"approved device registry does not match signer\n");
+}
+
+#[cfg(unix)]
+fn check_registry(mismatch: bool, diagnostic: &[u8]) {
     let dir = tempfile::tempdir().unwrap();
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -37,7 +48,15 @@ fn invalid_registry_is_refused_without_output_or_changes() {
     let jwt = format!("a.{payload}.b");
     fs::write(&token, &jwt).unwrap();
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::write(&registry, b"corrupt").unwrap();
+    if mismatch {
+        use gentle_remote_registry_writer::{DeviceList, RegistryWriter};
+        let other = PassphraseSigner::create(&dir.path().join("other"), Box::new(Fixed)).unwrap();
+        RegistryWriter::create(&registry, &other, DeviceList::default()).unwrap();
+    } else {
+        fs::write(&registry, b"corrupt").unwrap();
+    }
+    let before = fs::read(&registry).unwrap();
+    let count = fs::read_dir(dir.path()).unwrap().count();
     let out = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
         .args([
             "pair",
@@ -62,13 +81,10 @@ fn invalid_registry_is_refused_without_output_or_changes() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
-    assert_eq!(
-        out.stderr,
-        b"could not verify approved device registry against signer\n"
-    );
-    assert_eq!(fs::read(&registry).unwrap(), b"corrupt");
+    assert_eq!(out.stderr, diagnostic);
+    assert_eq!(fs::read(&registry).unwrap(), before);
     assert_eq!(fs::read_to_string(&token).unwrap(), jwt);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), count);
 }
 
 #[cfg(unix)]
