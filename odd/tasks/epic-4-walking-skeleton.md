@@ -441,3 +441,23 @@ Blockers hit, in order:
 A3 is split. **A3a** (this batch): the debug pairing screen scans the host QR with `expo-camera` (QR only, no microphone) and prefills the code from a `gentle-remote://pair` or `orca://pair` deep link; neither ever connects automatically, the user taps CONNECT. **A3b** (head pinning and reconciling `unconfirmed` keys against `host.info` with `include_head`) waits for a post-pairing host session (T8+).
 
 Phone check (2026-12-08, A22, Wi-Fi, self-hosted relay): the operator ran `gentle-remote pair`, tapped Scan QR on the phone and pointed it at the host's QR on screen. The code field filled, CONNECT reached `awaiting host confirmation`, and the operator confirmed, so the phone activated again (`activated (head 3, digest …)`). No pairing link or code appeared in the app log. Follow-up: the registry now holds two entries for the same A22 (heads 2 and 3); remove the older one once a revoke command exists.
+
+### L30
+
+T43 design decisions (owner, 2026-12-08), on the mobile UI design in `design/gentle-mobile-ui/`. The baseline is Gentle Shell Desktop's PWA by Alan / Gentleman Programming (T35, pinned at `99602367`); no Orca UI is used. T12 and T13 build from `design/gentle-mobile-ui/03-mix.html` (01-dusk and 02-paper are the alternatives it was mixed from).
+
+Direction and behavior:
+- "Mix: Dusk colours, Paper density (Recommended)": Dusk's plum and petal-pink brand colours and accent, with Paper's flatter, denser ruled list, status rail and squarer controls.
+- "Follow the phone's setting (Recommended)": the theme follows Android's dark or light setting. Both themes must be complete.
+- "Last-known list, no conversation (Recommended)": when the Mac is unreachable, show the last-known session names, folders, state and time, clearly marked "last known". No transcript content is kept on the phone.
+- "After the demo (Recommended)": no Stop or steer control in this round.
+
+Remaining questions:
+- "Show it, disabled, with \"coming soon\"": the empty session list shows a disabled "New session" button with a "coming soon" note.
+- "Short warning + what to do (Recommended)": the trust-list-changed screen (6e) reads "Your Mac's trust list changed unexpectedly. Stop using this connection and check your Mac." The phone disconnects, and a "Re-pair after checking" button is shown.
+- "Open the approval sheet directly (Recommended)": the notification tap opens the approval sheet for that session, after unlock if needed. Approval still needs the fingerprint. The notification still shows no command.
+- "Gentle Remote (Recommended)": the app name on the phone is "Gentle Remote". Update visible app-name text in 03-mix only, and leave 01 and 02 as they are.
+
+Still open: whether the last-known list (names, folders, state, time; no transcript) is kept between launches or only in memory. The design default keeps it between launches.
+
+Ordering: this branch's task file predates L28 and L29 (they are on PR #81), so L30 follows L27 here. Whoever merges second resolves the order.
