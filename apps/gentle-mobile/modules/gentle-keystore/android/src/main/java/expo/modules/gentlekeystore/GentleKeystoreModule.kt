@@ -151,7 +151,7 @@ private fun decodeChallenge(hex: String): ByteArray {
   return decodeHex(hex)
 }
 
-private fun connectionAttestation(store: KeyStore, alias: String, expectedSpki: String): List<String> {
+private fun attestationChain(store: KeyStore, alias: String, expectedSpki: String): List<String> {
   val chain = store.getCertificateChain(alias) ?: fail(Failure.ERR_FAILED)
   val leaf = chain.firstOrNull() as? X509Certificate ?: fail(Failure.ERR_FAILED)
   if (spki(leaf.publicKey) != expectedSpki) fail(Failure.ERR_FAILED)
@@ -193,6 +193,12 @@ class GentleKeystoreModule : Module() {
       requireOrdinaryAlias(alias)
       val challenge = decodeChallenge(challengeHex)
       withStore(alias) { store -> generate(store, Profile.CONNECTION, alias, challenge) }
+    }
+
+    AsyncFunction("generateApproval") { alias: String, challengeHex: String ->
+      requireOrdinaryAlias(alias)
+      val challenge = decodeChallenge(challengeHex)
+      withStore(alias) { store -> generate(store, Profile.APPROVAL, alias, challenge) }
     }
 
     AsyncFunction("signConnection") { alias: String, transcriptHashHex: String ->
@@ -353,7 +359,7 @@ class GentleKeystoreModule : Module() {
       if (requestedStrongBox && level != "strongbox") fail(Failure.ERR_UNSUPPORTED)
       val publicSpki = spki(pair.public)
       val result = mutableMapOf<String, Any>("securityLevel" to level, "spki" to publicSpki)
-      if (challenge != null) result["attestationChain"] = connectionAttestation(store, alias, publicSpki)
+      if (challenge != null) result["attestationChain"] = attestationChain(store, alias, publicSpki)
       accepted = true
       return result
     } finally {
