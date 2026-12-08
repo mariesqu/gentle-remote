@@ -973,6 +973,7 @@ dependencies = [
  "gentle-remote-registration",
  "gentle-remote-registry-writer",
  "gentle-remote-relay",
+ "gentle-remote-revocation",
  "getrandom 0.4.3",
  "hex",
  "p256",
