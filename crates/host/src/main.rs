@@ -308,10 +308,26 @@ async fn interrupt_only_abandons_work_before_the_permit() {
     }
 }
 
+async fn cancellation() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+            _ = hangup.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mut session = None;
-    let interrupt = tokio::signal::ctrl_c();
+    let interrupt = cancellation();
     tokio::pin!(interrupt);
     let installing = Cell::new(false);
     let terminal_loss = Cell::new(None);
