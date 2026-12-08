@@ -320,14 +320,16 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       })
     }
     const failSlots = (mode === 'slotsFail' || mode === 'markerFails' || mode === 'unrecorded') && t.mock.method(globalThis.pairingStorage, 'removeItem', async key => {
-      if (key.startsWith('gentle-pairing-pending-') && statuses.includes('awaiting host confirmation')) throw new Error('storage detail')
+      if (key.startsWith('gentle-pairing-pending-') && statuses.some(status => status.startsWith('awaiting host confirmation'))) throw new Error('storage detail')
       journal.delete(key)
     })
     const flow = pairWithHost(f.code, 'Fixture phone', status => {
       statuses.push(status)
-      if (status === 'awaiting host confirmation' && afterConfirm) setTimeout(afterConfirm, mode === 'late' ? 600 : 5)
+      if (status.startsWith('awaiting host confirmation') && afterConfirm) setTimeout(afterConfirm, mode === 'late' ? 600 : 5)
     }, mode === 'silent' ? { ...f.options, confirmTimeoutMs: 25 } : f.options)
-    const prelude = ['admitted', 'connection_bound', `pending (fingerprint ${fingerprint})`, 'awaiting host confirmation']
+    const prelude = ['admitted', 'connection_bound', `pending (fingerprint ${fingerprint})`,
+      // The operator compares this fingerprint with the host's while answering its prompt.
+      `awaiting host confirmation (fingerprint ${fingerprint})`]
     if (mode.startsWith('killed')) {
       // Adopted as unconfirmed (either side may be absent), never deleted; the failed second attempt deletes only its own keys.
       await assert.rejects(flow, { message: 'Host refused activation' })
