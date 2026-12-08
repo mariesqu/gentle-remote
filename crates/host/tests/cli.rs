@@ -21,6 +21,16 @@ fn invalid_registry_is_refused_without_output_or_changes() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use std::{fs, os::unix::fs::PermissionsExt};
 
+    use gentle_remote_host_signer::{PassphrasePrompt, PassphraseSigner, SignError};
+    use zeroize::Zeroizing;
+    struct Fixed;
+    impl PassphrasePrompt for Fixed {
+        fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+            Ok(Zeroizing::new("correct fixture phrase".into()))
+        }
+    }
+    let signer = dir.path().join("signer");
+    PassphraseSigner::create(&signer, Box::new(Fixed)).unwrap();
     let registry = dir.path().join("registry");
     let token = dir.path().join("token");
     let payload = URL_SAFE_NO_PAD.encode(br#"{"sub":"test","prof":"test","exp":1}"#);
@@ -40,6 +50,8 @@ fn invalid_registry_is_refused_without_output_or_changes() {
         .arg(dir.path().join("identity"))
         .arg("--registry-file")
         .arg(&registry)
+        .arg("--signer-file")
+        .arg(&signer)
         .args([
             "--app-package",
             "dev.gentleremote.mobile",
@@ -50,10 +62,13 @@ fn invalid_registry_is_refused_without_output_or_changes() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
-    assert_eq!(out.stderr, b"could not verify approved device registry\n");
+    assert_eq!(
+        out.stderr,
+        b"could not verify approved device registry against signer\n"
+    );
     assert_eq!(fs::read(&registry).unwrap(), b"corrupt");
     assert_eq!(fs::read_to_string(&token).unwrap(), jwt);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 }
 
 #[cfg(unix)]
@@ -77,6 +92,8 @@ fn permissive_token_file_is_refused_without_output_or_changes() {
         .arg(dir.path().join("identity"))
         .arg("--registry-file")
         .arg(dir.path().join("registry"))
+        .arg("--signer-file")
+        .arg(dir.path().join("signer"))
         .args([
             "--app-package",
             "dev.gentleremote.mobile",

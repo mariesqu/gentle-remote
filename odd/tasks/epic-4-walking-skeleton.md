@@ -33,7 +33,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T3b | S8, S16, S17 | Docker Compose deployment behind an existing Traefik (owner VPS path) | writer | ~400 | — | T3 | done (Compose render, image builds, rollback and activation verified on the owner's VPS; [L11](#l11)) |
 | T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3b (existing Traefik), otherwise T3 | done (TLS/WSS and no new relay/issuer exposure verified; pre-existing Coolify listener noted in [L11](#l11)) |
 | T5 | S1, S7 | Enable USB debugging on the Samsung and authorize the Mac; install and launch the T1 dev client with the owner. | owner | ~0 | 0.25 | T1 | done (physical Samsung; logcat self-check PASS, [L13](#l13)) |
-| T6 | S2, S4, S10, S14 | Add native `gentle-remote pair`: terminal offer v2 QR, expiring single-use invite, real registration and attestation, local approval-key fingerprint/security-level confirmation and passphrase before signing trust; test refusal and cancellation. Acceptance ([L20](#l20)): generate the T34 connection key with the host's live pairing challenge, send its attestation chain with the proof, and confirm the host admits it. | writer | ~400 | 0.75–1 | EPIC-3 exit | pending |
+| T6 | S2, S4, S10, S14 | Add native `gentle-remote pair`: terminal offer v2 QR, expiring single-use invite, real registration and attestation, local approval-key fingerprint/security-level confirmation and passphrase before signing trust; test refusal and cancellation. Acceptance ([L20](#l20)): generate the T34 connection key with the host's live pairing challenge, send its attestation chain with the proof, and confirm the host admits it. | writer | ~400 | 0.75–1 | EPIC-3 exit | host slices 1–3 done ([L21](#l21)); attended A22 acceptance pending ([L20](#l20), T22) |
 | T7 | S3, S4, S10, S13 | Implement `gentle-remote allow <workspace> [--device <name>]` over the signed per-phone registry schema (T18). Select the sole paired phone automatically; require a unique name when multiple phones are paired. Refuse zero phones, unknown or ambiguous names, and invalid workspaces without changing trust; test isolation and persistence. | writer | ~350 | 0.5–0.75 | T6, T18 | pending |
 | T8 | S2, S8, S10, S12 | Wire outbound relay control and data attach to `relay`, `host-identity`, `host-trust` and `e2ee`; exercise E2EE v2 only over the pinned relay, with no inbound listener. | writer | ~400 | 0.75–1 | T3, T6 | pending |
 | T9 | S2, S10, S12, S14 | Wire transcript-bound connection-device proof (distinct from the approval key) to real revocation and connection closure; serialize admission and registry reload, and test invalid proof, live closure and denied reconnect. | writer | ~400 | 0.75–1 | T7, T8, T33 | pending |
@@ -345,6 +345,8 @@ Owner decision (2026-12-07):
 
 > Q: T34 is proven on the phone side (hardware signing, locked and unlocked, accepted by the host verifier) but its text also includes the real pairing challenge, sending the attestation chain with the proof, and a real locked reconnect, which need pairing and reconnect that don't exist yet. How should the plan record that? A: "Move those 3 checks to the later tasks (Recommended)". Mark T34 done for the phone side; add the real-challenge and send-the-chain checks to T6/T22 (pairing) and the real locked reconnect to T14; estimates unchanged.
 
+The attended Galaxy A22 acceptance remains open until the app pairing client exists: generate the connection key with the real host challenge, submit its attestation and proof, and observe host admission. Pinned-relay stand-in evidence does not close this acceptance.
+
 ### L21
 
 Owner decisions (2026-12-07):
@@ -361,7 +363,7 @@ Owner decisions (2026-12-07):
 
 - **S1 (this PR):** CLI, outbound relay, terminal QR, invite.
 - **S2 (implemented in this slice):** The CLI consumes the encrypted invite on the E2EE transcript, serves only pending `host.info` and the two attestation exchanges through `Registrar`, then exits with the device still pending in memory. No consent or registry write. A Rust stand-in phone runs both live challenge exchanges against the same host pairing path over the pinned Orca relay, with synthetic roots in test code only. The envelope is provisional; T6 remains pending for S3 and the attended A22 evidence.
-- **S3:** local consent and passphrase, the signed GRRG v2 commit, refusal and cancel tests, and the attended A22 run that closes L20 together with T22.
+- **S3 (host done):** verified startup, local consent and passphrase, a signed deny-by-default GRRG v2 commit, and a provisional encrypted activation reply. Pinned relay tests cover success, refusal, EOF/interrupt prompt outcomes, peer loss and bad passphrase. The attended A22 run remains open under L20/T22.
 
 ### L22
 

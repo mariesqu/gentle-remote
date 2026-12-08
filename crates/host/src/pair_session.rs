@@ -1,5 +1,7 @@
 //! One invite, one E2EE transcript, and no route from pending pairing into sessions.
 use std::{
+    cell::Cell,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -7,25 +9,33 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use gentle_remote_attestation::{ChallengeStore, Error, ExpectedApp, SystemClock, Verifier};
 use gentle_remote_e2ee::{Established, Kind, Opener, Sealer, Transport, host_channel, respond};
+use gentle_remote_host_signer::PassphraseSigner;
 use gentle_remote_pairing::{
-    AdmitError, Clock, DeviceState, InviteStore, METHOD_HOST_INFO, PendingDevices, gate,
+    AdmitError, Clock, ConfirmPrompt, DeviceState, InviteStore, METHOD_HOST_INFO, PendingDevices,
+    gate,
 };
 use gentle_remote_registration::{
     Registrar,
     provisional::{RegistrationCall, RegistrationReply, Reject},
 };
-use gentle_remote_relay::{HostIdentity, control::DataSocket};
+use gentle_remote_relay::{ControlSession, HostIdentity, TokenProvider, control::DataSocket};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
-use crate::pair_wire::{self, MAX_REQUEST, Request};
+use crate::{
+    pair_commit::Commit,
+    pair_transport::with_live_control,
+    pair_wire::{self, MAX_REQUEST, Request},
+};
 
 pub struct PairSession {
     pending: Arc<Mutex<PendingDevices>>,
     registrar: Registrar,
-    head: Value,
+    head: (u64, [u8; 32]),
     last_rejection: Option<&'static str>,
+    attested: Option<([u8; 32], Sealer)>,
 }
 
 impl PairSession {
@@ -44,11 +54,8 @@ impl PairSession {
             pending,
             registrar,
             last_rejection: None,
-            head: json!({
-                "versions": ["pairing-provisional-1"],
-                "features": gentle_remote_registration::capabilities(),
-                "head": {"counter": counter, "digest": hex::encode(digest)},
-            }),
+            attested: None,
+            head: (counter, *digest),
         })
     }
 
@@ -65,6 +72,7 @@ impl PairSession {
         invites: &mut InviteStore<C>,
     ) -> Result<[u8; 32], &'static str> {
         self.last_rejection = None;
+        self.attested = None;
         let channel = host.relay_host_id();
         let transport = Transport::Relay(channel.to_owned());
         let Established {
@@ -104,7 +112,11 @@ impl PairSession {
             let result = if gate(DeviceState::Pending, &request.method).is_err() {
                 None
             } else if request.method == METHOD_HOST_INFO {
-                Some(self.head.clone())
+                Some(json!({
+                    "versions": ["pairing-provisional-1"],
+                    "features": gentle_remote_registration::capabilities(),
+                    "head": {"counter": self.head.0, "digest": hex::encode(self.head.1)},
+                }))
             } else {
                 match pair_wire::call(request.params) {
                     Some(call)
@@ -139,8 +151,101 @@ impl PairSession {
                 .map_err(|cause| self.failure_reason(cause))?;
             if done {
                 self.last_rejection = None;
+                self.attested = Some((transcript_hash, seal));
                 return Ok(transcript_hash);
             }
+        }
+    }
+
+    /// Activate only the attested transcript, and only after both local prompts and
+    /// the install rendezvous. `installing` tells the CLI not to abandon the outcome.
+    pub async fn activate<P: TokenProvider>(
+        &mut self,
+        control: &mut ControlSession<P>,
+        data: &mut DataSocket,
+        registry: PathBuf,
+        signer: PassphraseSigner,
+        mut prompt: impl ConfirmPrompt + Send + 'static,
+        installing: &Cell<bool>,
+    ) -> Result<(u64, String, bool), &'static str> {
+        let (hash, mut seal) = self.attested.take().ok_or("no attested pairing")?;
+        let pending = self.pending.clone();
+        let head = self.head;
+        let (at_boundary, boundary) = oneshot::channel();
+        let (permit, permitted) = oneshot::channel();
+        let (finish, mut finished) = oneshot::channel();
+        std::thread::spawn(move || {
+            let mut store = Commit::new(registry, signer, head, move || {
+                at_boundary.send(()).is_ok() && permitted.blocking_recv().is_ok()
+            });
+            let result = pending
+                .lock()
+                .map_err(|_| "pending pairing state unavailable")
+                .and_then(|mut pending| {
+                    pending
+                        .confirm(&hash, &mut prompt, &mut store, &|_| !finish.is_closed())
+                        .map_err(|error| match error {
+                            gentle_remote_pairing::ActivationError::Declined => {
+                                "confirmation declined"
+                            }
+                            gentle_remote_pairing::ActivationError::PromptFailed => {
+                                "confirmation prompt failed"
+                            }
+                            _ => "pairing activation refused",
+                        })
+                });
+            let _ = finish.send(
+                store
+                    .outcome
+                    .unwrap_or_else(|| result.and(Err("pairing activation refused"))),
+            );
+        });
+        let early = with_live_control(control, async {
+            tokio::select! {
+                biased;
+                error = watch_peer(data) => Err(error),
+                result = &mut finished => Ok(Some(result.map_err(|_| "pairing worker stopped")?)),
+                ready = boundary => {
+                    if ready.is_err() {
+                        return Ok(Some((&mut finished).await.map_err(|_| "pairing worker stopped")?));
+                    }
+                    installing.set(true);
+                    permit.send(()).map_err(|_| "pairing worker stopped")?;
+                    Ok(None)
+                }
+            }
+        }).await?;
+        let (counter, digest) = match early {
+            Some(result) => result?,
+            None => finished.await.map_err(
+                |_| "registry outcome unknown; check the registry before re-running pair",
+            )??,
+        };
+        // The commit is durable regardless of whether the phone receives this reply.
+        let replied = tokio::time::timeout(Duration::from_secs(2), async {
+            send(
+                data,
+                &mut seal,
+                json!({"result":{"status":"activated","head":{"counter":counter,"digest":digest}}}),
+            )
+            .await?;
+            let _ = data.close(None).await;
+            Ok::<_, &'static str>(())
+        })
+        .await
+        .is_ok_and(|result| result.is_ok());
+        Ok((counter, digest, replied))
+    }
+}
+
+async fn watch_peer(data: &mut DataSocket) -> &'static str {
+    loop {
+        match data.next().await {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) if data.flush().await.is_ok() => (),
+            Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                return "unexpected frame during local confirmation";
+            }
+            _ => return "phone disconnected before registry commit",
         }
     }
 }

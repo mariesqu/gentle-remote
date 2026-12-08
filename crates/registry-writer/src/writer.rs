@@ -292,12 +292,26 @@ impl<'s> RegistryWriter<'s> {
     /// `DirSync` means the change landed (the new registry is in place and this writer's state
     /// is updated) but the directory fsync failed; the error carries the [`Applied`] result.
     pub fn apply(&mut self, change: Change) -> Result<Applied, WriterError> {
-        let mut lock = open_lock(&self.path)?;
-        let _guard = try_lock(&mut lock)?;
-        self.apply_locked(change)
+        self.apply_if(change, || true)
     }
 
-    fn apply_locked(&mut self, change: Change) -> Result<Applied, WriterError> {
+    /// Like `apply`, but authorize staging the signed candidate before any temporary
+    /// registry is written. The writer still checks for conflicts just before install.
+    pub fn apply_if(
+        &mut self,
+        change: Change,
+        authorize_install: impl FnOnce() -> bool,
+    ) -> Result<Applied, WriterError> {
+        let mut lock = open_lock(&self.path)?;
+        let _guard = try_lock(&mut lock)?;
+        self.apply_locked(change, authorize_install)
+    }
+
+    fn apply_locked(
+        &mut self,
+        change: Change,
+        authorize_install: impl FnOnce() -> bool,
+    ) -> Result<Applied, WriterError> {
         let (built_on, loaded) = load_with_bytes(&self.path, self.format)?;
         if !extends(&self.state, &loaded) {
             return Err(WriterError::Rollback);
@@ -377,6 +391,9 @@ impl<'s> RegistryWriter<'s> {
             Err(e @ (WriterError::Io(_) | WriterError::TooLarge)) => Err(e),
             Err(_) => Err(WriterError::Conflict),
         };
+        if !authorize_install() {
+            return Err(WriterError::InstallCancelled);
+        }
         let dir_sync_failure = write_atomic(&self.path, &bytes, true, &*self.sync, &unchanged)?;
         let applied = Applied {
             fingerprint: fingerprint(

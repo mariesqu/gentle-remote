@@ -1,0 +1,34 @@
+# Pair an Android phone
+
+## Provision once
+
+- On the host, provision the existing host identity and a separate, passphrase-encrypted registry signing key in a private directory. Initialize the signed GRRG v2 device registry with that signer. `pair` does not create or repair any of these files.
+- Record the canonical HTTPS relay origin (no path or trailing slash), the Android application package, and the SHA-256 digest of the app's signing certificate (64 hex digits, not the APK digest).
+- On the VPS, use the deployed issuer to mint a fresh routing JWT scoped to the host's relay ID. For an installation using a key file:
+
+  ```sh
+  umask 077
+  gentle-remote-issuer --key-file '<issuer-key-file>' mint --sub '<subject>' --prof '<profile>' --host-id '<relay-host-id>' > '<private-token-file>'
+  ```
+
+  Use a new private file, transfer it securely to the host, and verify mode `0600`. Do not print, share, or commit it. The token grants relay routing, not phone trust. Use a fresh token if it expires.
+
+## Pair from the host's local terminal
+
+```sh
+gentle-remote pair \
+  --identity-file '<host-identity-file>' \
+  --signer-file '<registry-signer-file>' \
+  --registry-file '<approved-device-registry>' \
+  --relay-origin 'https://relay.example.com' \
+  --relay-token-file '<private-token-file>' \
+  --app-package '<android-package>' \
+  --app-cert-sha256 '<64-hex-signing-certificate-digest>'
+```
+
+1. The host checks the registry against the signer before showing the QR. Scan the single-use QR with the pairing client and keep the phone connected. The phone must attest both keys.
+2. Check the approval-key fingerprint and verified TEE or StrongBox level. The displayed label is sanitized but self-reported, not proof of identity. Type exactly `yes` and Enter only if you intend to trust the key. Otherwise decline or press Ctrl-C.
+3. Enter the signing passphrase locally (not echoed). No workspace is allowed by pairing. Success prints `Committed registry head:` with the counter and digest prefix. The encrypted activation result is sent on the same connection before it closes.
+4. If the host says the write may have committed or the reply was not delivered, **do not blindly retry**. Verify the registry chain and look for the expected phone entry and head first. An unchanged, verified registry allows a new attempt with a new offer; an existing entry is not undone by a missing reply. Do not overwrite or reinitialize trust to recover from an ambiguous outcome.
+
+The host flow is implemented. The attended Galaxy A22 live-challenge acceptance still needs the app pairing client (T6/T22).

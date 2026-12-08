@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -10,7 +11,13 @@ use clap::{Parser, Subcommand};
 use gentle_remote_attestation::{ExpectedApp, HttpRevocationSource, SystemClock, Verifier};
 use gentle_remote_host::{issue_offer, pair_session::PairSession, pair_transport};
 use gentle_remote_host_identity::HostIdentityStore;
-use gentle_remote_pairing::Clock;
+use gentle_remote_host_signer::{PassphraseSigner, Signer};
+#[cfg(unix)]
+mod pair_terminal;
+use gentle_remote_host_trust::StartCheck;
+use gentle_remote_pairing::{
+    ClaimedSecurityLevel, Clock, ConfirmPrompt, Fingerprint, PromptFailed,
+};
 use gentle_remote_relay::{
     ControlConfig, ControlSession, HostIdentity, TokenError, TokenIdentity, TokenProvider,
 };
@@ -26,7 +33,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show a pairing offer and attest both phone keys without activating the device.
+    /// Pair an attested phone with local confirmation and a signed trust change.
     Pair {
         /// Canonical HTTPS relay origin, with no path or trailing slash.
         #[arg(long)]
@@ -37,9 +44,12 @@ enum Command {
         /// Existing private host identity file.
         #[arg(long)]
         identity_file: PathBuf,
-        /// Existing approved-device registry file (read only).
+        /// Existing approved-device registry file (updated on successful pairing).
         #[arg(long)]
         registry_file: PathBuf,
+        /// Existing passphrase-protected registry signing key file.
+        #[arg(long)]
+        signer_file: PathBuf,
         /// Expected Android application package name.
         #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         app_package: String,
@@ -111,12 +121,54 @@ async fn display_offer(
     }
 }
 
-async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> Result<(), String> {
+struct LocalConsent;
+
+impl ConfirmPrompt for LocalConsent {
+    fn confirm(
+        &mut self,
+        fingerprint: &Fingerprint,
+        label: &str,
+        level: ClaimedSecurityLevel,
+        verified: bool,
+    ) -> Result<bool, PromptFailed> {
+        use std::io::{BufRead, BufReader, Read};
+        if !verified {
+            return Err(PromptFailed);
+        }
+        let level = match level {
+            ClaimedSecurityLevel::TrustedEnvironment => "TEE",
+            ClaimedSecurityLevel::StrongBox => "StrongBox",
+        };
+        let mut tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|_| PromptFailed)?;
+        writeln!(tty, "Pair {label} (unverified label)? Approval key: {fingerprint} ({level}). Type yes to confirm:")
+            .and_then(|()| tty.flush()).map_err(|_| PromptFailed)?;
+        let mut line = Vec::new();
+        BufReader::new(tty)
+            .take(5)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| PromptFailed)?;
+        if line.is_empty() || (line.len() < 5 && !line.ends_with(b"\n")) {
+            return Err(PromptFailed);
+        }
+        Ok(line == b"yes\n" || line == b"yes\r\n")
+    }
+}
+
+async fn run(
+    command: Command,
+    slot: &mut Option<ControlSession<FileToken>>,
+    installing: &Cell<bool>,
+) -> Result<(), String> {
     let Command::Pair {
         relay_origin,
         relay_token_file,
         identity_file,
         registry_file,
+        signer_file,
         app_package,
         app_cert_sha256,
     } = command;
@@ -126,9 +178,15 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
         return Err("relay origin must be a canonical HTTPS origin".into());
     }
     let provider = Arc::new(load_token(&relay_token_file)?);
-    let head = gentle_remote_registry_writer::load(&registry_file)
-        .map_err(|_| "could not verify approved device registry")?
-        .head;
+    #[cfg(unix)]
+    let (passphrase, _restore_terminal) = pair_terminal::PairTerminalPrompt::new();
+    #[cfg(not(unix))]
+    let passphrase = gentle_remote_host_signer::TerminalPrompt;
+    let signer = PassphraseSigner::open(&signer_file, Box::new(passphrase))
+        .map_err(|_| "could not open registry signer")?;
+    let start = StartCheck::run(&registry_file, &signer.public_key())
+        .map_err(|_| "could not verify approved device registry against signer")?;
+    let head = start.head;
     let verifier = Verifier::new(
         Box::new(HttpRevocationSource::new()?),
         Arc::new(SystemClock),
@@ -152,6 +210,7 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
     let (terminal, mut invites, deadline) = issue_offer(WallClock, offer, host.public_key())?;
     display_offer(deadline, move || {
         let mut out = io::stdout().lock();
+        writeln!(out, "Registry key: {}", start.fingerprint)?;
         out.write_all(terminal.as_bytes())?;
         out.flush()
     })
@@ -164,32 +223,38 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
         pair_transport::HANDSHAKE_TIMEOUT,
     )
     .await?;
-    let result = pair_transport::with_live_control(session, async {
+    pair_transport::with_live_control(session, async {
         tokio::time::timeout_at(
             deadline,
             pairing.attest(&mut data, first, &host, &mut invites),
         )
         .await
         .map_err(|_| pairing.failure_reason("pairing invite expired"))??;
-        // Keep the attested device pending until the command ends. Slice 3 adds consent.
-        timeout(
-            Duration::from_secs(2),
-            pair_transport::display(|| {
-                writeln!(
-                    io::stdout(),
-                    "attested; awaiting local confirmation (slice 3)"
-                )
-            }),
-        )
-        .await
-        .map_err(|_| "pairing status output timed out")?
-        .map_err(|_| "could not display pairing status".into())
+        Ok::<_, &'static str>(())
     })
-    .await;
-    drop(pairing);
+    .await?;
+    let (counter, digest, replied) = pairing
+        .activate(
+            session,
+            &mut data,
+            registry_file,
+            signer,
+            LocalConsent,
+            installing,
+        )
+        .await?;
     drop(data);
-    drop(slot.take());
-    result
+    if let Some(control) = slot.take() {
+        let _ = timeout(Duration::from_secs(2), control.shutdown()).await;
+    }
+    timeout(Duration::from_secs(2), pair_transport::display(move || {
+        writeln!(io::stdout(), "Committed registry head: {counter} {}", &digest[..12])
+    })).await.ok().and_then(Result::ok)
+        .ok_or("pairing committed but could not print registry head; check the registry before re-running pair")?;
+    if !replied {
+        return Err("pairing committed but activation reply delivery is uncertain; check the registry before re-running pair".into());
+    }
+    Ok(())
 }
 
 async fn report_error(message: String) -> ExitCode {
@@ -203,15 +268,9 @@ async fn main() -> ExitCode {
     let mut session = None;
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    let result = tokio::select! {
-        biased;
-        signal = &mut interrupt => {
-            if signal.is_ok() {
-                return pair_transport::cancel(session).await;
-            }
-            return report_error("could not listen for cancellation".into()).await;
-        }
-        result = async {
+    let installing = Cell::new(false);
+    let result = {
+        let work = async {
             // Test the CLI's actual writer and signal loop without making a network connection.
             #[cfg(all(unix, debug_assertions, feature = "cli-test-transport"))]
             if let Some(mode) = std::env::var_os("GENTLE_REMOTE_TEST_BLOCKED_OFFER") {
@@ -219,15 +278,36 @@ async fn main() -> ExitCode {
                 return display_offer(Instant::now() + Duration::from_millis(ms), || {
                     eprintln!("writing test offer");
                     io::stdout().lock().write_all(&vec![b'x'; 1 << 20])
-                }).await;
+                })
+                .await;
             }
-            run(Cli::parse().command, &mut session).await
-        } => result,
+            run(Cli::parse().command, &mut session, &installing).await
+        };
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            signal = &mut interrupt => {
+                if installing.get() {
+                    Some(work.await)
+                } else if signal.is_ok() {
+                    None
+                } else {
+                    Some(Err("could not listen for cancellation".into()))
+                }
+            }
+            result = &mut work => Some(result),
+        }
+    };
+    let Some(result) = result else {
+        return pair_transport::cancel(session).await;
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             drop(session);
+            if installing.get() {
+                return report_error(message).await;
+            }
             tokio::select! {
                 biased;
                 _ = &mut interrupt => ExitCode::from(130),

@@ -23,7 +23,10 @@ use gentle_remote_e2ee::{
     derive_session_keys,
 };
 use gentle_remote_host::pair_session::PairSession;
+use gentle_remote_host_signer::{PassphrasePrompt, PassphraseSigner, SignError};
+use gentle_remote_pairing::{ClaimedSecurityLevel, ConfirmPrompt, Fingerprint, PromptFailed};
 use gentle_remote_pairing::{Clock, InviteStore, METHOD_REGISTER_APPROVAL_KEY};
+use gentle_remote_registry_writer::{DeviceList, RegistryWriter, load};
 use p256::{ecdsa::SigningKey, pkcs8::DecodePrivateKey};
 use rcgen::{KeyPair, PublicKeyData};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -69,6 +72,7 @@ async fn failed_attestation_reports_local_challenge_category_at_attempt_end() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Attest {
     Complete,
+    Activate(Answer),
     Reject,
     LoseControl,
 }
@@ -77,6 +81,93 @@ enum Attest {
 #[ignore = "needs the pinned relay build"]
 async fn pending_pairing_fails_when_control_times_out() {
     splice(false, false, Some(Attest::LoseControl)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn consent_and_passphrase_activate_after_verified_commit() {
+    splice(false, false, Some(Attest::Activate(Answer::Yes))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn aborted_prompts_never_activate_or_change_trust() {
+    for answer in [
+        Answer::No,
+        Answer::EofConsent,
+        Answer::InterruptConsent,
+        Answer::EofPass,
+        Answer::InterruptPass,
+        Answer::Wrong,
+        Answer::LostConsent,
+        Answer::LostPass,
+    ] {
+        splice(false, false, Some(Attest::Activate(answer))).await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Yes,
+    No,
+    EofConsent,
+    InterruptConsent,
+    EofPass,
+    InterruptPass,
+    Wrong,
+    LostConsent,
+    LostPass,
+}
+
+struct Prompt(
+    Answer,
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+);
+impl Prompt {
+    fn block(&mut self) {
+        let (started, hold) = self.1.take().unwrap();
+        started.send(()).unwrap();
+        let _ = hold.recv();
+    }
+}
+impl ConfirmPrompt for Prompt {
+    fn confirm(
+        &mut self,
+        fingerprint: &Fingerprint,
+        label: &str,
+        level: ClaimedSecurityLevel,
+        verified: bool,
+    ) -> Result<bool, PromptFailed> {
+        assert_eq!(label, "Fixture phone");
+        assert_eq!(fingerprint.to_string().len(), 79);
+        assert_eq!(level, ClaimedSecurityLevel::TrustedEnvironment);
+        assert!(verified);
+        match self.0 {
+            Answer::No => Ok(false),
+            Answer::EofConsent | Answer::InterruptConsent => Err(PromptFailed),
+            Answer::LostConsent => {
+                self.block();
+                Ok(true)
+            }
+            _ => Ok(true),
+        }
+    }
+}
+impl PassphrasePrompt for Prompt {
+    fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+        match self.0 {
+            Answer::EofPass | Answer::InterruptPass => Err(SignError::Cancelled),
+            Answer::Wrong => Ok(Zeroizing::new("incorrect fixture phrase".into())),
+            Answer::LostPass => {
+                self.block();
+                Ok(Zeroizing::new("correct fixture phrase".into()))
+            }
+            _ => Ok(Zeroizing::new("correct fixture phrase".into())),
+        }
+    }
 }
 
 async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
@@ -205,7 +296,19 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
     if let Some(mode) = attestation {
         let root = attestation::root();
         let (verifier, expected) = attestation::verifier(&root);
-        let mut pairing = PairSession::new(verifier, expected, 42, &[7; 32]).unwrap();
+        let registry = dir.path().join("registry");
+        let signer_path = dir.path().join("signer");
+        let initial = if matches!(mode, Attest::Activate(_)) {
+            let signer =
+                PassphraseSigner::create(&signer_path, Box::new(Prompt(Answer::Yes, None)))
+                    .unwrap();
+            let (_, applied) =
+                RegistryWriter::create(&registry, &signer, DeviceList::default()).unwrap();
+            (applied.head.counter(), *applied.head.digest())
+        } else {
+            (42, [7; 32])
+        };
+        let mut pairing = PairSession::new(verifier, expected, initial.0, &initial.1).unwrap();
         struct Now;
         impl Clock for Now {
             fn now_ms(&self) -> u64 {
@@ -217,7 +320,7 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
         let invite = invites.issue(transport.clone(), 60_000).unwrap();
         let minted_before = provider.minted().len();
         let budget = if mode == Attest::LoseControl { 6 } else { 25 };
-        let (host_hash, phone_hash) = within(budget, "attest both keys", async {
+        let (host_hash, (phone_hash, mut opener)) = within(budget, "attest both keys", async {
             tokio::join!(
                 async {
                     let result = pair_transport::with_live_control(
@@ -237,12 +340,94 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                     &hello,
                     &invite.token,
                     &root,
-                    mode
+                    (mode, initial)
                 ),
             )
         })
         .await;
         match mode {
+            Attest::Activate(answer) => {
+                assert_eq!(host_hash, Ok(phone_hash));
+                let before = std::fs::read(&registry).unwrap();
+                let (entered, observed) = tokio::sync::oneshot::channel();
+                let (release, hold) = std::sync::mpsc::channel();
+                let (consent, pass) = match answer {
+                    Answer::LostConsent => (
+                        Prompt(answer, Some((entered, hold))),
+                        Prompt(Answer::Yes, None),
+                    ),
+                    Answer::LostPass => (
+                        Prompt(Answer::Yes, None),
+                        Prompt(answer, Some((entered, hold))),
+                    ),
+                    _ => (Prompt(answer, None), Prompt(answer, None)),
+                };
+                let signer = PassphraseSigner::open(&signer_path, Box::new(pass)).unwrap();
+                let installing = std::cell::Cell::new(false);
+                let (result, phone) = within(10, "activate pairing", async {
+                    tokio::join!(
+                        pairing.activate(
+                            &mut session,
+                            &mut data,
+                            registry.clone(),
+                            signer,
+                            consent,
+                            &installing
+                        ),
+                        async move {
+                            if matches!(answer, Answer::LostConsent | Answer::LostPass) {
+                                observed.await.unwrap();
+                                phone.close(None).await.unwrap();
+                                None
+                            } else {
+                                Some(phone)
+                            }
+                        },
+                    )
+                })
+                .await;
+                drop(release);
+                let loaded = load(&registry).unwrap();
+                drop(data);
+                if answer == Answer::Yes {
+                    let (counter, digest, replied) = result.unwrap();
+                    assert!(replied && installing.get());
+                    assert_eq!(counter, initial.0 + 1);
+                    assert_eq!(digest, hex::encode(loaded.head.digest()));
+                    assert_eq!(loaded.devices.devices().len(), 1);
+                    assert!(loaded.devices.devices()[0].allowlist().is_empty());
+                    let frame = within(2, "encrypted activation reply", phone.unwrap().next())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let bytes = opener.open(Kind::Binary, &frame.into_data()).unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&bytes).unwrap(),
+                        json!({"result":{"status":"activated","head":{"counter":counter,"digest":digest}}})
+                    );
+                } else {
+                    let expected = match answer {
+                        Answer::No => "confirmation declined",
+                        Answer::EofConsent | Answer::InterruptConsent => {
+                            "confirmation prompt failed"
+                        }
+                        Answer::EofPass | Answer::InterruptPass => "passphrase prompt cancelled",
+                        Answer::Wrong => "signer could not authenticate the passphrase",
+                        _ => "phone disconnected before registry commit",
+                    };
+                    assert_eq!(result, Err(expected), "{answer:?}");
+                    assert!(!installing.get());
+                    assert_eq!(std::fs::read(&registry).unwrap(), before);
+                    assert_eq!(loaded.head.counter(), initial.0);
+                    assert!(loaded.devices.devices().is_empty());
+                    if let Some(mut phone) = phone {
+                        assert!(
+                            !matches!(within(2, "closed without activation", phone.next()).await, Some(Ok(message)) if message.is_binary())
+                        );
+                    }
+                }
+                return;
+            }
             Attest::Complete => {
                 assert_eq!(host_hash, Ok(phone_hash));
                 assert!(provider.minted().len() > minted_before, "no refresh");
@@ -300,8 +485,8 @@ async fn phone_attest(
     hello: &str,
     invite: &str,
     root: &rcgen::CertifiedIssuer<'_, KeyPair>,
-    mode: Attest,
-) -> [u8; 32] {
+    (mode, head): (Attest, (u64, [u8; 32])),
+) -> ([u8; 32], Opener) {
     let ready = Ready::parse(&phone.next().await.unwrap().unwrap().into_data()).unwrap();
     let hello = Hello::parse(hello.as_bytes()).unwrap();
     ready.check_against(&hello, host_pk).unwrap();
@@ -348,12 +533,12 @@ async fn phone_attest(
     );
     assert_eq!(
         info,
-        json!({"result":{"versions":["pairing-provisional-1"],"features":gentle_remote_registration::capabilities(),"head":{"counter":42,"digest":"07".repeat(32)}}})
+        json!({"result":{"versions":["pairing-provisional-1"],"features":gentle_remote_registration::capabilities(),"head":{"counter":head.0,"digest":hex::encode(head.1)}}})
     );
     if mode == Attest::LoseControl {
         let reply = registration!(json!({"op":"connection_challenge"}));
         assert!(reply["result"]["challenge"].is_string());
-        return hash;
+        return (hash, open);
     }
     if mode == Attest::Complete {
         // Key generation spans the relay's 15 s control ping interval.
@@ -427,5 +612,5 @@ async fn phone_attest(
             assert_eq!(reply["result"]["status"], "pending");
         }
     }
-    hash
+    (hash, open)
 }
