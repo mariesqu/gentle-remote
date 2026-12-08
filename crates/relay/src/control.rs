@@ -333,7 +333,9 @@ async fn dial<P: TokenProvider>(
     let work = async {
         let (mut ws, _) = connect_async_tls_with_config(req, Some(ws_cfg), true, Some(connector))
             .await
-            .map_err(|e| crate::tls::dial_error(&e, RelayError::Dial))?;
+            .map_err(|e| {
+                crate::tls::dial_error(&e, RelayError::Dial, RelayError::CertificateRejected)
+            })?;
         upgraded.store(true, Ordering::Relaxed);
         let active = handshake(
             &mut ws,
@@ -572,14 +574,23 @@ impl<P: TokenProvider> ControlSession<P> {
             return Err(RelayError::Protocol("invalid data attachment"));
         }
         let url = ws_url(&self.cell_url, &format!("/v1/host/data/{conn_id}"))?;
-        let connector = crate::tls::connector()?;
+        let connector = crate::tls::connector().map_err(|e| match e {
+            RelayError::TrustStore(m) => RelayError::DataTrustStore(m),
+            other => other,
+        })?;
         let cfg = WebSocketConfig::default()
             .max_message_size(Some(self.cfg.max_frame_bytes))
             .max_frame_size(Some(self.cfg.max_frame_bytes));
         let upgrade = async {
             let (mut ws, _) = connect_async_tls_with_config(url, Some(cfg), true, Some(connector))
                 .await
-                .map_err(|e| crate::tls::dial_error(&e, |_| RelayError::DataUpgrade))?;
+                .map_err(|e| {
+                    crate::tls::dial_error(
+                        &e,
+                        |_| RelayError::DataUpgrade,
+                        RelayError::DataCertificateRejected,
+                    )
+                })?;
             ws.send(text_frame(&json!({
                 "type": "host-data-auth", "v": 1, "connTicket": ticket, "generation": self.generation()
             })))
@@ -890,7 +901,7 @@ mod tests {
         let s = session(url(wss_server(&ca).await)).await;
         let d = attach(&s).await;
         assert!(
-            matches!(&d, RelayError::CertificateRejected(m) if m.to_lowercase().contains("certificate")),
+            matches!(&d, RelayError::DataCertificateRejected(m) if m.to_lowercase().contains("certificate")),
             "data leg: {d}"
         );
         assert!(!seen.load(std::sync::atomic::Ordering::SeqCst));
@@ -904,7 +915,7 @@ mod tests {
         let s = session("https://localhost:1".into()).await;
         let d = attach(&s).await;
         assert!(
-            matches!(&d, RelayError::TrustStore(m) if m == "no trust store"),
+            matches!(&d, RelayError::DataTrustStore(m) if m == "no trust store"),
             "{d}"
         );
         let c = control("https://localhost:1".into()).await;
