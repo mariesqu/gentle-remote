@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use gentle_remote_attestation::{ChallengeStore, Error, ExpectedApp, SystemClock, Verifier};
 use gentle_remote_e2ee::{Established, Kind, Opener, Sealer, Transport, host_channel, respond};
 use gentle_remote_host_signer::PassphraseSigner;
@@ -222,18 +222,7 @@ impl PairSession {
             )??,
         };
         // The commit is durable regardless of whether the phone receives this reply.
-        let replied = tokio::time::timeout(Duration::from_secs(2), async {
-            send(
-                data,
-                &mut seal,
-                json!({"result":{"status":"activated","head":{"counter":counter,"digest":digest}}}),
-            )
-            .await?;
-            let _ = data.close(None).await;
-            Ok::<_, &'static str>(())
-        })
-        .await
-        .is_ok_and(|result| result.is_ok());
+        let replied = deliver_activation(data, &mut seal, counter, &digest).await;
         Ok((counter, digest, replied))
     }
 }
@@ -283,7 +272,32 @@ async fn recv(
     }
 }
 
-async fn send(data: &mut DataSocket, seal: &mut Sealer, reply: Value) -> Result<(), &'static str> {
+async fn deliver_activation(
+    data: &mut (impl Sink<Message> + Unpin),
+    seal: &mut Sealer,
+    counter: u64,
+    digest: &str,
+) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        send(
+            data,
+            seal,
+            json!({"result":{"status":"activated","head":{"counter":counter,"digest":digest}}}),
+        )
+        .await?;
+        data.send(Message::Close(None))
+            .await
+            .map_err(|_| "pairing connection closed")
+    })
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
+async fn send(
+    data: &mut (impl Sink<Message> + Unpin),
+    seal: &mut Sealer,
+    reply: Value,
+) -> Result<(), &'static str> {
     let bytes = Zeroizing::new(reply.to_string());
     let frame = seal
         .seal(Kind::Binary, bytes.as_bytes())
@@ -291,4 +305,20 @@ async fn send(data: &mut DataSocket, seal: &mut Sealer, reply: Value) -> Result<
     data.send(Message::binary(frame))
         .await
         .map_err(|_| "pairing connection closed")
+}
+
+#[tokio::test]
+async fn failed_close_makes_activation_delivery_uncertain() {
+    use gentle_remote_e2ee::Direction;
+    let mut frames = Vec::new();
+    let mut data = Box::pin(futures_util::sink::unfold((), |(), frame: Message| {
+        let result = if frame.is_close() { Err(()) } else { Ok(()) };
+        frames.push(frame);
+        std::future::ready(result)
+    }));
+    let mut seal = Sealer::new(&[1; 32], &[2; 32], Direction::DesktopToMobile);
+    let replied = deliver_activation(&mut data, &mut seal, 1, &"ab".repeat(32)).await;
+    drop(data);
+    assert!(frames[0].is_binary() && frames[1].is_close());
+    assert!(!replied);
 }

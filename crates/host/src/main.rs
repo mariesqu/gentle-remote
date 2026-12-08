@@ -14,7 +14,7 @@ use gentle_remote_host_identity::HostIdentityStore;
 use gentle_remote_host_signer::{PassphraseSigner, Signer};
 #[cfg(unix)]
 mod pair_terminal;
-use gentle_remote_host_trust::StartCheck;
+use gentle_remote_host_trust::{StartCheck, StartError};
 use gentle_remote_pairing::{
     ClaimedSecurityLevel, Clock, ConfirmPrompt, Fingerprint, PromptFailed,
 };
@@ -178,14 +178,19 @@ async fn run(
         return Err("relay origin must be a canonical HTTPS origin".into());
     }
     let provider = Arc::new(load_token(&relay_token_file)?);
+    const INVALID_REGISTRY: &str = "could not verify approved device registry";
+    gentle_remote_registry_writer::load(&registry_file).map_err(|_| INVALID_REGISTRY)?;
     #[cfg(unix)]
     let (passphrase, _restore_terminal) = pair_terminal::PairTerminalPrompt::new();
     #[cfg(not(unix))]
     let passphrase = gentle_remote_host_signer::TerminalPrompt;
     let signer = PassphraseSigner::open(&signer_file, Box::new(passphrase))
         .map_err(|_| "could not open registry signer")?;
-    let start = StartCheck::run(&registry_file, &signer.public_key())
-        .map_err(|_| "could not verify approved device registry against signer")?;
+    let start =
+        StartCheck::run(&registry_file, &signer.public_key()).map_err(|error| match error {
+            StartError::SignerKeyMismatch => "approved device registry does not match signer",
+            _ => INVALID_REGISTRY,
+        })?;
     let head = start.head;
     let verifier = Verifier::new(
         Box::new(HttpRevocationSource::new()?),

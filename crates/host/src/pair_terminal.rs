@@ -4,6 +4,7 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -44,6 +45,12 @@ impl Drop for RestoreOnExit {
 
 impl PassphrasePrompt for PairTerminalPrompt {
     fn passphrase(&mut self, purpose: &str) -> Result<Zeroizing<String>, SignError> {
+        self.read_terminal(Path::new("/dev/tty"), purpose)
+    }
+}
+
+impl PairTerminalPrompt {
+    fn read_terminal(&self, path: &Path, purpose: &str) -> Result<Zeroizing<String>, SignError> {
         let _terminal = self.0.terminal.lock().map_err(|_| SignError::Cancelled)?;
         let cancelled = || self.0.cancelled.load(Ordering::Relaxed);
         if cancelled() {
@@ -53,7 +60,7 @@ impl PassphrasePrompt for PairTerminalPrompt {
             .read(true)
             .write(true)
             .custom_flags(OFlags::NONBLOCK.bits() as i32)
-            .open("/dev/tty")?;
+            .open(path)?;
         let original = tcgetattr(&tty).map_err(std::io::Error::from)?;
         let mut hidden = original.clone();
         hidden
@@ -88,4 +95,51 @@ impl PassphrasePrompt for PairTerminalPrompt {
         tcsetattr(&tty, OptionalActions::Flush, &original).map_err(std::io::Error::from)?;
         result
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn incomplete_passphrase_eof_restores_terminal_flags() {
+    use rustix::{
+        fs::fcntl_setfl,
+        pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+        termios::SpecialCodeIndex,
+    };
+    use std::{ffi::OsStr, fs::File, os::unix::ffi::OsStrExt, thread, time::Instant};
+
+    let (prompt, _restore) = PairTerminalPrompt::new();
+    let mut master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap());
+    fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let path = Path::new(OsStr::from_bytes(name.as_bytes())).to_owned();
+    let slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlags::NOCTTY.bits() as i32)
+        .open(&path)
+        .unwrap();
+    let mut original = tcgetattr(&slave).unwrap();
+    let echo = LocalModes::ECHO | LocalModes::ECHONL;
+    original.local_modes.insert(echo);
+    original.special_codes[SpecialCodeIndex::VEOF] = 4;
+    tcsetattr(&slave, OptionalActions::Now, &original).unwrap();
+
+    let worker = thread::spawn(move || prompt.read_terminal(&path, "test pairing"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    // Read the prompt before typing, also draining PTY output for TCSAFLUSH.
+    while !matches!(master.read(&mut [0; 128]), Ok(n) if n > 0) {
+        assert!(Instant::now() < deadline, "no prompt");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));
+    master.write_all(b"incomplete\x04").unwrap();
+    while !worker.is_finished() {
+        assert!(Instant::now() < deadline, "EOF did not end the read");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(worker.join().unwrap(), Err(SignError::Cancelled)));
+    let restored = tcgetattr(&slave).unwrap();
+    assert_eq!(format!("{restored:?}"), format!("{original:?}"));
 }
