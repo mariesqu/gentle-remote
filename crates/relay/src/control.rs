@@ -333,8 +333,19 @@ async fn dial<P: TokenProvider>(
     let work = async {
         let (mut ws, _) = connect_async_tls_with_config(req, Some(ws_cfg), true, Some(connector))
             .await
-            .map_err(|e| {
-                crate::tls::dial_error(&e, RelayError::Dial, RelayError::CertificateRejected)
+            .map_err(|e| match &e {
+                // Only the status and the content type are kept; never the body.
+                tokio_tungstenite::tungstenite::Error::Http(res) => RelayError::HttpAnswer {
+                    status: res.status().as_u16(),
+                    html: res
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| {
+                            v.trim_start().to_ascii_lowercase().starts_with("text/html")
+                        }),
+                },
+                _ => crate::tls::dial_error(&e, RelayError::Dial, RelayError::CertificateRejected),
             })?;
         upgraded.store(true, Ordering::Relaxed);
         let active = handshake(

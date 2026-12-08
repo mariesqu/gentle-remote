@@ -47,7 +47,7 @@ The host flow is implemented. The first real-device pairing passed on 2026-12-08
 
 ## Troubleshooting
 
-- **"relay control connection failed" behind a corporate proxy:** a TLS-inspecting proxy may category-block the relay domain with an HTML 403 caution page. Accepting it in a browser does not help the command line. Ask for `<relay-origin>` to be categorized or allowlisted, or run the host on an unmanaged machine.
+- **"relay control connection failed: the relay URL answered with HTTP 403 and an HTML page, which usually means a proxy or firewall blocked it" (or HTTP 407):** a TLS-inspecting proxy may category-block the relay domain with an HTML 403 caution page. A plain "relay control connection failed" has another cause. Accepting it in a browser does not help the command line. Ask for `<relay-origin>` to be categorized or allowlisted, or run the host on an unmanaged machine.
 - **`attestation key policy rejected: device boot is not verified and locked`:** the phone's bootloader is unlocked. Relock it (this wipes the phone); there is no override.
 - **`ERR_NO_SECURE_LOCK`:** the phone has no screen lock. Set a PIN, password or pattern, then retry.
 - **Relay token expired:** the routing token TTL is at most 600 s. Mint it right before `pair`.
