@@ -1,0 +1,137 @@
+import AsyncStorage from '@react-native-async-storage/async-storage'
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils'
+import { decodeCanonicalBase64Bytes, encodeBase64Bytes } from '@orca-mobile/src/transport/encryption/base64-byte-codec'
+import { getRandomBytes } from 'expo-crypto'
+import { z } from 'zod'
+import { connectionProof, keystore, keystoreErrorCode } from './keystore'
+import { connectPairing } from './pairing-transport'
+import { clearPendingAlias } from './pending-alias'
+
+class RegistrationError extends Error {}
+
+// Transport errors carry only locally defined messages (offer, relay, admission, timeout, close).
+const transportErrors = new WeakSet<object>()
+async function viaTransport<T>(run: () => T | Promise<T>): Promise<T> {
+  try { return await run() } catch (error) {
+    if (typeof error === 'object' && error !== null) transportErrors.add(error)
+    throw error
+  }
+}
+
+const slots = ['conn', 'approve'] as const
+type Slot = typeof slots[number]
+const storageKey = (slot: Slot) => `gentle-pairing-pending-${slot}`
+const pending = (slot: Slot) => ({
+  getItem: () => AsyncStorage.getItem(storageKey(slot)),
+  removeItem: () => AsyncStorage.removeItem(storageKey(slot)),
+  deleteKey: (alias: string) => keystore.delete(alias),
+  publicKey: (alias: string) => keystore.publicKey(alias),
+})
+let busy = false
+
+async function cleanupPairingAliases(): Promise<boolean> {
+  const results = await Promise.allSettled(slots.map(async slot => {
+    const deps = pending(slot)
+    const alias = await deps.getItem()
+    if (alias === null) return true
+    if (!new RegExp(`^gr-${slot}-[0-9a-f]{32}$`).test(alias)) {
+      await deps.removeItem()
+      return false
+    }
+    await clearPendingAlias(deps, alias)
+    return true
+  }))
+  return results.every(result => result.status === 'fulfilled' && result.value)
+}
+
+/** At app launch, clear any attempt that never became an activated pairing. */
+export async function recoverPairingAliases(): Promise<boolean> {
+  if (busy) return false
+  busy = true
+  try { return await cleanupPairingAliases() } finally { busy = false }
+}
+
+async function generateAttested(slot: Slot, challenge: string) {
+  const alias = `gr-${slot}-${bytesToHex(getRandomBytes(16))}`
+  const deps = pending(slot)
+  if (await deps.publicKey(alias) !== null) throw new RegistrationError('ERR_ALIAS_EXISTS')
+  await AsyncStorage.setItem(storageKey(slot), alias)
+  try {
+    const key = slot === 'conn' ? await keystore.generateConnection(alias, challenge)
+      : await keystore.generateApproval(alias, challenge)
+    return { alias, spki_der: key.spki, chain_der: key.attestationChain }
+  } catch (error) {
+    // A duplicate refusal never transfers ownership of a pre-existing key.
+    if (keystoreErrorCode(error) === 'ERR_ALIAS_EXISTS') await deps.removeItem()
+    throw error
+  }
+}
+
+function bytes32(value: string): Uint8Array {
+  const bytes = value.length === 44 ? decodeCanonicalBase64Bytes(value) : null
+  if (bytes?.length !== 32) throw new RegistrationError('Invalid pairing reply')
+  return bytes
+}
+
+const info = z.object({ versions: z.array(z.string()) })
+const challenge = z.strictObject({ challenge: z.string() })
+const bound = z.strictObject({ status: z.literal('connection_bound') })
+const registered = z.strictObject({ status: z.literal('pending'), fingerprint: z.string().regex(/^[0-9a-f]{4}( [0-9a-f]{4}){15}$/) })
+const refusal = z.strictObject({ error: z.literal('unauthorized') })
+
+export async function pairWithHost(
+  code: string, label: string, showStatus: (status: string) => void = () => {},
+  options?: Parameters<typeof connectPairing>[1],
+): Promise<string> {
+  if (busy) throw new RegistrationError('Pairing already in progress')
+  busy = true
+  let session: Awaited<ReturnType<typeof connectPairing>> | undefined
+  let ownsAttempt = false
+  try {
+    if ((await Promise.all(slots.map(slot => pending(slot).getItem()))).some(alias => alias !== null)) {
+      throw new RegistrationError('Restart the app to clear pending pairing keys')
+    }
+    session = await viaTransport(() => connectPairing(code, options))
+    ownsAttempt = true
+    showStatus('admitted')
+    const channel = session
+    async function call<T>(schema: z.ZodType<T>, request: unknown): Promise<T> {
+      const reply = await viaTransport(async () => { channel.send(request); return channel.receive() })
+      if (refusal.safeParse(reply).success) throw new RegistrationError('Host refused key registration')
+      const parsed = z.strictObject({ result: schema }).safeParse(reply)
+      if (!parsed.success) throw new RegistrationError('Invalid pairing reply')
+      return parsed.data.result
+    }
+    const register = <T>(schema: z.ZodType<T>, params: object) =>
+      call(schema, { method: 'device.registerApprovalKey', params })
+
+    // The host ignores pending host.info params. Its head is not a phone pin.
+    const { versions } = await call(info, { method: 'host.info' })
+    if (!versions.includes('pairing-provisional-1')) throw new RegistrationError('Unsupported pairing protocol')
+    const transcriptHash = bytes32(channel.transcriptHash)
+    const connectionChallenge = bytesToHex(bytes32((await register(challenge, { op: 'connection_challenge' })).challenge))
+    const { alias, ...connection } = await generateAttested('conn', connectionChallenge)
+    const proof_der = encodeBase64Bytes(hexToBytes(await connectionProof(alias, transcriptHash)))
+    await register(bound, { op: 'bind_connection', ...connection, proof_der })
+    showStatus('connection_bound')
+
+    const approvalChallenge = bytesToHex(bytes32((await register(challenge, { op: 'challenge' })).challenge))
+    if (approvalChallenge === connectionChallenge) throw new RegistrationError('Invalid pairing reply')
+    const approval = await generateAttested('approve', approvalChallenge)
+    const { fingerprint } = await register(registered, {
+      op: 'register', algorithm: 'ecdsa-p256', spki_der: approval.spki_der, chain_der: approval.chain_der, label,
+    })
+    showStatus(`pending (fingerprint ${fingerprint})`)
+    return fingerprint
+  } catch (error) {
+    session?.close()
+    if (ownsAttempt && !await cleanupPairingAliases()) {
+      throw new RegistrationError('Restart the app to clear pending pairing keys')
+    }
+    // Surface only locally defined messages, never peer or provider exception details.
+    throw error instanceof RegistrationError || (typeof error === 'object' && error !== null && transportErrors.has(error)) ? error : new RegistrationError(keystoreErrorCode(error))
+  } finally {
+    session?.close()
+    busy = false
+  }
+}

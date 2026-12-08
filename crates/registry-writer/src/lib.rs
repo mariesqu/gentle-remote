@@ -53,6 +53,8 @@ pub enum WriterError {
     /// The registry changed between the load the change was built on and the install.
     #[error("the registry changed while the change was being signed")]
     Conflict,
+    #[error("registry install cancelled")]
+    InstallCancelled,
     /// The reloaded chain does not extend the head this writer had already seen.
     #[error("the registry chain no longer extends the head this writer saw (rollback or fork)")]
     Rollback,

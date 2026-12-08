@@ -11,10 +11,12 @@ export interface GeneratedKey {
   spki: string
 }
 
-export interface AttestedConnectionKey extends GeneratedKey {
+export interface AttestedKey extends GeneratedKey {
   /** Base64 DER certificates, leaf first. */
   attestationChain: string[]
 }
+
+export type AttestedConnectionKey = AttestedKey
 
 export interface KeyPolicy {
   userAuthenticationRequired: boolean
@@ -31,14 +33,15 @@ export interface KeyPolicy {
 interface KeystoreModule {
   isDebuggable(): boolean
   generate(profile: KeyProfile, alias: string): Promise<GeneratedKey>
-  generateConnection(alias: string, challengeHex: string): Promise<AttestedConnectionKey>
+  generateConnection(alias: string, challengeHex: string): Promise<AttestedKey>
+  generateApproval(alias: string, challengeHex: string): Promise<AttestedKey>
   signConnection(alias: string, transcriptHashHex: string): Promise<string>
   publicKey(alias: string): Promise<string | null>
   delete(alias: string): Promise<void>
   securityLevel(alias: string): Promise<KeySecurityLevel | null>
   policy(alias: string): Promise<KeyPolicy | null>
   debugSelfCheckGenerate(profile: KeyProfile): Promise<GeneratedKey>
-  debugSelfCheckGenerateConnection(challengeHex: string): Promise<AttestedConnectionKey & { leafMatches: boolean }>
+  debugSelfCheckGenerateConnection(challengeHex: string): Promise<AttestedKey & { leafMatches: boolean }>
   debugLockedSignProbe(challengeHex: string, waitMs: number): Promise<{
     locked: boolean; spki: string; transcript: string; sig: string
   }>
