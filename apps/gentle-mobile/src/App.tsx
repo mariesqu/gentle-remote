@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button, Linking, Text, TextInput, View } from 'react-native'
 import { CameraView, useCameraPermissions } from 'expo-camera'
-import { oneShot, pairingLinkFrom } from './pairing-link'
+import { linkGate, oneShot, pairingLinkFrom } from './pairing-link'
 import { runSelfCheck } from './self-check'
 
 function PairingDebug({ ready }: { ready: boolean | null }) {
@@ -14,22 +14,26 @@ function PairingDebug({ ready }: { ready: boolean | null }) {
   const [scanning, setScanning] = useState(false)
   const [permission, requestPermission] = useCameraPermissions()
   const takeScan = useRef(oneShot())
-  const lockedRef = useRef(locked)
-  lockedRef.current = locked
+  const gate = useRef(linkGate())
+  const stateRef = useRef({ ready, busy: connecting || paired })
+  stateRef.current = { ready, busy: connecting || paired }
+  const received = 'Pairing link received. Check the device label, then tap CONNECT.'
   // Prefill only; a link or scan never connects. Values are never logged.
-  function prefill(value: string, message: string): boolean {
-    const link = pairingLinkFrom(value)
-    if (!link || lockedRef.current) return false
+  function show(link: string | null, message: string) {
+    if (!link) return
     setCode(link)
     setStatus(message)
-    return true
+  }
+  function prefill(value: string, message: string) {
+    show(gate.current.offer(value, stateRef.current), message)
   }
   useEffect(() => {
-    const received = 'Pairing link received. Check the device label, then tap CONNECT.'
     void Linking.getInitialURL().then((url) => url && prefill(url, received), () => undefined)
-    const sub = Linking.addEventListener('url', ({ url }) => void prefill(url, received))
+    const sub = Linking.addEventListener('url', ({ url }) => prefill(url, received))
     return () => sub.remove()
   }, [])
+  // A link held during launch recovery is shown once recovery has finished.
+  useEffect(() => show(gate.current.release(stateRef.current), received), [ready])
   async function scan() {
     const granted = permission?.granted || (await requestPermission()).granted
     if (!granted) return setStatus('Camera permission denied. Paste the pairing code instead.')
