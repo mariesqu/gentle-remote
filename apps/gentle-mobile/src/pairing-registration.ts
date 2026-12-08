@@ -8,6 +8,8 @@ import { connectPairing } from './pairing-transport'
 import { clearPendingAlias } from './pending-alias'
 
 class RegistrationError extends Error {}
+// An explicit `unauthorized` frame: the only proof, after `register` is sent, that nothing was committed.
+class Refused extends RegistrationError {}
 
 // Transport errors carry only locally defined messages (offer, relay, admission, timeout, close).
 const transportErrors = new WeakSet<object>()
@@ -163,41 +165,38 @@ const QUARANTINE_KEY = `${PAIRED_KEY}.quarantine`
 
 const UNCONFIRMED = 'Not confirmed — check the host; if it shows `Committed registry head`, the phone is paired. Otherwise re-pair.'
 
-// After `pending` the host may commit at any moment, so only an explicit refusal deletes the keys.
-// A close, timeout, transport error or malformed frame is ambiguous: keep both keys, recorded as
-// `unconfirmed`. The phone sends nothing here: a closed socket tells the host to refuse activation.
+type Aliases = { conn: string; approve: string }
+// Marker first; the slots are cleared only after it is durable, so a double failure keeps the keys.
+async function keep(aliases: Aliases, state: PairedRecord['state'], head?: PairedRecord['head']) {
+  try {
+    await addRecord({ ...aliases, state, ...(head && { head }) })
+    await Promise.all(slots.map(slot => pending(slot).removeItem()))
+    return true
+  } catch { return false }
+}
+const keepUnconfirmed = async (aliases: Aliases, showStatus: (status: string) => void) =>
+  showStatus(UNCONFIRMED + (await keep(aliases, 'unconfirmed') ? '' : ' (local record failed; keys kept)'))
+
+// From the moment `register` is sent the host may commit at any time, so only an explicit refusal
+// deletes the keys. A close, timeout, transport error or malformed frame is ambiguous: keep both keys,
+// recorded as `unconfirmed`. The phone sends nothing here: a closed socket tells the host to refuse.
 async function confirmActivation(
-  channel: Awaited<ReturnType<typeof connectPairing>>, aliases: { conn: string; approve: string },
+  channel: Awaited<ReturnType<typeof connectPairing>>, aliases: Aliases,
   timeoutMs: number, showStatus: (status: string) => void,
 ) {
-  // Marker first; the slots are cleared only after it is durable, so a double failure keeps the keys.
-  const keep = async (state: PairedRecord['state'], head?: PairedRecord['head']) => {
-    try {
-      await addRecord({ ...aliases, state, ...(head && { head }) })
-      await Promise.all(slots.map(slot => pending(slot).removeItem()))
-      return true
-    } catch { return false }
-  }
-  const unconfirmed = async () =>
-    showStatus(UNCONFIRMED + (await keep('unconfirmed') ? '' : ' (local record failed; keys kept)'))
+  const unconfirmed = () => keepUnconfirmed(aliases, showStatus)
   let reply: unknown
   try {
-    await Promise.all(slots.map(slot => AsyncStorage.setItem(
-      storageKey(slot), JSON.stringify({ alias: aliases[slot], phase: 'post-pending' }))))
     showStatus('awaiting host confirmation')
     reply = await viaTransport(() => channel.receive(timeoutMs))
   } catch {
     return unconfirmed()
   }
-  if (refusal.safeParse(reply).success) {
-    // Provably not committed: make the slots deletable again so cleanup can finish after a failure.
-    await Promise.allSettled(slots.map(slot => AsyncStorage.setItem(storageKey(slot), aliases[slot])))
-    throw new RegistrationError('Host refused activation')
-  }
+  if (refusal.safeParse(reply).success) throw new Refused('Host refused activation')
   const result = activated.safeParse(reply)
   if (!result.success) return unconfirmed()
   const { head } = result.data.result
-  showStatus(await keep('activated', head)
+  showStatus(await keep(aliases, 'activated', head)
     ? `activated (head ${head.counter}, digest ${head.digest.slice(0, 8)})`
     : 'activated (local record failed; keys kept)')
 }
@@ -211,6 +210,10 @@ export async function pairWithHost(
   let session: Awaited<ReturnType<typeof connectPairing>> | undefined
   let ownsAttempt = false
   const own: string[] = []
+  // True once `register` may reach the host: from then on keys are deleted only after an explicit refusal.
+  let committable = false
+  let aliases: Aliases | undefined
+  let fingerprint = ''
   try {
     await adoptPostPending()
     if ((await Promise.all(slots.map(slot => pending(slot).getItem()))).some(raw => parseSlot(raw)?.phase === 'pre')) {
@@ -222,7 +225,7 @@ export async function pairWithHost(
     const channel = session
     async function call<T>(schema: z.ZodType<T>, request: unknown): Promise<T> {
       const reply = await viaTransport(async () => { channel.send(request); return channel.receive() })
-      if (refusal.safeParse(reply).success) throw new RegistrationError('Host refused key registration')
+      if (refusal.safeParse(reply).success) throw new Refused('Host refused key registration')
       const parsed = z.strictObject({ result: schema }).safeParse(reply)
       if (!parsed.success) throw new RegistrationError('Invalid pairing reply')
       return parsed.data.result
@@ -243,15 +246,30 @@ export async function pairWithHost(
     const approvalChallenge = bytesToHex(bytes32((await register(challenge, { op: 'challenge' })).challenge))
     if (approvalChallenge === connectionChallenge) throw new RegistrationError('Invalid pairing reply')
     const approval = await generateAttested('approve', approvalChallenge, own)
-    const aliases = { conn: alias, approve: approval.alias }
-    const { fingerprint } = await register(registered, {
+    aliases = { conn: alias, approve: approval.alias }
+    // Protect both slots durably BEFORE `register`: if this write fails, `register` is never sent.
+    const protectedAliases = aliases
+    await Promise.all(slots.map(slot => AsyncStorage.setItem(
+      storageKey(slot), JSON.stringify({ alias: protectedAliases[slot], phase: 'post-pending' }))))
+    committable = true
+    ;({ fingerprint } = await register(registered, {
       op: 'register', algorithm: 'ecdsa-p256', spki_der: approval.spki_der, chain_der: approval.chain_der, label,
-    })
+    }))
     showStatus(`pending (fingerprint ${fingerprint})`)
     await confirmActivation(channel, aliases, options?.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS, showStatus)
     return fingerprint
   } catch (error) {
     session?.close()
+    if (committable && aliases && !(error instanceof Refused)) {
+      // Even a malformed `pending` reply does not prove the host refused: keep the keys.
+      await keepUnconfirmed(aliases, showStatus)
+      return fingerprint
+    }
+    if (committable && aliases) {
+      // Provably not committed: make the slots deletable again so cleanup can finish after a failure.
+      const plain = aliases
+      await Promise.allSettled(slots.map(slot => AsyncStorage.setItem(storageKey(slot), plain[slot])))
+    }
     if (ownsAttempt && !await deleteOwn(own)) {
       throw new RegistrationError('Restart the app to clear pending pairing keys')
     }
