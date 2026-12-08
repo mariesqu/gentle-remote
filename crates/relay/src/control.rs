@@ -15,7 +15,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
         Message,
         client::IntoClientRequest,
@@ -323,6 +323,7 @@ async fn dial<P: TokenProvider>(
         assignment.lease.expose().parse().map_err(transport)?,
     );
     drop(token);
+    let connector = crate::tls::connector()?;
 
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(Some(cfg.max_frame_bytes))
@@ -330,7 +331,7 @@ async fn dial<P: TokenProvider>(
     // Set once the WebSocket upgrade finished: from then on a failure or stall is the relay's.
     let upgraded = AtomicBool::new(false);
     let work = async {
-        let (mut ws, _) = connect_async_with_config(req, Some(ws_cfg), true)
+        let (mut ws, _) = connect_async_tls_with_config(req, Some(ws_cfg), true, Some(connector))
             .await
             .map_err(|e| RelayError::Dial(e.to_string()))?;
         upgraded.store(true, Ordering::Relaxed);
@@ -571,11 +572,12 @@ impl<P: TokenProvider> ControlSession<P> {
             return Err(RelayError::Protocol("invalid data attachment"));
         }
         let url = ws_url(&self.cell_url, &format!("/v1/host/data/{conn_id}"))?;
+        let connector = crate::tls::connector()?;
         let cfg = WebSocketConfig::default()
             .max_message_size(Some(self.cfg.max_frame_bytes))
             .max_frame_size(Some(self.cfg.max_frame_bytes));
         let upgrade = async {
-            let (mut ws, _) = connect_async_with_config(url, Some(cfg), true)
+            let (mut ws, _) = connect_async_tls_with_config(url, Some(cfg), true, Some(connector))
                 .await
                 .map_err(|_| RelayError::DataUpgrade)?;
             ws.send(text_frame(&json!({
