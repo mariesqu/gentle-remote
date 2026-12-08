@@ -7,7 +7,8 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use gentle_remote_host::{issue_offer, pair_transport};
+use gentle_remote_attestation::{ExpectedApp, HttpRevocationSource, SystemClock, Verifier};
+use gentle_remote_host::{issue_offer, pair_session::PairSession, pair_transport};
 use gentle_remote_host_identity::HostIdentityStore;
 use gentle_remote_pairing::Clock;
 use gentle_remote_relay::{
@@ -25,7 +26,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show a pairing offer and wait for a peer frame confirming the relay connection.
+    /// Show a pairing offer and attest both phone keys without activating the device.
     Pair {
         /// Canonical HTTPS relay origin, with no path or trailing slash.
         #[arg(long)]
@@ -36,7 +37,22 @@ enum Command {
         /// Existing private host identity file.
         #[arg(long)]
         identity_file: PathBuf,
+        /// Existing approved-device registry file (read only).
+        #[arg(long)]
+        registry_file: PathBuf,
+        /// Expected Android application package name.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        app_package: String,
+        /// Allowed Android app signing certificate SHA-256 digest (64 hex digits; repeatable).
+        #[arg(long, required = true, value_parser = parse_digest)]
+        app_cert_sha256: Vec<[u8; 32]>,
     },
+}
+
+fn parse_digest(value: &str) -> Result<[u8; 32], &'static str> {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(value, &mut digest).map_err(|_| "expected 64 hex digits")?;
+    Ok(digest)
 }
 
 struct FileToken(Zeroizing<String>);
@@ -100,6 +116,9 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
         relay_origin,
         relay_token_file,
         identity_file,
+        registry_file,
+        app_package,
+        app_cert_sha256,
     } = command;
     if !url::Url::parse(&relay_origin).is_ok_and(|url| {
         url.scheme() == "https" && url.origin().ascii_serialization() == relay_origin
@@ -107,6 +126,22 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
         return Err("relay origin must be a canonical HTTPS origin".into());
     }
     let provider = Arc::new(load_token(&relay_token_file)?);
+    let head = gentle_remote_registry_writer::load(&registry_file)
+        .map_err(|_| "could not verify approved device registry")?
+        .head;
+    let verifier = Verifier::new(
+        Box::new(HttpRevocationSource::new()?),
+        Arc::new(SystemClock),
+    );
+    let mut pairing = PairSession::new(
+        Arc::new(verifier),
+        ExpectedApp {
+            package_name: app_package,
+            cert_digests: app_cert_sha256,
+        },
+        head.counter(),
+        head.digest(),
+    )?;
     let identity = HostIdentityStore::new(&identity_file)
         .load()
         .map_err(|_| "could not load host identity")?;
@@ -114,7 +149,7 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
     let (session, offer, device) =
         pair_transport::begin(&relay_origin, &host, provider, &ControlConfig::default()).await?;
     let session = slot.insert(session);
-    let (terminal, _invites, deadline) = issue_offer(WallClock, offer, host.public_key())?;
+    let (terminal, mut invites, deadline) = issue_offer(WallClock, offer, host.public_key())?;
     display_offer(deadline, move || {
         let mut out = io::stdout().lock();
         out.write_all(terminal.as_bytes())?;
@@ -122,25 +157,36 @@ async fn run(command: Command, slot: &mut Option<ControlSession<FileToken>>) -> 
     })
     .await?;
 
-    // Slice 1 stops at the transport. This socket grants no device or session access.
-    let data = pair_transport::attach(
+    let (mut data, first) = pair_transport::attach(
         session,
         deadline,
         &device,
         pair_transport::HANDSHAKE_TIMEOUT,
     )
     .await?;
-    drop(data);
-    drop(slot.take());
-    timeout(
+    tokio::time::timeout_at(
+        deadline,
+        pairing.attest(&mut data, first, &host, &mut invites),
+    )
+    .await
+    .map_err(|_| "pairing invite expired")??;
+    // Keep the attested device pending until the command ends. Slice 3 adds consent.
+    let result = timeout(
         Duration::from_secs(2),
         pair_transport::display(|| {
-            writeln!(io::stdout(), "Relay attached (device not registered)")
+            writeln!(
+                io::stdout(),
+                "attested; awaiting local confirmation (slice 3)"
+            )
         }),
     )
     .await
-    .map_err(|_| "attachment status output timed out")?
-    .map_err(|_| "could not display attachment status".into())
+    .map_err(|_| "pairing status output timed out")?
+    .map_err(|_| "could not display pairing status".into());
+    drop(pairing);
+    drop(data);
+    drop(slot.take());
+    result
 }
 
 async fn report_error(message: String) -> ExitCode {

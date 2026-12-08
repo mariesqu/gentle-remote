@@ -360,7 +360,7 @@ Owner decisions (2026-12-07):
 **PROPOSAL** — three T6 slices; the official estimates are unchanged:
 
 - **S1 (this PR):** CLI, outbound relay, terminal QR, invite.
-- **S2:** E2EE admission and both attestation exchanges through `Registrar`, with the interop harness as the stand-in phone over the relay.
+- **S2 (implemented in this slice):** The CLI consumes the encrypted invite on the E2EE transcript, serves only pending `host.info` and the two attestation exchanges through `Registrar`, then exits with the device still pending in memory. No consent or registry write. A Rust stand-in phone runs both live challenge exchanges against the same host pairing path over the pinned Orca relay, with synthetic roots in test code only. The envelope is provisional; T6 remains pending for S3 and the attended A22 evidence.
 - **S3:** local consent and passphrase, the signed GRRG v2 commit, refusal and cancel tests, and the attended A22 run that closes L20 together with T22.
 
 ### L22

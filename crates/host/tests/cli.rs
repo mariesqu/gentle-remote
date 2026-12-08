@@ -16,6 +16,48 @@ fn unknown_command_is_a_usage_error() {
 
 #[cfg(unix)]
 #[test]
+fn invalid_registry_is_refused_without_output_or_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let registry = dir.path().join("registry");
+    let token = dir.path().join("token");
+    let payload = URL_SAFE_NO_PAD.encode(br#"{"sub":"test","prof":"test","exp":1}"#);
+    let jwt = format!("a.{payload}.b");
+    fs::write(&token, &jwt).unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&registry, b"corrupt").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+        .args([
+            "pair",
+            "--relay-origin",
+            "https://relay.example.test",
+            "--relay-token-file",
+        ])
+        .arg(&token)
+        .arg("--identity-file")
+        .arg(dir.path().join("identity"))
+        .arg("--registry-file")
+        .arg(&registry)
+        .args([
+            "--app-package",
+            "dev.gentleremote.mobile",
+            "--app-cert-sha256",
+            &"ab".repeat(32),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"could not verify approved device registry\n");
+    assert_eq!(fs::read(&registry).unwrap(), b"corrupt");
+    assert_eq!(fs::read_to_string(&token).unwrap(), jwt);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn permissive_token_file_is_refused_without_output_or_changes() {
     use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -33,6 +75,14 @@ fn permissive_token_file_is_refused_without_output_or_changes() {
         .arg(&path)
         .arg("--identity-file")
         .arg(dir.path().join("identity"))
+        .arg("--registry-file")
+        .arg(dir.path().join("registry"))
+        .args([
+            "--app-package",
+            "dev.gentleremote.mobile",
+            "--app-cert-sha256",
+            &"ab".repeat(32),
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
