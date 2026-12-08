@@ -88,6 +88,7 @@ function fixture(mode, change = {}) {
           payload, key: keys.desktopToMobileKey, sessionId: keys.sessionId, direction: 'desktop-to-mobile',
           payloadKind: 'binary', counter, sealSecretbox: crypto.sealSecretbox,
         }).buffer)
+        if (current > 2 && mode === 'finalReply') queueMicrotask(() => socket.onclose?.({ code: 1000 }))
       }
     },
   }
@@ -149,6 +150,38 @@ for (const [mode, sent, message] of [
     const f = fixture(mode)
     await assert.rejects(connectPairing(f.code, f.options), { message })
     assert.equal(f.step, sent)
+    assert.equal(f.closes, 1)
+  })
+}
+
+for (const cancel of [false, true]) {
+  test(`orderly EOF ${cancel ? 'discards a cancelled reply' : 'preserves a final reply exactly once'}`, async () => {
+    const f = fixture('finalReply')
+    const session = await connectPairing(f.code, f.options)
+    session.send({ method: 'host.info' })
+    await Promise.resolve() // Both WebSocket events run before receive.
+    if (cancel) session.close()
+    else assert.deepEqual(await session.receive(), refusal)
+    await assert.rejects(session.receive(), { message: 'Pairing connection closed' })
+    assert.equal(f.closes, 1)
+  })
+}
+
+for (const late of [false, true]) {
+  test(`${late ? 'late arrival times out' : 'on-time reply survives a late read'}`, async t => {
+    const f = fixture()
+    const session = await connectPairing(f.code, f.options)
+    let now = Date.now()
+    t.mock.method(Date, 'now', () => now)
+    session.send({ method: 'host.info' })
+    if (late) now += f.options.replyTimeoutMs + 1
+    await Promise.resolve()
+    if (late) await assert.rejects(session.receive(), { message: 'Pairing reply timed out' })
+    else {
+      now += f.options.replyTimeoutMs + 1
+      assert.deepEqual(await session.receive(), refusal)
+      session.close()
+    }
     assert.equal(f.closes, 1)
   })
 }
