@@ -4,7 +4,7 @@
     "slug": "gentle-mobile",
     "version": "0.1.0",
     "platforms": ["android"],
-    "scheme": "gentle-mobile",
+    "scheme": ["gentle-mobile", "gentle-remote"],
     "android": {
       "package": "dev.gentleremote.mobile",
       "allowBackup": false

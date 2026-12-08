@@ -9,6 +9,15 @@ const MAX_FRAME = 256 * 1024 // host pair_wire::MAX_REQUEST includes the sealed 
 const admitted = z.strictObject({ result: z.strictObject({ status: z.literal('admitted') }) })
 class PairingError extends Error {}
 
+const GENTLE_SCHEME = /^gentle-remote:\/\//i
+
+/** ADR-0023: Gentle's branded wrapper over Orca's v2 offer. Rewrite only the scheme so
+ * Orca's own URL validation still applies to everything after it. Other input is untouched. */
+function toOrcaScheme(input: string): string {
+  const trimmed = input.trim()
+  return GENTLE_SCHEME.test(trimmed) ? `orca://${trimmed.slice('gentle-remote://'.length)}` : input
+}
+
 type PairingSocket = Pick<WebSocket, 'binaryType' | 'readyState' | 'send' | 'close' |
   'onopen' | 'onmessage' | 'onclose' | 'onerror'>
 type Options = {
@@ -97,7 +106,7 @@ function parseJson(value: unknown, message: string): unknown {
 
 export async function connectPairing(input: string, options: Options = {}): Promise<PairingSession> {
   // Orca's parser uses the pinned v2 schema (including the live relay expiry check).
-  const offer = parsePairingCode(input)
+  const offer = parsePairingCode(toOrcaScheme(input))
   if (offer?.scope !== 'mobile' || !offer.relay) {
     throw new PairingError('Invalid or expired mobile relay pairing code')
   }
