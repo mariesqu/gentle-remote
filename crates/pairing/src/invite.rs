@@ -26,6 +26,8 @@ pub enum InviteError {
     Full,
     #[error("invite ttl out of range")]
     Ttl,
+    #[error("system randomness unavailable for invite")]
+    Entropy,
 }
 
 /// A freshly issued invite. `token` is a secret: it is shown once in the offer.
@@ -114,6 +116,15 @@ impl<C: Clock> InviteStore<C> {
 
     /// Issue an invite for the channel the offer will be shown for.
     pub fn issue(&mut self, transport: Transport, ttl_ms: u64) -> Result<Issued, InviteError> {
+        self.issue_with(transport, ttl_ms, getrandom::fill)
+    }
+
+    fn issue_with(
+        &mut self,
+        transport: Transport,
+        ttl_ms: u64,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+    ) -> Result<Issued, InviteError> {
         if ttl_ms == 0 || ttl_ms > MAX_TTL_MS {
             return Err(InviteError::Ttl);
         }
@@ -122,7 +133,7 @@ impl<C: Clock> InviteStore<C> {
             return Err(InviteError::Full);
         }
         let mut token = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *token).expect("system randomness");
+        fill(&mut *token).map_err(|_| InviteError::Entropy)?;
         let expires_at_ms = self.clock.now_ms().saturating_add(ttl_ms);
         let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(token.as_slice()));
         self.entries.push(Entry {
@@ -171,5 +182,42 @@ impl<C: Clock> InviteStore<C> {
             transport: e.transport,
             transcript_hash,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn round2_entropy_failure_leaves_capacity_free() {
+        let mut store = InviteStore::new(FixedClock, 1);
+        let result = store.issue_with(Transport::Direct, 1, |bytes| {
+            bytes.fill(7);
+            Err(getrandom::Error::UNSUPPORTED)
+        });
+        assert_eq!(result.unwrap_err(), InviteError::Entropy);
+        assert_eq!(
+            store.consume(
+                &URL_SAFE_NO_PAD.encode([7; 32]),
+                &Transport::Direct,
+                [0; 32]
+            ),
+            Err(InviteError::Invalid)
+        );
+        let invite = store.issue(Transport::Direct, 1).unwrap();
+        assert!(
+            store
+                .consume(&invite.token, &Transport::Direct, [0; 32])
+                .is_ok()
+        );
     }
 }
