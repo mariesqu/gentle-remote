@@ -83,11 +83,10 @@ impl PairTerminalPrompt {
         let mut hidden = original.clone();
         if secret {
             // rustix does not expose _POSIX_VDISABLE. Fail closed on other targets.
-            let disabled = match std::env::consts::OS {
-                "linux" => 0,
-                "macos" => 0xff,
-                _ => return Err(SignError::Io(std::io::ErrorKind::Unsupported.into())),
-            };
+            if !crate::prompts_supported() {
+                return Err(SignError::Io(std::io::ErrorKind::Unsupported.into()));
+            }
+            let disabled = if cfg!(target_os = "linux") { 0 } else { 0xff };
             hidden.special_codes[SpecialCodeIndex::VEOL] = disabled;
             hidden.special_codes[SpecialCodeIndex::VEOL2] = disabled;
             hidden
@@ -103,14 +102,23 @@ impl PairTerminalPrompt {
             writeln!(tty, "{msg}")?;
             let mut bytes = Zeroizing::new([0u8; 4096]);
             let mut notified = false;
+            let mut notice = Vec::new();
             while !cancelled() {
                 if disconnected() && !notified {
                     if !secret {
                         return Err(SignError::Cancelled);
                     }
                     notified = true;
-                    let notice = "Phone disconnected; the passphrase will not be used.";
-                    let _ = writeln!(tty, "{notice} Press Enter or Ctrl-C.");
+                    notice = b"Phone disconnected; the passphrase will not be used. Press Enter or Ctrl-C.\n".to_vec();
+                }
+                // Keep unwritten bytes while the output queue is full; echo stays off.
+                while !notice.is_empty() {
+                    match tty.write(&notice) {
+                        Ok(n) if n > 0 => drop(notice.drain(..n)),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        _ => notice.clear(),
+                    }
                 }
                 match tty.read(&mut *bytes) {
                     Ok(0) => return Err(SignError::Cancelled),
@@ -149,15 +157,25 @@ use rustix::process::Signal;
 #[tokio::test]
 async fn pty_prompts_discard_typeahead_and_restore_flags_on_abort() {
     for (secret, lose_peer) in [(true, false), (true, true), (false, false), (false, true)] {
-        exercise_prompt(secret, lose_peer, None).await;
+        exercise_prompt(secret, lose_peer, None, false).await;
     }
     for signal in [Signal::TERM, Signal::HUP] {
-        exercise_prompt(true, false, Some(signal)).await;
+        exercise_prompt(true, false, Some(signal), false).await;
     }
 }
 
+#[tokio::test]
+async fn pty_disconnect_notice_survives_a_full_output_queue() {
+    exercise_prompt(true, true, None, true).await;
+}
+
 #[cfg(test)]
-async fn exercise_prompt(secret: bool, lose_peer: bool, termination: Option<Signal>) {
+async fn exercise_prompt(
+    secret: bool,
+    lose_peer: bool,
+    termination: Option<Signal>,
+    full_output: bool,
+) {
     use rustix::{
         fs::fcntl_setfl,
         pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
@@ -195,7 +213,7 @@ async fn exercise_prompt(secret: bool, lose_peer: bool, termination: Option<Sign
         let mut output = Vec::new();
         while !output.windows(marker.len()).any(|w| w == marker.as_bytes()) {
             assert!(Instant::now() < deadline, "missing prompt or notice");
-            let mut buf = [0; 128];
+            let mut buf = [0; 4096];
             if let Ok(n) = master.read(&mut buf) {
                 output.extend_from_slice(&buf[..n]);
             }
@@ -226,7 +244,16 @@ async fn exercise_prompt(secret: bool, lose_peer: bool, termination: Option<Sign
         drop(guard);
     } else if lose_peer {
         master.write_all(b"partial").unwrap();
+        if full_output {
+            // Fill the slave's output queue; the master is not drained until the notice is due.
+            fcntl_setfl(&slave, OFlags::NONBLOCK).unwrap();
+            while (&slave).write(&[b'x'; 256]).is_ok() {}
+        }
         guard.0.disconnected.store(true, Ordering::Relaxed);
+        if full_output {
+            thread::sleep(Duration::from_millis(200));
+            assert!(!worker.is_finished());
+        }
         if secret {
             wait_for(&mut master, "the passphrase will not be used");
             assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(echo));

@@ -13,7 +13,11 @@
 
   Use a new private file, transfer it securely to the host, and verify mode `0600`. Do not print, share, or commit it. The token grants relay routing, not phone trust. Use a fresh token if it expires.
 
+Corporate proxies: once relay TLS trusts the operating system certificate store (EPIC-4 L24), a TLS-inspecting proxy such as Zscaler whose root is installed in the OS does not break `pair`; session content stays E2EE v2.
+
 ## Pair from the host's local terminal
+
+The hidden passphrase prompt supports only Linux and macOS. Other hosts are refused before the QR is shown with `pairing prompts are not supported on this platform yet`.
 
 ```sh
 gentle-remote pair \
@@ -28,7 +32,7 @@ gentle-remote pair \
 
 1. The host checks the registry against the signer before showing the QR. Scan the single-use QR with the pairing client and keep the phone connected. The phone must attest both keys.
 2. Check the approval-key fingerprint and verified TEE or StrongBox level. The displayed label is sanitized but self-reported, not proof of identity. Type exactly `yes` and Enter only if you intend to trust the key. Otherwise decline or press Ctrl-C.
-3. Enter the signing passphrase locally (not echoed). No workspace is allowed by pairing. Success prints `Committed registry head:` with the counter and digest prefix. The encrypted activation result is sent on the same connection before it closes.
+3. Enter the signing passphrase locally (not echoed). No workspace is allowed by pairing. Success prints `Committed registry head:` with the counter and digest prefix, then `Activation sent.` The encrypted activation result is written to the same connection before it closes, which proves only a local write: delivery is confirmed only when the phone shows its paired state. If the phone does not, verify the registry before retrying (step 4).
 4. If the host says the write may have committed or the reply was not delivered, **do not blindly retry**. Verify the registry chain and look for the expected phone entry and head first. An unchanged, verified registry allows a new attempt with a new offer; an existing entry is not undone by a missing reply. Do not overwrite or reinitialize trust to recover from an ambiguous outcome.
 
 The host flow is implemented. The attended Galaxy A22 live-challenge acceptance still needs the app pairing client (T6/T22).
