@@ -1,6 +1,6 @@
 # Gentle Mobile: production UI design (T43)
 
-Three artboards, each holding all six screen sets (26 phone states, 340 px wide). **`03-mix.html` is the chosen direction**; 01 and 02 are kept as the alternatives it was mixed from. Placeholder content only ("MacBook Pro", `~/projects/app`, "Android phone"); no real hostnames, names or fingerprints.
+Three artboards, each holding all six screen sets (340 px wide phone states: 27 in 03-mix, 26 in 01 and 02). **`03-mix.html` is the chosen direction**; 01 and 02 are kept as the alternatives it was mixed from. Placeholder content only ("MacBook Pro", `~/projects/app`, "Android phone"); no real hostnames, names or fingerprints.
 
 ## Baseline credit
 
@@ -15,7 +15,7 @@ The information design (inbox by state, transcript with quiet tool lines, compos
 
 | `03-mix.html` | **Chosen.** Dusk's plum and petal-pink palette and accent, with Paper's flat ruled list, status rail and squarer controls. Theme follows the Android setting (toggle starts on System). Offline and relay-blocked screens show a last-known list with no transcript. | Brand colour with density; both themes must be kept in step. |
 
-All three share the same flows and copy.
+All three share the same flows and copy, except that `01-dusk.html` and `02-paper.html` predate the trust-list confirmation step (1d) and are left unchanged; only `03-mix.html` has it.
 
 ## Chosen direction (owner, 2026-12-08)
 
@@ -30,6 +30,8 @@ Second round (the remaining questions):
 6. "Short warning + what to do (Recommended)": the trust-list-changed screen (6e) reads "Your Mac's trust list changed unexpectedly. Stop using this connection and check your Mac." The phone disconnects, and a "Re-pair after checking" button is shown.
 7. "Open the approval sheet directly (Recommended)": the notification tap opens the approval sheet for that session, after unlock if needed. Approval still needs the fingerprint. The notification still shows no command.
 8. "Gentle Remote (Recommended)": the app name on the phone is "Gentle Remote". Update visible app-name text in 03-mix only, and leave 01 and 02 as they are.
+
+`docs/PROTOCOL.md` ("Pin at pairing") requires a step after activation: the phone fetches the new registry head, shows its counter and digest, and pins it only after the user confirms it against the terminal line `Committed registry head: <counter> <digest-prefix>`. The earlier fingerprint comparison (1b) authenticates a different value, so `03-mix.html` has it as state 1d, between "activated" (1c) and Open sessions. "They don't match" pins nothing and goes to 6e.
 
 How `03-mix.html` applies them: it defines light and dark token sets and picks one with `prefers-color-scheme` (Android `isSystemInDarkTheme` in the app); its toggle cycles System, Light, Dark for review only. Screens 2c, 6b and 6c show rows with name, folder, state and an "as of" time under a "Last known · not live" header, with a dashed rail and no last-activity text. 3c shows "Conversation isn't stored on this phone" instead of a dimmed transcript. No Stop or steer control appears. The empty state shows a disabled "New session" with "coming soon" (2b); 6e shows the short trust-list warning with "Re-pair after checking"; the notification tap lands on the approval sheet (5a, 5e); the app is named "Gentle Remote" here (01 and 02 keep their old names).
 
@@ -48,7 +50,8 @@ T39 is the signed reply (composer) and T41 the signed approval (owner-confirmed)
 
 | Screens | Task |
 | --- | --- |
-| 1a to 1e Pairing (scan, fingerprint, activated, unconfirmed, refused) | **T12** |
+| 1a to 1f Pairing (scan, fingerprint, activated, confirm trust list, unconfirmed, refused) | **T12** |
+| 1d Confirm your Mac's trust list (registry head counter and digest, pinned only after "They match") | **T12** (A3b, head pinning) |
 | 2a to 2c Session list, empty, Mac offline; 3a and 3b live view | **T13** (read-only: composer is shown but disabled/absent in the skeleton) |
 | 3c Reconnecting, 3d Resync, 6a to 6e connection states | **T14** (6d/6e also need revocation and the registry-pin refusal) |
 | 4a to 4d Reply composer and signed send | **T39** (signed `session.prompt`) |
