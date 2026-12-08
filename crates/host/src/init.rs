@@ -77,10 +77,15 @@ pub struct Control {
     /// Test seam: runs before the identity file is created and may fail the step.
     #[cfg(test)]
     identity_hook: Option<Arc<IdentityHook>>,
+    /// Test seam: replaces `RegistryWriter::create` (after the lock was claimed).
+    #[cfg(test)]
+    registry_hook: Option<Arc<RegistryHook>>,
 }
 
 #[cfg(test)]
 type IdentityHook = dyn Fn(&Control) -> Result<(), IdentityError> + Send + Sync;
+#[cfg(test)]
+type RegistryHook = dyn Fn(&Control) -> Result<(), WriterError> + Send + Sync;
 
 impl Control {
     fn record(&self, f: impl FnOnce(&mut Vec<PathBuf>)) {
@@ -152,6 +157,21 @@ fn claim_lock(lock: &Path) -> std::io::Result<bool> {
     }
 }
 
+const LEFT_BEHIND: &str = "could not create approved device registry; a file at the registry path was left behind (it may belong to another process)";
+
+fn create_registry(
+    path: &Path,
+    signer: &PassphraseSigner,
+    control: &Control,
+) -> Result<(), WriterError> {
+    #[cfg(test)]
+    if let Some(hook) = &control.registry_hook {
+        return hook(control);
+    }
+    let _ = control;
+    RegistryWriter::create(path, signer, DeviceList::default()).map(|_| ())
+}
+
 fn create_identity(
     path: &Path,
     control: &Control,
@@ -212,7 +232,6 @@ fn create_all(
     control: &Control,
 ) -> Result<Created, &'static str> {
     const STOPPED: &str = "interrupted";
-    const LEFT_BEHIND: &str = "could not create approved device registry; a file at the registry path was left behind (it may belong to another process)";
     if control.stopped() {
         return Err(STOPPED);
     }
@@ -238,9 +257,13 @@ fn create_all(
     if claim_lock(&lock).map_err(|_| "could not create registry lock")? {
         control.record(|created| created.push(lock));
     }
-    // The writer installs the registry atomically: only success or DirSync means it is ours.
-    // Any other failure that finds a file there means another process made it; leave it.
-    RegistryWriter::create(registry_file, &signer, DeviceList::default()).map_err(|e| {
+    // Ownership of the registry file. `RegistryWriter::create_with` (registry-writer
+    // writer.rs) ends with `write_atomic(..)?`, after which nothing can fail: every `?` there
+    // runs before the hard-link install, and `write_atomic` (store.rs) reports a failed
+    // directory fsync after the install as `Installed::NotDurable`, which becomes
+    // `WriterError::DirSync`. So DirSync is the only error with our file in place; for any
+    // other error a file at the path was made by someone else, and we leave it.
+    create_registry(registry_file, &signer, control).map_err(|e| {
         if matches!(e, WriterError::DirSync { .. }) {
             control.record(|created| created.push(registry_file.to_owned()));
             "could not create approved device registry"
@@ -272,15 +295,107 @@ fn create_all(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use gentle_remote_host_signer::SoftwareSigner;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn failing_registry(
+        hook: impl Fn(&Control) -> Result<(), WriterError> + Send + Sync + 'static,
+    ) -> Control {
+        Control {
+            registry_hook: Some(Arc::new(hook)),
+            ..Control::default()
+        }
+    }
+
+    const REGISTRY_FAILED: &str =
+        "init failed: could not create approved device registry; the files it created were removed";
+
+    #[test]
+    fn a_registry_failure_after_the_lock_was_claimed_removes_that_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("registry.lock");
+        let control = failing_registry(move |_| {
+            // The claimed lock exists, private, while the writer step runs.
+            assert_eq!(
+                fs::metadata(&seen).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            Err(WriterError::TooLarge)
+        });
+        assert_eq!(run_init(dir.path(), &control).unwrap_err(), REGISTRY_FAILED);
+        assert!(left(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_registry_dirsync_failure_records_the_installed_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let control = failing_registry(move |_| {
+            fs::write(&registry, b"installed").unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let (_, applied) = RegistryWriter::create(
+                &other.path().join("r"),
+                &SoftwareSigner::generate(),
+                DeviceList::default(),
+            )
+            .unwrap();
+            Err(WriterError::DirSync {
+                source: std::io::Error::other("fsync"),
+                applied: Box::new(applied),
+            })
+        });
+        assert_eq!(run_init(dir.path(), &control).unwrap_err(), REGISTRY_FAILED);
+        assert!(left(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_foreign_registry_is_left_behind_and_reported_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let theirs = registry.clone();
+        let control = failing_registry(move |_| {
+            fs::write(&theirs, b"foreign").unwrap();
+            Err(WriterError::AlreadyExists)
+        });
+        assert_eq!(
+            run_init(dir.path(), &control).unwrap_err(),
+            format!("init failed: {LEFT_BEHIND}; the files it created were removed")
+        );
+        assert_eq!(fs::read(&registry).unwrap(), b"foreign");
+        assert_eq!(left(dir.path()), ["registry"]);
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_created_is_reported_and_nothing_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        // The lock name is one byte past NAME_MAX (255) on Linux and macOS; the registry's is not.
+        let result = init_with(
+            &dir.path().join("id"),
+            &dir.path().join("signer"),
+            &dir.path().join("r".repeat(251)),
+            Box::new(Phrase),
+            &Control::default(),
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "init failed: could not create registry lock; the files it created were removed"
+        );
+        assert!(left(dir.path()).is_empty());
+    }
 
     #[test]
     fn only_a_lock_this_call_created_is_claimed() {
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("registry.lock");
         assert!(claim_lock(&lock).unwrap());
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         // Pre-existing or concurrently created: never ours, never removed.
         assert!(!claim_lock(&lock).unwrap());
         assert!(lock.exists());
@@ -315,7 +430,6 @@ mod tests {
     }
 
     fn run_init(dir: &Path, control: &Control) -> Result<Created, String> {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         init_with(
             &dir.join("id"),
