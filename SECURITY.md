@@ -44,3 +44,6 @@ A full pending-device table returns the original session-bound grant for retry. 
 
 ## Reporting
 Report vulnerabilities privately to the repository owner. No production security claims before the required assurance checks and tests are complete.
+
+## TLS to the relay
+The host verifies the relay's TLS certificate with the operating system trust store (macOS keychain, Windows store, Linux system roots), not a built-in list. A TLS-inspecting proxy that the OS trusts (for example corporate Zscaler) can therefore see only the outer connection: the relay address and the short-lived routing token. Session content stays E2EE v2, device trust stays hardware-attested, and the host proof prevents impersonating the host. Certificate verification is never disabled and no certificate is pinned.

@@ -389,3 +389,15 @@ The demo milestone: on the owner's Galaxy A22, over cellular through the owner's
 - approve a tool call with the fingerprint (the per-use approval key).
 
 The native screens follow the Gentle Shell Desktop PWA flows (T35). The scope is EPIC-4 plus the core reply and approval paths from the later epics; it is a planning target, and the official estimates are unchanged ([L3](#l3)).
+
+### L24
+
+Owner requirement (2026-12-08): "pair cant break because of zscaler or any other proxy tool" ("we need to find a way to coexist").
+
+Cause: on the owner's Mac, Zscaler re-signs TLS for the relay domain and its root sits in the macOS keychain, so browsers work. The relay crate verified against a built-in Mozilla list (`webpki-roots`), which ignores the OS keychain, so `gentle-remote pair` failed behind TLS inspection.
+
+Decision: every relay TLS connection (WSS control and data legs; reqwest HTTPS already did) verifies with the operating system trust store through `rustls-platform-verifier`, via one shared client configuration in `crates/relay/src/tls.rs`. Verification stays on and nothing is pinned. Tests: a private CA is accepted when the verifier trusts it; an untrusted CA is rejected.
+
+Pending follow-ups (not done here):
+- Explicit proxy support (`HTTPS_PROXY` with HTTP CONNECT) for networks that require a proxy rather than transparently inspect.
+- An Android network-security-config option for managed phones with user-installed CAs.

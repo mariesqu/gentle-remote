@@ -34,6 +34,7 @@ pub mod identity;
 pub mod origin;
 pub mod proof;
 pub mod supervisor;
+mod tls;
 
 pub use assign::{Assignment, assign, http_client};
 pub use backoff::BackoffConfig;
