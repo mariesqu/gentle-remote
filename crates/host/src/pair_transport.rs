@@ -68,7 +68,7 @@ pub async fn begin<P: TokenProvider>(
 }
 
 /// A fixed message for a failed control connection; never formats peer detail.
-fn control_failure(error: &RelayError) -> &'static str {
+pub(crate) fn control_failure(error: &RelayError) -> &'static str {
     match error {
         _ if error.likely_proxy_block() => match error {
             RelayError::HttpAnswer { status: 407, .. } => {
