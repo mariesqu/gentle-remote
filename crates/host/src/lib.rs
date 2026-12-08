@@ -4,6 +4,7 @@ pub mod pair_session;
 pub mod pair_transport;
 mod pair_wire;
 pub mod serve;
+pub mod serve_run;
 
 use std::{
     sync::{Arc, OnceLock},

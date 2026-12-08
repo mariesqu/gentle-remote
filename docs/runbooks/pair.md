@@ -43,6 +43,8 @@ gentle-remote pair \
 3. Enter the signing passphrase locally (not echoed). No workspace is allowed by pairing. Success prints `Committed registry head:` with the counter and digest prefix, then `Activation sent.` The encrypted activation result is written to the same connection before it closes, which proves only a local write: delivery is confirmed only when the phone shows its paired state. If the phone does not, verify the registry before retrying (step 4).
 4. If the host says the write may have committed or the reply was not delivered, **do not blindly retry**. Verify the registry chain and look for the expected phone entry and head first. An unchanged, verified registry allows a new attempt with a new offer; an existing entry is not undone by a missing reply. Do not overwrite or reinitialize trust to recover from an ambiguous outcome.
 
+After pairing, keep the phone connected with [`gentle-remote serve`](serve.md).
+
 The host flow is implemented. The first real-device pairing passed on 2026-12-08: a Galaxy A22 5G completed the live challenge and attestation chain, and the phone's activated head and digest prefix matched the host's (Wi-Fi, self-hosted relay; the cellular check is deferred).
 
 ## Troubleshooting
