@@ -7,7 +7,9 @@ use std::{
 };
 
 use futures_util::{Sink, SinkExt, StreamExt};
-use gentle_remote_attestation::{ChallengeStore, Error, ExpectedApp, SystemClock, Verifier};
+use gentle_remote_attestation::{
+    AuthzError, ChallengeStore, Error, ExpectedApp, SystemClock, Verifier,
+};
 use gentle_remote_e2ee::{Established, Kind, Opener, Sealer, Transport, host_channel, respond};
 use gentle_remote_host_signer::PassphraseSigner;
 use gentle_remote_pairing::{
@@ -245,9 +247,45 @@ fn rejection_category(reject: &Reject) -> &'static str {
         Reject::Attestation(Error::Challenge(_)) => "attestation challenge rejected",
         Reject::Challenge(_) => "could not issue attestation challenge",
         Reject::Attestation(_) => "attestation certificate verification failed",
-        Reject::Authz(_) => "attestation key policy rejected",
+        Reject::Authz(rule) => authz_category(rule),
         Reject::Activation(_) => "registration key binding rejected",
         _ => "registration rejected",
+    }
+}
+
+// Name the policy rule that failed. Each text is static and carries no attested or peer data.
+fn authz_category(rule: &AuthzError) -> &'static str {
+    match rule {
+        AuthzError::Malformed => "attestation key policy rejected: malformed key description",
+        AuthzError::UnsupportedVersion => {
+            "attestation key policy rejected: attestation version below 3"
+        }
+        AuthzError::AttestationSecurityLevel | AuthzError::KeymasterSecurityLevel => {
+            "attestation key policy rejected: key is not in a TEE or StrongBox"
+        }
+        AuthzError::Purpose => "attestation key policy rejected: purpose is not sign-only",
+        AuthzError::Algorithm | AuthzError::Curve => {
+            "attestation key policy rejected: key is not EC P-256"
+        }
+        AuthzError::NoAuthRequired | AuthzError::UserAuthType | AuthzError::AuthTimeout => {
+            "attestation key policy rejected: approval key is not bound to per-use authentication"
+        }
+        AuthzError::PackageName => "attestation key policy rejected: app package does not match",
+        AuthzError::NotGenerated => {
+            "attestation key policy rejected: key was not generated in hardware"
+        }
+        AuthzError::UnverifiedBoot => {
+            "attestation key policy rejected: device boot is not verified and locked"
+        }
+        AuthzError::CertDigest => {
+            "attestation key policy rejected: app signing certificate does not match"
+        }
+        AuthzError::KeyMismatch => {
+            "attestation key policy rejected: attested key is not the registration key"
+        }
+        AuthzError::ConnectionAuthentication => {
+            "attestation key policy rejected: connection key requires authentication or unlock"
+        }
     }
 }
 
@@ -321,4 +359,55 @@ async fn failed_close_makes_activation_delivery_uncertain() {
     drop(data);
     assert!(frames[0].is_binary() && frames[1].is_close());
     assert!(!replied);
+}
+
+#[cfg(test)]
+mod authz_text_tests {
+    use super::*;
+
+    const PREFIX: &str = "attestation key policy rejected: ";
+
+    // Each inner slice is one intentionally grouped text; groups must differ from each other.
+    fn groups() -> Vec<Vec<AuthzError>> {
+        use AuthzError::*;
+        vec![
+            vec![Malformed],
+            vec![UnsupportedVersion],
+            vec![AttestationSecurityLevel, KeymasterSecurityLevel],
+            vec![Purpose],
+            vec![Algorithm, Curve],
+            vec![NoAuthRequired, UserAuthType, AuthTimeout],
+            vec![PackageName],
+            vec![NotGenerated],
+            vec![UnverifiedBoot],
+            vec![CertDigest],
+            vec![KeyMismatch],
+            vec![ConnectionAuthentication],
+        ]
+    }
+
+    #[test]
+    fn every_rule_has_a_prefixed_text_distinct_across_groups() {
+        let mut seen = std::collections::HashSet::new();
+        for group in groups() {
+            let first = authz_category(&group[0]);
+            for rule in &group {
+                let text = authz_category(rule);
+                assert!(text.starts_with(PREFIX), "{rule:?}: {text}");
+                assert!(text.len() > PREFIX.len(), "{rule:?}");
+                assert_eq!(text, first, "{rule:?} must share its group's text");
+            }
+            assert!(seen.insert(first), "duplicate text across groups: {first}");
+        }
+    }
+
+    #[test]
+    fn unverified_boot_names_the_boot_rule() {
+        let expected = "attestation key policy rejected: device boot is not verified and locked";
+        assert_eq!(authz_category(&AuthzError::UnverifiedBoot), expected);
+        assert_eq!(
+            rejection_category(&Reject::Authz(AuthzError::UnverifiedBoot)),
+            expected
+        );
+    }
 }
