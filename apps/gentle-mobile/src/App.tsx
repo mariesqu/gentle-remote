@@ -7,7 +7,8 @@ function PairingDebug({ ready }: { ready: boolean | null }) {
   const [label, setLabel] = useState('')
   const [status, setStatus] = useState('')
   const [connecting, setConnecting] = useState(false)
-  const locked = ready !== true || connecting || status.startsWith('pending (')
+  const [paired, setPaired] = useState(false)
+  const locked = ready !== true || connecting || paired
   async function pair() {
     setCode('')
     setConnecting(true)
@@ -15,7 +16,7 @@ function PairingDebug({ ready }: { ready: boolean | null }) {
     const registration = await import('./pairing-registration').catch(() => null)
     try {
       if (!registration) setStatus('Could not load pairing registration')
-      else await registration.pairWithHost(code, label.trim(), setStatus)
+      else setPaired((await registration.pairWithHost(code, label.trim(), setStatus)).outcome === 'activated')
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not complete pairing')
     } finally {
