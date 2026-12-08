@@ -515,6 +515,26 @@ mod tests {
         assert_eq!(load(&path).unwrap().head.counter(), expected.0 + 1);
     }
 
+    #[test]
+    fn matching_head_still_requires_install_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry");
+        let signer = Counting::new();
+        let (mut writer, initial) =
+            RegistryWriter::create(&path, &signer, DeviceList::default()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let expected = (initial.head.counter(), *initial.head.digest());
+        let called = Cell::new(false);
+        let result = writer.apply_if_head_equals(Change::Pair(phone("p")), expected, || {
+            called.set(true);
+            false
+        });
+        assert!(called.get());
+        assert!(matches!(result, Err(WriterError::InstallCancelled)));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(load(&path).unwrap().head, initial.head);
+    }
+
     fn failing_sync(calls: Rc<Cell<usize>>) -> SyncDir {
         Box::new(move |_| {
             calls.set(calls.get() + 1);
