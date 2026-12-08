@@ -138,25 +138,6 @@ fn existing_targets_are_refused_unchanged_before_prompting() {
     }
 }
 
-#[test]
-fn identity_step_failure_removes_signer_registry_and_lock() {
-    let dir = private_dir();
-    // The identity's temp name is longer than the file system allows; the name itself is not.
-    let long = dir.path().join("i".repeat(240));
-    let error = init(
-        &long,
-        &dir.path().join("signer"),
-        &dir.path().join("registry"),
-        Box::new(Script(vec![PHRASE, PHRASE])),
-    )
-    .unwrap_err();
-    assert_eq!(
-        error,
-        "init failed: could not create host identity; the files it created were removed"
-    );
-    assert!(names(dir.path()).is_empty());
-}
-
 struct StopAfterConfirm(Control);
 
 impl PassphrasePrompt for StopAfterConfirm {

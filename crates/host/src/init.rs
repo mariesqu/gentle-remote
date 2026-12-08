@@ -74,7 +74,13 @@ fn check_parent(_: &Path) -> Result<(), &'static str> {
 pub struct Control {
     pub stop: Arc<AtomicBool>,
     pub created: Arc<Mutex<Vec<PathBuf>>>,
+    /// Test seam: runs before the identity file is created and may fail the step.
+    #[cfg(test)]
+    identity_hook: Option<Arc<IdentityHook>>,
 }
+
+#[cfg(test)]
+type IdentityHook = dyn Fn(&Control) -> Result<(), IdentityError> + Send + Sync;
 
 impl Control {
     fn record(&self, f: impl FnOnce(&mut Vec<PathBuf>)) {
@@ -131,32 +137,31 @@ fn track_identity_failure(created: &mut Vec<PathBuf>, path: &Path, error: &Ident
     }
 }
 
-/// After a failed registry create: a DirSync failure left the registry in place; any other
-/// failure leaves behind only a lock file this run made, or a registry that appeared.
-fn track_registry_failure(
-    created: &mut Vec<PathBuf>,
-    registry: &Path,
-    lock_existed: bool,
-    error: &WriterError,
-) {
-    if matches!(error, WriterError::DirSync { .. }) {
-        return track_registry(created, registry, lock_existed);
-    }
-    if !lock_existed && fs::symlink_metadata(lock_path(registry)).is_ok() {
-        created.push(lock_path(registry));
-    }
-    // Never remove a registry that another process created first.
-    if !matches!(error, WriterError::AlreadyExists) && fs::symlink_metadata(registry).is_ok() {
-        created.push(registry.to_owned());
+/// Create the registry's lock file ourselves with create-new (`O_EXCL`) semantics. True only
+/// if this call created it, which is the only proof the file is ours to remove; a lock that
+/// already exists, however it got there, is left alone.
+fn claim_lock(lock: &Path) -> std::io::Result<bool> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(lock) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
-/// The registry file is ours; its lock file only if this run created it.
-fn track_registry(created: &mut Vec<PathBuf>, registry: &Path, lock_existed: bool) {
-    created.push(registry.to_owned());
-    if !lock_existed {
-        created.push(lock_path(registry));
+fn create_identity(
+    path: &Path,
+    control: &Control,
+) -> Result<gentle_remote_host_identity::HostIdentity, IdentityError> {
+    #[cfg(test)]
+    if let Some(hook) = &control.identity_hook {
+        hook(control)?;
     }
+    let _ = control;
+    HostIdentityStore::new(path).create()
 }
 
 pub fn init(
@@ -207,6 +212,7 @@ fn create_all(
     control: &Control,
 ) -> Result<Created, &'static str> {
     const STOPPED: &str = "interrupted";
+    const LEFT_BEHIND: &str = "could not create approved device registry; a file at the registry path was left behind (it may belong to another process)";
     if control.stopped() {
         return Err(STOPPED);
     }
@@ -228,24 +234,37 @@ fn create_all(
     if control.stopped() {
         return Err(STOPPED);
     }
-    let lock_existed = fs::symlink_metadata(lock_path(registry_file)).is_ok();
+    let lock = lock_path(registry_file);
+    if claim_lock(&lock).map_err(|_| "could not create registry lock")? {
+        control.record(|created| created.push(lock));
+    }
+    // The writer installs the registry atomically: only success or DirSync means it is ours.
+    // Any other failure that finds a file there means another process made it; leave it.
     RegistryWriter::create(registry_file, &signer, DeviceList::default()).map_err(|e| {
-        control.record(|created| track_registry_failure(created, registry_file, lock_existed, &e));
-        "could not create approved device registry"
+        if matches!(e, WriterError::DirSync { .. }) {
+            control.record(|created| created.push(registry_file.to_owned()));
+            "could not create approved device registry"
+        } else if fs::symlink_metadata(registry_file).is_ok() {
+            LEFT_BEHIND
+        } else {
+            "could not create approved device registry"
+        }
     })?;
-    control.record(|created| track_registry(created, registry_file, lock_existed));
+    control.record(|created| created.push(registry_file.to_owned()));
     let start = StartCheck::run(registry_file, &signer.public_key())
         .map_err(|_| "created registry failed verification")?;
     if control.stopped() {
         return Err(STOPPED);
     }
-    let keys = HostIdentityStore::new(identity_file)
-        .create()
-        .map_err(|e| {
-            control.record(|created| track_identity_failure(created, identity_file, &e));
-            "could not create host identity"
-        })?;
+    let keys = create_identity(identity_file, control).map_err(|e| {
+        control.record(|created| track_identity_failure(created, identity_file, &e));
+        "could not create host identity"
+    })?;
     control.record(|created| created.push(identity_file.to_owned()));
+    // An interrupt during the final step still ends in cleanup and a non-zero exit.
+    if control.stopped() {
+        return Err(STOPPED);
+    }
     Ok(Created {
         relay_host_id: HostIdentity::from_keys(keys).relay_host_id().to_owned(),
         counter: start.head.counter(),
@@ -258,20 +277,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_preexisting_lock_file_is_never_scheduled_for_removal() {
-        let registry = Path::new("/d/registry");
-        let mut created = Vec::new();
-        track_registry(&mut created, registry, true);
-        assert_eq!(created, [PathBuf::from("/d/registry")]);
-        let mut created = Vec::new();
-        track_registry(&mut created, registry, false);
-        assert_eq!(
-            created,
-            [
-                PathBuf::from("/d/registry"),
-                PathBuf::from("/d/registry.lock")
-            ]
-        );
+    fn only_a_lock_this_call_created_is_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("registry.lock");
+        assert!(claim_lock(&lock).unwrap());
+        // Pre-existing or concurrently created: never ours, never removed.
+        assert!(!claim_lock(&lock).unwrap());
+        assert!(lock.exists());
     }
 
     #[test]
@@ -295,22 +307,79 @@ mod tests {
         assert_eq!(created, [PathBuf::from("/d/id")]);
     }
 
+    struct Phrase;
+    impl PassphrasePrompt for Phrase {
+        fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+            Ok(Zeroizing::new("correct fixture phrase".into()))
+        }
+    }
+
+    fn run_init(dir: &Path, control: &Control) -> Result<Created, String> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        init_with(
+            &dir.join("id"),
+            &dir.join("signer"),
+            &dir.join("registry"),
+            Box::new(Phrase),
+            control,
+        )
+    }
+
+    fn left(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn a_failed_registry_create_removes_the_lock_this_run_made() {
+    fn a_failing_identity_step_removes_everything_this_run_created() {
         let dir = tempfile::tempdir().unwrap();
-        let registry = dir.path().join("registry");
-        fs::write(lock_path(&registry), b"").unwrap();
-        let mut created = Vec::new();
-        track_registry_failure(&mut created, &registry, false, &WriterError::TooLarge);
-        assert_eq!(created, [lock_path(&registry)]);
-        // A lock that already existed is not ours; a registry that appeared is.
-        fs::write(&registry, b"").unwrap();
-        let mut created = Vec::new();
-        track_registry_failure(&mut created, &registry, true, &WriterError::TooLarge);
-        assert_eq!(created, std::slice::from_ref(&registry));
-        let mut created = Vec::new();
-        track_registry_failure(&mut created, &registry, true, &WriterError::AlreadyExists);
-        assert!(created.is_empty());
+        let control = Control {
+            identity_hook: Some(Arc::new(|_| Err(IdentityError::Corrupt))),
+            ..Control::default()
+        };
+        assert_eq!(
+            run_init(dir.path(), &control).unwrap_err(),
+            "init failed: could not create host identity; the files it created were removed"
+        );
+        assert!(left(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_stop_during_the_final_step_cleans_up_instead_of_succeeding() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = Control {
+            identity_hook: Some(Arc::new(|c| {
+                c.stop.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+            ..Control::default()
+        };
+        assert_eq!(
+            run_init(dir.path(), &control).unwrap_err(),
+            "init failed: interrupted; the files it created were removed"
+        );
+        assert!(left(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_foreign_lock_survives_init_and_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("registry.lock"), b"foreign").unwrap();
+        let control = Control {
+            identity_hook: Some(Arc::new(|_| Err(IdentityError::Corrupt))),
+            ..Control::default()
+        };
+        run_init(dir.path(), &control).unwrap_err();
+        assert_eq!(left(dir.path()), ["registry.lock"]);
+        assert_eq!(
+            fs::read(dir.path().join("registry.lock")).unwrap(),
+            b"foreign"
+        );
     }
 
     #[test]
