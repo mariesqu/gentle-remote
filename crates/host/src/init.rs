@@ -77,7 +77,7 @@ pub struct Control {
     /// Test seam: runs before the identity file is created and may fail the step.
     #[cfg(test)]
     identity_hook: Option<Arc<IdentityHook>>,
-    /// Test seam: replaces `RegistryWriter::create` (after the lock was claimed).
+    /// Test seam: replaces `RegistryWriter::create` .
     #[cfg(test)]
     registry_hook: Option<Arc<RegistryHook>>,
 }
@@ -122,12 +122,6 @@ impl Control {
     }
 }
 
-fn lock_path(registry: &Path) -> PathBuf {
-    let mut lock = registry.as_os_str().to_owned();
-    lock.push(".lock");
-    lock.into()
-}
-
 /// A signer whose only failure is the directory sync is already in place and ours to remove.
 fn track_signer_failure(created: &mut Vec<PathBuf>, path: &Path, error: &SignError) {
     if matches!(error, SignError::KeyFile(BlobError::DirSync(_))) {
@@ -139,21 +133,6 @@ fn track_signer_failure(created: &mut Vec<PathBuf>, path: &Path, error: &SignErr
 fn track_identity_failure(created: &mut Vec<PathBuf>, path: &Path, error: &IdentityError) {
     if matches!(error, IdentityError::DirSync(_)) {
         created.push(path.to_owned());
-    }
-}
-
-/// Create the registry's lock file ourselves with create-new (`O_EXCL`) semantics. True only
-/// if this call created it, which is the only proof the file is ours to remove; a lock that
-/// already exists, however it got there, is left alone.
-fn claim_lock(lock: &Path) -> std::io::Result<bool> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(lock) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e),
     }
 }
 
@@ -253,10 +232,9 @@ fn create_all(
     if control.stopped() {
         return Err(STOPPED);
     }
-    let lock = lock_path(registry_file);
-    if claim_lock(&lock).map_err(|_| "could not create registry lock")? {
-        control.record(|created| created.push(lock));
-    }
+    // The `<registry>.lock` file is never tracked or removed: the writer creates it (0600) and
+    // keeps it for good, and unlinking it while another writer holds it would break mutual
+    // exclusion. Leftover from a failed run, it is harmless and never blocks a retry.
     // Ownership of the registry file. `RegistryWriter::create_with` (registry-writer
     // writer.rs) ends with `write_atomic(..)?`, after which nothing can fail: every `?` there
     // runs before the hard-link install, and `write_atomic` (store.rs) reports a failed
@@ -313,20 +291,45 @@ mod tests {
     const REGISTRY_FAILED: &str =
         "init failed: could not create approved device registry; the files it created were removed";
 
+    /// Open the lock the way a writer does (creating it, private) and hold it.
+    fn hold_lock(lock: &Path) -> fs::File {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(lock)
+            .unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        file
+    }
+
     #[test]
-    fn a_registry_failure_after_the_lock_was_claimed_removes_that_lock() {
+    fn a_registry_failure_keeps_the_lock_so_init_can_be_rerun() {
+        use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
-        let seen = dir.path().join("registry.lock");
-        let control = failing_registry(move |_| {
-            // The claimed lock exists, private, while the writer step runs.
-            assert_eq!(
-                fs::metadata(&seen).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            Err(WriterError::TooLarge)
+        let lock = dir.path().join("registry.lock");
+        let inode = Arc::new(Mutex::new(0));
+        let control = failing_registry({
+            let (lock, inode) = (lock.clone(), inode.clone());
+            move |_| {
+                let held = hold_lock(&lock);
+                *inode.lock().unwrap() = held.metadata().unwrap().ino();
+                Err(WriterError::Busy)
+            }
         });
         assert_eq!(run_init(dir.path(), &control).unwrap_err(), REGISTRY_FAILED);
-        assert!(left(dir.path()).is_empty());
+        // The other holder's lock inode survives the rollback, and nothing else does.
+        assert_eq!(left(dir.path()), ["registry.lock"]);
+        assert_eq!(fs::metadata(&lock).unwrap().ino(), *inode.lock().unwrap());
+        assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o600);
+        // A lock left behind never blocks a retry.
+        run_init(dir.path(), &Control::default()).unwrap();
+        assert_eq!(
+            left(dir.path()),
+            ["id", "registry", "registry.lock", "signer"]
+        );
     }
 
     #[test]
@@ -366,39 +369,6 @@ mod tests {
         );
         assert_eq!(fs::read(&registry).unwrap(), b"foreign");
         assert_eq!(left(dir.path()), ["registry"]);
-    }
-
-    #[test]
-    fn a_lock_that_cannot_be_created_is_reported_and_nothing_is_left() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        // The lock name is one byte past NAME_MAX (255) on Linux and macOS; the registry's is not.
-        let result = init_with(
-            &dir.path().join("id"),
-            &dir.path().join("signer"),
-            &dir.path().join("r".repeat(251)),
-            Box::new(Phrase),
-            &Control::default(),
-        );
-        assert_eq!(
-            result.unwrap_err(),
-            "init failed: could not create registry lock; the files it created were removed"
-        );
-        assert!(left(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn only_a_lock_this_call_created_is_claimed() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock = dir.path().join("registry.lock");
-        assert!(claim_lock(&lock).unwrap());
-        assert_eq!(
-            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        // Pre-existing or concurrently created: never ours, never removed.
-        assert!(!claim_lock(&lock).unwrap());
-        assert!(lock.exists());
     }
 
     #[test]
@@ -460,7 +430,7 @@ mod tests {
             run_init(dir.path(), &control).unwrap_err(),
             "init failed: could not create host identity; the files it created were removed"
         );
-        assert!(left(dir.path()).is_empty());
+        assert_eq!(left(dir.path()), ["registry.lock"]);
     }
 
     #[test]
@@ -477,7 +447,7 @@ mod tests {
             run_init(dir.path(), &control).unwrap_err(),
             "init failed: interrupted; the files it created were removed"
         );
-        assert!(left(dir.path()).is_empty());
+        assert_eq!(left(dir.path()), ["registry.lock"]);
     }
 
     #[test]
