@@ -25,6 +25,8 @@ Corporate proxies: relay TLS trusts the operating system certificate store (EPIC
 
 The hidden passphrase prompt supports only Linux and macOS. Other hosts are refused before the QR is shown with `pairing prompts are not supported on this platform yet`.
 
+An attestation refusal names the failed rule after `attestation key policy rejected: `. `device boot is not verified and locked` means the phone's bootloader is unlocked, so relock it; there is no override.
+
 ```sh
 gentle-remote pair \
   --identity-file '<host-identity-file>' \
