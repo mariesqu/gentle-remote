@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use gentle_remote_attestation::{
     AuthzError, ChallengeStore, Error, ExpectedApp, SystemClock, Verifier,
 };
@@ -289,8 +289,8 @@ fn authz_category(rule: &AuthzError) -> &'static str {
     }
 }
 
-async fn recv(
-    data: &mut DataSocket,
+pub(crate) async fn recv(
+    data: &mut (impl Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
     open: &mut Opener,
 ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     loop {
@@ -331,7 +331,7 @@ async fn deliver_activation(
     .is_ok_and(|result| result.is_ok())
 }
 
-async fn send(
+pub(crate) async fn send(
     data: &mut (impl Sink<Message> + Unpin),
     seal: &mut Sealer,
     reply: Value,

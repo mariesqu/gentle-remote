@@ -187,9 +187,16 @@ pub(crate) fn load_with_bytes(
     Ok((bytes, loaded))
 }
 
-/// The registry file's bytes (bounded), after the regular-file and swap checks of `load`, with
-/// no decoding or verification.
-pub(crate) fn read_registry(path: &Path) -> Result<Vec<u8>, WriterError> {
+/// Verify registry bytes exactly as `load` does (production format), without touching the
+/// file: pair with [`read_registry`] to hash the very bytes that are verified.
+pub fn load_bytes(bytes: &[u8]) -> Result<Loaded, WriterError> {
+    decode_file(bytes, Format::Production)
+}
+
+/// The registry file's bytes (bounded), after the regular-file, no-follow and non-blocking
+/// checks of `load` (a FIFO or symlink is `NotRegular`, and nothing blocks), with no decoding
+/// or verification.
+pub fn read_registry(path: &Path) -> Result<Vec<u8>, WriterError> {
     let before = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(WriterError::Missing),
