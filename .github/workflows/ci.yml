@@ -41,6 +41,7 @@ jobs:
       - run: cargo test --locked --workspace
         env:
           GENTLE_REMOTE_REQUIRE_NODE: '1'
+          GENTLE_REMOTE_REQUIRE_PLATFORM_TLS: '1'
       - name: No test-support in distributed binaries (T26 A2)
         run: bash scripts/ci/check-no-test-support.sh
       - name: The test-support check catches a seeded violation (negative control)

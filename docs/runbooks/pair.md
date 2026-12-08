@@ -19,7 +19,7 @@
 
   Use a new private file, transfer it securely to the host, and verify mode `0600`. Do not print, share, or commit it. The token grants relay routing, not phone trust. Use a fresh token if it expires.
 
-Corporate proxies: once relay TLS trusts the operating system certificate store (EPIC-4 L24), a TLS-inspecting proxy such as Zscaler whose root is installed in the OS does not break `pair`; session content stays E2EE v2.
+Corporate proxies: relay TLS trusts the operating system certificate store (EPIC-4 L24), so a TLS-inspecting proxy such as Zscaler whose root is installed in the OS does not break `pair`. Such a proxy can read and replay the short-lived routing credentials while they are valid, but session content stays E2EE v2 and phone trust stays hardware-attested (see SECURITY.md).
 
 ## Pair from the host's local terminal
 
