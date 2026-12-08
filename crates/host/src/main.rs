@@ -58,6 +58,20 @@ enum Command {
         #[arg(long, required = true, value_parser = parse_digest)]
         app_cert_sha256: Vec<[u8; 32]>,
     },
+    /// Create the host identity, passphrase-protected registry signer and empty device
+    /// registry that `pair` needs. Each path must be new, in a private directory you own.
+    /// Requires Linux or macOS (hidden passphrase prompt).
+    Init {
+        /// New host identity file.
+        #[arg(long)]
+        identity_file: PathBuf,
+        /// New passphrase-protected registry signing key file.
+        #[arg(long)]
+        signer_file: PathBuf,
+        /// New approved-device registry file.
+        #[arg(long)]
+        registry_file: PathBuf,
+    },
 }
 
 fn parse_digest(value: &str) -> Result<[u8; 32], &'static str> {
@@ -165,7 +179,18 @@ async fn run(
         signer_file,
         app_package,
         app_cert_sha256,
-    } = command;
+    } = command
+    else {
+        let Command::Init {
+            identity_file,
+            signer_file,
+            registry_file,
+        } = command
+        else {
+            unreachable!()
+        };
+        return run_init(identity_file, signer_file, registry_file).await;
+    };
     if !url::Url::parse(&relay_origin).is_ok_and(|url| {
         url.scheme() == "https" && url.origin().ascii_serialization() == relay_origin
     }) {
@@ -265,6 +290,30 @@ async fn run(
         return Err("pairing committed but activation reply delivery is uncertain; check the registry before re-running pair".into());
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn run_init(identity: PathBuf, signer: PathBuf, registry: PathBuf) -> Result<(), String> {
+    // Keep the guard here: dropping this future on interrupt cancels the blocking prompt.
+    let (prompt, _restore) = pair_terminal::PairTerminalPrompt::new();
+    let created = tokio::task::spawn_blocking(move || {
+        gentle_remote_host::init::init(&identity, &signer, &registry, Box::new(prompt))
+    })
+    .await
+    .map_err(|_| "init failed")??;
+    writeln!(
+        io::stdout(),
+        "Relay host ID: {}\nRegistry head: {} {}",
+        created.relay_host_id,
+        created.counter,
+        created.digest_prefix
+    )
+    .map_err(|_| "init succeeded but could not print the result; the files were kept".into())
+}
+
+#[cfg(not(unix))]
+async fn run_init(_: PathBuf, _: PathBuf, _: PathBuf) -> Result<(), String> {
+    Err("pairing prompts are not supported on this platform yet".into())
 }
 
 fn check_platform(supported: bool) -> Result<(), String> {
