@@ -92,6 +92,10 @@ pub enum RelayError {
     /// before the upgrade finished): the host hello was never sent.
     #[error("could not open the control socket: {0}")]
     Dial(String),
+    /// The control upgrade was answered with a plain HTTP response instead of `101`. Carries the
+    /// status and whether the body was HTML, never the body itself.
+    #[error("relay answered HTTP {status}{}", if *.html { " with an HTML page" } else { "" })]
+    HttpAnswer { status: u16, html: bool },
     /// The TLS configuration (OS trust store) could not be built; nothing was dialled.
     #[error("relay TLS trust store unavailable: {0}")]
     TrustStore(String),
@@ -137,6 +141,7 @@ impl RelayError {
         !matches!(
             self,
             Self::Dial(_)
+                | Self::HttpAnswer { .. }
                 | Self::TrustStore(_)
                 | Self::CertificateRejected(_)
                 | Self::Token(_)
@@ -146,6 +151,18 @@ impl RelayError {
                 | Self::AssignStatus(_)
                 | Self::AssignExhausted(_)
                 | Self::AssignResponse(_)
+        )
+    }
+
+    /// Whether an intermediary (proxy or firewall) most likely answered instead of the relay:
+    /// HTTP 403 or 407 with an HTML page.
+    pub fn likely_proxy_block(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpAnswer {
+                status: 403 | 407,
+                html: true
+            }
         )
     }
 
