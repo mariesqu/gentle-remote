@@ -76,6 +76,40 @@ fn init_creates_files_that_pairs_start_check_accepts() {
         names(dir.path()),
         ["id", "registry", "registry.lock", "signer"]
     );
+    let lock = dir.path().join("registry.lock");
+    assert_eq!(
+        fs::metadata(lock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn a_busy_registry_keeps_the_other_holders_lock_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = private_dir();
+    let lock = dir.path().join("registry.lock");
+    let holder = fs::File::create(&lock).unwrap();
+    rustix::fs::flock(
+        &holder,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    let inode = fs::metadata(&lock).unwrap().ino();
+    let error = init(
+        &dir.path().join("id"),
+        &dir.path().join("signer"),
+        &dir.path().join("registry"),
+        Box::new(Script(vec![PHRASE, PHRASE])),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "init failed: could not create approved device registry; the files it created were removed"
+    );
+    assert_eq!(names(dir.path()), ["registry.lock"]);
+    assert_eq!(fs::metadata(&lock).unwrap().ino(), inode);
+    drop(holder);
 }
 
 #[test]
@@ -159,7 +193,8 @@ fn unwritable_identity_directory_fails_the_identity_step_and_cleans_up() {
         error,
         "init failed: could not create host identity; the files it created were removed"
     );
-    assert_eq!(names(dir.path()), ["identity-dir"]);
+    // Only the permanent registry lock is kept.
+    assert_eq!(names(dir.path()), ["identity-dir", "registry.lock"]);
     assert!(names(&identity_dir).is_empty());
 }
 
