@@ -39,28 +39,34 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build; see crates/relay-it/README.md"]
 async fn pair_attaches_outbound_and_drop_does_not_persist_pairing() {
-    splice(false, false, false).await;
+    splice(false, false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build"]
 async fn stale_ticket_after_phone_disconnect_is_not_attachment_success() {
-    splice(true, false, false).await;
+    splice(true, false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build"]
 async fn attached_but_idle_phone_times_out() {
-    splice(false, true, false).await;
+    splice(false, true, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build"]
 async fn live_attestation_keeps_both_keys_pending() {
-    splice(false, false, true).await;
+    splice(false, false, Some(true)).await;
 }
 
-async fn splice(stale: bool, idle: bool, attest: bool) {
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn failed_attestation_reports_local_challenge_category_at_attempt_end() {
+    splice(false, false, Some(false)).await;
+}
+
+async fn splice(stale: bool, idle: bool, finish_registration: Option<bool>) {
     require_env!();
     let fx = Fixture::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -159,7 +165,7 @@ async fn splice(stale: bool, idle: bool, attest: bool) {
                 .unwrap();
             let frame: Value = serde_json::from_str(relay_hello.to_text().unwrap()).unwrap();
             assert!(frame["type"] == "relay-hello" && frame["ok"] == true);
-            if attest {
+            if finish_registration.is_some() {
                 phone.send(Message::text(hello.clone())).await.unwrap();
             } else if !idle {
                 phone.send(Message::binary(b"peer".to_vec())).await.unwrap();
@@ -174,7 +180,7 @@ async fn splice(stale: bool, idle: bool, attest: bool) {
         return;
     }
     let (mut data, first) = result.unwrap();
-    if attest {
+    if let Some(finish) = finish_registration {
         let root = attestation::root();
         let (verifier, expected) = attestation::verifier(&root);
         let mut pairing = PairSession::new(verifier, expected, 42, &[7; 32]).unwrap();
@@ -190,16 +196,30 @@ async fn splice(stale: bool, idle: bool, attest: bool) {
         let (host_hash, phone_hash) = within(20, "attest both keys", async {
             tokio::join!(
                 async {
-                    pairing
-                        .attest(&mut data, first, &host, &mut invites)
-                        .await
-                        .unwrap()
+                    let result = pairing.attest(&mut data, first, &host, &mut invites).await;
+                    if finish {
+                        assert!(result.is_ok(), "{result:?}");
+                    }
+                    result
                 },
-                phone_attest(&mut phone, &mobile, &public, &hello, &invite.token, &root),
+                phone_attest(
+                    &mut phone,
+                    &mobile,
+                    &public,
+                    &hello,
+                    &invite.token,
+                    &root,
+                    finish
+                ),
             )
         })
         .await;
-        assert_eq!(host_hash, phone_hash);
+        if finish {
+            assert_eq!(host_hash, Ok(phone_hash));
+        } else {
+            assert_eq!(host_hash, Err("attestation challenge rejected"));
+            return;
+        }
         assert!(
             invites
                 .consume(&invite.token, &transport, phone_hash)
@@ -243,6 +263,7 @@ async fn phone_attest(
     hello: &str,
     invite: &str,
     root: &rcgen::CertifiedIssuer<'_, KeyPair>,
+    finish: bool,
 ) -> [u8; 32] {
     let ready = Ready::parse(&phone.next().await.unwrap().unwrap().into_data()).unwrap();
     let hello = Hello::parse(hello.as_bytes()).unwrap();
@@ -292,6 +313,10 @@ async fn phone_attest(
         info,
         json!({"result":{"versions":["pairing-provisional-1"],"features":gentle_remote_registration::capabilities(),"head":{"counter":42,"digest":"07".repeat(32)}}})
     );
+    if finish {
+        let escaped = br#"{"method":"host\u002einfo"}"#;
+        assert_eq!(exchange(phone, &mut seal, &mut open, escaped).await, info);
+    }
     assert_eq!(registration!(json!({"op":"challenge"})), denied);
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let signer = SigningKey::from_pkcs8_der(&key.serialize_der()).unwrap();
@@ -319,27 +344,44 @@ async fn phone_attest(
             key.subject_public_key_info()
         };
         let proof = connection_keys::proof(&signer, if case == "proof" { &[0; 32] } else { &hash });
-        let params = json!({"op":"bind_connection","spki_der":STANDARD.encode(spki),"proof_der":STANDARD.encode(proof),"chain_der":chain});
+        let mut params = json!({"op":"bind_connection","spki_der":STANDARD.encode(spki),"proof_der":STANDARD.encode(proof),"chain_der":chain});
         let reply = registration!(&params);
         if case == "valid" {
             assert_eq!(reply, json!({"result":{"status":"connection_bound"}}));
         } else {
             assert_eq!(reply, denied, "{case}");
-            if case == "wrong" {
-                assert_eq!(registration!(params), denied, "replay");
+            if case == "proof" {
+                // The correct attestation spent the challenge before proof verification failed.
+                params["proof_der"] =
+                    json!(STANDARD.encode(connection_keys::proof(&signer, &hash)));
+                assert_eq!(registration!(params), denied, "valid replay");
             }
         }
     }
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let reply = registration!(json!({"op":"challenge"}));
-    let challenge = STANDARD
-        .decode(reply["result"]["challenge"].as_str().unwrap())
-        .unwrap();
-    let reply = registration!(
-        json!({"op":"register","algorithm":"ecdsa-p256","label":"Fixture phone",
-        "spki_der":STANDARD.encode(key.subject_public_key_info()),
-        "chain_der":[STANDARD.encode(attestation::leaf(root, &key, &challenge, false)),STANDARD.encode(root.der())]})
-    );
-    assert_eq!(reply["result"]["status"], "pending");
+    for wrong in [true, false] {
+        let reply = registration!(json!({"op":"challenge"}));
+        let mut challenge = STANDARD
+            .decode(reply["result"]["challenge"].as_str().unwrap())
+            .unwrap();
+        if wrong {
+            challenge[0] ^= 1;
+        }
+        let reply = registration!(
+            json!({"op":"register","algorithm":"ecdsa-p256","label":"Fixture phone",
+            "spki_der":STANDARD.encode(key.subject_public_key_info()),
+            "chain_der":[STANDARD.encode(attestation::leaf(root, &key, &challenge, false)),STANDARD.encode(root.der())]})
+        );
+        if wrong {
+            assert_eq!(reply, denied);
+            if !finish {
+                let frame = seal.seal(Kind::Binary, b"{").unwrap();
+                phone.send(Message::binary(frame)).await.unwrap();
+                break;
+            }
+        } else {
+            assert_eq!(reply["result"]["status"], "pending");
+        }
+    }
     hash
 }

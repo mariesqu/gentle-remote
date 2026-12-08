@@ -372,3 +372,20 @@ Owner decision (2026-12-07; [ADR-0022](../../docs/adr/0022-reuse-gentle-shell-re
 > "How should Gentle Remote use Alan's new remote work, keeping our north star (native app, no tunnels, self-hosted relay, you own the connections)?": "Keep our path, reuse his pieces (Recommended)".
 
 T35–T37 estimates are PROPOSED only. The official figures remain unchanged per [L3](#l3).
+
+### L23
+
+Owner direction and demo milestone (2026-12-07):
+
+> "lets finish this so we can join forces with Alan with  working product that we can nvely integrate inside the ecosystem, is better to demo something finished that mid flight"
+>
+> Question: Agreed: a finished demo beats something mid-flight. What should "finished" mean for the demo to Alan? Answer: "Live view + reply + approve (Recommended)".
+
+The demo milestone: on the owner's Galaxy A22, over cellular through the owner's self-hosted relay, with no tunnel:
+- pair by QR, confirmed on the Mac with the passphrase;
+- watch the live Gentle Shell session;
+- reconnect while locked;
+- type a reply;
+- approve a tool call with the fingerprint (the per-use approval key).
+
+The native screens follow the Gentle Shell Desktop PWA flows (T35). The scope is EPIC-4 plus the core reply and approval paths from the later epics; it is a planning target, and the official estimates are unchanged ([L3](#l3)).
