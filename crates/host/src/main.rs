@@ -308,23 +308,11 @@ async fn run_init(
     installing.set(true);
     let control = Control::default();
     let (prompt, restore) = pair_terminal::PairTerminalPrompt::new();
-    let mut worker = tokio::task::spawn_blocking({
+    let worker = tokio::task::spawn_blocking({
         let control = control.clone();
         move || init_with(&identity, &signer, &registry, Box::new(prompt), &control)
     });
-    let interrupt = cancellation();
-    tokio::pin!(interrupt);
-    let joined = tokio::select! {
-        joined = &mut worker => joined,
-        _ = &mut interrupt => {
-            control.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            // Cancels a pending hidden prompt; a running step finishes first.
-            drop(restore);
-            worker.await
-        }
-    };
-    let created =
-        joined.map_err(|_| format!("init failed: internal error; {}", control.cleanup()))??;
+    let created = supervise(worker, &control, restore, cancellation()).await?;
     writeln!(
         io::stdout(),
         "Relay host ID: {}\nRegistry head: {} {}",
@@ -333,6 +321,109 @@ async fn run_init(
         created.digest_prefix
     )
     .map_err(|_| "init succeeded but could not print the result; the files were kept".into())
+}
+
+/// Wait for the init worker. On `interrupt`, ask it to stop at its next step boundary, drop
+/// `restore` (which cancels a pending hidden prompt) and wait for it to finish and clean up.
+/// If the worker panicked, clean up from here.
+#[cfg(unix)]
+async fn supervise<R>(
+    mut worker: tokio::task::JoinHandle<Result<gentle_remote_host::init::Created, String>>,
+    control: &gentle_remote_host::init::Control,
+    restore: R,
+    interrupt: impl Future,
+) -> Result<gentle_remote_host::init::Created, String> {
+    tokio::pin!(interrupt);
+    let joined = tokio::select! {
+        joined = &mut worker => joined,
+        _ = &mut interrupt => {
+            control.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(restore);
+            worker.await
+        }
+    };
+    joined.map_err(|_| format!("init failed: internal error; {}", control.cleanup()))?
+}
+
+#[cfg(all(test, unix))]
+mod init_supervision {
+    use super::*;
+    use gentle_remote_host::init::{Control, init_with};
+    use gentle_remote_host_signer::{PassphrasePrompt, SignError};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    /// Stands in for the terminal prompt: blocks until its guard is dropped.
+    struct Blocked(Arc<AtomicBool>);
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl PassphrasePrompt for Blocked {
+        fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "prompt never released"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(SignError::Cancelled)
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_stops_the_worker_unblocks_the_prompt_and_reports_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let control = Control::default();
+        let worker = tokio::task::spawn_blocking({
+            let (control, released, dir) =
+                (control.clone(), released.clone(), dir.path().to_owned());
+            move || {
+                init_with(
+                    &dir.join("id"),
+                    &dir.join("signer"),
+                    &dir.join("registry"),
+                    Box::new(Blocked(released)),
+                    &control,
+                )
+            }
+        });
+        let interrupt = tokio::time::sleep(Duration::from_millis(50));
+        let result = timeout(
+            Duration::from_secs(5),
+            supervise(worker, &control, Guard(released), interrupt),
+        )
+        .await
+        .expect("interrupt did not unblock the prompt");
+        assert!(control.stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            result.unwrap_err(),
+            "init failed: passphrase prompt cancelled; no files were created"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_worker_panic_runs_cleanup_from_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("created");
+        std::fs::write(&file, b"x").unwrap();
+        let control = Control::default();
+        control.created.lock().unwrap().push(file.clone());
+        let worker = tokio::task::spawn_blocking(|| -> Result<_, String> { panic!("worker") });
+        let result = supervise(worker, &control, (), std::future::pending::<()>()).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "init failed: internal error; the files it created were removed"
+        );
+        assert!(!file.exists());
+    }
 }
 
 #[cfg(not(unix))]
