@@ -458,3 +458,13 @@ Owner decisions for the live-session demo path (2026-12-08), asked after pairing
 - Approval hook: "A local Gentle Shell branch (Recommended)". Task T40; never pushed without owner approval, then proposed to Alan.
 
 Sequencing: T38 (`serve` slice 1) goes first. `host.info` is exempt from the allowlist (S13), so it does not wait for T18/T7. Then T10/T11, T13/T14, T23, T39, T40 and T41. Still open: the canonical workspace ID (Q6, blocks T18), the UI scope (T35), and whether `revoke` is needed before the demo (the registry holds two A22 entries, L27).
+
+### L29
+
+Owner answers (2026-12-08) to the open questions after L28:
+- Workspaces: "1-workspace? I thought we were going to display all gentle-shell active sessions, so the user select which one to work on". Choice: "All sessions on this Mac (Recommended)". A paired, activated phone lists every live Gentle Shell session on this Mac; there is no allow step. T7 and T18 are dropped; ADR-0024 records the change to ADR-0010. Replies and approvals stay signed (T39, T41), and `revoke` (T42) removes a phone.
+- UI: "2-PRD ready design using Alan work as baseline, but adding the feature with native android functionalities, beautiful and clean ui, like orca and t3 code". New task T43: production-ready design directions, reviewed by the owner before T12/T13 build them. Inspiration only; Gentle Mobile carries no Orca UI.
+- Revoke: "3-lets add the command, it doesnt hurt". New task T42.
+- Video: "4-you have access to Maestro, so you can record a video how the app works, so I can send to Alan before the meeting". Choice: "Only the full demo, once it's ready". New task T44.
+
+T38 slice boundary: T38 is split into T38a (the `serve` core: gate, live registry, reload, `host.info`, in-memory E2EE tests) and T38b (the command, relay control loop, token provider, runbook, pinned tests). T38a came to about 1,480 authored lines with two review rounds (`review-fd42ec5b93cd6a0e`, 11 advisories; `review-1c5cdeda5d903cc1`, 7 advisories; all fixed), mostly tests, over the ~400 target. It stays one batch because its revocation-closure and fail-closed tests must ship with the gate wiring. Known limit: a frame enqueued just before a reload can still be transmitted after it; nothing is enqueued for a removed device afterwards.
