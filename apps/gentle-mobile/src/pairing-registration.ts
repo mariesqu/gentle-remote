@@ -185,12 +185,13 @@ async function keepUnconfirmed(aliases: Aliases, showStatus: (status: string) =>
 // recorded as `unconfirmed`. The phone sends nothing here: a closed socket tells the host to refuse.
 async function confirmActivation(
   channel: Awaited<ReturnType<typeof connectPairing>>, aliases: Aliases,
-  timeoutMs: number, showStatus: (status: string) => void,
+  timeoutMs: number, showStatus: (status: string) => void, fingerprint: string,
 ): Promise<Outcome> {
   const unconfirmed = () => keepUnconfirmed(aliases, showStatus)
   let reply: unknown
   try {
-    showStatus('awaiting host confirmation')
+    // Replaces the `pending` status, so it must keep the fingerprint the operator compares on the host.
+    showStatus(`awaiting host confirmation (fingerprint ${fingerprint})`)
     reply = await viaTransport(() => channel.receive(timeoutMs))
   } catch {
     return unconfirmed()
@@ -260,7 +261,7 @@ export async function pairWithHost(
       op: 'register', algorithm: 'ecdsa-p256', spki_der: approval.spki_der, chain_der: approval.chain_der, label,
     }))
     showStatus(`pending (fingerprint ${fingerprint})`)
-    return { fingerprint, outcome: await confirmActivation(channel, aliases, options?.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS, showStatus) }
+    return { fingerprint, outcome: await confirmActivation(channel, aliases, options?.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS, showStatus, fingerprint) }
   } catch (error) {
     session?.close()
     if (committable && aliases && !(error instanceof Refused)) {
