@@ -8,19 +8,20 @@
 //! Connections the relay announced while the control was down (`pendingConns`) are not attached;
 //! a phone whose attach was lost dials again.
 use std::{
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gentle_remote_relay::{
-    BackoffConfig, ControlConfig, ControlEvent, ControlSession, DataAttacher, HostIdentity,
-    RelayError, ResumeState, TokenError, TokenIdentity, TokenProvider, assign,
+    BackoffConfig, ControlConfig, ControlEvent, ControlHandle, ControlSession, DataAttacher,
+    HostIdentity, RelayError, ResumeState, TokenError, TokenIdentity, TokenProvider, assign,
     backoff::backoff_delay, connect, control::Splice, http_client,
 };
 use serde_json::Value;
 use tokio::{
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, MissedTickBehavior, interval, sleep},
 };
 use tokio_util::sync::CancellationToken;
@@ -186,6 +187,167 @@ impl Announcer {
     }
 }
 
+const RENEWED: &str = "Phone reconnect credential renewed";
+const RENEW_FAILED: &str =
+    "Phone reconnect credential not renewed; it lapses 30 days after its last renewal";
+const RENEW_NO_RELAY_DEVICE: &str = "Phone reconnect credential not renewed; the relay did not name the connection's device; renewal skipped (relay too old?)";
+const RENEW_NO_RECORD: &str = "Phone reconnect credential not renewed; this phone has no relay device on record; re-pair it to keep reconnect working past 30 days";
+const RENEW_MISMATCH: &str = "Phone reconnect credential not renewed; the relay device of the connection is not the one recorded for the phone that authenticated";
+/// Renewal requests whose answer is still awaited; the oldest is forgotten past this.
+const MAX_RENEWALS: usize = 32;
+
+/// Asks the relay to renew the 30-day resume credential of a phone that reconnected (T14a).
+/// A `device-resume-confirm` goes out once per authenticated resume connection, from the
+/// connection's own task after the proof was accepted, and only when the connection's relay
+/// device (the `relayDeviceId` of its `conn-open`) is the one `pair` recorded for the phone
+/// that authenticated: a phone holding another's leaked resume token renews nothing. The relay
+/// accepts a confirmation only on the control generation that announced the connection, so it
+/// is sent only on that same session. It never gates anything: a refusal, an error or no
+/// answer only costs a static line (once per streak; an unanswered request is not reported,
+/// the phone's credential then lapses on schedule).
+struct Renewer {
+    devices: RelayDevices,
+    status: Arc<dyn Fn(&str) + Send + Sync>,
+    notes: Announcer,
+    inner: Mutex<RenewerState>,
+}
+
+#[derive(Default)]
+struct RenewerState {
+    handle: Option<ControlHandle>,
+    /// Counts the control sessions attached so far; a connection is confirmed only on the one
+    /// that announced it.
+    epoch: u64,
+    sent: VecDeque<String>,
+}
+
+impl Renewer {
+    fn new(devices: RelayDevices, status: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        Self {
+            devices,
+            notes: Announcer::new(status.clone()),
+            status,
+            inner: Mutex::default(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RenewerState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A control session is up.
+    fn attach(&self, handle: ControlHandle) {
+        let mut inner = self.lock();
+        inner.handle = Some(handle);
+        inner.epoch += 1;
+    }
+
+    /// The control session ended; requests in flight are forgotten (the phone's next
+    /// reconnect asks again).
+    fn detach(&self) {
+        let mut inner = self.lock();
+        inner.handle = None;
+        inner.sent.clear();
+    }
+
+    /// The current control session, to be kept with a `conn-open` it announces; `None` while
+    /// there is none.
+    fn epoch(&self) -> Option<u64> {
+        let inner = self.lock();
+        inner.handle.as_ref().map(|_| inner.epoch)
+    }
+
+    /// Queue a renewal for the resume connection `conn_id` that `epoch`'s session announced,
+    /// opened with `relay_device`, once the phone with approval-key `fingerprint` authenticated
+    /// on it.
+    fn confirm(
+        &self,
+        epoch: Option<u64>,
+        conn_id: &str,
+        relay_device: Option<&str>,
+        fingerprint: &str,
+    ) {
+        self.confirm_via(
+            &|| self.devices.load(),
+            epoch,
+            conn_id,
+            relay_device,
+            fingerprint,
+        );
+    }
+
+    /// `confirm` with the sidecar read through `load`. It blocks on file I/O, so the caller
+    /// runs it on the blocking pool. A failed read is tried once more: the writers replace the
+    /// file atomically (temporary file, then rename) so a reader never sees a partial one, and
+    /// the retry only covers a transient open or read error.
+    fn confirm_via(
+        &self,
+        load: &dyn Fn() -> Result<BTreeMap<String, String>, &'static str>,
+        epoch: Option<u64>,
+        conn_id: &str,
+        relay_device: Option<&str>,
+        fingerprint: &str,
+    ) {
+        let Ok(known) = load().or_else(|_| load()) else {
+            return self.notes.note(RENEW_FAILED);
+        };
+        let Some(relay_device) = relay_device else {
+            return self.notes.note(RENEW_NO_RELAY_DEVICE);
+        };
+        match known.get(fingerprint) {
+            None => return self.notes.note(RENEW_NO_RECORD),
+            Some(recorded) if recorded != relay_device => return self.notes.note(RENEW_MISMATCH),
+            Some(_) => {}
+        }
+        let queued = {
+            let mut inner = self.lock();
+            let handle = inner.handle.clone().filter(|_| epoch == Some(inner.epoch));
+            let req = handle.and_then(|handle| handle.confirm_resume(conn_id));
+            if let Some(req) = &req {
+                inner.sent.push_back(req.clone());
+                if inner.sent.len() > MAX_RENEWALS {
+                    inner.sent.pop_front();
+                }
+            }
+            req.is_some()
+        };
+        if !queued {
+            self.notes.note(RENEW_FAILED);
+        }
+    }
+
+    /// Feed every control frame here; only answers to this renewer's own requests matter.
+    fn observe(&self, frame: &Value) {
+        let Some(req) = frame["reqId"].as_str() else {
+            return;
+        };
+        {
+            let mut inner = self.lock();
+            let Some(at) = inner.sent.iter().position(|sent| sent == req) else {
+                return;
+            };
+            inner.sent.remove(at);
+        }
+        if frame["type"].as_str() == Some("device-resume-confirmed") {
+            // The relay answered: the streak is over. `renewed: false` means it had no need.
+            self.notes.clear();
+            if frame["renewed"] == true {
+                (self.status)(RENEWED);
+            }
+        } else {
+            self.notes.note(RENEW_FAILED);
+        }
+    }
+}
+
+/// The `connId` of a `conn-open` for a `resume` connection (the only kind that renews).
+fn resume_basis(message: &Value) -> Option<&str> {
+    if message["type"] != "conn-open" || message["kind"] != "resume" {
+        return None;
+    }
+    message["connId"].as_str()
+}
+
 fn jitter() -> f64 {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_or(0.5, |()| {
@@ -216,6 +378,10 @@ pub async fn run<P: TokenProvider>(
     let status: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(status);
     let notes = Arc::new(Announcer::new(status.clone()));
     let pending = Arc::new(Semaphore::new(MAX_PENDING));
+    let renewer = Arc::new(Renewer::new(
+        RelayDevices::new(relay_devices::beside(serve.registry_path())),
+        status.clone(),
+    ));
     // Revokes the relay credentials of phones that left the registry (start and every reload).
     let revoker = Arc::new(Revoker::new(
         RelayDevices::new(relay_devices::beside(serve.registry_path())),
@@ -285,8 +451,10 @@ pub async fn run<P: TokenProvider>(
                 status("Relay connected");
                 let started = Instant::now();
                 revoker.attach(session.handle());
-                drive(&mut session, &serve, &pending, &notes, &revoker).await;
+                renewer.attach(session.handle());
+                drive(&mut session, &serve, &pending, &notes, &revoker, &renewer).await;
                 revoker.detach();
+                renewer.detach();
                 resume = session.take_resume_state();
                 retry.session_ended(started.elapsed());
                 if cancel.is_cancelled() {
@@ -324,11 +492,23 @@ trait Control {
 
 /// Attaches one data leg, within [`ATTACH_BUDGET`].
 trait Attach: Send + 'static {
+    /// An attached data leg.
+    type Conn: Send + 'static;
+
     fn attach(
         &self,
         conn_id: &str,
         ticket: &str,
-    ) -> impl Future<Output = Result<Splice, RelayError>> + Send;
+    ) -> impl Future<Output = Result<Self::Conn, RelayError>> + Send;
+
+    /// Serve an attached leg to its end; `authenticated` runs once the phone proved itself.
+    fn serve(
+        &self,
+        serve: &Serve,
+        slot: OwnedSemaphorePermit,
+        conn: Self::Conn,
+        authenticated: impl FnOnce(&str) + Send,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 impl<P: TokenProvider> Control for ControlSession<P> {
@@ -344,10 +524,24 @@ impl<P: TokenProvider> Control for ControlSession<P> {
 }
 
 impl Attach for DataAttacher {
+    type Conn = Splice;
+
     async fn attach(&self, conn_id: &str, ticket: &str) -> Result<Splice, RelayError> {
         let deadline = Instant::now() + ATTACH_BUDGET;
         self.attach_data(conn_id, ticket, deadline, ATTACH_BUDGET, None)
             .await
+    }
+
+    async fn serve(
+        &self,
+        serve: &Serve,
+        slot: OwnedSemaphorePermit,
+        (data, first): Splice,
+        authenticated: impl FnOnce(&str) + Send,
+    ) {
+        serve
+            .serve_connection_with(slot, first, data, authenticated)
+            .await;
     }
 }
 
@@ -360,6 +554,7 @@ async fn drive<C: Control>(
     pending: &Arc<Semaphore>,
     notes: &Arc<Announcer>,
     revoker: &Revoker,
+    renewer: &Arc<Renewer>,
 ) {
     loop {
         let message = match session.next_event().await {
@@ -367,6 +562,7 @@ async fn drive<C: Control>(
             ControlEvent::Closed(_) => return,
         };
         revoker.observe(&message);
+        renewer.observe(&message);
         let Some((conn_id, ticket)) = route(&message) else {
             continue;
         };
@@ -379,15 +575,30 @@ async fn drive<C: Control>(
             continue;
         };
         let (conn_id, ticket) = (conn_id.to_owned(), ticket.to_owned());
+        // Which control session announced the connection, and which relay device it is for.
+        let basis = resume_basis(&message).map(|id| {
+            let device = message["relayDeviceId"].as_str().map(str::to_owned);
+            (id.to_owned(), device, renewer.epoch())
+        });
         let attacher = session.attacher();
-        let (serve, notes) = (serve.clone(), notes.clone());
+        let (serve, notes, renewer) = (serve.clone(), notes.clone(), renewer.clone());
         tokio::spawn(async move {
             let attached = attacher.attach(&conn_id, &ticket).await;
             drop(waiting);
             match attached {
-                Ok((data, first)) => {
+                Ok(conn) => {
                     notes.clear();
-                    serve.serve_connection(slot, first, data).await;
+                    // Renew only once the phone has proved its connection key.
+                    // The sidecar read is blocking I/O, so it runs on the blocking pool.
+                    let renew = |fingerprint: &str| {
+                        if let Some((id, device, epoch)) = basis {
+                            let (renewer, fingerprint) = (renewer.clone(), fingerprint.to_owned());
+                            tokio::task::spawn_blocking(move || {
+                                renewer.confirm(epoch, &id, device.as_deref(), &fingerprint);
+                            });
+                        }
+                    };
+                    attacher.serve(&serve, slot, conn, renew).await;
                 }
                 Err(RelayError::Cancelled) => {}
                 Err(_) => notes.note(ATTACH_FAILED),
@@ -512,6 +723,10 @@ mod tests {
     struct FakeAttach {
         calls: Arc<std::sync::atomic::AtomicUsize>,
         fail: bool,
+        /// The approval-key fingerprint the attached phone authenticates as; `None` never does.
+        login: Option<String>,
+        /// Held until the test opens it, between attaching and authenticating.
+        gate: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl Control for Fake {
@@ -532,12 +747,32 @@ mod tests {
     }
 
     impl Attach for FakeAttach {
-        async fn attach(&self, _: &str, _: &str) -> Result<Splice, RelayError> {
+        type Conn = ();
+
+        async fn attach(&self, _: &str, _: &str) -> Result<(), RelayError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fail {
                 return Err(RelayError::DataUpgrade);
             }
-            std::future::pending().await
+            if self.login.is_none() {
+                std::future::pending().await
+            }
+            Ok(())
+        }
+
+        async fn serve(
+            &self,
+            _: &Serve,
+            _: tokio::sync::OwnedSemaphorePermit,
+            (): (),
+            authenticated: impl FnOnce(&str) + Send,
+        ) {
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            if let Some(login) = &self.login {
+                authenticated(login);
+            }
         }
     }
 
@@ -551,6 +786,9 @@ mod tests {
         send: tokio::sync::mpsc::UnboundedSender<ControlEvent>,
         fake: Option<Fake>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        /// What `drive` queued on the control session's command queue.
+        queue: tokio::sync::mpsc::UnboundedReceiver<Value>,
+        renewer: Arc<Renewer>,
     }
 
     fn drive_harness(fail: bool) -> Drive {
@@ -573,12 +811,22 @@ mod tests {
         let (send, receive) = tokio::sync::mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let devices = RelayDevices::new(relay_devices::beside(&dir.path().join("registry")));
+        devices.insert("fp-a", "dev-a").unwrap();
+        let renewer = Arc::new(Renewer::new(devices, {
+            let status = status.clone();
+            Arc::new(move |line: &str| status.lock().unwrap().push(line.to_owned()))
+        }));
+        let (handle, queue) = ControlHandle::channel();
+        renewer.attach(handle);
         let fake = Fake {
             events: receive,
             cancel: cancel.clone(),
             attach: FakeAttach {
                 calls: calls.clone(),
                 fail,
+                login: None,
+                gate: None,
             },
         };
         Drive {
@@ -591,12 +839,27 @@ mod tests {
             send,
             fake: Some(fake),
             calls,
+            queue,
+            renewer,
         }
+    }
+
+    /// A harness whose phone `fp-a` authenticates after attaching (once `gate`, if any, opens).
+    fn authenticating(gate: Option<Arc<tokio::sync::Notify>>) -> Drive {
+        let mut harness = drive_harness(false);
+        let attach = &mut harness.fake.as_mut().unwrap().attach;
+        (attach.login, attach.gate) = (Some("fp-a".into()), gate);
+        harness
     }
 
     impl Drive {
         fn conn_open(&self) {
-            let open = json!({"type":"conn-open","kind":"resume","connId":"c1","connTicket":"t"});
+            self.conn_open_of("dev-a");
+        }
+
+        fn conn_open_of(&self, relay_device: &str) {
+            let open = json!({"type":"conn-open","kind":"resume","connId":"c1","connTicket":"t",
+                "relayDeviceId":relay_device});
             let _ = self.send.send(ControlEvent::Message(open));
         }
 
@@ -608,7 +871,14 @@ mod tests {
                 RelayDevices::new(relay_devices::beside(self.serve.registry_path())),
                 Arc::new(|_: &str| {}),
             );
-            let driven = drive(&mut fake, &self.serve, &pending, &self.notes, &revoker);
+            let driven = drive(
+                &mut fake,
+                &self.serve,
+                &pending,
+                &self.notes,
+                &revoker,
+                &self.renewer,
+            );
             let scenario = async {
                 scenario.await;
                 self.cancel.cancel();
@@ -669,6 +939,328 @@ mod tests {
         harness.run(scenario).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(*status.lock().unwrap(), [ATTACH_FAILED]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_confirmed_before_a_resume_connection_has_authenticated() {
+        // Attached and served connections that never authenticate (a pending attach, a failed
+        // one) and an invite connection queue no `device-resume-confirm`.
+        for fail in [false, true] {
+            let mut harness = drive_harness(fail);
+            harness.conn_open();
+            let invite = json!({"type":"conn-open","kind":"invite","connId":"c2","connTicket":"t"});
+            let _ = harness.send.send(ControlEvent::Message(invite));
+            harness
+                .run(tokio::time::sleep(Duration::from_millis(150)))
+                .await;
+            assert_eq!(harness.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(harness.queue.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_resume_connection_queues_exactly_one_confirm_for_its_conn_id() {
+        let mut harness = authenticating(None);
+        harness.conn_open();
+        let invite = json!({"type":"conn-open","kind":"invite","connId":"c2","connTicket":"t",
+            "relayDeviceId":"dev-a"});
+        let _ = harness.send.send(ControlEvent::Message(invite));
+        harness
+            .run(tokio::time::sleep(Duration::from_millis(200)))
+            .await;
+        let frame = harness.queue.try_recv().unwrap();
+        assert_eq!(frame["type"], "device-resume-confirm");
+        assert_eq!(frame["basisConnId"], "c1");
+        assert!(
+            harness.queue.try_recv().is_err(),
+            "one confirm, none for the invite"
+        );
+        assert!(harness.status.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connection_of_another_relay_device_is_not_renewed_through_drive() {
+        let mut harness = authenticating(None);
+        harness.conn_open_of("dev-b");
+        let status = harness.status.clone();
+        harness
+            .run(tokio::time::sleep(Duration::from_millis(200)))
+            .await;
+        assert!(harness.queue.try_recv().is_err());
+        assert_eq!(*status.lock().unwrap(), [RENEW_MISMATCH]);
+    }
+
+    #[tokio::test]
+    async fn a_control_session_that_ended_or_was_replaced_before_authentication_renews_nothing() {
+        for replaced in [false, true] {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let mut harness = authenticating(Some(gate.clone()));
+            harness.conn_open();
+            let renewer = harness.renewer.clone();
+            let status = harness.status.clone();
+            let mut fresh = None;
+            let scenario = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // The session ended (`run` detaches), and perhaps another took over.
+                renewer.detach();
+                if replaced {
+                    let (handle, queue) = ControlHandle::channel();
+                    renewer.attach(handle);
+                    fresh = Some(queue);
+                }
+                gate.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            harness.run(scenario).await;
+            assert!(harness.queue.try_recv().is_err());
+            if let Some(mut queue) = fresh {
+                assert!(
+                    queue.try_recv().is_err(),
+                    "nothing on the replacing session"
+                );
+            }
+            assert_eq!(*status.lock().unwrap(), [RENEW_FAILED]);
+        }
+    }
+
+    #[test]
+    fn only_a_resume_connection_names_a_basis_to_confirm() {
+        let open =
+            |kind: Value| json!({"type":"conn-open","connId":"c1","connTicket":"t","kind":kind});
+        assert_eq!(resume_basis(&open(json!("resume"))), Some("c1"));
+        for other in [json!("invite"), json!("other"), json!(null)] {
+            assert_eq!(resume_basis(&open(other)), None);
+        }
+        assert_eq!(resume_basis(&json!({"type":"drain","kind":"resume"})), None);
+    }
+
+    type Queue = tokio::sync::mpsc::UnboundedReceiver<Value>;
+    type Lines = Arc<Mutex<Vec<String>>>;
+
+    /// A renewer on one control session, with the sidecar recording that `fp-a` is `dev-a`.
+    fn renewer() -> (Renewer, Queue, Lines, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let devices = RelayDevices::new(relay_devices::beside(&dir.path().join("registry")));
+        devices.insert("fp-a", "dev-a").unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let renewer = Renewer::new(devices, {
+            let lines = lines.clone();
+            Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_owned()))
+        });
+        let (handle, queue) = ControlHandle::channel();
+        renewer.attach(handle);
+        (renewer, queue, lines, dir)
+    }
+
+    /// `fp-a` authenticated on a resume connection of `dev-a`, announced by the current session.
+    fn confirm(renewer: &Renewer, conn: &str) {
+        renewer.confirm(renewer.epoch(), conn, Some("dev-a"), "fp-a");
+    }
+
+    #[test]
+    fn a_confirm_is_queued_once_per_call_and_only_while_a_control_session_is_attached() {
+        let (renewer, mut queue, lines, _dir) = renewer();
+        confirm(&renewer, "c1");
+        let frame = queue.try_recv().unwrap();
+        assert_eq!(frame["type"], "device-resume-confirm");
+        assert_eq!(frame["basisConnId"], "c1");
+        assert!(queue.try_recv().is_err());
+        assert!(lines.lock().unwrap().is_empty());
+        renewer.detach();
+        confirm(&renewer, "c2");
+        assert!(queue.try_recv().is_err());
+        assert_eq!(*lines.lock().unwrap(), [RENEW_FAILED]);
+    }
+
+    #[test]
+    fn the_session_that_announced_the_connection_is_the_only_one_that_confirms_it() {
+        // The control session ended before the phone authenticated.
+        let (first, mut queue, lines, _dir) = renewer();
+        let announced = first.epoch();
+        first.detach();
+        first.confirm(announced, "c1", Some("dev-a"), "fp-a");
+        assert!(queue.try_recv().is_err());
+        assert_eq!(*lines.lock().unwrap(), [RENEW_FAILED]);
+        // It was replaced: nothing goes out on the new session either, and the line is once
+        // per streak.
+        let (second, mut old, lines, _dir) = renewer();
+        let announced = second.epoch();
+        second.detach();
+        let (handle, mut new) = ControlHandle::channel();
+        second.attach(handle);
+        for _ in 0..2 {
+            second.confirm(announced, "c1", Some("dev-a"), "fp-a");
+        }
+        assert!(old.try_recv().is_err() && new.try_recv().is_err());
+        assert_eq!(*lines.lock().unwrap(), [RENEW_FAILED]);
+        // A connection announced while no session was up has no session to confirm on.
+        second.detach();
+        second.confirm(second.epoch(), "c1", Some("dev-a"), "fp-a");
+        assert!(new.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_the_relay_device_of_the_authenticated_phone_is_renewed() {
+        // Each refusal has its own static line, said once per streak, and queues nothing.
+        let cases: [(Option<&str>, &str, &str); 3] = [
+            // The relay's conn-open named no device (an old relay).
+            (None, "fp-a", RENEW_NO_RELAY_DEVICE),
+            // The sidecar has no entry for this phone (paired before T45, or pair again).
+            (Some("dev-a"), "fp-unknown", RENEW_NO_RECORD),
+            // Another phone's credential.
+            (Some("dev-b"), "fp-a", RENEW_MISMATCH),
+        ];
+        for (device, fingerprint, line) in cases {
+            let (renewer, mut queue, lines, _dir) = renewer();
+            for _ in 0..2 {
+                renewer.confirm(renewer.epoch(), "c1", device, fingerprint);
+            }
+            assert!(queue.try_recv().is_err());
+            assert_eq!(*lines.lock().unwrap(), [line]);
+        }
+        let (renewer, mut queue, lines, _dir) = renewer();
+        // The right pair renews, quietly.
+        confirm(&renewer, "c1");
+        assert_eq!(queue.try_recv().unwrap()["basisConnId"], "c1");
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_refusal_lines_are_static_and_distinct() {
+        let lines = [
+            RENEW_FAILED,
+            RENEW_NO_RELAY_DEVICE,
+            RENEW_NO_RECORD,
+            RENEW_MISMATCH,
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            assert!(lines[i + 1..].iter().all(|other| other != line));
+        }
+        assert_eq!(
+            RENEW_NO_RELAY_DEVICE,
+            "Phone reconnect credential not renewed; the relay did not name the connection's device; renewal skipped (relay too old?)"
+        );
+        assert_eq!(
+            RENEW_NO_RECORD,
+            "Phone reconnect credential not renewed; this phone has no relay device on record; re-pair it to keep reconnect working past 30 days"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_load_that_fails_once_is_retried_and_a_second_failure_says_so() {
+        let known = || Ok(BTreeMap::from([("fp-a".to_owned(), "dev-a".to_owned())]));
+        let (renewer, mut queue, lines, _dir) = renewer();
+        let calls = std::cell::Cell::new(0);
+        let flaky = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err("transient")
+            } else {
+                known()
+            }
+        };
+        renewer.confirm_via(&flaky, renewer.epoch(), "c1", Some("dev-a"), "fp-a");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(queue.try_recv().unwrap()["basisConnId"], "c1");
+        assert!(lines.lock().unwrap().is_empty());
+        // Down both times: one retry, then the generic line, and nothing queued.
+        calls.set(0);
+        let down = || {
+            calls.set(calls.get() + 1);
+            Err("down")
+        };
+        renewer.confirm_via(&down, renewer.epoch(), "c1", Some("dev-a"), "fp-a");
+        assert_eq!(calls.get(), 2);
+        assert!(queue.try_recv().is_err());
+        assert_eq!(*lines.lock().unwrap(), [RENEW_FAILED]);
+    }
+
+    #[test]
+    fn an_unreadable_sidecar_renews_nothing() {
+        let (renewer, mut queue, lines, dir) = renewer();
+        std::fs::write(
+            relay_devices::beside(&dir.path().join("registry")),
+            "not json",
+        )
+        .unwrap();
+        confirm(&renewer, "c1");
+        assert!(queue.try_recv().is_err());
+        assert_eq!(*lines.lock().unwrap(), [RENEW_FAILED]);
+    }
+
+    #[test]
+    fn the_33rd_pending_renewal_evicts_the_oldest_and_a_late_answer_to_it_is_ignored() {
+        let (renewer, mut queue, lines, _dir) = renewer();
+        let reqs: Vec<Value> = (0..=MAX_RENEWALS)
+            .map(|_| {
+                confirm(&renewer, "c1");
+                queue.try_recv().unwrap()["reqId"].clone()
+            })
+            .collect();
+        assert_eq!(reqs.len(), MAX_RENEWALS + 1);
+        let error = |req: &Value| json!({"type":"control-error","reqId":req});
+        renewer.observe(&error(&reqs[0]));
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "the evicted request is forgotten"
+        );
+        // The newest 32 are all still awaited, the oldest of them included.
+        renewer.observe(&error(&reqs[1]));
+        assert_eq!(*lines.lock().unwrap(), [RENEW_FAILED]);
+        renewer.observe(
+            &json!({"type":"device-resume-confirmed","reqId":reqs[MAX_RENEWALS],
+            "renewed":true}),
+        );
+        assert_eq!(*lines.lock().unwrap(), [RENEW_FAILED, RENEWED]);
+    }
+
+    #[test]
+    fn a_renewal_is_said_and_a_failure_once_per_streak_never_with_peer_text() {
+        let (renewer, mut queue, lines, _dir) = renewer();
+        let answer = |queue: &mut Queue, renewer: &Renewer, body: Value| {
+            confirm(renewer, "c1");
+            let req = queue.try_recv().unwrap()["reqId"].clone();
+            let mut frame = body;
+            frame["reqId"] = req;
+            renewer.observe(&frame);
+        };
+        let error = json!({"type":"control-error","code":"secret-detail"});
+        answer(&mut queue, &renewer, error.clone());
+        answer(&mut queue, &renewer, error.clone());
+        // An answer that did not extend the credential (`renewed: false`) is quiet but ends the streak.
+        answer(
+            &mut queue,
+            &renewer,
+            json!({"type":"device-resume-confirmed","renewed":false}),
+        );
+        answer(&mut queue, &renewer, error.clone());
+        answer(
+            &mut queue,
+            &renewer,
+            json!({"type":"device-resume-confirmed","renewed":true}),
+        );
+        answer(&mut queue, &renewer, error);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [RENEW_FAILED, RENEW_FAILED, RENEWED, RENEW_FAILED],
+            "a streak is said once; any answer from the relay ends it"
+        );
+        assert!(!lines.lock().unwrap().iter().any(|l| l.contains("secret")));
+    }
+
+    #[test]
+    fn an_answer_to_another_request_or_without_an_id_is_ignored() {
+        let (renewer, mut queue, lines, _dir) = renewer();
+        confirm(&renewer, "c1");
+        let _ = queue.try_recv().unwrap();
+        for frame in [
+            json!({"type":"device-resume-confirmed","reqId":"someone-else","renewed":true}),
+            json!({"type":"control-error"}),
+            json!({"type":"device-revoked","reqId":"someone-else"}),
+        ] {
+            renewer.observe(&frame);
+        }
+        assert!(lines.lock().unwrap().is_empty());
     }
 
     #[test]
