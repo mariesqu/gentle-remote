@@ -15,15 +15,17 @@ use gentle_remote_e2ee::{
     derive_session_keys,
 };
 use gentle_remote_host::serve::{ADMISSION_TIMEOUT, IDLE_TIMEOUT, Serve, WRITE_TIMEOUT};
+use gentle_remote_host::sessions::{NoSessions, SessionSource};
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter, load};
 use gentle_remote_relay::HostIdentity;
+use gentle_remote_shell_client::{SessionState, SessionSummary};
 use p256::ecdsa::SigningKey;
 use serde_json::{Value, json};
 use std::{
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 use tokio::sync::Notify;
@@ -79,6 +81,10 @@ impl Phone {
 
 impl Env {
     fn new() -> Self {
+        Self::with_sessions(Arc::new(NoSessions))
+    }
+
+    fn with_sessions(sessions: Arc<dyn SessionSource>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry");
         let signer = SoftwareSigner::generate();
@@ -86,7 +92,7 @@ impl Env {
         let host = Arc::new(HostIdentity::generate());
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();
-        let serve = Serve::open(path.clone(), host.clone(), move |event| {
+        let serve = Serve::open_with(path.clone(), host.clone(), sessions, move |event| {
             log.lock().unwrap().push(event.line());
         })
         .unwrap();
@@ -238,7 +244,7 @@ async fn an_activated_device_gets_host_info_with_the_registry_head() {
     let info = conn.call(json!({"method":"host.info"})).await;
     assert_eq!(
         info,
-        json!({"result":{"versions":["serve-provisional-1"],"features":[],"head":head}})
+        json!({"result":{"versions":["serve-provisional-1"],"features":["session.list"],"head":head}})
     );
     let info = conn
         .call(json!({"method":"host.info","params":{"include_head":true}}))
@@ -258,7 +264,7 @@ async fn an_activated_device_gets_host_info_with_the_registry_head() {
     }
     // Any other method is refused, and the connection stays usable.
     assert_eq!(
-        conn.call(json!({"method":"session.list"})).await,
+        conn.call(json!({"method":"session.subscribe"})).await,
         json!({"error":"unauthorized"})
     );
     assert_eq!(
@@ -278,6 +284,144 @@ async fn an_activated_device_gets_host_info_with_the_registry_head() {
         env.lines()[1],
         format!("Phone disconnected: {}", phone.prefix())
     );
+}
+
+/// A session source with fixed answers that counts its calls and can be held open.
+struct Fixed {
+    sessions: Vec<SessionSummary>,
+    calls: AtomicUsize,
+    entered: Notify,
+    release: Option<Arc<Notify>>,
+}
+
+impl Fixed {
+    fn new(sessions: Vec<SessionSummary>) -> Arc<Self> {
+        Arc::new(Self {
+            sessions,
+            calls: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release: None,
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl SessionSource for Fixed {
+    fn list(&self) -> Pin<Box<dyn std::future::Future<Output = Vec<SessionSummary>> + Send + '_>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+            self.sessions.clone()
+        })
+    }
+}
+
+fn session(id: &str, state: SessionState, last: Option<u64>, pending: u32) -> SessionSummary {
+    SessionSummary {
+        id: id.into(),
+        title_or_folder: None,
+        cwd_display: None,
+        state,
+        last_activity_ms: last,
+        pending_approvals: pending,
+    }
+}
+
+fn dto(id: &str, state: &str, last: Value, pending: u32) -> Value {
+    json!({"id":id,"title_or_folder":null,"cwd_display":null,"state":state,
+           "last_activity_ms":last,"pending_approvals":pending})
+}
+
+#[tokio::test]
+async fn an_activated_device_lists_every_session_sorted_and_without_transcript() {
+    let source = Fixed::new(vec![
+        session("idle-old", SessionState::Idle, Some(1), 0),
+        session("working", SessionState::Working, Some(5), 0),
+        session("idle-new", SessionState::Idle, Some(9), 0),
+        session("asks", SessionState::WaitingApproval, Some(2), 1),
+    ]);
+    let env = Env::with_sessions(source.clone());
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let listed = conn.call(json!({"method":"session.list"})).await;
+    assert_eq!(
+        listed,
+        json!({"result":{"sessions":[
+            dto("asks", "waiting_approval", json!(2), 1),
+            dto("working", "working", json!(5), 0),
+            dto("idle-new", "idle", json!(9), 0),
+            dto("idle-old", "idle", json!(1), 0),
+        ]}})
+    );
+    // Empty params are fine; anything else is invalid and does not touch the sessions.
+    let again = conn
+        .call(json!({"method":"session.list","params":{}}))
+        .await;
+    assert_eq!(again, listed);
+    assert_eq!(source.calls(), 2);
+    for params in [json!({"all":true}), json!([1]), json!("x")] {
+        let reply = conn
+            .call(json!({"method":"session.list","params":params}))
+            .await;
+        assert_eq!(reply, json!({"error":"invalid"}));
+    }
+    assert_eq!(source.calls(), 2);
+    // The reply names no transcript, command or path field.
+    let text = listed.to_string();
+    for field in ["transcript", "message", "prompt", "command", "output"] {
+        assert!(!text.contains(field), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn session_list_before_admission_is_refused_and_reads_nothing() {
+    let source = Fixed::new(vec![session("s", SessionState::Idle, None, 0)]);
+    let env = Env::with_sessions(source.clone());
+    let (paired, unknown) = (Phone::new(1), Phone::new(2));
+    paired.pair(&env);
+    // As the first frame it is not a proof.
+    let mut conn = dial(&env).await;
+    let reply = conn.call(json!({"method":"session.list"})).await;
+    assert_eq!(reply.to_string(), UNAUTHORIZED);
+    conn.closed().await;
+    // A device that is not in the registry never gets as far as a method.
+    let mut conn = dial(&env).await;
+    assert_eq!(
+        conn.prove(&unknown.key, None).await.to_string(),
+        UNAUTHORIZED
+    );
+    conn.closed().await;
+    assert_eq!(source.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_device_removed_while_the_list_is_read_gets_no_reply() {
+    let release = Arc::new(Notify::new());
+    let source = Arc::new(Fixed {
+        sessions: vec![session("s", SessionState::Idle, None, 0)],
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Some(release.clone()),
+    });
+    let env = Env::with_sessions(source.clone());
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    conn.send_request(json!({"method":"session.list"})).await;
+    timeout(Duration::from_secs(5), source.entered.notified())
+        .await
+        .expect("the list was requested");
+    env.apply(Change::Revoke(phone.approval.clone()));
+    env.serve.poll_registry();
+    release.notify_one();
+    conn.closed().await;
 }
 
 #[tokio::test]

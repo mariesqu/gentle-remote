@@ -327,6 +327,44 @@ fn serve_refuses_a_bad_origin_an_expired_token_and_a_bad_registry_with_a_static_
 }
 
 #[cfg(unix)]
+fn serve_without_agent_env(args: Vec<std::ffi::OsString>) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gentle-remote"));
+    command.args(args);
+    for name in ["GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "HOME"] {
+        command.env_remove(name);
+    }
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_needs_an_agent_directory_from_the_flag_or_the_environment() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let (_dir, args) = serve_files(u64::MAX / 2);
+    let out = serve_without_agent_env(args.clone()).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "could not find the agent directory; pass --agent-dir\n"
+    );
+    let mut with_flag = args;
+    with_flag.extend(["--agent-dir".into(), _dir.path().into()]);
+    let mut child = serve_without_agent_env(with_flag)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(first.starts_with("Serving paired phones for relay host "));
+}
+
+#[cfg(unix)]
 #[test]
 fn serve_prints_its_head_and_exits_zero_on_sigterm() {
     use std::io::{BufRead, BufReader};

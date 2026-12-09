@@ -54,7 +54,11 @@ use zeroize::Zeroizing;
 use crate::{
     pair_session::{recv, send},
     pair_wire::Request,
+    sessions::{self, NoSessions, SessionSource},
 };
+
+/// The read-only session list method (T10). Provisional, like the rest of this wire.
+pub const METHOD_SESSION_LIST: &str = "session.list";
 
 /// Concurrent phones, including those still in the handshake. A phone needs one connection;
 /// four leaves room for a reconnect overlapping its stale connection and bounds the work an
@@ -275,6 +279,7 @@ pub struct Serve {
     path: PathBuf,
     host: Arc<HostIdentity>,
     state: Mutex<State>,
+    sessions: Arc<dyn SessionSource>,
     slots: Arc<Semaphore>,
     next_id: AtomicU64,
     events: Box<dyn Fn(Event) + Send + Sync>,
@@ -304,6 +309,16 @@ impl Serve {
         host: Arc<HostIdentity>,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, &'static str> {
+        Self::open_with(registry, host, Arc::new(NoSessions), events)
+    }
+
+    /// `open`, answering `session.list` from `sessions`.
+    pub fn open_with(
+        registry: PathBuf,
+        host: Arc<HostIdentity>,
+        sessions: Arc<dyn SessionSource>,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, &'static str> {
         const INVALID: &str = "could not verify approved device registry";
         let (seen, bytes) = read_stamped(&registry).map_err(|_| INVALID)?;
         let (loaded, head) = load_head(&bytes).map_err(|_| INVALID)?;
@@ -322,6 +337,7 @@ impl Serve {
                 failed: false,
                 generation: 0,
             }),
+            sessions,
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             next_id: AtomicU64::new(1),
             events: Box::new(events),
@@ -560,10 +576,29 @@ impl Serve {
             let Some(head) = self.lock().head.clone() else {
                 return;
             };
-            if !self
-                .reply(data, seal, token, dispatch(&request, &head))
-                .await
-            {
+            let reply = match serde_json::from_slice::<Request>(&request) {
+                Ok(Request { method, params }) if method == METHOD_SESSION_LIST => {
+                    let empty = match &params {
+                        Value::Null => true,
+                        Value::Object(map) => map.is_empty(),
+                        _ => false,
+                    };
+                    if empty {
+                        // Read-only. A removed device ends the read; `reply` checks the token
+                        // again under the lock before anything is enqueued.
+                        let listed = tokio::select! {
+                            biased;
+                            () = token.cancelled() => return,
+                            listed = self.sessions.list() => listed,
+                        };
+                        sessions::reply(listed)
+                    } else {
+                        json!({"error":"invalid"})
+                    }
+                }
+                _ => dispatch(&request, &head),
+            };
+            if !self.reply(data, seal, token, reply).await {
                 return;
             }
         }
@@ -629,7 +664,8 @@ fn parse_proof(frame: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     ))
 }
 
-/// The one method family: `host.info`. Everything else is `unauthorized`.
+/// `host.info`; `session.list` is answered in `session` because it reads the live sessions.
+/// Everything else is `unauthorized`.
 fn dispatch(request: &[u8], head: &Head) -> Value {
     let Ok(Request { method, params }) = serde_json::from_slice(request) else {
         return json!({"error":"invalid"});
@@ -656,7 +692,7 @@ fn dispatch(request: &[u8], head: &Head) -> Value {
     };
     let mut result = json!({
         "versions": ["serve-provisional-1"],
-        "features": [],
+        "features": [METHOD_SESSION_LIST],
         "head": {"counter": head.counter, "digest": hex::encode(head.digest)},
     });
     if include_head {
