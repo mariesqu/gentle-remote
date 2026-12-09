@@ -38,6 +38,7 @@ Start the loop first and let it write the file once before starting `serve`. The
 | Line | Meaning |
 |---|---|
 | `Relay connected` | The control connection to the relay is up. Printed again after every reconnect. |
+| `Attach failed; connection dropped` / `Host full; connection refused before attach` | A phone's connection could not be attached, or was refused because the host is at its connection bound. Once per streak; a successful attach starts a new streak. |
 | `relay … failed; retrying` | A connection attempt failed (once per streak of the same failure). `serve` retries with a growing, jittered delay, up to 30 s. |
 | `Relay connection lost; reconnecting` | An established control connection dropped. Phones already connected stay up unless the relay closes them. |
 | `Phone connected: <fingerprint prefix>` | An activated device proved its connection key. The prefix is the first four groups of its approval-key fingerprint. |
@@ -53,8 +54,8 @@ Press Ctrl-C, or send SIGTERM or SIGHUP. `serve` closes the relay control connec
 
 ## Troubleshooting
 
-- **`relay control connection failed: the relay URL answered with HTTP 403 and an HTML page, which usually means a proxy or firewall blocked it` (or HTTP 407):** a proxy category-blocks the relay domain, as described in [pair](pair.md#troubleshooting). Have `<relay-origin>` categorized or allowlisted, or run the host on an unmanaged machine. `serve` keeps retrying and recovers by itself once the block is lifted.
+- **`relay control connection failed: the relay URL answered with HTTP 403 and an HTML page, which usually means a proxy or firewall blocked it` (or HTTP 407):** this is what you see whether the proxy blocks the assignment request or the control connection. A proxy category-blocks the relay domain, as described in [pair](pair.md#troubleshooting). Have `<relay-origin>` categorized or allowlisted, or run the host on an unmanaged machine. `serve` keeps retrying and recovers by itself once the block is lifted.
 - **`relay token file is unusable …; retrying`:** the file is not private, holds an expired token, or holds a token for another identity. Check the refresh loop above and the file's mode.
 - **`Phone refused: host busy`:** four connections are already open or in their handshake. A phone that reconnects replaces its own older connection, so this means other devices or unauthenticated peers hold slots; an unauthenticated peer frees its slot within 10 s. If it persists, check for connected phones you did not expect and revoke them.
 - **The trust list changed:** `serve` re-checks the registry every 2 s. A device removed from it is disconnected at the next check (`Phone disconnected`) and its next attempt is `Phone refused: device not authorized`. If `Registry reload failed; all phones refused` appears, the file failed verification (damaged, replaced or not a regular file): restore the registry from backup. Do not edit it by hand.
-- **A phone connecting while another is still attaching:** the control socket is not read while one data connection attaches (at most 5 s), and attaches run one at a time, so a silent peer can delay the next phone by that long.
+- **`Attach failed; connection dropped` or `Host full; connection refused before attach`:** each is printed once per streak. The first means a phone's connection reached the host but never sent its first frame within 5 s (a peer that stays silent, or a dropped link); it is dropped and the phone dials again. It does not delay other phones. The second means all four connection slots, or all four attaches in progress, are taken; see `Phone refused: host busy` above.

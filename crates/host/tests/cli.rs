@@ -358,3 +358,37 @@ fn serve_prints_its_head_and_exits_zero_on_sigterm() {
     let digest = rest.trim_end();
     assert!(digest.len() == 12 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
 }
+
+#[cfg(unix)]
+#[test]
+fn serve_exits_zero_on_sigterm_even_when_stdout_is_stalled() {
+    use std::{io::Write, process::Stdio};
+    let (_dir, args) = serve_files(u64::MAX / 2);
+    let (_reader, mut writer) = std::io::pipe().unwrap();
+    // Fill the pipe, which nobody reads, so the first line cannot be written.
+    rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::NONBLOCK).unwrap();
+    while writer.write(&[b'x'; 4096]).is_ok() {}
+    rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::empty()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+        .args(args)
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("serve did not exit on SIGTERM with stdout stalled");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+}

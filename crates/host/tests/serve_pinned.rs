@@ -1,4 +1,5 @@
 // T38b: `serve` against the real pinned relay. Same fixture as pinned.rs.
+#![cfg(unix)]
 macro_rules! env {
     ("CARGO_MANIFEST_DIR") => {
         std::env::var("GENTLE_REMOTE_RELAY_FIXTURE_CRATE")
@@ -483,5 +484,65 @@ async fn serve_reconnects_after_the_relay_control_drops() {
         json!({"result":{"status":"authenticated"}})
     );
     drop(conn);
+    stage.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn a_silent_connection_does_not_delay_another_phone() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    // A peer that is admitted by the relay and then says nothing holds its attach for the whole
+    // attach budget; the second phone must not wait for it.
+    let silent = dial(&stage.fx, &stage.resume).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let mut conn = stage.connect().await;
+    assert_eq!(
+        conn.prove(&phone.key).await,
+        json!({"result":{"status":"authenticated"}})
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    // The silent one is dropped at the end of its attach, and the operator is told once.
+    stage
+        .wait_status("Attach failed; connection dropped", 1)
+        .await;
+    drop((silent, conn));
+    stage.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn a_full_host_says_so_once_before_attaching() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    // Four connections that finished the handshake and sent no proof hold every slot.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(stage.connect().await);
+    }
+    let (first, second) = (
+        dial(&stage.fx, &stage.resume).await,
+        dial(&stage.fx, &stage.resume).await,
+    );
+    stage
+        .wait_status("Host full; connection refused before attach", 1)
+        .await;
+    stage.wait_event("Phone refused: host busy").await;
+    // One announcement per streak, though two connections were refused.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        Stage::count(&stage.status, "Host full; connection refused before attach"),
+        1
+    );
+    drop((first, second, held));
     stage.stop().await;
 }
