@@ -11,6 +11,12 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.ReactContext
+import com.facebook.react.bridge.UiThreadUtil
+import com.facebook.react.jstasks.HeadlessJsTaskConfig
+import com.facebook.react.jstasks.HeadlessJsTaskContext
+import java.lang.ref.WeakReference
 
 private const val TAG = "GentleConnection"
 private const val CHANNEL_ID = "gentle-connection"
@@ -19,6 +25,8 @@ private const val EXTRA_TITLE = "title"
 private const val EXTRA_TEXT = "text"
 private const val DEFAULT_TITLE = "Gentle Mobile"
 private const val DEFAULT_TEXT = "Reconnecting to your Mac"
+// Registered in index.ts with AppRegistry.registerHeadlessTask; keep the two in step.
+private const val KEEP_ALIVE_TASK = "GentleRemoteKeepAlive"
 
 private fun notifications(context: Context) = context.getSystemService(NotificationManager::class.java)
 
@@ -50,9 +58,61 @@ private fun buildNotification(context: Context, title: String, text: String, wit
 }
 
 /**
+ * One long-lived Headless JS task that does nothing. React Native's JavaTimerManager (0.88.1) runs JS
+ * timers from a Choreographer frame callback and drops it while the host activity is paused (the phone
+ * locked) unless a headless task is active (`onHostPause` -> `clearFrameCallback`, which checks
+ * `HeadlessJsTaskContext.hasActiveTasks()`). Without this, a socket loss while locked would reach the
+ * controller's backoff, whose `setTimeout` could not fire until the screen came back. The JS side
+ * (src/keep-alive.ts) keeps the task's promise pending. It holds no wake lock (see ConnectionService).
+ */
+private object KeepAliveTask {
+  private var taskId: Int? = null
+  private var context: WeakReference<ReactContext>? = null
+
+  fun begin(reactContext: ReactContext?) {
+    if (reactContext == null) {
+      Log.w(TAG, "no react context for the keep-alive task")
+      return
+    }
+    // HeadlessJsTaskContext.startTask asserts the UI thread.
+    UiThreadUtil.runOnUiThread {
+      synchronized(this) {
+        try {
+          val tasks = HeadlessJsTaskContext.getInstance(reactContext)
+          val running = taskId
+          if (running != null && tasks.isTaskRunning(running)) return@runOnUiThread
+          // Timeout 0: no limit. Allowed in the foreground: the app is usually visible when this starts.
+          taskId = tasks.startTask(HeadlessJsTaskConfig(KEEP_ALIVE_TASK, Arguments.createMap(), 0L, true))
+          context = WeakReference(reactContext)
+        } catch (error: RuntimeException) {
+          Log.w(TAG, "keep-alive task failed to start")
+        }
+      }
+    }
+  }
+
+  fun end() {
+    UiThreadUtil.runOnUiThread {
+      synchronized(this) {
+        val id = taskId ?: return@runOnUiThread
+        taskId = null
+        try { context?.get()?.let { HeadlessJsTaskContext.getInstance(it).finishTask(id) } } catch (error: RuntimeException) {
+          Log.w(TAG, "keep-alive task failed to finish")
+        }
+      }
+    }
+  }
+}
+
+/**
  * Keeps the app's process in the foreground-service state while the phone holds its relay connection,
- * so Doze and the cached-app freezer do not stop the JS thread when the screen locks. It runs in the
- * app's own process and does no work itself: the connection lives in JS.
+ * so Doze and the cached-app freezer do not stop it when the screen locks, and keeps one headless task
+ * active so React Native's JS timers keep firing with the activity paused. The connection itself lives
+ * in JS; this class does no network work.
+ *
+ * It takes no wake lock: Doze ignores wake locks, a permanent partial wake lock costs battery all day, and
+ * the host's 60 s keepalive frame wakes the CPU on a subscribed connection. If the A22 run shows timers
+ * firing late while locked, add a bounded partial wake lock here (and the WAKE_LOCK permission).
  *
  * `startForegroundService` is called once, while the app is visible (Android 12+ refuses it from the
  * background). Afterwards the notification text changes through `update`, which only posts to the same
@@ -62,11 +122,12 @@ class ConnectionService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   // The first thing a started service does, with the smallest notification: Android kills the app if a
-  // service started with startForegroundService does not reach startForeground in time (a stop right
-  // after a start included). If startForeground itself throws we log, stop and report not running;
-  // Android may still report the missed deadline for that start, which this code cannot prevent.
+  // service started with startForegroundService does not reach startForeground in time. If startForeground
+  // itself throws we log, stop and report not running; Android may still report the missed deadline for
+  // that start, which this code cannot prevent.
   override fun onCreate() {
     super.onCreate()
+    var promoted = false
     try {
       val minimal = buildNotification(this, DEFAULT_TITLE, DEFAULT_TEXT, false)
       if (Build.VERSION.SDK_INT >= 34) {
@@ -74,16 +135,33 @@ class ConnectionService : Service() {
       } else {
         startForeground(NOTIFICATION_ID, minimal)
       }
-      running = true
+      promoted = true
     } catch (error: RuntimeException) {
       Log.w(TAG, "startForeground failed")
-      running = false
-      stopSelf()
     }
+    // A stop that arrived while this start was pending could not be sent as stopService (Android crashes the
+    // app for a service stopped before it called startForeground), so it was left for here: we have
+    // called startForeground, and now stop.
+    val stopNow = synchronized(lock) {
+      running = promoted
+      startPending = false
+      stopRequested.also { stopRequested = false }
+    }
+    if (!promoted || stopNow) {
+      stopSelf()
+      return
+    }
+    KeepAliveTask.begin(reactContext?.get())
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (running) {
+    val stopNow = synchronized(lock) {
+      startPending = false
+      stopRequested.also { stopRequested = false }
+    }
+    if (stopNow) {
+      stopSelf()
+    } else if (running) {
       // Best effort: the minimal notice stays if the full one cannot be built.
       try {
         notifications(this).notify(
@@ -105,21 +183,50 @@ class ConnectionService : Service() {
   }
 
   override fun onDestroy() {
-    running = false
+    synchronized(lock) {
+      running = false
+      startPending = false
+      stopRequested = false
+    }
+    KeepAliveTask.end()
     super.onDestroy()
   }
 
   companion object {
+    private val lock = Any()
+
     /** True from the moment the service reached `startForeground` until it is destroyed. */
     @Volatile
     var running: Boolean = false
       private set
 
+    // A start was sent and onCreate has not run yet.
+    private var startPending = false
+    // stop() arrived while the start was pending; onCreate stops the service after startForeground.
+    private var stopRequested = false
+
+    // The React context the keep-alive task is started on (set by the module before a start).
+    @Volatile
+    private var reactContext: WeakReference<ReactContext>? = null
+
+    fun attach(context: Context?) {
+      reactContext = (context as? ReactContext)?.let { WeakReference(it) }
+    }
+
     /** The one `startForegroundService` call. Call it while the app is visible. */
     fun start(context: Context, title: String, text: String) {
-      context.startForegroundService(
-        Intent(context, ConnectionService::class.java).putExtra(EXTRA_TITLE, title).putExtra(EXTRA_TEXT, text)
-      )
+      synchronized(lock) {
+        startPending = true
+        stopRequested = false
+      }
+      try {
+        context.startForegroundService(
+          Intent(context, ConnectionService::class.java).putExtra(EXTRA_TITLE, title).putExtra(EXTRA_TEXT, text)
+        )
+      } catch (error: RuntimeException) {
+        synchronized(lock) { startPending = false }
+        throw error
+      }
     }
 
     /** Change the text of the running notification on the same id. False when the service is not running. */
@@ -129,8 +236,20 @@ class ConnectionService : Service() {
       return true
     }
 
+    /**
+     * Stop the service. When a start is still pending nothing is sent to Android (`stopService` before
+     * `startForeground` is reported as a crash, AOSP ActiveServices.bringDownServiceLocked: "Bringing down
+     * service while still waiting for start foreground"); onCreate stops it right after startForeground.
+     */
     fun stop(context: Context) {
-      context.stopService(Intent(context, ConnectionService::class.java))
+      val stopNow = synchronized(lock) {
+        when {
+          running -> true
+          startPending -> { stopRequested = true; false }
+          else -> false
+        }
+      }
+      if (stopNow) context.stopService(Intent(context, ConnectionService::class.java))
     }
   }
 }

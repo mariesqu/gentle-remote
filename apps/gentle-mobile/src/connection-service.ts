@@ -17,7 +17,12 @@ export type ConnectionServiceDeps = {
   /** Ask for the notification permission (Android 13+). The result is ignored: the service runs without it. */
   requestPermission?(): Promise<unknown>
   log?(message: string): void
+  now?(): number
 }
+
+/** `startForegroundService` returns before the service exists; Android gives it about 10 s to call
+ * `startForeground`. A start that is not running after this long is treated as failed. */
+const PENDING_MS = 10_000
 
 export type ConnectionService = {
   /** The state kinds of every controller. The service runs while any is connecting, backing off or ready. */
@@ -34,7 +39,12 @@ export function createConnectionService(deps: ConnectionServiceDeps): Connection
   let desired: string | null = null
   let applied: string | null = null
   let asked = false
+  // When the last `start` was sent and native has not yet reported running. Native creates the service
+  // later, so `isRunning` is false in between: a stop must still be sent then, or the start request
+  // outlives the wish and leaves a service with nothing behind it.
+  let pendingAt: number | null = null
   let chain: Promise<void> = Promise.resolve()
+  const now = () => (deps.now ? deps.now() : Date.now())
 
   // A failing sink must never break the queue.
   const log = (message: string) => { try { deps.log?.(message) } catch { /* ignore */ } }
@@ -52,10 +62,12 @@ export function createConnectionService(deps: ConnectionServiceDeps): Connection
     // The wanted state may have changed while the permission was pending.
     const want = desired
     const isRunning = running()
-    if (isRunning === false) applied = null
+    if (isRunning === true) pendingAt = null
+    const pending = pendingAt !== null && now() - pendingAt < PENDING_MS
+    if (isRunning === false && !pending) { applied = null; pendingAt = null }
     if (want === null) {
-      if (applied === null && isRunning !== true) return
-      try { deps.stop(); applied = null } catch { log('connection service: stop failed') }
+      if (applied === null && isRunning !== true && !pending) return
+      try { deps.stop(); applied = null; pendingAt = null } catch { log('connection service: stop failed') }
       return
     }
     if (want === applied) return
@@ -67,6 +79,7 @@ export function createConnectionService(deps: ConnectionServiceDeps): Connection
       }
       deps.start(SERVICE_TITLE, want)
       applied = want
+      pendingAt = now()
     } catch { log('connection service: start failed') }
   }
   // Each link catches, so one failure never leaves every later update rejected.

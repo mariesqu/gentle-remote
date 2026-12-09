@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 const { createConnectionService, CONNECTED_TEXT, RECONNECTING_TEXT, SERVICE_TITLE } = await import('../src/connection-service.ts')
+const { createKeepAlive, KEEP_ALIVE_TASK } = await import('../src/keep-alive.ts')
 
 /** A fake native service: `running` can be flipped by the test (the system stopped it), and `foreground`
  * false makes a start fail the way Android refuses one from the background. */
@@ -127,9 +128,11 @@ test('dispose stops a running service and forgets the controllers', async () => 
 })
 
 test('a service the system stopped is started again at the next update', async () => {
-  const r = rig()
+  let clock = 1_000
+  const r = rig({ now: () => clock })
   await r.s.update(['ready'])
   r.native.running = false
+  clock += 11_000 // past the window in which a start may still be on its way
   await r.s.update(['ready'])
   assert.deepEqual(r.calls, [['start', SERVICE_TITLE, CONNECTED_TEXT], ['start', SERVICE_TITLE, CONNECTED_TEXT]])
 })
@@ -189,6 +192,99 @@ test('a throwing permission request or log sink never wedges later updates', asy
   assert.deepEqual(b.calls, [['start', SERVICE_TITLE, CONNECTED_TEXT]])
   await b.s.update(['idle'])
   assert.deepEqual(b.calls.at(-1), ['stop'])
+})
+
+/** A fake whose native service only starts running later, as Android does: `startForegroundService`
+ * returns at once and `onCreate` runs on the main thread afterwards. */
+function slowRig(overrides = {}) {
+  const r = { calls: [], logs: [], clock: 1_000, native: { running: false, created: [] } }
+  r.deps = {
+    start: (title, text) => {
+      r.calls.push(['start', title, text])
+      if (r.native.neverStarts) return
+      setImmediate(() => { r.native.running = true })
+    },
+    update: text => { if (!r.native.running) return false; r.calls.push(['update', text]); return true },
+    isRunning: () => r.native.running,
+    stop: () => { r.calls.push(['stop']); r.native.running = false; r.native.stopped = true },
+    log: message => r.logs.push(message),
+    now: () => r.clock,
+    ...overrides,
+  }
+  r.s = createConnectionService(r.deps)
+  return r
+}
+
+test('a stop right after a start that is not running yet is still sent', async () => {
+  const r = slowRig()
+  await r.s.update(['connecting'])
+  assert.equal(r.native.running, false, 'native has not created the service yet')
+  await r.s.dispose()
+  assert.deepEqual(r.calls, [['start', SERVICE_TITLE, RECONNECTING_TEXT], ['stop']])
+})
+
+test('an update with no live controller right after a start also stops the pending service', async () => {
+  const r = slowRig()
+  await r.s.update(['connecting'])
+  await r.s.update(['idle', 'stopped'])
+  assert.deepEqual(r.calls.map(c => c[0]), ['start', 'stop'])
+})
+
+test('a pending start is not started a second time for the same wish', async () => {
+  const r = slowRig()
+  await r.s.update(['connecting'])
+  await r.s.update(['connecting'])
+  await r.s.reconcile()
+  assert.deepEqual(r.calls.map(c => c[0]), ['start'])
+  await flush()
+  assert.equal(r.native.running, true)
+  await r.s.update(['ready'])
+  assert.deepEqual(r.calls.at(-1), ['update', CONNECTED_TEXT])
+})
+
+test('a text change while the start is pending sends a new start carrying the new text', async () => {
+  const r = slowRig()
+  await r.s.update(['connecting'])
+  await r.s.update(['ready'])
+  assert.deepEqual(r.calls, [['start', SERVICE_TITLE, RECONNECTING_TEXT], ['start', SERVICE_TITLE, CONNECTED_TEXT]])
+})
+
+test('a start that never produced a running service is retried once the pending window passed', async () => {
+  const r = slowRig()
+  r.native.neverStarts = true
+  await r.s.update(['connecting'])
+  r.clock += 5_000
+  await r.s.reconcile()
+  assert.equal(r.calls.filter(c => c[0] === 'start').length, 1, 'still within the window')
+  r.clock += 6_000
+  await r.s.reconcile()
+  assert.equal(r.calls.filter(c => c[0] === 'start').length, 2, 'the window passed: start again')
+})
+
+test('a pending start that never arrives is stopped when nothing is wanted any more, once, then forgotten', async () => {
+  const r = slowRig()
+  r.native.neverStarts = true
+  await r.s.update(['connecting'])
+  await r.s.update(['idle'])
+  await r.s.update(['idle'])
+  assert.deepEqual(r.calls.map(c => c[0]), ['start', 'stop'])
+})
+
+test('the keep-alive task stays pending until released, and a new task releases the old one', async () => {
+  assert.equal(KEEP_ALIVE_TASK, 'GentleRemoteKeepAlive')
+  const keep = createKeepAlive()
+  let first = 'pending', second = 'pending'
+  void keep.taskProvider()({}).then(() => { first = 'done' })
+  await flush()
+  assert.equal(first, 'pending')
+  void keep.taskProvider()({}).then(() => { second = 'done' })
+  await flush()
+  assert.equal(first, 'done', 'a second task frees the first')
+  assert.equal(second, 'pending')
+  keep.release()
+  await flush()
+  assert.equal(second, 'done')
+  keep.release()
 })
 
 test('a throwing update call falls back to a start', async () => {

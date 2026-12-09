@@ -195,6 +195,8 @@ class GentleKeystoreModule : Module() {
       val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
       // Already running: only the text changes. A second startForegroundService is never sent.
       try {
+        // The keep-alive headless task starts on this React context once the service is promoted.
+        ConnectionService.attach(context)
         if (!ConnectionService.update(context, text)) ConnectionService.start(context, title, text)
       } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
     }
