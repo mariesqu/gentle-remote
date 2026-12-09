@@ -33,6 +33,7 @@ use gentle_remote_e2ee::{
 use gentle_remote_host::{
     pair_transport,
     relay_devices::{self, RelayDevices},
+    revoke,
     serve::Serve,
     serve_run::{self, FileTokens, RelayLink},
 };
@@ -475,6 +476,39 @@ async fn a_removed_phones_relay_credential_is_revoked_after_the_reload() {
     stage.wait_status(REVOKED, 1).await;
     assert_refused(&stage.fx, &stage.resume).await;
     assert!(sidecar.load().unwrap().is_empty());
+    stage.stop().await;
+}
+
+/// The `revoke` command's own selection and commit path, with the stage's software signer in
+/// place of the passphrase prompt.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn the_revoke_command_closes_the_live_connection_and_the_relay_refuses_the_resume_dial() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    let mut conn = stage.connect().await;
+    assert_eq!(
+        conn.prove(&phone.key).await,
+        json!({"result":{"status":"authenticated"}})
+    );
+    let (phones, head) = revoke::phones(&stage.registry).unwrap();
+    let selected =
+        revoke::select(&phones, &phone.approval.fingerprint().to_string()[..14]).unwrap();
+    revoke::commit(&stage.registry, &stage.signer, selected, head, || true).unwrap();
+    conn.closed().await;
+    stage
+        .wait_event(&format!("Phone disconnected: {}", phone.prefix()))
+        .await;
+    stage.wait_status(REVOKED, 1).await;
+    assert_refused(&stage.fx, &stage.resume).await;
+    assert!(
+        RelayDevices::new(relay_devices::beside(&stage.registry))
+            .load()
+            .unwrap()
+            .is_empty()
+    );
     stage.stop().await;
 }
 
