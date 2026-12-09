@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { p256 } from '@noble/curves/p256'
 import { sha256 } from '@noble/hashes/sha256'
-import { bytesToHex, concatBytes, hexToBytes } from '@noble/hashes/utils'
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils'
+import { b64, chainOf, fakeHost, pinAt } from './registry-chain.mjs'
 import {
   HARD_PAGE_CAP, PIN_LEN, Refusal, checkFirstPage, checkNextPage, decodePin, decodeRecord, encodePin,
   pinFromPairing, verifyExtension,
@@ -88,48 +88,7 @@ for (const c of vectors.pin_encoding.reject) {
 
 // ---- verifyExtension driver, over a locally signed chain ------------------------------------
 
-const TAG = Uint8Array.from('gentle-remote/v1/registry-record', (ch) => ch.charCodeAt(0))
-const secret = Uint8Array.from({ length: 32 }, () => 1)
-const publicKey = p256.getPublicKey(secret, false)
-
-function u64(n) {
-  const out = new Uint8Array(8)
-  new DataView(out.buffer).setBigUint64(0, BigInt(n), false)
-  return out
-}
-
-function chainOf(n) {
-  const out = []
-  let prev = new Uint8Array(32)
-  for (let counter = 1; counter <= n; counter++) {
-    const prefix = concatBytes(TAG, u64(counter), prev, new Uint8Array(32).fill(counter & 0xff), publicKey)
-    const signature = p256.sign(sha256(prefix), secret, { lowS: true, prehash: false }).toCompactRawBytes()
-    const bytes = concatBytes(prefix, signature)
-    out.push(bytes)
-    prev = sha256(bytes)
-  }
-  return out
-}
-
-const b64 = (bytes) => Buffer.from(bytes).toString('base64')
-const pinAt = (chain, counter) => pinFromPairing(chain[counter - 1], sha256(chain[counter - 1]))
-
-// A fake host.info: `size` records per page; `claim` overrides the reported head counter.
-function fakeHost(chain, { size, claim } = {}) {
-  const calls = []
-  const call = async (params) => {
-    calls.push(params)
-    const since = params.since_counter
-    const records = chain.slice(since, since + size).map(b64)
-    const head = chain[chain.length - 1]
-    return {
-      head: { counter: claim ?? chain.length, digest: bytesToHex(sha256(head)) },
-      records,
-      ...(params.include_pinned ? { pinned_record: b64(chain[since - 1]) } : {}),
-    }
-  }
-  return { call, calls }
-}
+// chainOf, pinAt, b64 and fakeHost live in registry-chain.mjs (shared with test-reconnect-session.mjs).
 
 test('driver: a two-page extension returns the new pin', async () => {
   // 299 records after the pin: the host's 256-record page, then the rest.
