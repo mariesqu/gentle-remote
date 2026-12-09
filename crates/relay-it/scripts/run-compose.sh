@@ -4,7 +4,7 @@
 # on loopback with a test-only overlay (no Traefik, no TLS, no real hostname). Restart and key
 # rotation go through `docker compose`. Everything is torn down on exit (trap).
 #
-# Usage: crates/relay-it/scripts/run-compose.sh [extra cargo test args after --]
+# Usage: bash crates/relay-it/scripts/run-compose.sh [extra cargo test args after --]
 # Needs: docker with the compose v2 plugin, openssl, curl, cargo. Needs network for the image build
 # (the relay image fetches the pinned Orca commit from GitHub, the issuer image pulls crates).
 set -euo pipefail
