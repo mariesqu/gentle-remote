@@ -179,7 +179,7 @@ impl PairSession {
     }
 
     /// Activate only the attested transcript, and only after both local prompts and
-    /// the install rendezvous. `installing` tells the CLI not to abandon the outcome.
+    /// the install rendezvous. `past_commit_point` tells the CLI not to abandon the outcome.
     /// After the commit it records the phone's relay device beside the registry, installs a
     /// relay resume credential for it (`set_relay_device`) and seals the token into the
     /// activation reply. The registry is already committed, so a failed install is not rolled
@@ -193,7 +193,7 @@ impl PairSession {
         registry: PathBuf,
         signer: PassphraseSigner,
         mut prompt: impl ConfirmPrompt + Send + 'static,
-        installing: &Cell<bool>,
+        past_commit_point: &Cell<bool>,
     ) -> Result<(u64, String, bool, Result<bool, &'static str>), &'static str> {
         let (hash, mut seal) = self.attested.take().ok_or("no attested pairing")?;
         let sidecar = RelayDevices::new(relay_devices::beside(&registry));
@@ -237,7 +237,7 @@ impl PairSession {
                     if ready.is_err() {
                         return Ok(Some((&mut finished).await.map_err(|_| "pairing worker stopped")?));
                     }
-                    installing.set(true);
+                    past_commit_point.set(true);
                     permit.send(()).map_err(|_| "pairing worker stopped")?;
                     Ok(None)
                 }

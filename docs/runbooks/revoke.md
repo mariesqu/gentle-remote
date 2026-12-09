@@ -31,7 +31,11 @@ Committed registry head: <counter> <digest-prefix>
 Revoked. A running serve closes its connection and the relay credential within a few seconds; otherwise the next serve start revokes the relay credential.
 ```
 
-Ctrl-C, SIGTERM or SIGHUP at either prompt changes nothing. A wrong passphrase, or a registry that changed while you were answering, also changes nothing: re-run the command. If it reports that the revocation possibly committed or that the reload failed, run `--list` and check the registry before trying again; do not retry blindly.
+Ctrl-C, SIGTERM or SIGHUP at either prompt changes nothing. A wrong passphrase, or a registry that changed while you were answering (`registry changed since the phones were listed; re-run revoke`), also changes nothing: re-run the command.
+
+An error that starts `revocation committed` or `revocation possibly committed` also exits non-zero, but the phone may already be gone: the reload failed, the head moved after the commit, the directory sync failed or the result could not be printed. Do not re-run blindly. Run `--list` and check whether the phone is still listed; if it is gone, you are done, and if the registry itself no longer verifies, restore it from backup rather than editing it.
+
+The label in the prompt and in `--list` is the sanitized form: a selector label must match what you see there, exactly.
 
 Removing the last phone is allowed. The command first prints `No phones will be paired after this.`
 

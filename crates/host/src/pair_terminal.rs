@@ -234,12 +234,16 @@ async fn exercise_prompt(
         let event = tokio::time::timeout(Duration::from_secs(1), stop)
             .await
             .expect("termination not routed");
-        let installing = std::cell::Cell::new(false);
+        let past_commit_point = std::cell::Cell::new(false);
         let dir = tempfile::tempdir().unwrap();
         let registry = dir.path().join("registry");
         std::fs::write(&registry, b"original").unwrap();
         let work = async { std::fs::write(&registry, b"changed").map_err(|e| e.to_string()) };
-        assert!(super::interrupted(&installing, event, work).await.is_none());
+        assert!(
+            super::interrupted(&past_commit_point, event, work)
+                .await
+                .is_none()
+        );
         assert_eq!(std::fs::read(&registry).unwrap(), b"original");
         drop(guard);
     } else if lose_peer {
