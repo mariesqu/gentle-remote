@@ -152,18 +152,18 @@ async fn dial_via<S>(env: &Env, wrap: impl FnOnce(Ws) -> S) -> Conn
 where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
 {
-    dial_full(env, wrap, || {}).await
+    dial_full(env, wrap, |_: &str| {}).await
 }
 
 /// `dial`, with `authenticated` run by the host once the phone is authenticated (T14a).
-async fn dial_hooked(env: &Env, authenticated: impl FnOnce() + Send + 'static) -> Conn {
+async fn dial_hooked(env: &Env, authenticated: impl FnOnce(&str) + Send + 'static) -> Conn {
     dial_full(env, |ws| ws, authenticated).await
 }
 
 async fn dial_full<S>(
     env: &Env,
     wrap: impl FnOnce(Ws) -> S,
-    authenticated: impl FnOnce() + Send + 'static,
+    authenticated: impl FnOnce(&str) + Send + 'static,
 ) -> Conn
 where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
@@ -658,16 +658,17 @@ async fn bad_proof_unknown_pending_and_revoked_share_one_refusal() {
 }
 
 /// How often the host ran its post-authentication hook.
-fn bump(count: &Arc<AtomicUsize>) -> impl FnOnce() + Send + 'static {
-    let count = count.clone();
-    move || {
-        count.fetch_add(1, Ordering::SeqCst);
-    }
+type Seen = Arc<Mutex<Vec<String>>>;
+
+/// The hook records the approval-key fingerprint it was told.
+fn bump(seen: &Seen) -> impl FnOnce(&str) + Send + 'static {
+    let seen = seen.clone();
+    move |fingerprint| seen.lock().unwrap().push(fingerprint.to_owned())
 }
 
-async fn ran(count: &AtomicUsize, times: usize) {
+async fn ran(seen: &Seen, times: usize) {
     timeout(Duration::from_secs(5), async {
-        while count.load(Ordering::SeqCst) < times {
+        while seen.lock().unwrap().len() < times {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -680,11 +681,11 @@ async fn the_post_authentication_hook_runs_once_and_only_after_the_proof_is_acce
     let env = Env::new();
     let phone = Phone::new(1);
     phone.pair(&env);
-    let count = Arc::new(AtomicUsize::new(0));
+    let count = Seen::default();
     let mut conn = dial_hooked(&env, bump(&count)).await;
     // The handshake alone, with no proof yet, is not authentication.
     conn.silent().await;
-    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(count.lock().unwrap().is_empty());
     let reply = conn.prove(&phone.key, None).await;
     assert_eq!(reply, json!({"result":{"status":"authenticated"}}));
     ran(&count, 1).await;
@@ -697,7 +698,11 @@ async fn the_post_authentication_hook_runs_once_and_only_after_the_proof_is_acce
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // It is told the full fingerprint the sidecar of relay devices is keyed by.
+    assert_eq!(
+        *count.lock().unwrap(),
+        [phone.approval.fingerprint().to_string()]
+    );
 }
 
 #[tokio::test]
@@ -705,7 +710,7 @@ async fn the_post_authentication_hook_never_runs_for_a_refused_connection() {
     let env = Env::new();
     let (paired, unknown) = (Phone::new(1), Phone::new(2));
     paired.pair(&env);
-    let count = Arc::new(AtomicUsize::new(0));
+    let count = Seen::default();
     // A wrong transcript, an unknown device and a malformed proof frame are refused alike.
     let mut conn = dial_hooked(&env, bump(&count)).await;
     assert_eq!(
@@ -725,7 +730,7 @@ async fn the_post_authentication_hook_never_runs_for_a_refused_connection() {
         UNAUTHORIZED
     );
     conn.closed().await;
-    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(count.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
