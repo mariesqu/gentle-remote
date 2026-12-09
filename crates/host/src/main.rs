@@ -12,7 +12,7 @@ use gentle_remote_attestation::{ExpectedApp, HttpRevocationSource, SystemClock, 
 use gentle_remote_host::{
     issue_offer,
     pair_session::PairSession,
-    pair_transport,
+    pair_transport, revoke,
     serve::Serve,
     serve_run::{self, FileTokens, RelayLink},
 };
@@ -82,6 +82,23 @@ enum Command {
         /// before every use, so replace it with a fresh token for the same host before it expires.
         #[arg(long)]
         relay_token_file: PathBuf,
+    },
+    /// Remove a paired phone with one signed registry change, or list the paired phones with
+    /// --list. Select a phone by fingerprint prefix (8 or more hex characters) or exact label.
+    /// Removing needs Linux or macOS (terminal confirmation and hidden passphrase prompt).
+    Revoke {
+        /// Existing approved-device registry file (updated on revocation).
+        #[arg(long)]
+        registry_file: PathBuf,
+        /// Existing passphrase-protected registry signing key file (not needed for --list).
+        #[arg(long, required_unless_present = "list")]
+        signer_file: Option<PathBuf>,
+        /// Print the paired phones and exit; asks for no passphrase and changes nothing.
+        #[arg(long, conflicts_with = "selector")]
+        list: bool,
+        /// Fingerprint prefix or exact label of the phone to remove.
+        #[arg(required_unless_present = "list")]
+        selector: Option<String>,
     },
     /// Create the host identity, passphrase-protected registry signer and empty device
     /// registry that `pair` needs. Each path must be new, in a private directory you own.
@@ -344,6 +361,21 @@ async fn run(
             check_init_platform(cfg!(unix) && prompts_supported())?;
             return run_init(identity_file, signer_file, registry_file, installing).await;
         }
+        Command::Revoke {
+            registry_file,
+            signer_file,
+            list,
+            selector,
+        } => {
+            if list {
+                return revoke::list(&registry_file, &mut io::stdout());
+            }
+            let (Some(signer_file), Some(selector)) = (signer_file, selector) else {
+                return Err("revoke needs --signer-file and a selector".into());
+            };
+            check_revoke_platform(cfg!(unix) && prompts_supported())?;
+            return run_revoke(registry_file, signer_file, selector, installing).await;
+        }
         pair => pair,
     };
     check_platform(cfg!(unix) && prompts_supported())?;
@@ -483,6 +515,71 @@ async fn run_init(
         created.digest_prefix
     )
     .map_err(|_| "init succeeded but could not print the result; the files were kept".into())
+}
+
+/// Confirm and sign on a worker thread so a signal can still stop the prompts. The worker
+/// stops at the permit and waits for this task; once permitted, a signal waits for the commit.
+#[cfg(unix)]
+async fn run_revoke(
+    registry: PathBuf,
+    signer: PathBuf,
+    selector: String,
+    installing: &Cell<bool>,
+) -> Result<(), String> {
+    use tokio::sync::oneshot;
+    let (prompt, _restore) = pair_terminal::PairTerminalPrompt::new();
+    let (at_boundary, boundary) = oneshot::channel();
+    let (permit, permitted) = oneshot::channel();
+    let terminal = prompt.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let confirm = |question: &str| {
+            let tty = Path::new("/dev/tty");
+            terminal
+                .read_terminal(tty, format_args!("{question}"), false)
+                .map(|line| matches!(line.as_str(), "yes" | "yes\r"))
+                .map_err(|_| PromptFailed)
+        };
+        let permit = move || at_boundary.send(()).is_ok() && permitted.blocking_recv().is_ok();
+        revoke::revoke(
+            &registry,
+            &signer,
+            &selector,
+            prompt,
+            confirm,
+            permit,
+            &mut io::stdout(),
+        )
+    });
+    let early = tokio::select! {
+        ready = boundary => {
+            if ready.is_ok() {
+                installing.set(true);
+                let _ = permit.send(());
+            }
+            None
+        }
+        joined = &mut worker => Some(joined),
+    };
+    let joined = match early {
+        Some(joined) => joined,
+        None => worker.await,
+    };
+    joined.map_err(|_| "revoke failed: internal error".to_owned())?
+}
+
+#[cfg(not(unix))]
+async fn run_revoke(_: PathBuf, _: PathBuf, _: String, _: &Cell<bool>) -> Result<(), String> {
+    check_revoke_platform(false)
+}
+
+fn check_revoke_platform(supported: bool) -> Result<(), String> {
+    if supported {
+        return Ok(());
+    }
+    Err(
+        "revoke is not supported on this platform yet; it needs the hidden passphrase prompt"
+            .into(),
+    )
 }
 
 /// Wait for the init worker. On `interrupt`, ask it to stop at its next step boundary, drop
@@ -728,6 +825,18 @@ fn unsupported_platforms_are_told_init_is_unsupported() {
         check_init_platform(false),
         Err(
             "init is not supported on this platform yet; it needs the hidden passphrase prompt"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn unsupported_platforms_are_told_revoke_is_unsupported() {
+    assert_eq!(check_revoke_platform(true), Ok(()));
+    assert_eq!(
+        check_revoke_platform(false),
+        Err(
+            "revoke is not supported on this platform yet; it needs the hidden passphrase prompt"
                 .into()
         )
     );
