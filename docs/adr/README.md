@@ -24,3 +24,4 @@ Target decisions (ADR-0004, 0005 and 0006 are superseded by ADR-0015); implement
 - [Selective reuse of Gentle Shell Desktop remote work](0022-reuse-gentle-shell-remote.md) (Accepted 2026-12-07)
 - [`gentle-remote://` pairing scheme](0023-gentle-remote-pairing-scheme.md) (Accepted 2026-12-08)
 - [A paired phone sees all live sessions on its host](0024-all-sessions-for-a-paired-phone.md) (Proposed 2026-12-08; owner accepts at merge; supersedes the ADR-0010 workspace allowlist for v1)
+- [Host fetches its own relay passes](0025-host-fetches-its-own-relay-passes.md) (Proposed 2026-12-09; owner sign-off pending; EPIC-4 T46)
