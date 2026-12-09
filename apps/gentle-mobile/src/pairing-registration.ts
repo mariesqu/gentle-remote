@@ -52,12 +52,23 @@ function parseSlot(raw: string | null): { alias: string; phase: Phase } | null {
 // record may be absent (an adopted one-sided attempt); both are protected from deletion.
 // What a reconnect dials, kept from the offer at pairing: no secret (the resume token is in the secure
 // store). Absent on records written before reconnect existed; those phones must re-pair.
-const https = z.url({ protocol: /^https$/ })
+// Exactly what the pinned Orca offer schema requires of a relay offer (PAIRING_RELAY_OFFER_FIELDS and
+// isCanonicalBase64Key): a canonical https origin (no path or trailing slash), a 16-character relay host
+// id and a canonical padded 32-byte key. Orca has no http or ws form, so there is none to accept here.
+const canonicalHttpsOrigin = z.string().refine(value => {
+  try { const url = new URL(value); return url.protocol === 'https:' && value === url.origin } catch { return false }
+})
 const hostDial = z.strictObject({
-  cellUrl: https, directorUrl: https,
-  relayHostId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  cellUrl: canonicalHttpsOrigin, directorUrl: canonicalHttpsOrigin,
+  relayHostId: z.string().regex(/^[A-Za-z0-9_-]{16}$/),
   hostKeyB64: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
 })
+/** The dial data when it passes the loader's schema, else undefined: a record must never be written
+ * with host data that its own load would reject (that would quarantine the whole marker). */
+export function validHost(host: unknown): PairedRecord['host'] {
+  const parsed = hostDial.safeParse(host)
+  return parsed.success ? parsed.data : undefined
+}
 const record = z.object({
   conn: z.string().optional(), approve: z.string().optional(), state: z.enum(['activated', 'unconfirmed']),
   head: z.object({ counter: z.number(), digest: z.string() }).optional(),
@@ -186,7 +197,9 @@ type Aliases = { conn: string; approve: string }
 // Marker first; the slots are cleared only after it is durable, so a double failure keeps the keys.
 async function keep(aliases: Aliases, state: PairedRecord['state'], head?: PairedRecord['head'], host?: PairedRecord['host']) {
   try {
-    await addRecord({ ...aliases, state, ...(head && { head }), ...(host && { host }) })
+    // A dial that fails the schema is left out: the phone stays activated but must re-pair to reconnect.
+    const dial = validHost(host)
+    await addRecord({ ...aliases, state, ...(head && { head }), ...(dial && { host: dial }) })
     await Promise.all(slots.map(slot => pending(slot).removeItem()))
     return true
   } catch { return false }
@@ -222,7 +235,7 @@ async function confirmActivation(
   const { head, resume_token } = result.data.result
   // The token goes to the secure store before the marker, so an `activated` record never lacks a
   // token the host sent. A failed store is not a failed pairing: the host already committed.
-  const reconnect = resume_token !== undefined
+  const reconnect = resume_token !== undefined && validHost(channel.host) !== undefined
     && await storeResumeToken(aliases.conn, resume_token).then(() => true, () => false)
   const note = reconnect ? '' : RECONNECT_UNAVAILABLE
   showStatus(await keep(aliases, 'activated', head, channel.host)

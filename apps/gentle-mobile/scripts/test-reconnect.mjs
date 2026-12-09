@@ -32,7 +32,7 @@ registerHooks({
 })
 const { connect, ReconnectError } = await import('../src/reconnect.ts')
 const { P256_SPKI_PREFIX, deviceProofMessage, verifyConnectionProof } = await import('../src/connection-proof.ts')
-const { loadRecords } = await import('../src/pairing-registration.ts')
+const { loadRecords, validHost } = await import('../src/pairing-registration.ts')
 const { MOBILE_PAIRED_E2EE_PRIMITIVES: crypto } = await import('@orca-mobile/src/transport/encryption/mobile-paired-e2ee-primitives')
 const { validateMobileE2EEV2Handshake, encodeMobileE2EEV2Transcript } = await import('@orca-shared/remote-runtime/e2ee/mobile-e2ee-v2-contract')
 const { openMobileE2EEV2Frame, sealMobileE2EEV2Frame } = await import('@orca-shared/remote-runtime/e2ee/mobile-e2ee-v2-framing')
@@ -103,6 +103,7 @@ function fixture({ kind = 'resume', trust = phoneKey, respond = () => [], hello,
       if (current === 0) {
         assert.deepEqual(JSON.parse(frame), { type: 'relay-auth', v: 1, mode: 'connect', credential: TOKEN })
         if (hello === 'hangup') return queueMicrotask(() => socket.onclose?.({ code: 1006 }))
+        if (hello === 'silent') return
         const reply = { type: 'relay-hello', ok: true, credentialKind: kind, leaseExpiresAt: Date.now() + 60_000 }
         if (kind === 'resume') Object.assign(reply, { acceptedCredentialVersion: 1, acceptedAs: 'current', resumeExpiresAt: reply.leaseExpiresAt })
         emit(JSON.stringify(reply))
@@ -359,7 +360,8 @@ test('the paired record round-trips its host data; a legacy record has none; mal
   save([legacy])
   assert.deepEqual(await loadRecords(), [legacy])
   for (const bad of [{ ...dial, cellUrl: 'http://cell.example' }, { ...dial, relayHostId: 'a/b' }, { ...dial, hostKeyB64: 'short' },
-    { ...dial, extra: 1 }, { cellUrl: dial.cellUrl }]) {
+    { ...dial, extra: 1 }, { cellUrl: dial.cellUrl }, { ...dial, cellUrl: 'https://cell.example/' },
+    { ...dial, cellUrl: 'https://cell.example/path' }, { ...dial, relayHostId: 'abcdefghijklmnopq' }]) {
     journal.clear()
     save([{ ...paired, host: bad }])
     // Quarantine keeps every alias as an unconfirmed record, with no host data.
@@ -368,4 +370,90 @@ test('the paired record round-trips its host data; a legacy record has none; mal
     ], JSON.stringify(bad))
     assert.ok(journal.get('gentle-pairing-paired.quarantine')?.includes(ALIAS))
   }
+})
+
+test('host data that fails the loader schema is left out, so the record stays and earlier ones load intact', async () => {
+  journal.clear()
+  assert.deepEqual(validHost(dial), dial)
+  const earlier = { conn: 'gr-conn-' + '3'.repeat(32), approve: 'gr-approve-' + '4'.repeat(32), state: 'activated', host: dial }
+  for (const bad of [{ ...dial, cellUrl: 'http://cell.example' }, { ...dial, cellUrl: 'https://cell.example/x' },
+    { ...dial, relayHostId: 'short' }, { ...dial, extra: 1 }, undefined, 'not an object']) {
+    assert.equal(validHost(bad), undefined, JSON.stringify(bad))
+    // The record keep() writes: no host, so the whole marker still parses.
+    const { host, ...activated } = paired
+    journal.set('gentle-pairing-paired', JSON.stringify({ v: 1, records: [earlier, { ...activated, ...(validHost(bad) && { host: validHost(bad) }) }] }))
+    assert.deepEqual(await loadRecords(), [earlier, activated])
+    assert.equal(journal.has('gentle-pairing-paired.quarantine'), false)
+  }
+})
+
+test('a signer that rejects is key_unavailable', async () => {
+  arrange()
+  const original = globalThis.reconnectKeys.signConnection
+  globalThis.reconnectKeys.signConnection = async () => { throw { code: 'ERR_FAILED' } }
+  try {
+    const f = fixture()
+    await rejectsWith(connect(paired, f.options()), 'key_unavailable')
+    assert.equal(f.closes(), 1)
+  } finally { globalThis.reconnectKeys.signConnection = original }
+})
+
+test('a signer that hangs ends the connection with timeout at the handshake deadline', { timeout: 2000 }, async () => {
+  arrange()
+  const original = globalThis.reconnectKeys.signConnection
+  globalThis.reconnectKeys.signConnection = () => new Promise(() => {})
+  try {
+    const f = fixture()
+    await rejectsWith(connect(paired, f.options({ handshakeTimeoutMs: 60 })), 'timeout')
+    assert.equal(f.closes(), 1)
+  } finally { globalThis.reconnectKeys.signConnection = original }
+})
+
+test('a silent relay is a handshake timeout', { timeout: 2000 }, async () => {
+  arrange()
+  const f = fixture({ hello: 'silent' })
+  await rejectsWith(connect(paired, f.options({ handshakeTimeoutMs: 40 })), 'timeout')
+  assert.equal(f.closes(), 1)
+})
+
+const idle = { idleProbeMs: 30, probeTimeoutMs: 40 }
+
+test('a half-open socket that goes silent is probed and ends with timeout', { timeout: 2000 }, async () => {
+  arrange()
+  const f = fixture({ respond: () => [] })
+  const reasons = []
+  const live = await connect(paired, f.options({ ...idle, onClose: reason => reasons.push(reason.code) }))
+  await pause(150)
+  assert.deepEqual(f.requests, [{ method: 'host.info' }])
+  assert.deepEqual(reasons, ['timeout'])
+  assert.equal(f.closes(), 1)
+  await rejectsWith(live.sessionList(), 'timeout')
+})
+
+test('keepalives from the host keep the connection from being probed', { timeout: 2000 }, async () => {
+  arrange()
+  const f = fixture()
+  const reasons = []
+  const live = await connect(paired, f.options({ ...idle, onClose: reason => reasons.push(reason.code) }))
+  for (let i = 0; i < 12; i++) { f.push({ event: 'keepalive' }); await pause(10) }
+  assert.deepEqual(f.requests, [])
+  assert.deepEqual(reasons, [])
+  live.close()
+})
+
+test('a probe reply is swallowed, the connection stays up and queued requests run in order', { timeout: 2000 }, async () => {
+  arrange()
+  const f = fixture({ respond: request => [request.method === 'session.list' ? result({ sessions: [] }) : result(info)] })
+  const pushes = [], reasons = []
+  const live = await connect(paired, f.options({ ...idle, onPush: frame => pushes.push(frame), onClose: reason => reasons.push(reason.code) }))
+  await pause(45) // the probe is sent at 30 ms and its reply is still on the way
+  assert.deepEqual(f.requests.map(request => request.method), ['host.info'])
+  const [list, head] = await Promise.all([live.sessionList(), live.hostInfo()])
+  assert.deepEqual(list.sessions, [])
+  assert.equal(head.head.counter, 3)
+  assert.deepEqual(f.requests.map(request => request.method).slice(0, 3), ['host.info', 'session.list', 'host.info'])
+  assert.deepEqual(pushes, [])
+  assert.deepEqual(reasons, [])
+  assert.equal(f.closes(), 0)
+  live.close()
 })
