@@ -45,6 +45,23 @@ test("socketDir matches the vectors the Rust host checks, including the threshol
 		[a73, { TMPDIR: "/run/t", XDG_RUNTIME_DIR: "/run/x" }, "/run/t/gentle-remote/63aa963111"],
 		[a73, { TMPDIR: "rel", XDG_RUNTIME_DIR: "/run/x" }, "/run/x/gentle-remote/63aa963111"],
 		[`${a73}/`, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/25bf4be20d"],
+		// path.join normalizes the primary path before the length check: `..` brings a long path under the threshold,
+		[`${a73}/../agent`, { TMPDIR: "/run/t" }, "/agent/remote"],
+		// repeated separators and `./` segments collapse,
+		["/home//u///.pi/agent", {}, "/home/u/.pi/agent/remote"],
+		[`/${"/".repeat(80)}agent`, { TMPDIR: "/run/t" }, "/agent/remote"],
+		["/home/./u/./agent", {}, "/home/u/agent/remote"],
+		[`/agent${"/.".repeat(50)}`, { TMPDIR: "/run/t" }, "/agent/remote"],
+		// `..` at the root goes nowhere, a relative path keeps a leading `..`, trailing slashes drop,
+		["/../x", {}, "/x/remote"],
+		["/../../x/..", {}, "/remote"],
+		["rel/../x", {}, "x/remote"],
+		["../x", {}, "../x/remote"],
+		["/home/u/agent//", {}, "/home/u/agent/remote"],
+		// and the fallback hashes the agent directory string exactly as given, not the normalized path.
+		[`/${"a".repeat(80)}`, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/585db4ff6d"],
+		[`/${"a".repeat(80)}//./`, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/f33786e1d7"],
+		[`/${"a".repeat(80)}/../${"a".repeat(80)}`, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/c125dc7901"],
 	];
 	for (const [agent, env, expected] of vectors) assert.equal(socketDir(agent, env), expected, `${agent.length} chars ${JSON.stringify(env)}`);
 });
