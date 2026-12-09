@@ -259,3 +259,159 @@ fn init_requires_every_path_argument() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.starts_with("error: the following required arguments were not provided:\n  --registry-file <REGISTRY_FILE>\n"), "{stderr}");
 }
+
+/// A private directory with a host identity, a registry and a token file expiring at `exp`.
+#[cfg(unix)]
+fn serve_files(exp: u64) -> (tempfile::TempDir, Vec<std::ffi::OsString>) {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use gentle_remote_host_identity::HostIdentityStore;
+    use gentle_remote_host_signer::SoftwareSigner;
+    use gentle_remote_registry_writer::{DeviceList, RegistryWriter};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let (identity, registry, token) = (
+        dir.path().join("identity"),
+        dir.path().join("registry"),
+        dir.path().join("token"),
+    );
+    HostIdentityStore::new(&identity).create().unwrap();
+    RegistryWriter::create(
+        &registry,
+        &SoftwareSigner::generate(),
+        DeviceList::default(),
+    )
+    .unwrap();
+    let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"test","prof":"test","exp":{exp}}}"#));
+    fs::write(&token, format!("a.{payload}.b")).unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let args = [
+        "serve".into(),
+        "--identity-file".into(),
+        identity.into(),
+        "--registry-file".into(),
+        registry.into(),
+        "--relay-token-file".into(),
+        token.into(),
+        "--relay-origin".into(),
+        "https://127.0.0.1:1".into(),
+    ];
+    (dir, args.into())
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_refuses_a_bad_origin_an_expired_token_and_a_bad_registry_with_a_static_message() {
+    let far = u64::MAX / 2;
+    let run = |exp: u64, change: &dyn Fn(&mut Vec<std::ffi::OsString>)| {
+        let (_dir, mut args) = serve_files(exp);
+        change(&mut args);
+        let out = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert_eq!(
+        run(far, &|a| a[8] = "http://127.0.0.1:1".into()),
+        "relay origin must be a canonical HTTPS origin\n"
+    );
+    assert_eq!(run(1, &|_| {}), "relay token file holds an expired token\n");
+    assert_eq!(
+        run(far, &|a| {
+            std::fs::write(&a[4], b"corrupt").unwrap();
+        }),
+        "could not verify approved device registry\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_prints_its_head_and_exits_zero_on_sigterm() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let (_dir, args) = serve_files(u64::MAX / 2);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "serve did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(stderr, "", "serve exits cleanly with nothing on stderr");
+    let (head, rest) = first.split_once(" at registry head 1 ").unwrap();
+    assert!(head.starts_with("Serving paired phones for relay host "));
+    let digest = rest.trim_end();
+    assert!(digest.len() == 12 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_exits_zero_on_sigterm_even_when_stdout_is_stalled() {
+    use std::{io::Write, process::Stdio};
+    let (_dir, mut args) = serve_files(u64::MAX / 2);
+    // The relay origin is a local listener: its first connection shows that serve is past its
+    // signal handlers and its first output line, so SIGTERM can be sent deterministically.
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    args[8] = format!("https://127.0.0.1:{}", relay.local_addr().unwrap().port()).into();
+    let (_reader, mut writer) = std::io::pipe().unwrap();
+    // Fill the pipe, which nobody reads, so the first line cannot be written.
+    rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::NONBLOCK).unwrap();
+    while writer.write(&[b'x'; 4096]).is_ok() {}
+    rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::empty()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+        .args(args)
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let _relay_side = loop {
+        match relay.accept() {
+            Ok((socket, _)) => break socket,
+            Err(_) if std::time::Instant::now() < ready => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => {
+                child.kill().unwrap();
+                panic!("serve never reached the relay: {error}");
+            }
+        }
+    };
+    let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("serve did not exit on SIGTERM with stdout stalled");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(stderr, "", "serve exits cleanly with nothing on stderr");
+}

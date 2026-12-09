@@ -1,0 +1,548 @@
+// T38b: `serve` against the real pinned relay. Same fixture as pinned.rs.
+#![cfg(unix)]
+macro_rules! env {
+    ("CARGO_MANIFEST_DIR") => {
+        std::env::var("GENTLE_REMOTE_RELAY_FIXTURE_CRATE")
+            .unwrap_or_else(|_| std::env!("CARGO_MANIFEST_DIR").into())
+    };
+}
+
+#[path = "../../relay-it/tests/common/mod.rs"]
+mod common;
+
+#[path = "../../e2ee/tests/support/connection_keys.rs"]
+mod connection_keys;
+
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use common::{Fixture, within};
+use futures_util::{SinkExt, StreamExt};
+use gentle_remote_e2ee::{
+    Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, Zeroizing,
+    derive_session_keys,
+};
+use gentle_remote_host::{
+    pair_transport,
+    serve::Serve,
+    serve_run::{self, FileTokens, RelayLink},
+};
+use gentle_remote_host_signer::{Signer, SoftwareSigner};
+use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
+use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter};
+use gentle_remote_relay::{
+    BackoffConfig, ControlConfig, ControlEvent, ControlSession, TokenProvider, TransportPolicy,
+};
+use p256::ecdsa::SigningKey;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_util::sync::CancellationToken;
+
+type PhoneSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn control_config() -> ControlConfig {
+    ControlConfig {
+        refresh_min_interval: Duration::from_secs(1),
+        transport: TransportPolicy {
+            allow_insecure_loopback: true,
+            ..TransportPolicy::default()
+        },
+        ..ControlConfig::default()
+    }
+}
+
+struct Phone {
+    key: SigningKey,
+    approval: ApprovalKey,
+}
+
+impl Phone {
+    fn new(seed: u8) -> Self {
+        Self {
+            key: connection_keys::signing_key(seed),
+            approval: ApprovalKey::from_sec1(&SoftwareSigner::generate().public_key()).unwrap(),
+        }
+    }
+
+    fn prefix(&self) -> String {
+        self.approval.fingerprint().to_string()[..19].to_owned()
+    }
+}
+
+/// A live relay, a registry with one paired phone, and `run` serving it.
+struct Stage {
+    fx: Fixture,
+    _dir: tempfile::TempDir,
+    registry: PathBuf,
+    signer: SoftwareSigner,
+    resume: String,
+    status: Arc<Mutex<Vec<String>>>,
+    events: Arc<Mutex<Vec<String>>>,
+    cancel: CancellationToken,
+    task: std::thread::JoinHandle<()>,
+}
+
+async fn control_message(session: &mut ControlSession<impl TokenProvider>, kind: &str) -> Value {
+    loop {
+        match session.next_event().await {
+            ControlEvent::Message(v) if v["type"] == kind => return v,
+            ControlEvent::Message(_) => {}
+            ControlEvent::Closed(reason) => panic!("control closed waiting for {kind}: {reason:?}"),
+        }
+    }
+}
+
+/// Pair-style invite connection, then install a resume credential for it over the control
+/// socket, the way a host does after pairing. Returns the resume token the phone presents.
+async fn install_resume(fx: &Fixture) -> String {
+    let cfg = control_config();
+    let (mut session, offer, device) = within(
+        30,
+        "invite",
+        pair_transport::begin(&fx.relay.origin, &fx.identity, fx.provider(600), &cfg),
+    )
+    .await
+    .unwrap();
+    let mut phone = dial(fx, &offer.invite_token).await;
+    let open = within(15, "conn-open", control_message(&mut session, "conn-open")).await;
+    assert_eq!(open["kind"], "invite");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let attached = session.attach_data(
+        open["connId"].as_str().unwrap(),
+        open["connTicket"].as_str().unwrap(),
+        deadline,
+        Duration::from_secs(10),
+        None,
+    );
+    let (data, ()) = tokio::join!(attached, async {
+        let hello = within(15, "relay hello", phone.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["ok"],
+            true
+        );
+        phone
+            .send(Message::binary(b"first".to_vec()))
+            .await
+            .unwrap();
+    });
+    let _data = data.unwrap();
+    let token = URL_SAFE_NO_PAD.encode([5u8; 32]);
+    session
+        .send(&json!({
+            "type":"device-credential-install", "v":1, "reqId":"install-1",
+            "relayDeviceId":device,
+            "newResumeTokenHash":URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())),
+            "authorization":{"mode":"relay-basis","basisConnId":open["connId"]},
+        }))
+        .await
+        .unwrap();
+    let installed = within(
+        15,
+        "install",
+        control_message(&mut session, "device-credential-installed"),
+    )
+    .await;
+    assert_eq!(installed["reqId"], "install-1");
+    session.shutdown().await;
+    token
+}
+
+/// Dial the relay as a phone and present `credential`; no relay hello is read yet.
+async fn dial(fx: &Fixture, credential: &str) -> PhoneSocket {
+    let (mut phone, _) = within(
+        15,
+        "phone dial",
+        connect_async(format!(
+            "ws://127.0.0.1:{}/v1/connect/{}",
+            fx.relay.port,
+            fx.identity.relay_host_id()
+        )),
+    )
+    .await
+    .unwrap();
+    phone
+        .send(Message::text(
+            json!({"type":"relay-auth","v":1,"mode":"connect","credential":credential}).to_string(),
+        ))
+        .await
+        .unwrap();
+    phone
+}
+
+impl Stage {
+    async fn start(phone: &Phone) -> Option<Self> {
+        if let Some(why) = common::missing_prerequisite() {
+            assert!(
+                common::skip_allowed(
+                    std::env::var("RELAY_IT_ALLOW_SKIP").ok().as_deref(),
+                    std::env::var("RELAY_IT_REQUIRE").ok().as_deref(),
+                ),
+                "relay integration prerequisites missing: {why}"
+            );
+            eprintln!("SKIPPED relay integration test (RELAY_IT_ALLOW_SKIP): {why}");
+            return None;
+        }
+        let fx = Fixture::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let signer = SoftwareSigner::generate();
+        RegistryWriter::create(&registry, &signer, DeviceList::default()).unwrap();
+        let device = Device::new(
+            TrustedDevice {
+                device_key: connection_keys::public_key(&phone.key),
+                approval_key: phone.approval.clone(),
+                claimed_level: ClaimedSecurityLevel::StrongBox,
+                label: DeviceLabel::new("phone").unwrap(),
+                attestation_verified: true,
+            },
+            vec![],
+        )
+        .unwrap();
+        RegistryWriter::open(&registry, &signer)
+            .unwrap()
+            .apply(Change::Pair(device))
+            .unwrap();
+        let resume = install_resume(&fx).await;
+
+        let token_file = dir.path().join("token");
+        let minted = fx.provider(600).token().await.unwrap();
+        std::fs::write(&token_file, minted).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tokens = Arc::new(FileTokens::open(&token_file).unwrap());
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let status = Arc::new(Mutex::new(Vec::new()));
+        let serve = Serve::open(registry.clone(), fx.identity.clone(), {
+            let events = events.clone();
+            move |event| events.lock().unwrap().push(event.line())
+        })
+        .unwrap();
+        let cancel = CancellationToken::new();
+        // The loop's future is not `Send` (the control session is not `Sync`), so it runs on a
+        // thread of its own, as it does under the CLI's current-thread runtime.
+        let task = std::thread::spawn({
+            let (host, origin, cancel) =
+                (fx.identity.clone(), fx.relay.origin.clone(), cancel.clone());
+            let status = status.clone();
+            move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(serve_run::run(
+                        serve,
+                        host,
+                        RelayLink {
+                            director: origin,
+                            control: control_config(),
+                            backoff: BackoffConfig {
+                                base: Duration::from_millis(200),
+                                cap: Duration::from_secs(2),
+                                max_attempts: 8,
+                            },
+                        },
+                        tokens,
+                        move |line: &str| status.lock().unwrap().push(line.to_owned()),
+                        cancel,
+                    ));
+            }
+        });
+        let stage = Self {
+            fx,
+            _dir: dir,
+            registry,
+            signer,
+            resume,
+            status,
+            events,
+            cancel,
+            task,
+        };
+        stage.wait_status("Relay connected", 1).await;
+        Some(stage)
+    }
+
+    fn count(list: &Mutex<Vec<String>>, line: &str) -> usize {
+        list.lock().unwrap().iter().filter(|l| *l == line).count()
+    }
+
+    async fn wait_status(&self, line: &str, count: usize) {
+        within(90, line, async {
+            while Self::count(&self.status, line) < count {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+    }
+
+    async fn wait_event(&self, line: &str) {
+        within(15, line, async {
+            while Self::count(&self.events, line) == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+    }
+
+    /// Dial as the paired phone's relay device and complete the E2EE v2 handshake.
+    async fn connect(&self) -> Conn {
+        let mut ws = dial(&self.fx, &self.resume).await;
+        let hello = within(15, "relay hello", ws.next()).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["ok"],
+            true
+        );
+        let mobile = StaticHostKey::from_secret(Zeroizing::new([11; 32]));
+        let host_pk = *self.fx.identity.public_key();
+        let hello = json!({
+            "type":"e2ee_hello", "v":2, "clientPublicKeyB64":STANDARD.encode(mobile.public_key()),
+            "clientNonceB64":STANDARD.encode([22; 32]),
+            "capabilities":{"framing":[2],"payloadKinds":["text","binary"]},
+            "context":{"protocol":"orca-mobile-e2ee","initiator":"mobile","responder":"desktop",
+                       "transport":"relay","relayHostId":self.fx.identity.relay_host_id()}
+        })
+        .to_string();
+        ws.send(Message::text(hello.clone())).await.unwrap();
+        let ready = within(15, "ready", ws.next()).await.unwrap().unwrap();
+        let ready = Ready::parse(&ready.into_data()).unwrap();
+        let hello = Hello::parse(hello.as_bytes()).unwrap();
+        ready.check_against(&hello, &host_pk).unwrap();
+        let (keys, hash) =
+            derive_session_keys(&mobile.shared_key(&host_pk).unwrap(), &hello, &ready);
+        Conn {
+            ws,
+            seal: Sealer::new(
+                keys.mobile_to_desktop(),
+                keys.session_id(),
+                Direction::MobileToDesktop,
+            ),
+            open: Opener::new(
+                keys.desktop_to_mobile(),
+                keys.session_id(),
+                Direction::DesktopToMobile,
+            ),
+            hash,
+        }
+    }
+
+    async fn stop(self) {
+        self.cancel.cancel();
+        let task = self.task;
+        within(
+            15,
+            "serve stops",
+            tokio::task::spawn_blocking(move || task.join()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+}
+
+struct Conn {
+    ws: PhoneSocket,
+    seal: Sealer,
+    open: Opener,
+    hash: [u8; 32],
+}
+
+impl Conn {
+    async fn call(&mut self, request: Value) -> Value {
+        let frame = self
+            .seal
+            .seal(Kind::Binary, request.to_string().as_bytes())
+            .unwrap();
+        self.ws.send(Message::binary(frame)).await.unwrap();
+        let reply = within(15, "reply", self.ws.next()).await.unwrap().unwrap();
+        serde_json::from_slice(&self.open.open(Kind::Binary, &reply.into_data()).unwrap()).unwrap()
+    }
+
+    async fn prove(&mut self, key: &SigningKey) -> Value {
+        let proof = connection_keys::proof(key, &self.hash);
+        let spki = connection_keys::public_key(key);
+        self.call(json!({"proof":{
+            "spki_der":STANDARD.encode(spki.as_bytes()),"proof_der":STANDARD.encode(proof)}}))
+            .await
+    }
+
+    /// The relay closes the data leg once the host drops it.
+    async fn closed(&mut self) {
+        within(15, "connection closed", async {
+            loop {
+                match self.ws.next().await {
+                    None | Some(Err(_) | Ok(Message::Close(_))) => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build; see crates/relay-it/README.md"]
+async fn a_paired_phone_reconnects_through_the_relay_and_gets_host_info() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    let mut conn = stage.connect().await;
+    assert_eq!(
+        conn.prove(&phone.key).await,
+        json!({"result":{"status":"authenticated"}})
+    );
+    let info = conn
+        .call(json!({"method":"host.info","params":{"include_head":true}}))
+        .await;
+    let head = &info["result"]["head"];
+    assert_eq!(head["counter"], 2, "{info}");
+    assert_eq!(head["digest"].as_str().unwrap().len(), 64);
+    assert!(info["result"]["head_record"].is_string());
+    assert_eq!(
+        conn.call(json!({"method":"session.list"})).await,
+        json!({"error":"unauthorized"})
+    );
+    assert_eq!(
+        stage.events.lock().unwrap().clone(),
+        [format!("Phone connected: {}", phone.prefix())]
+    );
+    drop(conn);
+    stage.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn an_unknown_device_is_refused() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    let mut conn = stage.connect().await;
+    assert_eq!(
+        conn.prove(&connection_keys::signing_key(9)).await,
+        json!({"error":"unauthorized"})
+    );
+    conn.closed().await;
+    stage
+        .wait_event("Phone refused: device not authorized")
+        .await;
+    stage.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn revoking_a_device_closes_its_live_connection() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    let mut conn = stage.connect().await;
+    assert_eq!(
+        conn.prove(&phone.key).await,
+        json!({"result":{"status":"authenticated"}})
+    );
+    RegistryWriter::open(&stage.registry, &stage.signer)
+        .unwrap()
+        .apply(Change::Revoke(phone.approval.clone()))
+        .unwrap();
+    // The poll timer notices the change; nothing else triggers a reload.
+    conn.closed().await;
+    stage
+        .wait_event(&format!("Phone disconnected: {}", phone.prefix()))
+        .await;
+    stage.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn serve_reconnects_after_the_relay_control_drops() {
+    let phone = Phone::new(1);
+    let Some(mut stage) = Stage::start(&phone).await else {
+        return;
+    };
+    stage.fx.relay.restart().await;
+    stage
+        .wait_status("Relay connection lost; reconnecting", 1)
+        .await;
+    stage.wait_status("Relay connected", 2).await;
+    // The restarted relay keeps the resume credential, so the phone gets through again.
+    let mut conn = stage.connect().await;
+    assert_eq!(
+        conn.prove(&phone.key).await,
+        json!({"result":{"status":"authenticated"}})
+    );
+    drop(conn);
+    stage.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn a_silent_connection_does_not_delay_another_phone() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    // A peer that is admitted by the relay and then says nothing holds its attach for the whole
+    // attach budget; the second phone must not wait for it.
+    let silent = dial(&stage.fx, &stage.resume).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let mut conn = stage.connect().await;
+    assert_eq!(
+        conn.prove(&phone.key).await,
+        json!({"result":{"status":"authenticated"}})
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    // The silent one is dropped at the end of its attach, and the operator is told once.
+    stage
+        .wait_status("Attach failed; connection dropped", 1)
+        .await;
+    drop((silent, conn));
+    stage.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn a_full_host_says_so_once_before_attaching() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    // Four connections that finished the handshake and sent no proof hold every slot.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(stage.connect().await);
+    }
+    let (first, second) = (
+        dial(&stage.fx, &stage.resume).await,
+        dial(&stage.fx, &stage.resume).await,
+    );
+    stage
+        .wait_status("Host full; connection refused before attach", 1)
+        .await;
+    stage.wait_event("Phone refused: host busy").await;
+    // One announcement per streak, though two connections were refused.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        Stage::count(&stage.status, "Host full; connection refused before attach"),
+        1
+    );
+    drop((first, second, held));
+    stage.stop().await;
+}

@@ -1,0 +1,62 @@
+# Serve paired phones
+
+`gentle-remote serve` is the host's foreground command for phones that are already paired. It connects out to the relay, lets only activated devices in, and answers `host.info` (the signed registry head). Every other request is refused as `unauthorized`. It opens no inbound port and never asks for the registry passphrase: it only reads the registry, so there is no signer file.
+
+Run it after [`pair`](pair.md), in a terminal you keep open.
+
+```sh
+gentle-remote serve \
+  --identity-file '<host-identity-file>' \
+  --registry-file '<approved-device-registry>' \
+  --relay-origin 'https://relay.example.com' \
+  --relay-token-file '<private-token-file>'
+```
+
+The first line is `Serving paired phones for relay host <id> at registry head <counter> <digest-prefix>`. Check the head against what `pair` printed last. Startup stops with a non-zero exit and one static message if the origin is not a canonical HTTPS origin, the token file is not private (0600) or holds an expired token, the identity cannot be loaded, or the registry does not verify.
+
+## Keep the token fresh
+
+The routing token lives at most 600 s, and the relay needs a new one every few minutes. `serve` re-reads `--relay-token-file` before every use, so something must keep rewriting it with a fresh token **for the same host** (the same subject, profile, organization and `--host-id` as the first token; a token for another identity is refused). Write it atomically and keep it private. A minimal operator loop on the host, minting on the issuer over SSH every 5 minutes:
+
+```sh
+umask 077
+while true; do
+  tmp="$(mktemp '<private-token-dir>/token.XXXXXX')"
+  if ssh '<issuer-ssh-target>' "gentle-remote-issuer --key-file '<issuer-key-file>' mint --sub '<subject>' --prof '<profile>' --host-id '<relay-host-id>'" > "$tmp"; then
+    mv "$tmp" '<private-token-file>'
+  else
+    rm -f "$tmp"
+  fi
+  sleep 300
+done
+```
+
+Start the loop first and let it write the file once before starting `serve`. The temporary file is created in the same directory, so the `mv` replaces the token in one step and `serve` never reads a partial file. Never print, share or commit the token. If a refresh is missed, the file holds an expired token; `serve` cannot refresh or reconnect with it, reports the token line below and retries until a fresh token is written.
+
+## Output
+
+| Line | Meaning |
+|---|---|
+| `Relay connected` | The control connection to the relay is up. Printed again after every reconnect. |
+| `Output dropped <N> lines (stdout was blocked)` | The terminal stopped reading and the 256-line output queue filled; N lines were not printed. Printed when output flows again and at exit, if it can be. Serving is never held up by the terminal. |
+| `Attach failed; connection dropped` / `Host full; connection refused before attach` | A phone's connection could not be attached, or was refused because the host is at its connection bound. Once per streak; a successful attach starts a new streak. |
+| `relay … failed; retrying` | A connection attempt failed (once per streak of the same failure). `serve` retries with a growing, jittered delay, up to 30 s. |
+| `Relay connection lost; reconnecting` | An established control connection dropped. Phones already connected stay up unless the relay closes them. |
+| `Phone connected: <fingerprint prefix>` | An activated device proved its connection key. The prefix is the first four groups of its approval-key fingerprint. |
+| `Phone disconnected: <prefix>` | A connected phone left, or was closed (after a revocation, a reload failure or 5 minutes idle). |
+| `Phone replaced by a newer connection: <prefix>` | The same device connected again; the older connection was closed. |
+| `Phone refused: <reason>` | `device not authorized` (unknown, pending and revoked devices and bad proofs look the same on purpose), `secure handshake rejected`, `proof frame malformed`, `handshake timed out` (10 s), `host busy` or `replaced by a newer connection`. |
+| `Phone connection closed: write timed out` | A phone stopped reading for 10 s and was closed. |
+| `Registry reload failed; all phones refused` / `Registry reload recovered` | The registry could not be verified, so everyone is refused and every connection is closed until it verifies again. |
+
+## Stop
+
+Press Ctrl-C, or send SIGTERM or SIGHUP. `serve` closes the relay control connection and exits 0.
+
+## Troubleshooting
+
+- **`relay control connection failed: the relay URL answered with HTTP 403 and an HTML page, which usually means a proxy or firewall blocked it` (or HTTP 407):** this is what you see whether the proxy blocks the assignment request or the control connection. A proxy category-blocks the relay domain, as described in [pair](pair.md#troubleshooting). Have `<relay-origin>` categorized or allowlisted, or run the host on an unmanaged machine. `serve` keeps retrying and recovers by itself once the block is lifted.
+- **`relay token file is unusable …; retrying`:** the file is not private, holds an expired token, or holds a token for another identity. Check the refresh loop above and the file's mode.
+- **`Phone refused: host busy`:** four connections are already open or in their handshake. A phone that reconnects replaces its own older connection, so this means other devices or unauthenticated peers hold slots; an unauthenticated peer frees its slot within 10 s. If it persists, check for connected phones you did not expect and revoke them.
+- **The trust list changed:** `serve` re-checks the registry every 2 s. A device removed from it is disconnected at the next check (`Phone disconnected`) and its next attempt is `Phone refused: device not authorized`. If `Registry reload failed; all phones refused` appears, the file failed verification (damaged, replaced or not a regular file): restore the registry from backup. Do not edit it by hand.
+- **`Attach failed; connection dropped` or `Host full; connection refused before attach`:** each is printed once per streak. The first means a phone's connection reached the host but never sent its first frame within 5 s (a peer that stays silent, or a dropped link); it is dropped and the phone dials again. It does not delay other phones. The second means all four connection slots, or all four attaches in progress, are taken; see `Phone refused: host busy` above.
