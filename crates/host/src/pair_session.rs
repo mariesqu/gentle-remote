@@ -154,7 +154,8 @@ impl PairSession {
                             .map(|reply| {
                                 bound |= reply == RegistrationReply::ConnectionBound;
                                 if let RegistrationReply::Pending { fingerprint } = &reply {
-                                    self.fingerprint = Some(fingerprint.to_string());
+                                    self.fingerprint =
+                                        Some(relay_devices::sidecar_key(fingerprint));
                                     done = true;
                                 }
                                 pair_wire::reply(reply)
