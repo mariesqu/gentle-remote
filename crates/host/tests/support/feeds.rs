@@ -132,6 +132,11 @@ impl FakeFeeds {
         Arc::default()
     }
 
+    /// The session goes away: later opens find nothing.
+    pub fn remove(&self, id: &str) {
+        self.sessions.lock().unwrap().remove(id);
+    }
+
     /// A live session `id` at `epoch`, `revision`.
     pub fn session(&self, id: &str, epoch: &str, revision: u64) -> Arc<FakeSession> {
         let session = Arc::new(FakeSession {

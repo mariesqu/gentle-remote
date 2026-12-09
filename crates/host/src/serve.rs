@@ -79,6 +79,15 @@ pub const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Close a connection that sends no request for this long.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// While a phone follows a session, a sealed `{"event":"keepalive"}` (provisional) is written
+/// whenever nothing was pushed or received for this long. The phone's reading it is not
+/// required, but the write is: a connection whose write cannot complete within `WRITE_TIMEOUT`
+/// is closed, so a phone that stopped reading is gone at most this plus `WRITE_TIMEOUT` later.
+/// A leg that is dead but still accepts bytes is ended by the transport's own timeouts, which
+/// these periodic writes make it notice. No WebSocket ping is used: the host cannot rely on the
+/// relay forwarding a pong.
+///
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Why a phone was refused. Each category is a static text; none carries peer data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,20 +624,30 @@ impl Serve {
         // Dropping it, on any way out of this function, closes every feed.
         let mut subs = Subscriptions::default();
         loop {
-            // A phone that follows a session has nothing to say for long stretches; the write
-            // deadline in `reply` still ends one that stops reading.
+            // A phone with nothing followed is closed when idle; one that follows a session has
+            // nothing to say for long stretches, so it gets a keepalive write instead, which the
+            // write deadline in `reply` turns into a close if the phone stopped reading.
             let idle = subs.is_empty();
+            let wait = if idle {
+                IDLE_TIMEOUT
+            } else {
+                KEEPALIVE_INTERVAL
+            };
+            // Cancel safety: `recv` awaits only `data.next()`, which loses nothing when dropped
+            // (the WebSocket stream keeps its partial frame), and decrypts synchronously after a
+            // whole message arrived, so the opener's counter moves once per frame. Dropping it
+            // here, when a push or the timer wins the select, never drops or half-reads a frame.
             let request = tokio::select! {
                 biased;
                 () = token.cancelled() => return,
-                frame = async {
-                    if idle {
-                        timeout(IDLE_TIMEOUT, recv(data, open)).await.ok()
-                    } else {
-                        Some(recv(data, open).await)
+                frame = timeout(wait, recv(data, open)) => match frame {
+                    Ok(Ok(request)) => request,
+                    Err(_) if !idle => {
+                        if !self.reply(data, seal, token, json!({"event": "keepalive"})).await {
+                            return;
+                        }
+                        continue;
                     }
-                } => match frame {
-                    Some(Ok(request)) => request,
                     _ => return,
                 },
                 pushed = subs.next_push(), if !idle => {

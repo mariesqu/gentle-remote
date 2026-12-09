@@ -17,9 +17,11 @@ use gentle_remote_e2ee::{
     Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, Zeroizing,
     derive_session_keys,
 };
-use gentle_remote_host::serve::{ADMISSION_TIMEOUT, IDLE_TIMEOUT, Serve, WRITE_TIMEOUT};
+use gentle_remote_host::serve::{
+    ADMISSION_TIMEOUT, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, Serve, WRITE_TIMEOUT,
+};
 use gentle_remote_host::sessions::{BridgeSessions, Listing, NoSessions, SessionSource};
-use gentle_remote_host::subscribe::{NoFeeds, SessionFeeds, Since, Step};
+use gentle_remote_host::subscribe::{MAX_EVENT_BYTES, NoFeeds, SessionFeeds, Since, Step};
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter, load};
@@ -1294,13 +1296,17 @@ async fn a_bridge_that_closes_gives_session_ended_and_frees_the_slot() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_phone_with_a_subscription_is_not_closed_by_the_idle_timeout() {
+async fn a_live_phone_with_a_subscription_gets_keepalives_and_the_idle_close_waits_for_none() {
     let feeds = FakeFeeds::new();
     let s1 = feeds.session("s1", "e1", 3);
     let (env, phone, mut conn) = subscriber(&feeds).await;
     watch(&mut conn, "s1", "e1", 3).await;
-    tokio::time::sleep(IDLE_TIMEOUT * 2).await;
+    // Two intervals of silence from the bridge: two keepalives, and the phone stays.
+    tokio::time::sleep(KEEPALIVE_INTERVAL * 2 + Duration::from_secs(5)).await;
     s1.event(4);
+    for _ in 0..2 {
+        assert_eq!(conn.next_frame().await, json!({"event":"keepalive"}));
+    }
     assert_eq!(conn.next_frame().await, event("s1", "e1", 4));
     // Once nothing is subscribed, the idle deadline applies again.
     assert_eq!(
@@ -1315,5 +1321,160 @@ async fn a_phone_with_a_subscription_is_not_closed_by_the_idle_timeout() {
             format!("Phone connected: {}", phone.prefix()),
             format!("Phone disconnected: {}", phone.prefix())
         ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_phone_with_a_subscription_is_closed_within_about_seventy_seconds() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let env = Env::with_feeds(feeds.clone());
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    // The host's writes stop completing after the snapshot: a phone that stopped reading.
+    let hold = Arc::new(Hold::default());
+    let held = hold.clone();
+    let mut conn = dial_via(&env, move |inner| Held {
+        inner,
+        ready: 0,
+        stall: 4,
+        hold: held,
+    })
+    .await;
+    let reply = conn.prove(&phone.key, None).await;
+    assert_eq!(reply, json!({"result":{"status":"authenticated"}}));
+    watch(&mut conn, "s1", "e1", 3).await;
+    tokio::time::sleep(KEEPALIVE_INTERVAL - Duration::from_secs(1)).await;
+    assert!(!conn.task.is_finished(), "closed before the keepalive");
+    // The keepalive is written at 60 s and cannot be sent; the write deadline ends it at 70 s.
+    tokio::time::sleep(WRITE_TIMEOUT + Duration::from_secs(2)).await;
+    conn.closed().await;
+    assert!(
+        env.lines()
+            .contains(&"Phone connection closed: write timed out".to_owned())
+    );
+    until("the feed is closed", || s1.live() == 0).await;
+}
+
+#[tokio::test]
+async fn requests_and_pushes_interleave_without_losing_or_misreading_a_frame() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 0);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 0).await;
+    // 50 pushes with 10 list requests among them; every frame must open under the E2EE counter.
+    for round in 0..10u64 {
+        for n in 1..=5 {
+            s1.event(round * 5 + n);
+        }
+        conn.send_request(json!({"method":"session.list"})).await;
+        tokio::task::yield_now().await;
+    }
+    let (mut lists, mut revisions) = (0, Vec::new());
+    while lists < 10 || revisions.len() < 50 {
+        let frame = conn.next_frame().await;
+        if frame["event"] == "session.event" {
+            revisions.push(frame["revision"].as_u64().unwrap());
+        } else {
+            assert_eq!(frame, json!({"result":{"sessions":[]}}));
+            lists += 1;
+        }
+    }
+    assert_eq!(revisions, (1..=50).collect::<Vec<u64>>());
+    // The stream is still in step afterwards.
+    assert!(conn.call(json!({"method":"host.info"})).await["result"].is_object());
+}
+
+#[tokio::test]
+async fn an_event_over_the_cap_is_marked_truncated_without_payload_and_the_stream_goes_on() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 0);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 0).await;
+    s1.event_with(1, json!({"pad": "x".repeat(MAX_EVENT_BYTES)}));
+    s1.event(2);
+    assert_eq!(
+        conn.next_frame().await,
+        json!({"event":"session.event","session_id":"s1","epoch":"e1","revision":1,
+               "payload":null,"truncated":true})
+    );
+    assert_eq!(conn.next_frame().await, event("s1", "e1", 2));
+    assert_eq!(s1.opens(), [None]);
+}
+
+#[tokio::test]
+async fn the_byte_budget_forces_a_resync_long_before_the_frame_count_would() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 0);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 0).await;
+    // Ten events of about 900 KiB (each under the cap) are 9 MiB; only a few frames, far fewer
+    // than the frame bound, fit the budget of one subscription.
+    let pad = "x".repeat(900 * 1024);
+    for revision in 1..=10 {
+        s1.event_with(revision, json!({"pad": pad}));
+    }
+    let mut delivered = 0;
+    let resync = loop {
+        let frame = conn.next_frame().await;
+        match frame["event"].as_str().unwrap() {
+            "session.event" => delivered += 1,
+            "session.resync" => break frame,
+            other => panic!("unexpected {other}"),
+        }
+    };
+    assert!((1..10).contains(&delivered), "{delivered}");
+    assert_eq!(resync["revision"], 10);
+    s1.event(11);
+    assert_eq!(conn.next_frame().await, event("s1", "e1", 11));
+    conn.silent().await;
+    assert_eq!(s1.opens(), [None, None]);
+}
+
+#[tokio::test]
+async fn a_burst_on_one_session_does_not_resync_another() {
+    let feeds = FakeFeeds::new();
+    let (a, b) = (feeds.session("a", "e1", 0), feeds.session("b", "e1", 0));
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "a", "e1", 0).await;
+    watch(&mut conn, "b", "e1", 0).await;
+    let pad = "x".repeat(8 * 1024);
+    for revision in 1..=700 {
+        a.event_with(revision, json!({"pad": pad}));
+    }
+    b.event(1);
+    let (mut a_resync, mut b_frames) = (false, Vec::new());
+    while !a_resync || b_frames.is_empty() {
+        let frame = conn.next_frame().await;
+        match (
+            frame["session_id"].as_str().unwrap(),
+            frame["event"].as_str().unwrap(),
+        ) {
+            ("a", "session.resync") => a_resync = true,
+            ("a", _) => {}
+            ("b", _) => b_frames.push(frame),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(b_frames, [event("b", "e1", 1)]);
+    assert_eq!((a.opens().len(), b.opens().len()), (2, 1));
+}
+
+#[tokio::test]
+async fn a_session_that_is_gone_when_the_feed_reopens_ends_the_subscription() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 3).await;
+    feeds.remove("s1");
+    s1.push(Step::Reopen);
+    assert_eq!(
+        conn.next_frame().await,
+        json!({"event":"session.ended","session_id":"s1"})
+    );
+    until("the feed is closed", || s1.live() == 0).await;
+    assert_eq!(
+        conn.call(unsubscribe("s1")).await,
+        json!({"error":"not_found"})
     );
 }
