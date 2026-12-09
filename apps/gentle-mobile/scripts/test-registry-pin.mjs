@@ -242,3 +242,95 @@ test('driver: malformed replies are refused', async () => {
     assert.equal(refusal.code, 'MalformedReply')
   }
 })
+
+// ---- review R3-001..R3-003 ---------------------------------------------------------------------
+
+const refused = (promise) => promise.then(() => assert.fail('expected a refusal'), (e) => {
+  assert.ok(e instanceof Refusal, `expected a Refusal, got ${e}`)
+  return e
+})
+
+test('driver: a null or absent pinned_record is PinnedRecordMissing', async () => {
+  const chain = chainOf(3)
+  const pin = pinAt(chain, 1)
+  const good = await fakeHost(chain, { size: 256 }).call({ since_counter: 1, include_pinned: true })
+  const { pinned_record: _dropped, ...absent } = good
+  for (const wire of [{ ...good, pinned_record: null }, absent]) {
+    assert.equal((await refused(verifyExtension(pin, async () => wire))).code, 'PinnedRecordMissing')
+  }
+})
+
+test('driver: a head that changes between pages is HeadChanged', async () => {
+  const chain = chainOf(300)
+  const pin = pinAt(chain, 1)
+  const before = bytesToHex(encodePin(pin))
+  const other = bytesToHex(sha256(new Uint8Array([7])))
+  const heads = {
+    'grows': { counter: 301 },
+    'lower': { counter: 299 },
+    'same counter, other digest': { digest: other },
+  }
+  for (const [name, change] of Object.entries(heads)) {
+    const real = fakeHost(chain, { size: 256 })
+    let n = 0
+    const call = async (params) => {
+      const reply = await real.call(params)
+      return n++ === 0 ? reply : { ...reply, head: { ...reply.head, ...change } }
+    }
+    const refusal = await refused(verifyExtension(pin, call))
+    assert.equal(refusal.code, 'HeadChanged', name)
+    assert.equal(real.calls.length, 2, name)
+  }
+  assert.equal(bytesToHex(encodePin(pin)), before)
+})
+
+test('driver: Base64 negatives are MalformedReply', async () => {
+  const chain = chainOf(3)
+  const pin = pinAt(chain, 1)
+  const good = await fakeHost(chain, { size: 256 }).call({ since_counter: 1, include_pinned: true })
+  const valid = good.records[0]
+  const texts = {
+    'invalid alphabet character': `${valid.slice(0, 8)}!${valid.slice(9)}`,
+    'url-safe alphabet': valid.replace('+', '-').replace('/', '_') + 'AAA-',
+    'non-canonical trailing bits': 'AB==',
+    'bad padding': 'A===',
+    'padding in the middle': 'AA=A',
+    'length not a multiple of 4': valid.slice(0, -1),
+    'empty': '',
+  }
+  for (const [name, text] of Object.entries(texts)) {
+    const inRecords = await refused(verifyExtension(pin, async () => ({ ...good, records: [text] })))
+    assert.equal(inRecords.code, 'MalformedReply', `records: ${name}`)
+    const inPinned = await refused(verifyExtension(pin, async () => ({ ...good, pinned_record: text })))
+    assert.equal(inPinned.code, 'MalformedReply', `pinned_record: ${name}`)
+  }
+})
+
+test('driver: a malformed pinned_record is MalformedReply', async () => {
+  const chain = chainOf(3)
+  const pin = pinAt(chain, 1)
+  const good = await fakeHost(chain, { size: 256 }).call({ since_counter: 1, include_pinned: true })
+  for (const pinned of [b64(chain[0].slice(1)), 5, b64(new Uint8Array(233))]) {
+    const refusal = await refused(verifyExtension(pin, async () => ({ ...good, pinned_record: pinned })))
+    assert.equal(refusal.code, 'MalformedReply')
+  }
+})
+
+test('driver: PinUnsupported is refused before any call', async () => {
+  const chain = chainOf(2)
+  const good = pinAt(chain, 1)
+  for (const counter of [0n, BigInt(Number.MAX_SAFE_INTEGER) + 1n]) {
+    let calls = 0
+    const refusal = await refused(verifyExtension({ ...good, counter }, async () => { calls++ }))
+    assert.equal(refusal.code, 'PinUnsupported')
+    assert.equal(calls, 0)
+  }
+})
+
+test('driver: more than the maximum records per reply is MalformedReply', async () => {
+  const chain = chainOf(3)
+  const pin = pinAt(chain, 1)
+  const good = await fakeHost(chain, { size: 256 }).call({ since_counter: 1, include_pinned: true })
+  const refusal = await refused(verifyExtension(pin, async () => ({ ...good, records: Array(257).fill(good.records[0]) })))
+  assert.equal(refusal.code, 'MalformedReply')
+})
