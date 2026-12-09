@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { connectionProof, keystore, keystoreErrorCode } from './keystore'
 import { connectPairing } from './pairing-transport'
 import { clearPendingAlias } from './pending-alias'
+import { removeResumeToken, resumeTokenSchema, storeResumeToken } from './resume-credential'
 
 class RegistrationError extends Error {}
 // An explicit `unauthorized` frame: the only proof, after `register` is sent, that nothing was committed.
@@ -26,7 +27,12 @@ const storageKey = (slot: Slot) => `gentle-pairing-pending-${slot}`
 const pending = (slot: Slot) => ({
   getItem: () => AsyncStorage.getItem(storageKey(slot)),
   removeItem: () => AsyncStorage.removeItem(storageKey(slot)),
-  deleteKey: (alias: string) => keystore.delete(alias),
+  // Every deletion of a pairing key (an abandoned attempt, launch recovery) also drops a token held
+  // under that alias. Best effort: a secure-store failure must not keep the key from being deleted.
+  deleteKey: async (alias: string) => {
+    const token = alias.startsWith('gr-conn-') ? removeResumeToken(alias).catch(() => {}) : undefined
+    try { await keystore.delete(alias) } finally { await token }
+  },
   publicKey: (alias: string) => keystore.publicKey(alias),
 })
 let busy = false
@@ -155,6 +161,8 @@ const refusal = z.strictObject({ error: z.literal('unauthorized') })
 const activated = z.strictObject({ result: z.strictObject({
   status: z.literal('activated'),
   head: z.strictObject({ counter: z.number().int().nonnegative(), digest: z.string().regex(/^[0-9a-f]{64}$/) }),
+  // Provisional (PROTOCOL.md): absent when the host could not install the relay reconnect credential.
+  resume_token: resumeTokenSchema.optional(),
 }) })
 // Covers local consent plus the passphrase; not capped by the offer's validity (the invite is spent).
 const CONFIRM_TIMEOUT_MS = 5 * 60_000
@@ -175,10 +183,13 @@ async function keep(aliases: Aliases, state: PairedRecord['state'], head?: Paire
   } catch { return false }
 }
 type Outcome = 'activated' | 'unconfirmed'
-async function keepUnconfirmed(aliases: Aliases, showStatus: (status: string) => void): Promise<Outcome> {
+// `reconnect`: a relay resume token was received and stored, so the phone can reconnect later.
+type Result = { outcome: Outcome; reconnect: boolean }
+async function keepUnconfirmed(aliases: Aliases, showStatus: (status: string) => void): Promise<Result> {
   showStatus(UNCONFIRMED + (await keep(aliases, 'unconfirmed') ? '' : ' (local record failed; keys kept)'))
-  return 'unconfirmed'
+  return { outcome: 'unconfirmed', reconnect: false }
 }
+const RECONNECT_UNAVAILABLE = '; reconnect unavailable, re-pair later'
 
 // From the moment `register` is sent the host may commit at any time, so only an explicit refusal
 // deletes the keys. A close, timeout, transport error or malformed frame is ambiguous: keep both keys,
@@ -186,7 +197,7 @@ async function keepUnconfirmed(aliases: Aliases, showStatus: (status: string) =>
 async function confirmActivation(
   channel: Awaited<ReturnType<typeof connectPairing>>, aliases: Aliases,
   timeoutMs: number, showStatus: (status: string) => void, fingerprint: string,
-): Promise<Outcome> {
+): Promise<Result> {
   const unconfirmed = () => keepUnconfirmed(aliases, showStatus)
   let reply: unknown
   try {
@@ -199,17 +210,22 @@ async function confirmActivation(
   if (refusal.safeParse(reply).success) throw new Refused('Host refused activation')
   const result = activated.safeParse(reply)
   if (!result.success) return unconfirmed()
-  const { head } = result.data.result
+  const { head, resume_token } = result.data.result
+  // The token goes to the secure store before the marker, so an `activated` record never lacks a
+  // token the host sent. A failed store is not a failed pairing: the host already committed.
+  const reconnect = resume_token !== undefined
+    && await storeResumeToken(aliases.conn, resume_token).then(() => true, () => false)
+  const note = reconnect ? '' : RECONNECT_UNAVAILABLE
   showStatus(await keep(aliases, 'activated', head)
-    ? `activated (head ${head.counter}, digest ${head.digest.slice(0, 8)})`
-    : 'activated (local record failed; keys kept)')
-  return 'activated'
+    ? `activated (head ${head.counter}, digest ${head.digest.slice(0, 8)})${note}`
+    : `activated (local record failed; keys kept)${note}`)
+  return { outcome: 'activated', reconnect }
 }
 
 export async function pairWithHost(
   code: string, label: string, showStatus: (status: string) => void = () => {},
   options?: Parameters<typeof connectPairing>[1],
-): Promise<{ fingerprint: string | null; outcome: Outcome }> {
+): Promise<{ fingerprint: string | null } & Result> {
   if (busy) throw new RegistrationError('Pairing already in progress')
   busy = true
   let session: Awaited<ReturnType<typeof connectPairing>> | undefined
@@ -261,12 +277,12 @@ export async function pairWithHost(
       op: 'register', algorithm: 'ecdsa-p256', spki_der: approval.spki_der, chain_der: approval.chain_der, label,
     }))
     showStatus(`pending (fingerprint ${fingerprint})`)
-    return { fingerprint, outcome: await confirmActivation(channel, aliases, options?.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS, showStatus, fingerprint) }
+    return { fingerprint, ...await confirmActivation(channel, aliases, options?.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS, showStatus, fingerprint) }
   } catch (error) {
     session?.close()
     if (committable && aliases && !(error instanceof Refused)) {
       // Even a malformed `pending` reply does not prove the host refused: keep the keys.
-      return { fingerprint, outcome: await keepUnconfirmed(aliases, showStatus) }
+      return { fingerprint, ...await keepUnconfirmed(aliases, showStatus) }
     }
     if (aliases) {
       // Provably not committed (explicit refusal, or `register` never sent after a partial protect
