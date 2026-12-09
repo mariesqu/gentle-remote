@@ -55,6 +55,7 @@ use zeroize::Zeroizing;
 use crate::{
     pair_session::{recv, send},
     pair_wire::Request,
+    relay_devices,
     sessions::{self, NoSessions, SessionSource},
     subscribe::{NoFeeds, SessionFeeds, Subscriptions},
 };
@@ -276,7 +277,7 @@ fn load_head(bytes: &[u8]) -> Result<(Loaded, Head), WriterError> {
             .devices
             .devices()
             .iter()
-            .map(|d| d.device().approval_key.fingerprint().to_string())
+            .map(|d| relay_devices::sidecar_key(&d.device().approval_key.fingerprint()))
             .collect(),
     };
     Ok((loaded, head))
@@ -540,8 +541,25 @@ impl Serve {
 
     /// Run one connection from the phone's first frame (its E2EE v2 hello) to its end.
     /// Every refusal sends the same `unauthorized` reply and closes.
-    pub async fn serve_connection<S>(&self, slot: OwnedSemaphorePermit, first: Message, mut data: S)
+    pub async fn serve_connection<S>(&self, slot: OwnedSemaphorePermit, first: Message, data: S)
     where
+        S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
+    {
+        self.serve_connection_with(slot, first, data, |_: &str| {})
+            .await;
+    }
+
+    /// `serve_connection`, running `authenticated` once, after the phone's proof was accepted
+    /// and its `authenticated` reply was written (T14a: `serve` asks the relay to renew the
+    /// phone's resume credential then). It is given the phone's approval-key fingerprint (the
+    /// key of the relay-device sidecar) and never runs for a refused connection.
+    pub async fn serve_connection_with<S>(
+        &self,
+        slot: OwnedSemaphorePermit,
+        first: Message,
+        mut data: S,
+        authenticated: impl FnOnce(&str),
+    ) where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
     {
         let _slot = slot;
@@ -551,6 +569,9 @@ impl Serve {
             Err(_) => return self.emit(Event::Refused(Refusal::Timeout)),
         };
         let (registration, mut seal, mut open) = admitted;
+        authenticated(&relay_devices::sidecar_key(
+            &registration.device.approval_key().fingerprint(),
+        ));
         let prefix = registration.device.approval_key().fingerprint().to_string()[..19].to_owned();
         self.emit(Event::Connected(prefix.clone()));
         self.session(&mut data, &mut seal, &mut open, &registration.token)
