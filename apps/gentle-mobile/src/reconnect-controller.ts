@@ -225,7 +225,13 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     const a = live
     if (!a || !active(a) || !a.conn || state.kind !== 'ready') return
     if (previous !== null && previous !== id) {
-      try { await a.conn.unsubscribe(previous) } catch (error) { return requestFailed(a, error, 'unsubscribe') }
+      try {
+        await a.conn.unsubscribe(previous)
+      } catch (error) {
+        // The host drops a subscription when it sends session.ended, so not_found means already unsubscribed.
+        const gone = codeOf(error) === 'host_error' && detailOf(error) === 'not_found'
+        if (!gone) return requestFailed(a, error, 'unsubscribe')
+      }
     }
     if (id !== null && active(a) && state.kind === 'ready') await subscribeFollowed(a, state.sessions)
   }
