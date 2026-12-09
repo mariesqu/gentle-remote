@@ -48,6 +48,11 @@ Drops revoked records and keeps their keyids as tombstones, so a pruned key stil
 
 ## Troubleshooting
 
-- The issuer container exits at start naming the enrolment file: its mode is not `0600` or it is not owned by the issuer user. Fix the mode, then redeploy.
-- Hosts get 429 with `Retry-After: 10`: they are over their limit (burst 6, one per 10 s) or the issuer-wide limit (burst 60, one per second). The issuer log line `mint nonce cache full; refusing` means the replay cache is full (a flood, or a wall clock stepped back); it logs no key ids.
+- **A bad enrolment file stops the whole issuer, `/jwks.json` included.** With minting on, the issuer container exits at start (and keeps restarting) when `<key file>.enrol` is unreadable, not mode `0600`, not a regular file or not owned by the issuer user. The relay then cannot fetch the key set either. The log names the file and the mode. Fix it inside the key volume, then let the container restart:
+  ```sh
+  docker compose --env-file "$HOME/.config/gentle-relay/relay-settings" -f deploy/relay-docker/compose.yaml -f deploy/relay-docker/compose.mint.yaml \
+    run --rm --no-deps -T --entrypoint sh issuer -c 'chmod 600 /var/lib/gentle-relay-issuer/key.json.enrol && ls -ln /var/lib/gentle-relay-issuer/'
+  ```
+  The owner column must be the issuer's own user (the same as `key.json`); if not, recreate the file with `enrol` run through `issuer` as above. As a stopgap, set `ISSUER_MINT_ENABLED=false` and redeploy: the file is not read then, and `/jwks.json` comes back.
+- Hosts get 429 with a `Retry-After`: the host bucket (burst 6, one per 10 s) says 10, the issuer-wide bucket (burst 60, one per second) says 1, a full replay cache says 150, and more than 32 mints in flight at once says 1. Traefik also limits each source address on this route. The issuer log line `mint nonce cache full; refusing` means the replay cache is full (a flood, or a wall clock stepped back); it logs no key ids.
 - Hosts get 401: unknown or revoked key, a clock more than 60 s off, a replayed request, or a bad signature. The issuer deliberately does not say which.

@@ -56,7 +56,7 @@ Use exactly `https://<relay-host>` for the phone and host, both Orca URLs, and t
 
 Optional ([ADR-0025](../../docs/adr/0025-host-fetches-its-own-relay-passes.md)): lets a Gentle Shell host fetch its own relay passes with a signed request instead of an SSH mint loop.
 
-1. Set `ISSUER_MINT_ENABLED=true` in the private settings file and run the same `deploy` command. `deploy.sh` then adds [`compose.mint.yaml`](compose.mint.yaml): the issuer joins the Traefik network and one router sends `POST https://<relay-host>/v1/issuer/mint` (that exact path, on port 18081) to it. `/jwks.json` is never routed.
+1. Set `ISSUER_MINT_ENABLED=true` in the private settings file and run the same `deploy` command. `deploy.sh` then adds [`compose.mint.yaml`](compose.mint.yaml): the issuer joins the Traefik network and one router sends `POST https://<relay-host>/v1/issuer/mint` (that exact path, on port 18081) to it. `/jwks.json` is never routed. The route carries a per-source-address Traefik rate limit and in-flight cap in front of the issuer's own limits. The setting must be exactly `true` or `false` (quotes, a CR and a trailing `# comment` are ignored; absent means `false`); anything else, such as `True` or `yes`, fails the deploy.
 2. Enrol each host once over SSH, following the [issuer mint runbook](../../docs/runbooks/issuer-mint.md). Until a key is enrolled every request is a 401.
 3. Set it back to `false` and deploy again to close the route; enrolments stay in the key volume.
 

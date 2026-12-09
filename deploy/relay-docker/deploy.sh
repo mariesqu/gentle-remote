@@ -45,6 +45,29 @@ config_dir=$(cd -- "$config_dir" && pwd -P)
 [[ $(mode_owner "$config_dir") == "700:$(id -u)" ]] || fail 'State directory must be owned by the caller and mode 700'
 settings_file=$config_dir/$(basename -- "$settings_file")
 [[ $(mode_owner "$settings_file") == "600:$(id -u)" ]] || fail 'Settings file must be owned by the caller and mode 600'
+# The settings file is not shell-sourceable, so read the one switch that selects an override the way
+# Compose reads an env file: the last assignment wins; quotes, whitespace, a CR and a trailing
+# `# comment` are not part of the value. Absent means false.
+mint_setting() {
+    local line value=false
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*ISSUER_MINT_ENABLED[[:space:]]*=(.*)$ ]] || continue
+        value=${BASH_REMATCH[1]}
+        value=${value#"${value%%[![:space:]]*}"}
+        case $value in
+            \"*) value=${value#\"}; value=${value%%\"*} ;;
+            \'*) value=${value#\'}; value=${value%%\'*} ;;
+            *) value=${value%%#*}; value=${value%"${value##*[![:space:]]}"} ;;
+        esac
+    done <"$1"
+    printf '%s' "$value"
+}
+case $(mint_setting "$settings_file") in
+    true) mint_enabled=true ;;
+    false) mint_enabled=false ;;
+    *) fail 'ISSUER_MINT_ENABLED must be exactly true or false (lowercase)' ;;
+esac
 if [[ $operation == --check ]]; then
     static_check
     exit 0
@@ -53,8 +76,7 @@ for tool in docker jq dig ss flock sha256sum curl; do command -v "$tool" >/dev/n
 umask 077
 export BUILD_TAG=local
 compose=(docker compose --env-file "$settings_file" -f compose.yaml)
-# The settings file is not shell-sourceable, so read the one switch that selects an override.
-if grep -qx 'ISSUER_MINT_ENABLED=true' "$settings_file"; then compose+=(-f compose.mint.yaml); fi
+if [[ $mint_enabled == true ]]; then compose+=(-f compose.mint.yaml); fi
 load_checkout() {
 config=$("${compose[@]}" config --format json)
 model() { printf '%s' "$config" | jq "$@"; }

@@ -23,13 +23,14 @@ use crate::{
     mint_auth::{CACHE_FULL_LOG, Clocks, MAX_BODY_BYTES, MintError, MintGate, PATH, SignedHeaders},
     store::PublicCache,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The same failure is logged at most this often; a polling relay would otherwise flood the log.
 const LOG_REPEAT: Duration = Duration::from_secs(30);
 /// Distinct log lines remembered for throttling before the memory is reset.
 const LOG_MEMORY: usize = 64;
-/// What a 429 tells the caller to wait: one host token refills in `HOST_REFILL_SECS`.
-const RETRY_AFTER: &str = "10";
+/// What a 429 for a busy issuer tells the caller to wait.
+const BUSY_RETRY_AFTER_SECS: u64 = 1;
 const INTERNAL_LOG: &str = "stored enrolment data is unusable";
 
 /// Where log lines go; `None` at the entry points means stderr.
@@ -62,6 +63,9 @@ struct AppState {
     enrols: EnrolCache,
     /// `Some` only when minting is on.
     gate: Option<Mutex<Box<dyn Admit>>>,
+    /// Mints running now, and the most allowed: the guard that runs before any authentication.
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: usize,
     log: LogSink,
     last_logged: Mutex<HashMap<String, Instant>>,
 }
@@ -167,7 +171,7 @@ fn mint_blocking(
     .inspect_err(|e| match e {
         MintError::Internal => state.log_mint(INTERNAL_LOG),
         MintError::CacheFull => state.log_mint(CACHE_FULL_LOG),
-        MintError::Unauthorized | MintError::RateLimited => {}
+        MintError::Unauthorized | MintError::RateLimited | MintError::GlobalLimited => {}
     })?;
     let now = unix_now();
     let token = state
@@ -178,9 +182,43 @@ fn mint_blocking(
     Ok((token, now + DEFAULT_TTL_SECS))
 }
 
+/// One running mint; returns its slot when dropped, wherever the blocking work ends.
+struct Permit(Arc<AtomicUsize>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_permit(counter: &Arc<AtomicUsize>, max: usize) -> Option<Permit> {
+    if counter.fetch_add(1, Ordering::AcqRel) >= max {
+        counter.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    Some(Permit(Arc::clone(counter)))
+}
+
+fn too_many(retry_after_secs: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after_secs.to_string())],
+    )
+        .into_response()
+}
+
 async fn mint(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    // Before any parsing or signature check: unauthenticated requests are not rate limited by the
+    // gate, so this keeps them from piling up in the blocking pool.
+    let Some(permit) = try_permit(&state.in_flight, state.max_in_flight) else {
+        return too_many(BUSY_RETRY_AFTER_SECS);
+    };
     let worker = Arc::clone(&state);
-    let result = tokio::task::spawn_blocking(move || mint_blocking(&worker, &headers, &body)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mint_blocking(&worker, &headers, &body)
+    })
+    .await;
     match result {
         Ok(Ok((token, exp))) => (
             [
@@ -191,12 +229,10 @@ async fn mint(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byte
         )
             .into_response(),
         Ok(Err(MintError::Unauthorized)) => StatusCode::UNAUTHORIZED.into_response(),
-        Ok(Err(MintError::RateLimited | MintError::CacheFull)) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, RETRY_AFTER)],
-        )
-            .into_response(),
-        Ok(Err(MintError::Internal)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Ok(Err(e)) if e.retry_after_secs().is_some() => {
+            too_many(e.retry_after_secs().unwrap_or(BUSY_RETRY_AFTER_SECS))
+        }
+        Ok(Err(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         Err(e) => {
             state.log_mint(&format!("worker failed: {e}"));
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -230,12 +266,14 @@ pub async fn serve_with_drain(
 
 /// Like [`serve`], and also mounts `POST /v1/issuer/mint`, admitting requests through `gate`.
 /// Returns an error before serving when the enrolment file is unreadable or insecure (a missing
-/// file is an empty one). `log` receives each log line; `None` writes them to stderr.
+/// file is an empty one). At most `max_in_flight` mints run at once; more get a 429 before any
+/// work. `log` receives each log line; `None` writes them to stderr.
 pub async fn serve_with_mint<C: Clocks + Send + 'static>(
     listener: TcpListener,
     key_file: PathBuf,
     shutdown: impl Future<Output = ()> + Send + 'static,
     gate: MintGate<C>,
+    max_in_flight: usize,
     log: Option<LogSink>,
 ) -> std::io::Result<()> {
     KeyStore::new(key_file.clone())
@@ -246,7 +284,7 @@ pub async fn serve_with_mint<C: Clocks + Send + 'static>(
         key_file,
         shutdown,
         DRAIN_TIMEOUT,
-        Some(Box::new(gate)),
+        Some((Box::new(gate), max_in_flight)),
         log,
     )
     .await
@@ -257,7 +295,7 @@ async fn run(
     key_file: PathBuf,
     shutdown: impl Future<Output = ()> + Send + 'static,
     drain: Duration,
-    gate: Option<Box<dyn Admit>>,
+    mint_cfg: Option<(Box<dyn Admit>, usize)>,
     log: Option<LogSink>,
 ) -> std::io::Result<()> {
     let (fired_tx, fired_rx) = tokio::sync::oneshot::channel::<()>();
@@ -266,6 +304,10 @@ async fn run(
         let _ = fired_tx.send(());
     };
     let mut app = Router::new().route("/jwks.json", get(jwks));
+    let (gate, max_in_flight) = match mint_cfg {
+        Some((gate, max)) => (Some(gate), max),
+        None => (None, 0),
+    };
     if gate.is_some() {
         app = app.route(
             PATH,
@@ -277,6 +319,8 @@ async fn run(
         cache: PublicCache::default(),
         enrols: EnrolCache::default(),
         gate: gate.map(Mutex::new),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        max_in_flight,
         log: log.unwrap_or_else(|| Arc::new(|line| eprintln!("{line}"))),
         last_logged: Mutex::new(HashMap::new()),
     }));

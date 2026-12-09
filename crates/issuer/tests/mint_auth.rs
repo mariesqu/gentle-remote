@@ -3,9 +3,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_issuer::{
     EnrolStatus, Enrolment,
     mint_auth::{
-        CACHE_FULL_LOG, Clocks, GLOBAL_BURST, HOST_BURST, HOST_REFILL_SECS, MintError, MintGate,
-        NONCE_PER_KEY_CAP, NONCE_TTL_SECS, NonceCache, RateLimiter, SKEW_SECS, SignedHeaders,
-        Stamp, SystemClocks, authenticate, canonical_message, keyid_of,
+        CACHE_FULL_LOG, Clocks, GLOBAL_BURST, GLOBAL_REFILL_SECS, HOST_BURST, HOST_REFILL_SECS,
+        MintError, MintGate, NONCE_PER_KEY_CAP, NONCE_TTL_SECS, NonceCache, RateLimiter, SKEW_SECS,
+        SignedHeaders, Stamp, SystemClocks, authenticate, canonical_message, keyid_of,
     },
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
@@ -310,7 +310,7 @@ fn the_global_cap_limits_all_hosts_and_a_denied_host_does_not_spend_it() {
     for i in 0..GLOBAL_BURST {
         assert_eq!(l.check(&format!("h{i}"), 5000), Ok(()), "{i}");
     }
-    assert_eq!(l.check("fresh", 5000), Err(MintError::RateLimited));
+    assert_eq!(l.check("fresh", 5000), Err(MintError::GlobalLimited));
     assert_eq!(l.check("fresh", 5001), Ok(()), "refills one per second");
 
     let mut l = RateLimiter::new();
@@ -610,6 +610,24 @@ fn a_host_minting_at_its_steady_rate_keeps_minting_through_a_backward_wall_step(
 fn a_full_cache_has_its_own_error_and_a_pinned_log_line() {
     assert_eq!(CACHE_FULL_LOG, "mint nonce cache full; refusing");
     assert_ne!(MintError::CacheFull, MintError::RateLimited);
+}
+
+#[test]
+fn each_refusal_says_how_long_until_it_can_clear() {
+    assert_eq!(
+        MintError::RateLimited.retry_after_secs(),
+        Some(HOST_REFILL_SECS)
+    );
+    assert_eq!(
+        MintError::GlobalLimited.retry_after_secs(),
+        Some(GLOBAL_REFILL_SECS)
+    );
+    assert_eq!(
+        MintError::CacheFull.retry_after_secs(),
+        Some(NONCE_TTL_SECS)
+    );
+    assert_eq!(MintError::Unauthorized.retry_after_secs(), None);
+    assert_eq!(MintError::Internal.retry_after_secs(), None);
 }
 
 #[test]

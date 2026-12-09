@@ -91,18 +91,43 @@ TEST_HOST=other.example.invalid run deploy
 if [[ $rc == 1 ]] && grep -q 'Deployment settings changed' "$root/err" && ! grep -Eq ' build$| up -d |^dns$' "$calls"; then report pass 'reject changed host before deploy'; else report fail 'reject changed host before deploy'; fi
 
 # Minting is an opt-in override: default mode never publishes the issuer.
-issuer_networks=$(awk '/^  issuer:/ {f=1; next} /^  [a-z]/ {f=0} f && /^    networks:/' "$src/compose.yaml")
-setup mint-default 0700
-run deploy
-if [[ $rc == 0 && $issuer_networks == '    networks: [private]' ]] && ! grep -q 'compose.mint.yaml' "$calls"; then
-    report pass 'default mode has no mint override and the issuer stays off the traefik network'
-else report fail "default mode has no mint override and the issuer stays off the traefik network (exit $rc)"; fi
-setup mint-enabled 0700
-awk '/^ISSUER_MINT_ENABLED=/ {print "ISSUER_MINT_ENABLED=true"; next} {print}' relay-settings.example >"$settings"
-run deploy
-if [[ $rc == 0 ]] && grep -q ' -f compose.yaml -f compose.mint.yaml config --format json$' "$calls"; then
-    report pass 'ISSUER_MINT_ENABLED=true adds the mint override'
-else report fail "ISSUER_MINT_ENABLED=true adds the mint override (exit $rc)"; fi
+# The stub cannot render a Compose merge, so the issuer service is read from exactly the files that
+# deploy.sh passed to `config`, in order (what Compose would merge), not from the source tree.
+rendered_issuer() {
+    local words i
+    read -r -a words <<<"$(grep ' config --format json$' "$calls" | head -1)"
+    for ((i = 0; i < ${#words[@]}; i++)); do
+        if [[ ${words[i]} == -f ]]; then awk '/^  issuer:/ {f=1; next} /^  [a-z]/ {f=0} f' "${words[i + 1]}"; fi
+    done
+}
+# name, settings line ('-' removes it), expected: on | off | fail
+mint_case() {
+    local issuer
+    setup "mint-$1" 0700
+    awk -v l="$2" '/^ISSUER_MINT_ENABLED=/ { if (l != "-") printf "%s\n", l; next } { print }' relay-settings.example >"$settings"
+    run deploy
+    issuer=$(rendered_issuer)
+    case $3 in
+        on) [[ $rc == 0 ]] && grep -q ' -f compose.yaml -f compose.mint.yaml config --format json$' "$calls" &&
+            [[ $(grep -c '^    networks:' <<<"$issuer") == 2 ]] && grep -Fq 'networks: [private, traefik]' <<<"$issuer" &&
+            grep -Fq -- '-mint.rule=Host(' <<<"$issuer" && grep -Fq -- '-mint.middlewares=' <<<"$issuer" ;;
+        off) [[ $rc == 0 ]] && ! grep -q 'compose.mint.yaml' "$calls" &&
+            [[ $(grep '^    networks:' <<<"$issuer") == '    networks: [private]' ]] &&
+            ! grep -q 'traefik.http' <<<"$issuer" && grep -Fq 'traefik.enable=false' <<<"$issuer" ;;
+        fail) [[ $rc == 1 && ! -s $calls ]] && grep -q 'ISSUER_MINT_ENABLED must be exactly true or false' "$root/err" ;;
+    esac && report pass "minting $1" || report fail "minting $1 (exit $rc)"
+}
+mint_case default-false ISSUER_MINT_ENABLED=false off
+mint_case absent - off
+mint_case plain ISSUER_MINT_ENABLED=true on
+mint_case quoted 'ISSUER_MINT_ENABLED="true"  # note' on
+mint_case single-quoted "ISSUER_MINT_ENABLED='true'" on
+mint_case crlf $'ISSUER_MINT_ENABLED=true\r' on
+mint_case spaced 'ISSUER_MINT_ENABLED = true # note' on
+mint_case quoted-false 'ISSUER_MINT_ENABLED="false"' off
+mint_case capitalised ISSUER_MINT_ENABLED=True fail
+mint_case yes ISSUER_MINT_ENABLED=yes fail
+mint_case empty ISSUER_MINT_ENABLED= fail
 rules=$(grep -h 'traefik.http.routers.*\.rule=' "$src/compose.yaml" "$src/compose.mint.yaml")
 mint_rules=$(grep -c 'issuer/mint' <<<"$rules" || true)
 if ! grep -qi jwks <<<"$rules" && [[ $mint_rules == 1 ]]; then report pass 'no Traefik rule routes jwks and one rule routes the mint path'

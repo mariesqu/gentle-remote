@@ -9,7 +9,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_issuer::{
     KeyStore, MintRequest,
     mint_auth::{
-        CACHE_FULL_LOG, Clocks, MintGate, NonceCache, SystemClocks, canonical_message, keyid_of,
+        CACHE_FULL_LOG, Clocks, GLOBAL_REFILL_SECS, HOST_REFILL_SECS, MAX_IN_FLIGHT_MINTS,
+        MintGate, NONCE_TTL_SECS, NonceCache, canonical_message, keyid_of,
     },
     serve, serve_with_mint,
 };
@@ -58,6 +59,22 @@ fn signed(seed: u8, ts: u64, nonce: u8, body: &[u8]) -> Headers {
     ]
 }
 
+/// Clocks that never move, so a bucket never refills during a test.
+struct Frozen(u64);
+
+impl Clocks for Frozen {
+    fn wall(&self) -> u64 {
+        self.0
+    }
+    fn mono(&self) -> u64 {
+        0
+    }
+}
+
+fn frozen_gate() -> MintGate<Frozen> {
+    MintGate::with_clocks(Frozen(unix_now()))
+}
+
 fn set(h: &mut Headers, name: &str, value: String) {
     h.iter_mut().find(|(n, _)| *n == name).unwrap().1 = value;
 }
@@ -82,6 +99,10 @@ impl Fixture {
     }
 
     async fn with_gate<C: Clocks + Send + 'static>(gate: MintGate<C>) -> Self {
+        Self::with_limit(gate, MAX_IN_FLIGHT_MINTS).await
+    }
+
+    async fn with_limit<C: Clocks + Send + 'static>(gate: MintGate<C>, max: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = KeyStore::new(dir.path().join("key.json"));
         store.generate(ISSUER, unix_now()).unwrap();
@@ -94,6 +115,7 @@ impl Fixture {
             store.path().to_path_buf(),
             std::future::pending(),
             gate,
+            max,
             Some(Arc::new(move |l: &str| {
                 sink.lock().unwrap().push(l.to_owned())
             })),
@@ -227,21 +249,21 @@ async fn a_revoke_applies_to_the_next_request_without_a_restart() {
 }
 
 #[tokio::test]
-async fn the_host_bucket_answers_429_with_retry_after_and_logs_nothing() {
-    let f = Fixture::start().await;
+async fn the_host_bucket_answers_429_with_its_refill_time_and_logs_nothing() {
+    let f = Fixture::with_gate(frozen_gate()).await;
     f.enrol(1);
     for n in 0..6 {
         assert_eq!(f.status(1, n).await, 200);
     }
     let res = f.post(&signed(1, unix_now(), 6, b""), vec![]).await;
     assert_eq!(res.status(), 429);
-    assert_eq!(res.headers()["retry-after"], "10");
+    assert_eq!(res.headers()["retry-after"], HOST_REFILL_SECS.to_string());
     assert!(f.logs().is_empty());
 }
 
 #[tokio::test]
-async fn the_global_bucket_answers_429_with_retry_after() {
-    let f = Fixture::start().await;
+async fn the_global_bucket_answers_429_with_its_refill_time() {
+    let f = Fixture::with_gate(frozen_gate()).await;
     for seed in 1..=11 {
         f.enrol(seed);
     }
@@ -252,13 +274,13 @@ async fn the_global_bucket_answers_429_with_retry_after() {
     }
     let res = f.post(&signed(11, unix_now(), 0, b""), vec![]).await;
     assert_eq!(res.status(), 429);
-    assert_eq!(res.headers()["retry-after"], "10");
+    assert_eq!(res.headers()["retry-after"], GLOBAL_REFILL_SECS.to_string());
 }
 
 #[tokio::test]
 async fn a_full_nonce_cache_answers_429_and_logs_one_throttled_static_line() {
     let f = Fixture::with_gate(MintGate::with_parts(
-        SystemClocks::default(),
+        Frozen(unix_now()),
         NonceCache::new(0, 32, 150),
     ))
     .await;
@@ -266,7 +288,7 @@ async fn a_full_nonce_cache_answers_429_and_logs_one_throttled_static_line() {
     for n in 0..2 {
         let res = f.post(&signed(1, unix_now(), n, b""), vec![]).await;
         assert_eq!(res.status(), 429);
-        assert_eq!(res.headers()["retry-after"], "10");
+        assert_eq!(res.headers()["retry-after"], NONCE_TTL_SECS.to_string());
     }
     let logs = f.logs();
     assert_eq!(logs.len(), 1, "{logs:?}");
@@ -295,6 +317,56 @@ async fn unusable_stored_data_is_a_static_500_with_a_log_line_that_names_no_key(
     let logs = f.logs();
     assert_eq!(logs.len(), 1, "{logs:?}");
     assert!(!logs[0].contains("badkey"));
+}
+
+/// Clocks whose first `wall()` call reports itself and then waits to be released: a mint stuck
+/// inside the blocking pool.
+struct Stalled {
+    entered: std::sync::mpsc::Sender<()>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Clocks for Stalled {
+    fn wall(&self) -> u64 {
+        let _ = self.entered.send(());
+        let (open, cv) = &*self.release;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = cv.wait(open).unwrap();
+        }
+        unix_now()
+    }
+    fn mono(&self) -> u64 {
+        0
+    }
+}
+
+#[tokio::test]
+async fn mints_beyond_the_in_flight_bound_are_refused_at_once_with_a_429() {
+    let (entered, seen) = std::sync::mpsc::channel();
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let gate = MintGate::with_clocks(Stalled {
+        entered,
+        release: Arc::clone(&release),
+    });
+    let f = Arc::new(Fixture::with_limit(gate, 1).await);
+    f.enrol(1);
+    let first = tokio::spawn({
+        let f = Arc::clone(&f);
+        async move { f.status(1, 1).await }
+    });
+    tokio::task::spawn_blocking(move || seen.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+    // Even an unauthenticated request is refused without queueing behind the stalled one.
+    let res = f.post(&signed(9, unix_now(), 2, b""), vec![]).await;
+    assert_eq!(res.status(), 429);
+    assert_eq!(res.headers()["retry-after"], "1");
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(f.status(1, 3).await, 200, "the permit is returned");
+    assert!(f.logs().is_empty());
 }
 
 #[tokio::test]
@@ -349,6 +421,7 @@ async fn serving_with_minting_refuses_an_insecure_enrolment_file_at_boot() {
             store.path().to_path_buf(),
             std::future::pending(),
             MintGate::new(),
+            MAX_IN_FLIGHT_MINTS,
             None,
         ),
     )
