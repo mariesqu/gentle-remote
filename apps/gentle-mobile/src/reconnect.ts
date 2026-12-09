@@ -159,12 +159,12 @@ export async function connect(
   let pending = 0
   let tail: Promise<unknown> = Promise.resolve()
   const startProbeTimer = () => setTimeout(() => end(new ReconnectError('timeout', REPLY_TIMEOUT)), probeTimeout)
-  // Any received frame, keepalive included, proves the link: restart the idle clock and a running probe's.
+  // Any received frame, keepalive included, proves the link: restart the idle clock. It never moves a
+  // running probe's reply deadline, so a stream of pushes cannot hold the request queue open.
   function heard() {
     if (ended) return
     clearTimeout(idleTimer)
     idleTimer = setTimeout(onIdle, idleProbe)
-    if (probeTimer) { clearTimeout(probeTimer); probeTimer = startProbeTimer() }
   }
   function onIdle() {
     if (ended) return
@@ -214,10 +214,17 @@ export async function connect(
 
   heard()
   function request<T>(method: string, params: object | undefined, schema: z.ZodType<T>): Promise<T> {
+    // The deadline runs from the call, so time spent queued behind another request or a probe counts.
+    const deadline = Date.now() + requestTimeout
+    let sent = false
     const run = async (): Promise<T> => {
       if (ended) throw ended
+      // Expired while queued: nothing was sent, so replies cannot fall out of step; reject only this request.
+      if (Date.now() >= deadline) throw new ReconnectError('timeout', REPLY_TIMEOUT)
+      sent = true
       const reply = await new Promise<unknown>((resolve, reject) => {
-        const timer = setTimeout(() => end(new ReconnectError('timeout', REPLY_TIMEOUT)), requestTimeout)
+        // Once sent, a missed reply could desync the link: that timeout ends the connection.
+        const timer = setTimeout(() => end(new ReconnectError('timeout', REPLY_TIMEOUT)), Math.max(0, deadline - Date.now()))
         inflight = {
           settle: frame => { clearTimeout(timer); resolve(frame) },
           fail: error => { clearTimeout(timer); reject(error) },
@@ -236,9 +243,13 @@ export async function connect(
       return parsed.data.result
     }
     pending++
-    const result = tail.then(run)
-    tail = result.catch(() => {}).finally(() => { pending-- })
-    return result
+    const ran = tail.then(run)
+    // The queue advances only when this request has actually finished, however early its caller gave up.
+    tail = ran.then(() => {}, () => {}).finally(() => { pending-- })
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => { if (!sent) reject(new ReconnectError('timeout', REPLY_TIMEOUT)) }, requestTimeout)
+      ran.then(value => { clearTimeout(timer); resolve(value) }, error => { clearTimeout(timer); reject(error) })
+    })
   }
 
   return {

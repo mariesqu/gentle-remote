@@ -506,3 +506,39 @@ test('the host\'s full queue of large frames in one tick fits; a byte overflow c
   assert.deepEqual(reasons, ['protocol'])
   assert.equal(over.closes(), 1)
 })
+
+test('pushes cannot extend a probe: it ends the link at its own reply deadline', { timeout: 3000 }, async () => {
+  arrange()
+  const f = fixture({ respond: () => [] })
+  let closedAt = 0
+  const reasons = []
+  const live = await connect(paired, f.options({
+    idleProbeMs: 50, probeTimeoutMs: 80, onClose: reason => { reasons.push(reason.code); closedAt = Date.now() },
+  }))
+  while (f.requests.length === 0) await pause(5) // the probe is out and will never be answered
+  const probedAt = Date.now()
+  // Pushes arrive twice per probe deadline; each proves the link is alive but is not the reply.
+  while (!closedAt && Date.now() - probedAt < 1000) { f.push({ event: 'keepalive' }); await pause(40) }
+  assert.deepEqual(reasons, ['timeout'])
+  assert.ok(closedAt - probedAt < 200, `ended ${closedAt - probedAt} ms after the probe`)
+  assert.equal(f.closes(), 1)
+  await rejectsWith(live.sessionList(), 'timeout')
+})
+
+test('a request queued behind a hung probe rejects at its own deadline and leaves the link up', { timeout: 3000 }, async () => {
+  arrange()
+  const f = fixture({ respond: () => [] })
+  const reasons = []
+  const live = await connect(paired, f.options({
+    idleProbeMs: 30, probeTimeoutMs: 1000, requestTimeoutMs: 60, onClose: reason => reasons.push(reason.code),
+  }))
+  while (f.requests.length === 0) await pause(5)
+  const calledAt = Date.now()
+  await rejectsWith(live.sessionList(), 'timeout')
+  const waited = Date.now() - calledAt
+  assert.ok(waited >= 55 && waited < 300, `rejected after ${waited} ms`)
+  assert.deepEqual(reasons, [])
+  assert.equal(f.closes(), 0)
+  assert.deepEqual(f.requests.map(request => request.method), ['host.info'], 'the expired request was never sent')
+  live.close()
+})
