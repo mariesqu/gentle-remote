@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use common::{TempDir, accept_on, bind_in, event};
 use gentle_remote_shell_client::{
     DirStatus, Limits, SessionState, SessionSummary, checked_socket_dir, current_uid,
-    default_agent_dir, discover_in, display_cwd, folder_name, scan_in, scan_in_with_home,
-    socket_dir,
+    default_agent_dir, discover_in, display_cwd, folder_name, open_session, scan_in,
+    scan_in_with_home, socket_dir,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
@@ -716,4 +716,45 @@ fn a_long_agent_directory_uses_the_short_fallback() {
     assert!(dir.starts_with("/run/user/gentle-remote"));
     assert_eq!(dir.file_name().unwrap().len(), 10);
     assert_eq!(socket_dir(Path::new(&long), &bases), dir, "deterministic");
+}
+
+#[tokio::test]
+async fn open_session_connects_to_the_socket_whose_hello_names_the_id() {
+    let dir = TempDir::new();
+    let _a = live(dir.path(), "s-a.sock", "alpha", false, false);
+    let _b = live(dir.path(), "s-b.sock", "beta", true, false);
+    let client = open_session(dir.path(), "beta", Limits::default(), current_uid())
+        .await
+        .expect("beta is live");
+    assert_eq!(client.hello().session_id, "beta");
+    assert!(client.hello().working);
+}
+
+#[tokio::test]
+async fn open_session_finds_nothing_for_an_unknown_id_or_an_unusable_directory() {
+    let dir = TempDir::new();
+    let _a = live(dir.path(), "s-a.sock", "alpha", false, false);
+    let uid = current_uid();
+    assert!(
+        open_session(dir.path(), "gamma", Limits::default(), uid)
+            .await
+            .is_none()
+    );
+    let missing = dir.path().join("nope");
+    assert!(
+        open_session(&missing, "alpha", Limits::default(), uid)
+            .await
+            .is_none()
+    );
+    // The same checks as the list: a directory that is not private is not read.
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(
+        open_session(dir.path(), "alpha", Limits::default(), uid)
+            .await
+            .is_none()
+    );
 }

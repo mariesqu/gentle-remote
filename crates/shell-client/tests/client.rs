@@ -566,3 +566,67 @@ async fn a_handshake_timeout_names_the_stage_that_was_stuck() {
     }
     drop(server.await.unwrap());
 }
+
+#[tokio::test]
+async fn replay_from_replays_the_retained_range_after_the_given_revision_in_order() {
+    let (client, server) = start(Config::default(), |mut c| async move {
+        c.handshake(5, 1).await;
+        let id = c.expect_replay(2).await;
+        c.send(&json!({"type": "replay", "id": id, "epoch": EPOCH, "gap": false, "frames": [body(3), body(4), body(5)]})).await;
+        c.send(&event(6)).await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    client.replay_from(2).expect("replay_from");
+    assert_eq!(client.last_rev(), 2);
+    let revs = [
+        next_rev(&mut client).await,
+        next_rev(&mut client).await,
+        next_rev(&mut client).await,
+        next_rev(&mut client).await,
+    ];
+    assert_eq!(revs, [3, 4, 5, 6]);
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn replay_from_a_range_the_bridge_no_longer_holds_surfaces_a_resync() {
+    let (client, server) = start(Config::default(), |mut c| async move {
+        c.handshake(50, 40).await;
+        let id = c.expect_replay(2).await;
+        c.send(&json!({"type": "replay", "id": id, "epoch": EPOCH, "gap": true, "frames": []}))
+            .await;
+        let command = c.recv().await;
+        assert_eq!(command["cmd"], "hello");
+        c.send(&hello(51, 40, command["id"].as_str())).await;
+        c.send(&event(52)).await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    client.replay_from(2).expect("replay_from");
+    match client.next().await.unwrap().unwrap() {
+        Item::Resync(h) => assert_eq!((h.rev, h.oldest_rev), (51, 40)),
+        other => panic!("expected a resync, got {other:?}"),
+    }
+    assert_eq!(next_rev(&mut client).await, 52);
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn replay_from_the_current_revision_asks_for_nothing_and_a_future_one_is_refused() {
+    let (client, server) = start(Config::default(), |mut c| async move {
+        c.handshake(5, 1).await;
+        c.send(&event(6)).await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    assert!(matches!(client.replay_from(6), Err(Error::Protocol(_))));
+    client.replay_from(5).expect("nothing to replay");
+    assert_eq!(next_rev(&mut client).await, 6);
+    // Only before the first item: once the stream has moved on it is refused.
+    assert!(matches!(client.replay_from(1), Err(Error::Protocol(_))));
+    drop(server.await.unwrap());
+}
