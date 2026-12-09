@@ -55,6 +55,7 @@ use zeroize::Zeroizing;
 use crate::{
     pair_session::{recv, send},
     pair_wire::Request,
+    relay_devices,
     sessions::{self, NoSessions, SessionSource},
     subscribe::{NoFeeds, SessionFeeds, Subscriptions},
 };
@@ -276,7 +277,7 @@ fn load_head(bytes: &[u8]) -> Result<(Loaded, Head), WriterError> {
             .devices
             .devices()
             .iter()
-            .map(|d| d.device().approval_key.fingerprint().to_string())
+            .map(|d| relay_devices::sidecar_key(&d.device().approval_key.fingerprint()))
             .collect(),
     };
     Ok((loaded, head))
@@ -568,7 +569,9 @@ impl Serve {
             Err(_) => return self.emit(Event::Refused(Refusal::Timeout)),
         };
         let (registration, mut seal, mut open) = admitted;
-        authenticated(&registration.device.approval_key().fingerprint().to_string());
+        authenticated(&relay_devices::sidecar_key(
+            &registration.device.approval_key().fingerprint(),
+        ));
         let prefix = registration.device.approval_key().fingerprint().to_string()[..19].to_owned();
         self.emit(Event::Connected(prefix.clone()));
         self.session(&mut data, &mut seal, &mut open, &registration.token)
