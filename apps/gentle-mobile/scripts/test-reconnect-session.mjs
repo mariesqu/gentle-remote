@@ -9,7 +9,7 @@ const { reconnectSession } = await import('../src/reconnect-session.ts')
 const { ReconnectError } = await import('../src/reconnect.ts')
 const { PinStoreError, loadPin, removePin, savePin } = await import('../src/pin-store.ts')
 const { loadRecords, recoverPairingAliases, updateRecord } = await import('../src/pairing-registration.ts')
-const { clearRevoked, confirmPin } = await import('../src/reconnect-session.ts')
+const { clearRevoked, confirmPin, REVOKED_MESSAGE } = await import('../src/reconnect-session.ts')
 const { Refusal } = await import('../src/registry-pin.ts')
 
 const ALIAS = 'gr-conn-' + '1'.repeat(32)
@@ -145,6 +145,30 @@ test('a head reply whose record is not the head it names is refused', async () =
   assert.equal(log.closes, 1)
 })
 
+// ---- a corrupt stored head --------------------------------------------------------------------
+
+test('a malformed stored head is a terminal StoredHeadCorrupt, never a retry; a stored pin makes the head irrelevant', async () => {
+  const chain = chainOf(3)
+  const good = headAt(chain, 3)
+  const bad = [
+    { counter: 3, digest: 'zz'.repeat(32) }, { counter: 3, digest: good.digest.slice(2) }, { counter: 3, digest: good.digest.toUpperCase() },
+    { counter: 0, digest: good.digest }, { counter: 1.5, digest: good.digest }, { counter: -1, digest: good.digest },
+    { counter: 2 ** 53, digest: good.digest },
+  ]
+  for (const head of bad) {
+    const host = fakeHost(chain)
+    const { connect, log } = dialer(host.call)
+    assert.deepEqual(await reconnectSession({ conn: ALIAS, state: 'activated', head }, { connect }),
+      { kind: 'trust_list_changed', code: 'StoredHeadCorrupt' })
+    assert.deepEqual(host.calls, [])
+    assert.equal(log.closes, 1)
+    assert.equal(await storedPin(), null)
+  }
+  await savePin(ALIAS, pinAt(chain, 3))
+  const { connect } = dialer(fakeHost(chain).call)
+  assert.equal((await reconnectSession({ conn: ALIAS, state: 'activated', head: bad[0] }, { connect })).kind, 'ready')
+})
+
 // ---- promotion ---------------------------------------------------------------------------------
 
 test('promotion: an unconfirmed record is pinned first and then activated; an activated one reports promoted false', async () => {
@@ -225,20 +249,20 @@ test('proof_refused marks the record revoked, deletes nothing, and a revoked rec
   const secretsBefore = [...secrets.entries()]
   const { connect, log } = refusing('proof_refused')
   const record = await seed({ state: 'activated', head: headAt(chain, 3) })
-  assert.deepEqual(await reconnectSession(record, { connect }), { kind: 'revoked' })
+  assert.deepEqual(await reconnectSession(record, { connect }), { kind: 'revoked', message: REVOKED_MESSAGE })
   assert.equal(log.dials, 1)
   assert.equal(await stateOnDisk(), 'revoked')
   assert.deepEqual([...secrets.entries()], secretsBefore)
   const stored = (await loadRecords())[0]
-  assert.deepEqual(await reconnectSession(stored, { connect }), { kind: 'revoked' })
+  assert.deepEqual(await reconnectSession(stored, { connect }), { kind: 'revoked', message: REVOKED_MESSAGE })
   // Even a stale copy that still says activated is not dialled: the stored state wins.
-  assert.deepEqual(await reconnectSession(record, { connect }), { kind: 'revoked' })
+  assert.deepEqual(await reconnectSession(record, { connect }), { kind: 'revoked', message: REVOKED_MESSAGE })
   assert.equal(log.dials, 1)
 })
 
 test('a revoked record is not dialled even when it was never refused in this run', async () => {
   const { connect, log } = refusing('proof_refused')
-  assert.deepEqual(await reconnectSession(await seed({ state: 'revoked' }), { connect }), { kind: 'revoked' })
+  assert.deepEqual(await reconnectSession(await seed({ state: 'revoked' }), { connect }), { kind: 'revoked', message: REVOKED_MESSAGE })
   assert.equal(log.dials, 0)
 })
 

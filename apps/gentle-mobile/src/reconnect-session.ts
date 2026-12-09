@@ -17,13 +17,13 @@ export type SessionResult =
   | { kind: 'ready'; conn: Reconnected; head: SessionHead; pinned: 'first' | 'advanced' | 'kept'; promoted: boolean }
   /** The host refused the device proof (or the record is already revoked): never dialled again until
    * `clearRevoked`. Nothing is deleted. */
-  | { kind: 'revoked' }
+  | { kind: 'revoked'; message: string }
   /** No pin and no head to bind one to: the host's head record, for the owner to compare with the digest
    * the Mac shows, then `confirmPin`. */
   | { kind: 'needs_confirmation'; head: SessionHead; headRecord: Uint8Array }
   /** The Mac's registry head does not extend the stored pin (or the pin cannot be read, or the host's
    * answer was malformed): refused, the old pin kept, no automatic retry. */
-  | { kind: 'trust_list_changed'; code: RefusalCode | PinStoreError['code'] }
+  | { kind: 'trust_list_changed'; code: RefusalCode | PinStoreError['code'] | 'StoredHeadCorrupt' }
   /** Try again on the next reconnect: the head moved while paging, or the check failed for a transient reason. */
   | { kind: 'retry'; why: 'head_changed' | 'transient'; error?: Error }
 
@@ -31,13 +31,19 @@ export type SessionOptions = ReconnectOptions & { connect?: typeof connect }
 
 const headOf = (pin: Pin): SessionHead => ({ counter: Number(pin.counter), digest: bytesToHex(pin.digest) })
 
-// The `call` shape verifyExtension expects: the host's `invalid` answer is data, anything else is thrown.
+// The `call` shape verifyExtension expects: the host's `invalid` answer is data. Any other answer that is
+// not a valid page (another host error, a reply that fails its schema) is a final `MalformedReply`; a
+// failing link (`timeout`, `closed`, ...) is thrown as it is and retried.
 const asCall = (conn: Reconnected) => async (params: HostInfoPageParams): Promise<unknown> => {
   try { return await conn.hostInfoPage(params) } catch (error) {
     if (error instanceof ReconnectError && error.code === 'host_error' && error.detail === 'invalid') return { error: 'invalid' }
+    if (error instanceof ReconnectError && (error.code === 'host_error' || error.code === 'protocol')) throw new Refusal('MalformedReply')
     throw error
   }
 }
+
+const validHead = (head: NonNullable<PairedRecord['head']>) =>
+  /^[0-9a-f]{64}$/.test(head.digest) && Number.isSafeInteger(head.counter) && head.counter >= 1
 
 // First pin: the record at the counter pairing reported, accepted only if its digest is the one pairing
 // reported, then extended to the current head through the signed chain.
@@ -55,7 +61,7 @@ async function firstPin(head: NonNullable<PairedRecord['head']>, call: ReturnTyp
 // The pin step: verify (and store) the head, or ask for the head record when there is nothing to bind to.
 async function pinStep(
   record: Pick<PairedRecord, 'conn' | 'head'>, call: ReturnType<typeof asCall>,
-): Promise<{ head: SessionHead; pinned: 'first' | 'advanced' | 'kept' } | Extract<SessionResult, { kind: 'needs_confirmation' }>> {
+): Promise<{ head: SessionHead; pinned: 'first' | 'advanced' | 'kept' } | Extract<SessionResult, { kind: 'needs_confirmation' | 'trust_list_changed' }>> {
   const alias = record.conn!
   const stored = await loadPin(alias)
   if (stored) {
@@ -65,6 +71,8 @@ async function pinStep(
     return { head: headOf(next), pinned: advanced ? 'advanced' : 'kept' }
   }
   if (!record.head) return needsConfirmation(call)
+  // A stored head that cannot be a head never gets better by retrying: the phone must pair again.
+  if (!validHead(record.head)) return { kind: 'trust_list_changed', code: 'StoredHeadCorrupt' }
   const next = await firstPin(record.head, call)
   await savePin(alias, next)
   return { head: headOf(next), pinned: 'first' }
@@ -94,7 +102,7 @@ async function check(
   return { kind: 'ready', ...step, promoted }
 }
 
-const revokedMessage = 'This phone was revoked by the Mac'
+export const REVOKED_MESSAGE = 'The Mac no longer accepts this phone. Try again, or pair it again.'
 
 /** Let a revoked record be dialled again (T14c's "Try again"). It comes back `unconfirmed`, so the next
  * reconnect re-proves the device and only then activates it. False when the record is not revoked. */
@@ -131,13 +139,13 @@ export async function reconnectSession(
   return serialized(alias, async () => {
     // The stored state wins over the caller's copy: a revoked phone is never dialled.
     const state = (await loadRecords()).find(r => r.conn === alias)?.state ?? record.state
-    if (state === 'revoked') return { kind: 'revoked' }
+    if (state === 'revoked') return { kind: 'revoked', message: REVOKED_MESSAGE }
     let conn: Reconnected
     try { conn = await dial(record, rest) } catch (error) {
       if (!(error instanceof ReconnectError) || error.code !== 'proof_refused') throw error
       // Best effort: the refusal is the answer even if the mark could not be written; the next dial asks again.
       await updateRecord(alias, { state: 'revoked' }).catch(() => {})
-      return { kind: 'revoked' }
+      return { kind: 'revoked', message: REVOKED_MESSAGE }
     }
     let outcome: Awaited<ReturnType<typeof check>>
     try { outcome = await check(record, state, conn) } catch (error) {
