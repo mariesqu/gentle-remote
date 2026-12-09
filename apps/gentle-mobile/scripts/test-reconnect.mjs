@@ -457,3 +457,52 @@ test('a probe reply is swallowed, the connection stays up and queued requests ru
   assert.equal(f.closes(), 0)
   live.close()
 })
+
+// A push frame of exactly `total` serialized bytes, as the host measures it (the whole frame).
+const sizedPush = (total, revision = 1) => {
+  const frame = { event: 'session.event', session_id: 's', epoch: 'e', revision, payload: { kind: 'x', data: { blob: '' } } }
+  frame.payload.data.blob = 'a'.repeat(total - JSON.stringify(frame).length)
+  assert.equal(JSON.stringify(frame).length, total)
+  return frame
+}
+const MAX_EVENT_BYTES = 1 << 20
+
+test('a push of exactly the host maximum (MAX_EVENT_BYTES) is delivered intact', async () => {
+  arrange()
+  const big = sizedPush(MAX_EVENT_BYTES)
+  const f = fixture({ respond: () => [big, result(info)] })
+  const pushes = [], reasons = []
+  const live = await connect(paired, f.options({ requestTimeoutMs: 2000, onPush: frame => pushes.push(frame), onClose: reason => reasons.push(reason.code) }))
+  assert.equal((await live.hostInfo()).head.counter, 3)
+  assert.deepEqual(pushes, [big])
+  assert.deepEqual(reasons, [])
+  live.close()
+})
+
+test('a frame over the reconnect cap closes with protocol', async () => {
+  arrange()
+  const f = fixture({ respond: () => [sizedPush(MAX_EVENT_BYTES + 1), result(info)] })
+  const reasons = []
+  const live = await connect(paired, f.options({ requestTimeoutMs: 2000, onClose: reason => reasons.push(reason.code) }))
+  await rejectsWith(live.hostInfo(), 'protocol')
+  assert.deepEqual(reasons, ['protocol'])
+  assert.equal(f.closes(), 1)
+})
+
+test('the host\'s full queue of large frames in one tick fits; a byte overflow closes with protocol', async () => {
+  arrange()
+  // One frame goes to the waiting reader, nine queue (9 x 1_048_658 bytes), then the reply: inside the budget.
+  const fits = fixture({ burst: true, respond: () => [...Array.from({ length: 10 }, (_, i) => sizedPush(MAX_EVENT_BYTES, i + 1)), result(info)] })
+  const pushes = []
+  const live = await connect(paired, fits.options({ requestTimeoutMs: 5000, onPush: frame => pushes.push(frame.revision) }))
+  assert.equal((await live.hostInfo()).head.counter, 3)
+  assert.deepEqual(pushes, Array.from({ length: 10 }, (_, i) => i + 1))
+  live.close()
+  // Twelve is well past 8 MiB + 1 MiB of queued bytes, though far under the frame count.
+  const over = fixture({ burst: true, respond: () => [...Array.from({ length: 12 }, (_, i) => sizedPush(MAX_EVENT_BYTES, i + 1)), result(info)] })
+  const reasons = []
+  const doomed = await connect(paired, over.options({ requestTimeoutMs: 5000, onClose: reason => reasons.push(reason.code) }))
+  await rejectsWith(doomed.hostInfo(), 'protocol')
+  assert.deepEqual(reasons, ['protocol'])
+  assert.equal(over.closes(), 1)
+})

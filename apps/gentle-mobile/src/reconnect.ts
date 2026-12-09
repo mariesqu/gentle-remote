@@ -49,6 +49,20 @@ function before<T>(promise: Promise<T>, deadline: number): Promise<T> {
 // The host's worst burst while the reader decrypts: 4 subscriptions x 64 queued frames, plus replies
 // and keepalive. More than this in one go is a protocol violation.
 const INBOX_CAPACITY = 260
+// Frame sizes, from crates/host/src/subscribe.rs and crates/e2ee/src/frames.rs.
+// MAX_EVENT_BYTES (1 << 20) is the length of the whole serialized push frame (`sized` measures
+// `frame.to_string()`, envelope fields included): a larger event is sent as a small `truncated` frame.
+const HOST_MAX_PLAINTEXT = 1 << 20
+// Sealed frame = nonce 24 + tag 16 + (header 42 + plaintext) = plaintext + 82 bytes.
+const SEAL_OVERHEAD = 24 + 16 + 42
+// The largest frame the host can send: 1 MiB + 82 = 1_048_658 bytes. This is far below the e2ee wire
+// ceiling (MAX_WIRE_FRAME 8 MiB binary, MAX_TEXT_FRAME 6 MiB text). Replies are smaller: a 64-entry
+// session.list is about 100 KiB, a snapshot or head record under 1 KiB.
+const MAX_FRAME_BYTES = HOST_MAX_PLAINTEXT + SEAL_OVERHEAD
+// The host queues at most QUEUE_BYTES (8 MiB) of serialized frames per phone across its subscriptions
+// (2 MiB each); add one more maximal frame for a reply or a frame already written, and the seal overhead
+// of a full queue: 8 MiB + 1 MiB + 260 x 82 = 8_388_608 + 1_048_576 + 21_320 = 9_458_504 bytes of sealed frames.
+const INBOX_BYTES = (8 << 20) + HOST_MAX_PLAINTEXT + INBOX_CAPACITY * SEAL_OVERHEAD
 
 const authenticated = z.strictObject({ result: z.strictObject({ status: z.literal('authenticated') }) })
 const hostInfo = z.object({
@@ -110,6 +124,7 @@ export async function connect(
       cellUrl: host.cellUrl, relayHostId: host.relayHostId, hostKeyB64: host.hostKeyB64,
       credential: token, credentialKind: 'resume', refusal: REFUSED, timeout: HANDSHAKE_TIMEOUT, deadline,
       createSocket: options.createSocket, capacity: INBOX_CAPACITY,
+      maxQueuedBytes: INBOX_BYTES, maxFrame: MAX_FRAME_BYTES,
     })
   } catch (error) { throw classify(error) }
   const { wire, session, transmit, openJson, next } = channel
