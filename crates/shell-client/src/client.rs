@@ -387,6 +387,34 @@ impl Client {
         self.last_rev
     }
 
+    /// Starts the stream after revision `after` instead of after the baseline: the events
+    /// `after + 1 ..= hello.rev` are replayed from the bridge's ring first, in order. When the
+    /// bridge no longer holds them, the stream begins with [`Item::Resync`] instead. For a caller
+    /// that already holds state up to `after` in this epoch.
+    ///
+    /// Only valid before the first item: the stream must still sit at the baseline, and `after`
+    /// must not be past it. `after == hello.rev` asks for nothing.
+    pub fn replay_from(&mut self, after: u64) -> Result<(), Error> {
+        let baseline = self.hello.rev;
+        if self.failed
+            || self.pending.is_some()
+            || !self.queue.is_empty()
+            || self.last_rev != baseline
+        {
+            return Err(Error::Protocol("the stream has already started".into()));
+        }
+        if after > baseline {
+            return Err(Error::Protocol(format!(
+                "cannot replay after rev {after}: the baseline is rev {baseline}"
+            )));
+        }
+        if after == baseline {
+            return Ok(());
+        }
+        self.last_rev = after;
+        self.request_replay(baseline)
+    }
+
     /// The next item of the stream, `Ok(None)` when the bridge closed the connection cleanly.
     /// Any error ends the stream: later calls return [`Error::Failed`].
     ///

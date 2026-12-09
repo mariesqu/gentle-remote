@@ -9,6 +9,7 @@ pub mod revoke;
 pub mod serve;
 pub mod serve_run;
 pub mod sessions;
+pub mod subscribe;
 
 use std::{
     sync::{Arc, OnceLock},
