@@ -814,14 +814,15 @@ fn dispatch(request: &[u8], head: &Head) -> Value {
     });
     let encode = |record: &[u8; RECORD_LEN]| json!(STANDARD.encode(record));
     if let Some(since) = params.since {
-        // Record `n` is at index `n - 1`; a cursor that names no record fails the whole call.
-        let Some(pinned) = since
-            .checked_sub(1)
-            .and_then(|i| head.records.get(i as usize))
-        else {
+        // Record `n` is at index `n - 1`; a cursor that names no record (including one that
+        // does not fit an index) fails the whole call.
+        let Some(index) = since.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
             return json!({"error":"invalid"});
         };
-        let after = &head.records[since as usize..];
+        let Some(pinned) = head.records.get(index) else {
+            return json!({"error":"invalid"});
+        };
+        let after = &head.records[index + 1..];
         let page = &after[..after.len().min(MAX_HOST_INFO_RECORDS)];
         result["records"] = Value::Array(page.iter().map(encode).collect());
         if params.include_pinned {
