@@ -970,8 +970,10 @@ dependencies = [
  "gentle-remote-host-trust",
  "gentle-remote-issuer",
  "gentle-remote-pairing",
+ "gentle-remote-phone-pin",
  "gentle-remote-protocol",
  "gentle-remote-registration",
+ "gentle-remote-registry",
  "gentle-remote-registry-writer",
  "gentle-remote-relay",
  "gentle-remote-revocation",
@@ -1103,7 +1105,9 @@ name = "gentle-remote-phone-pin"
 version = "0.1.0"
 dependencies = [
  "gentle-remote-registry",
+ "hex",
  "p256",
+ "serde_json",
  "sha2 0.11.3",
  "thiserror",
 ]
