@@ -45,7 +45,7 @@ src=$(cd -- "$(dirname -- "$0")" && pwd -P)
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 mkdir -p "$root/bin" "$root/checkout/deploy/relay-docker"
-cp "$src/"{compose.yaml,deploy.sh,issuer-entrypoint.sh,relay-settings.example,*Dockerfile,*Dockerfile.dockerignore} "$root/checkout/deploy/relay-docker/"
+cp "$src/"{compose.yaml,compose.mint.yaml,deploy.sh,issuer-entrypoint.sh,relay-settings.example,*Dockerfile,*Dockerfile.dockerignore} "$root/checkout/deploy/relay-docker/"
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 git init -q "$root/checkout"
 cp "$0" "$root/bin/stub"
@@ -89,6 +89,27 @@ if [[ $(<"$root/activation/.relay.release.lock") == sentinel ]]; then report pas
 : >"$calls"
 TEST_HOST=other.example.invalid run deploy
 if [[ $rc == 1 ]] && grep -q 'Deployment settings changed' "$root/err" && ! grep -Eq ' build$| up -d |^dns$' "$calls"; then report pass 'reject changed host before deploy'; else report fail 'reject changed host before deploy'; fi
+
+# Minting is an opt-in override: default mode never publishes the issuer.
+issuer_networks=$(awk '/^  issuer:/ {f=1; next} /^  [a-z]/ {f=0} f && /^    networks:/' "$src/compose.yaml")
+setup mint-default 0700
+run deploy
+if [[ $rc == 0 && $issuer_networks == '    networks: [private]' ]] && ! grep -q 'compose.mint.yaml' "$calls"; then
+    report pass 'default mode has no mint override and the issuer stays off the traefik network'
+else report fail "default mode has no mint override and the issuer stays off the traefik network (exit $rc)"; fi
+setup mint-enabled 0700
+awk '/^ISSUER_MINT_ENABLED=/ {print "ISSUER_MINT_ENABLED=true"; next} {print}' relay-settings.example >"$settings"
+run deploy
+if [[ $rc == 0 ]] && grep -q ' -f compose.yaml -f compose.mint.yaml config --format json$' "$calls"; then
+    report pass 'ISSUER_MINT_ENABLED=true adds the mint override'
+else report fail "ISSUER_MINT_ENABLED=true adds the mint override (exit $rc)"; fi
+rules=$(grep -h 'traefik.http.routers.*\.rule=' "$src/compose.yaml" "$src/compose.mint.yaml")
+mint_rules=$(grep -c 'issuer/mint' <<<"$rules" || true)
+if ! grep -qi jwks <<<"$rules" && [[ $mint_rules == 1 ]]; then report pass 'no Traefik rule routes jwks and one rule routes the mint path'
+else report fail 'no Traefik rule routes jwks and one rule routes the mint path'; fi
+if grep -Fq 'Host(`${RELAY_HOST:?set RELAY_HOST}`) && Path(`/v1/issuer/mint`)' "$src/compose.mint.yaml" && grep -q 'loadbalancer.server.port=18081' "$src/compose.mint.yaml"; then
+    report pass 'mint router matches the host and the exact path on port 18081'
+else report fail 'mint router matches the host and the exact path on port 18081'; fi
 
 setup recovery 0700
 TEST_UP_STATUS=12 run deploy
