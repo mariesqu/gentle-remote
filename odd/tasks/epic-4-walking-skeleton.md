@@ -515,3 +515,7 @@ Follow-ups:
 - Pair then reconnect then `host.info` is proven in two pinned tests (`pinned.rs`: the pair token is accepted by the relay as a resume credential; `serve_pinned.rs`: a credential installed through the same call reaches `host.info`), not one chained test.
 
 Slice boundary: T45 came to about 1,900 authored lines over two review rounds (`review-e976be720c2da345`, 6 advisories; `review-2a2778df8e2f1cad`, 7 advisories; all fixed), over the ~400 target. It grew because relay-side revocation (the host sidecar of relay device IDs, `device-revoke`, startup reconcile, locking and backoff) was pulled in from T42: without it this slice would have added a 30-day relay credential that a removed phone keeps. A mutation that disables the revoke fails both pinned revocation tests.
+
+### L34
+
+T42 result (2026-12-08): `gentle-remote revoke --list` shows each paired phone (fingerprint, security level, unverified label) with no passphrase; `revoke <fingerprint-prefix|label>` confirms with `yes` and the passphrase and commits one signed removal. A running `serve` then closes the connection and revokes the relay credential (T45). Review `review-d420cba080dcd6a8` (8 advisories, all fixed). Slice boundary: about 1,000 authored lines including tests and docs, over the ~400 target; kept as one PR because it is one command. Known limit: the list cannot show which of two entries for the same phone is older; the runbook says to revoke all of them and pair again.
