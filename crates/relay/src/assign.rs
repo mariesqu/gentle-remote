@@ -126,10 +126,21 @@ pub async fn assign<P: TokenProvider>(
                     sleep_or_cancel(wait, cancel).await?;
                 }
             }
+            other @ (403 | 407) if is_html(&res) => {
+                // Only the status and the content type are kept; never the body.
+                return Err(RelayError::AssignProxyBlock(other));
+            }
             other => return Err(RelayError::AssignStatus(other)),
         }
     }
     Err(RelayError::AssignExhausted(backoff.max_attempts))
+}
+
+fn is_html(res: &reqwest::Response) -> bool {
+    res.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/html"))
 }
 
 async fn parse(

@@ -9,7 +9,13 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use gentle_remote_attestation::{ExpectedApp, HttpRevocationSource, SystemClock, Verifier};
-use gentle_remote_host::{issue_offer, pair_session::PairSession, pair_transport};
+use gentle_remote_host::{
+    issue_offer,
+    pair_session::PairSession,
+    pair_transport,
+    serve::Serve,
+    serve_run::{self, FileTokens, RelayLink},
+};
 use gentle_remote_host_identity::HostIdentityStore;
 use gentle_remote_host_signer::{PassphraseSigner, Signer};
 #[cfg(unix)]
@@ -19,9 +25,10 @@ use gentle_remote_pairing::{
     ClaimedSecurityLevel, Clock, ConfirmPrompt, Fingerprint, PromptFailed,
 };
 use gentle_remote_relay::{
-    ControlConfig, ControlSession, HostIdentity, TokenError, TokenIdentity, TokenProvider,
+    BackoffConfig, ControlConfig, ControlSession, HostIdentity, TokenError, TokenProvider,
 };
 use tokio::time::{Instant, sleep_until, timeout};
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -58,6 +65,24 @@ enum Command {
         #[arg(long, required = true, value_parser = parse_digest)]
         app_cert_sha256: Vec<[u8; 32]>,
     },
+    /// Serve paired phones in the foreground until Ctrl-C, SIGTERM or SIGHUP: reconnect to the
+    /// relay, admit only activated devices and answer `host.info`. There is no signer and no
+    /// passphrase prompt; run `pair` first.
+    Serve {
+        /// Existing private host identity file.
+        #[arg(long)]
+        identity_file: PathBuf,
+        /// Existing approved-device registry file (read only, re-checked every few seconds).
+        #[arg(long)]
+        registry_file: PathBuf,
+        /// Canonical HTTPS relay origin, with no path or trailing slash.
+        #[arg(long)]
+        relay_origin: String,
+        /// Private file (0600 or stricter) holding a routing JWT for this host. It is re-read
+        /// before every use, so replace it with a fresh token for the same host before it expires.
+        #[arg(long)]
+        relay_token_file: PathBuf,
+    },
     /// Create the host identity, passphrase-protected registry signer and empty device
     /// registry that `pair` needs. Each path must be new, in a private directory you own.
     /// Requires Linux or macOS (hidden passphrase prompt).
@@ -88,30 +113,152 @@ impl TokenProvider for FileToken {
     }
 }
 
-#[cfg(unix)]
 fn load_token(path: &Path) -> Result<FileToken, &'static str> {
-    let bytes = gentle_remote_host_signer::read_blob(path)
-        .map_err(|_| "relay token file must be private (0600 or stricter)")?;
-    let jwt = std::str::from_utf8(&bytes)
-        .map_err(|_| "invalid relay token")?
-        .trim();
-    if jwt.split('.').count() != 3
-        || jwt.split('.').any(|part| {
-            part.is_empty()
-                || !part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-        })
-        || TokenIdentity::parse(jwt).is_err()
-    {
-        return Err("invalid relay token");
-    }
-    Ok(FileToken(Zeroizing::new(jwt.to_owned())))
+    serve_run::read_token(path).map(FileToken)
 }
 
-#[cfg(not(unix))]
-fn load_token(_: &Path) -> Result<FileToken, &'static str> {
-    Err("relay token file permissions require Unix")
+fn check_origin(origin: &str) -> Result<(), &'static str> {
+    if url::Url::parse(origin)
+        .is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == origin)
+    {
+        return Ok(());
+    }
+    Err("relay origin must be a canonical HTTPS origin")
+}
+
+/// Output lines go to a thread of their own, so a stalled terminal never blocks serving.
+/// A full queue drops the line; `None` ends the thread after the lines before it. The thread is
+/// never joined: exit waits for its `done` signal only briefly, because a thread stuck in a
+/// write to a stalled terminal must not keep the process (or the runtime) alive.
+#[derive(Clone)]
+struct Lines {
+    tx: std::sync::mpsc::SyncSender<Option<String>>,
+    /// Lines refused by a full queue since the writer last reported.
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+const QUEUE: usize = 256;
+
+impl Lines {
+    fn start() -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (lines, rx) = Self::with_capacity(QUEUE);
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let dropped = lines.dropped.clone();
+        std::thread::spawn(move || {
+            pump(&rx, &dropped, &mut io::stdout());
+            let _ = done.send(());
+        });
+        (lines, finished)
+    }
+
+    fn with_capacity(capacity: usize) -> (Self, std::sync::mpsc::Receiver<Option<String>>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+        let lines = Self {
+            tx,
+            dropped: Arc::default(),
+        };
+        (lines, rx)
+    }
+
+    fn print(&self, line: impl Into<String>) {
+        if self.tx.try_send(Some(line.into())).is_err() {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Write queued lines until the `None` marker or a write error. Lines the full queue refused
+/// are reported once, when the queue has drained and again at the end, so they never vanish
+/// silently.
+fn pump(
+    rx: &std::sync::mpsc::Receiver<Option<String>>,
+    dropped: &std::sync::atomic::AtomicU64,
+    out: &mut impl Write,
+) {
+    let emit = |out: &mut dyn Write, line: &str| {
+        writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
+    };
+    let report = |out: &mut dyn Write| {
+        let count = dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
+        count == 0
+            || emit(
+                out,
+                &format!("Output dropped {count} lines (stdout was blocked)"),
+            )
+    };
+    loop {
+        let next = match rx.try_recv() {
+            Ok(next) => next,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if !report(out) {
+                    return;
+                }
+                match rx.recv() {
+                    Ok(next) => next,
+                    Err(_) => break,
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+        };
+        let Some(line) = next else { break };
+        if !emit(out, &line) {
+            return;
+        }
+    }
+    report(out);
+}
+
+async fn run_serve(
+    identity_file: PathBuf,
+    registry_file: PathBuf,
+    relay_origin: String,
+    relay_token_file: PathBuf,
+    stop: &CancellationToken,
+) -> Result<(), String> {
+    check_origin(&relay_origin)?;
+    let provider = Arc::new(FileTokens::open(&relay_token_file)?);
+    let identity = HostIdentityStore::new(&identity_file)
+        .load()
+        .map_err(|_| "could not load host identity")?;
+    let host = Arc::new(HostIdentity::from_keys(identity));
+    let (lines, writer) = Lines::start();
+    let serve = Serve::open(registry_file, host.clone(), {
+        let lines = lines.clone();
+        move |event| lines.print(event.line())
+    })?;
+    let (counter, digest) = serve
+        .head_summary()
+        .ok_or("could not verify approved device registry")?;
+    lines.print(format!(
+        "Serving paired phones for relay host {} at registry head {counter} {}",
+        host.relay_host_id(),
+        &hex::encode(digest)[..12]
+    ));
+    let status = {
+        let lines = lines.clone();
+        move |line: &str| lines.print(line)
+    };
+    let backoff = BackoffConfig {
+        cap: Duration::from_secs(30),
+        ..BackoffConfig::default()
+    };
+    serve_run::run(
+        serve,
+        host,
+        RelayLink {
+            director: relay_origin,
+            control: ControlConfig::default(),
+            backoff,
+        },
+        provider,
+        status,
+        stop.clone(),
+    )
+    .await;
+    let _ = lines.tx.try_send(None);
+    let _ = timeout(Duration::from_secs(2), writer).await;
+    Ok(())
 }
 
 struct WallClock;
@@ -169,8 +316,26 @@ async fn run(
     slot: &mut Option<ControlSession<FileToken>>,
     installing: &Cell<bool>,
     terminal_loss: &Cell<Option<&'static str>>,
+    stop: &CancellationToken,
 ) -> Result<(), String> {
     let command = match command {
+        Command::Serve {
+            identity_file,
+            registry_file,
+            relay_origin,
+            relay_token_file,
+        } => {
+            // A signal stops the loop and waits for it, then the command exits 0.
+            installing.set(true);
+            return run_serve(
+                identity_file,
+                registry_file,
+                relay_origin,
+                relay_token_file,
+                stop,
+            )
+            .await;
+        }
         Command::Init {
             identity_file,
             signer_file,
@@ -194,11 +359,7 @@ async fn run(
     else {
         unreachable!()
     };
-    if !url::Url::parse(&relay_origin).is_ok_and(|url| {
-        url.scheme() == "https" && url.origin().ascii_serialization() == relay_origin
-    }) {
-        return Err("relay origin must be a canonical HTTPS origin".into());
-    }
+    check_origin(&relay_origin)?;
     let provider = Arc::new(load_token(&relay_token_file)?);
     const INVALID_REGISTRY: &str = "could not verify approved device registry";
     gentle_remote_registry_writer::load(&registry_file).map_err(|_| INVALID_REGISTRY)?;
@@ -483,6 +644,29 @@ async fn interrupted(
 }
 
 #[test]
+fn lines_the_queue_refused_are_counted_and_reported_once_it_drains() {
+    let (lines, rx) = Lines::with_capacity(2);
+    for line in ["a", "b", "c", "d", "e"] {
+        lines.print(line);
+    }
+    assert_eq!(lines.dropped.load(std::sync::atomic::Ordering::Relaxed), 3);
+    let marker = lines.tx.clone();
+    let dropped = lines.dropped.clone();
+    let writer = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        pump(&rx, &dropped, &mut out);
+        (String::from_utf8(out).unwrap(), dropped)
+    });
+    marker.send(None).unwrap();
+    let (written, dropped) = writer.join().unwrap();
+    assert_eq!(
+        written,
+        "a\nb\nOutput dropped 3 lines (stdout was blocked)\n"
+    );
+    assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
 fn pairing_reports_activation_as_sent_not_confirmed() {
     let digest = "ab".repeat(32);
     assert_eq!(
@@ -558,6 +742,7 @@ async fn main() -> ExitCode {
     let interrupt = cancellation();
     tokio::pin!(interrupt);
     let installing = Cell::new(false);
+    let stop = CancellationToken::new();
     let terminal_loss = Cell::new(None);
     let mut interrupt_consumed = false;
     let result = {
@@ -577,6 +762,7 @@ async fn main() -> ExitCode {
                 &mut session,
                 &installing,
                 &terminal_loss,
+                &stop,
             )
             .await
         };
@@ -585,6 +771,7 @@ async fn main() -> ExitCode {
             biased;
             signal = &mut interrupt => {
                 interrupt_consumed = true;
+                stop.cancel();
                 if let Some(error) = terminal_loss.get() { Some(Err(error.into())) }
                 else { interrupted(&installing, signal, work).await }
             },
