@@ -154,6 +154,22 @@ async fn dial_via<S>(env: &Env, wrap: impl FnOnce(Ws) -> S) -> Conn
 where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
 {
+    dial_full(env, wrap, |_: &str| {}).await
+}
+
+/// `dial`, with `authenticated` run by the host once the phone is authenticated (T14a).
+async fn dial_hooked(env: &Env, authenticated: impl FnOnce(&str) + Send + 'static) -> Conn {
+    dial_full(env, |ws| ws, authenticated).await
+}
+
+async fn dial_full<S>(
+    env: &Env,
+    wrap: impl FnOnce(Ws) -> S,
+    authenticated: impl FnOnce(&str) + Send + 'static,
+) -> Conn
+where
+    S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
+{
     let (a, b) = tokio::io::duplex(1 << 20);
     let (mut phone, mut host_side) = (
         WebSocketStream::from_raw_socket(a, Role::Client, None).await,
@@ -174,7 +190,11 @@ where
     let first = host_side.next().await.unwrap().unwrap();
     let host_side = wrap(host_side);
     let serve = env.serve.clone();
-    let task = tokio::spawn(async move { serve.serve_connection(slot, first, host_side).await });
+    let task = tokio::spawn(async move {
+        serve
+            .serve_connection_with(slot, first, host_side, authenticated)
+            .await
+    });
     let ready = Ready::parse(&phone.next().await.unwrap().unwrap().into_data()).unwrap();
     let hello = Hello::parse(hello.as_bytes()).unwrap();
     ready.check_against(&hello, &host_pk).unwrap();
@@ -633,6 +653,114 @@ async fn bad_proof_unknown_pending_and_revoked_share_one_refusal() {
             "Phone refused: proof frame malformed"
         ]
     );
+}
+
+/// How often the host ran its post-authentication hook.
+type Seen = Arc<Mutex<Vec<String>>>;
+
+/// The hook records the approval-key fingerprint it was told.
+fn bump(seen: &Seen) -> impl FnOnce(&str) + Send + 'static {
+    let seen = seen.clone();
+    move |fingerprint| seen.lock().unwrap().push(fingerprint.to_owned())
+}
+
+async fn ran(seen: &Seen, times: usize) {
+    timeout(Duration::from_secs(5), async {
+        while seen.lock().unwrap().len() < times {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the hook ran");
+}
+
+#[tokio::test]
+async fn the_post_authentication_hook_runs_once_and_only_after_the_proof_is_accepted() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let count = Seen::default();
+    let mut conn = dial_hooked(&env, bump(&count)).await;
+    // The handshake alone, with no proof yet, is not authentication.
+    conn.silent().await;
+    assert!(count.lock().unwrap().is_empty());
+    let reply = conn.prove(&phone.key, None).await;
+    assert_eq!(reply, json!({"result":{"status":"authenticated"}}));
+    ran(&count, 1).await;
+    // Serving requests never runs it again.
+    for _ in 0..3 {
+        conn.call(json!({"method":"host.info"})).await;
+    }
+    drop(conn.ws);
+    timeout(Duration::from_secs(5), conn.task)
+        .await
+        .unwrap()
+        .unwrap();
+    // It is told the full fingerprint the sidecar of relay devices is keyed by.
+    assert_eq!(
+        *count.lock().unwrap(),
+        [phone.approval.fingerprint().to_string()]
+    );
+}
+
+#[tokio::test]
+async fn the_hook_fingerprint_finds_the_entry_pair_wrote_to_the_relay_device_sidecar() {
+    use gentle_remote_host::relay_devices::{self, RelayDevices};
+    use gentle_remote_registration::provisional::RegistrationReply;
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    // `pair` records the relay device under the key of the pending registration's reply.
+    let reply = RegistrationReply::Pending {
+        fingerprint: phone.approval.fingerprint(),
+    };
+    let RegistrationReply::Pending { fingerprint } = &reply else {
+        unreachable!()
+    };
+    let devices = RelayDevices::new(relay_devices::beside(&env.path));
+    devices
+        .insert(&relay_devices::sidecar_key(fingerprint), "dev-a")
+        .unwrap();
+    let seen = Seen::default();
+    let mut conn = dial_hooked(&env, bump(&seen)).await;
+    conn.prove(&phone.key, None).await;
+    ran(&seen, 1).await;
+    // What `serve` is told on authentication, looked up in what the real reader loads.
+    let key = seen.lock().unwrap()[0].clone();
+    assert_eq!(
+        devices.load().unwrap().get(&key).map(String::as_str),
+        Some("dev-a")
+    );
+    // And the registry's own view of the phone uses the same key (the reload revokes by it).
+    assert_eq!(env.serve.registered().unwrap(), [key].into());
+}
+
+#[tokio::test]
+async fn the_post_authentication_hook_never_runs_for_a_refused_connection() {
+    let env = Env::new();
+    let (paired, unknown) = (Phone::new(1), Phone::new(2));
+    paired.pair(&env);
+    let count = Seen::default();
+    // A wrong transcript, an unknown device and a malformed proof frame are refused alike.
+    let mut conn = dial_hooked(&env, bump(&count)).await;
+    assert_eq!(
+        conn.prove(&paired.key, Some([9; 32])).await.to_string(),
+        UNAUTHORIZED
+    );
+    conn.closed().await;
+    let mut conn = dial_hooked(&env, bump(&count)).await;
+    assert_eq!(
+        conn.prove(&unknown.key, None).await.to_string(),
+        UNAUTHORIZED
+    );
+    conn.closed().await;
+    let mut conn = dial_hooked(&env, bump(&count)).await;
+    assert_eq!(
+        conn.call(json!({"proof":"x"})).await.to_string(),
+        UNAUTHORIZED
+    );
+    conn.closed().await;
+    assert!(count.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
