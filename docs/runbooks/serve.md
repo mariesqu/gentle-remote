@@ -2,7 +2,7 @@
 
 `gentle-remote serve` is the host's foreground command for phones that are already paired. It connects out to the relay, lets only activated devices in, and answers `host.info` (the signed registry head). Every other request is refused as `unauthorized`. It opens no inbound port and never asks for the registry passphrase: it only reads the registry, so there is no signer file.
 
-Run it after [`pair`](pair.md), in a terminal you keep open.
+Run it after [`pair`](pair.md), in a terminal you keep open. To remove a phone while it runs, use [`revoke`](revoke.md): `serve` notices the change on its next check, closes the phone's connection and revokes its relay credential.
 
 ```sh
 gentle-remote serve \

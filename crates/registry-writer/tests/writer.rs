@@ -273,6 +273,50 @@ fn revoke_removes_the_device_and_changes_the_digest() {
 }
 
 #[test]
+fn revoke_leaves_the_other_devices_unchanged_and_refuses_a_stale_head() {
+    let (_d, path) = paths();
+    let gate = Gate::new();
+    let mut w = genesis(&gate, &path);
+    let (a, b, c) = (phone("a"), phone("b"), phone("c"));
+    for p in [&a, &b] {
+        w.apply(Change::Pair(p.clone())).unwrap();
+    }
+    let seen = {
+        let head = load(&path).unwrap().head;
+        (head.counter(), *head.digest())
+    };
+    // Another change lands after the head was read: the revocation built on it is refused.
+    w.apply(Change::Pair(c.clone())).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let calls = gate.calls.get();
+    let err = w
+        .apply_if_head_equals(
+            Change::Revoke(a.device().approval_key.clone()),
+            seen,
+            || true,
+        )
+        .unwrap_err();
+    assert!(matches!(err, WriterError::Conflict), "{err:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(gate.calls.get(), calls, "refused before signing");
+
+    let now = load(&path).unwrap().head;
+    let head = (now.counter(), *now.digest());
+    let applied = w
+        .apply_if_head_equals(
+            Change::Revoke(a.device().approval_key.clone()),
+            head,
+            || true,
+        )
+        .unwrap();
+    let loaded = load(&path).unwrap();
+    let mut expected = vec![b, c];
+    expected.sort_by_key(|d| Sha256::digest(d.device().approval_key.as_bytes()).to_vec());
+    assert_eq!(loaded.devices.devices(), expected.as_slice());
+    assert_eq!(verify_chain(&loaded.records).unwrap(), applied.head);
+}
+
+#[test]
 fn set_allowlist_replaces_the_list_sorted_and_refuses_bad_names() {
     let (_d, path) = paths();
     let gate = Gate::new();
