@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use common::{TempDir, accept_on, bind_in, event};
 use gentle_remote_shell_client::{
     DirStatus, Limits, SessionState, SessionSummary, checked_socket_dir, current_uid,
-    default_agent_dir, discover_in, scan_in, socket_dir,
+    default_agent_dir, discover_in, display_cwd, folder_name, scan_in, scan_in_with_home,
+    socket_dir,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
@@ -32,6 +33,35 @@ fn live(dir: &Path, name: &str, id: &str, working: bool, question: bool) -> Join
         conn.try_send(&marker).await;
         tokio::time::sleep(Duration::from_secs(2)).await;
     })
+}
+
+/// `live`, with extra hello fields (the bridge's session metadata) merged into both hello frames.
+fn live_meta(dir: &Path, name: &str, id: &str, working: bool, extra: Value) -> JoinHandle<()> {
+    let (listener, sock, secret) = bind_in(dir, name);
+    let id = id.to_owned();
+    tokio::spawn(async move {
+        let mut conn = accept_on(&listener, &sock, secret).await;
+        conn.handshake_with(1, 1, move |frame: &mut Value| {
+            frame["sessionId"] = json!(id.as_str());
+            frame["working"] = json!(working);
+            for (key, value) in extra.as_object().unwrap() {
+                frame[key] = value.clone();
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+}
+
+async fn scan_home(dir: &Path) -> Vec<SessionSummary> {
+    scan_in_with_home(
+        dir,
+        Limits::default(),
+        current_uid(),
+        Some(PathBuf::from("/home/u")),
+    )
+    .await
+    .sessions
 }
 
 fn summary(id: &str, state: SessionState, pending: u32) -> SessionSummary {
@@ -64,6 +94,135 @@ async fn two_live_sessions_are_mapped_from_their_hello() {
             summary("gamma", SessionState::Idle, 0),
         ]
     );
+}
+
+#[tokio::test]
+async fn the_bridge_metadata_is_mapped_with_the_home_directory_shown_as_a_tilde() {
+    let dir = TempDir::new();
+    let _a = live_meta(
+        dir.path(),
+        "s-a.sock",
+        "alpha",
+        false,
+        json!({"cwd": "/home/u/proj/app", "title": "Fix login", "lastActivityMs": 1234}),
+    );
+    let found = scan_home(dir.path()).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].title_or_folder.as_deref(), Some("Fix login"));
+    assert_eq!(found[0].cwd_display.as_deref(), Some("~/proj/app"));
+    assert_eq!(found[0].last_activity_ms, Some(1234));
+}
+
+#[tokio::test]
+async fn without_a_title_the_folder_name_is_used() {
+    let dir = TempDir::new();
+    let _a = live_meta(
+        dir.path(),
+        "s-a.sock",
+        "alpha",
+        false,
+        json!({"cwd": "/srv/other/app/", "lastActivityMs": 5}),
+    );
+    let found = scan_home(dir.path()).await;
+    assert_eq!(found[0].title_or_folder.as_deref(), Some("app"));
+    assert_eq!(found[0].cwd_display.as_deref(), Some("/srv/other/app/"));
+}
+
+#[tokio::test]
+async fn an_older_bridge_hello_without_the_fields_still_maps_with_nulls() {
+    let dir = TempDir::new();
+    let _a = live_meta(dir.path(), "s-a.sock", "alpha", true, json!({}));
+    assert_eq!(
+        scan_home(dir.path()).await,
+        [summary("alpha", SessionState::Working, 0)]
+    );
+}
+
+#[tokio::test]
+async fn a_cwd_or_title_that_is_not_plain_is_left_out() {
+    let dir = TempDir::new();
+    let _a = live_meta(
+        dir.path(),
+        "s-a.sock",
+        "alpha",
+        false,
+        json!({"cwd": "relative/dir", "title": "bad\u{1b}title"}),
+    );
+    let _b = live_meta(
+        dir.path(),
+        "s-b.sock",
+        "beta",
+        false,
+        json!({"cwd": "/x".repeat(600), "title": "", "lastActivityMs": 9}),
+    );
+    let found = scan_home(dir.path()).await;
+    let a = found.iter().find(|s| s.id == "alpha").unwrap();
+    assert_eq!((&a.title_or_folder, &a.cwd_display), (&None, &None));
+    let b = found.iter().find(|s| s.id == "beta").unwrap();
+    assert_eq!((&b.title_or_folder, &b.cwd_display), (&None, &None));
+    assert_eq!(b.last_activity_ms, Some(9));
+}
+
+#[tokio::test]
+async fn within_a_state_the_most_recent_activity_comes_first_and_unknown_activity_last() {
+    let dir = TempDir::new();
+    let _a = live_meta(
+        dir.path(),
+        "s-a.sock",
+        "a-old",
+        false,
+        json!({"lastActivityMs": 10}),
+    );
+    let _b = live_meta(
+        dir.path(),
+        "s-b.sock",
+        "b-new",
+        false,
+        json!({"lastActivityMs": 30}),
+    );
+    let _c = live_meta(dir.path(), "s-c.sock", "c-none", false, json!({}));
+    let _d = live_meta(
+        dir.path(),
+        "s-d.sock",
+        "d-tie",
+        false,
+        json!({"lastActivityMs": 30}),
+    );
+    // The state still dominates: a working session with old activity precedes every idle one.
+    let _e = live_meta(
+        dir.path(),
+        "s-e.sock",
+        "e-working",
+        true,
+        json!({"lastActivityMs": 1}),
+    );
+    assert_eq!(
+        ids(&scan_home(dir.path()).await),
+        ["e-working", "b-new", "d-tie", "a-old", "c-none"]
+    );
+}
+
+#[test]
+fn the_home_directory_is_shown_as_a_tilde_only_as_a_whole_path_prefix() {
+    let home = Some(Path::new("/home/u"));
+    assert_eq!(display_cwd("/home/u", home), "~");
+    assert_eq!(display_cwd("/home/u/", home), "~/");
+    assert_eq!(display_cwd("/home/u/a/b", home), "~/a/b");
+    assert_eq!(display_cwd("/home/u2/a", home), "/home/u2/a");
+    assert_eq!(display_cwd("/srv/home/u/a", home), "/srv/home/u/a");
+    assert_eq!(display_cwd("/home/u/a", None), "/home/u/a");
+    assert_eq!(display_cwd("/a", Some(Path::new("/"))), "/a");
+    assert_eq!(display_cwd("/a", Some(Path::new("relative"))), "/a");
+    assert_eq!(display_cwd("/home/u/a", Some(Path::new("/home/u/"))), "~/a");
+}
+
+#[test]
+fn the_folder_is_the_last_path_component() {
+    assert_eq!(folder_name("/a/b/app").as_deref(), Some("app"));
+    assert_eq!(folder_name("/a/b/app///").as_deref(), Some("app"));
+    assert_eq!(folder_name("/app").as_deref(), Some("app"));
+    assert_eq!(folder_name("/"), None);
+    assert_eq!(folder_name(""), None);
 }
 
 /// Sets a socket file's modification time, to order candidates deterministically.

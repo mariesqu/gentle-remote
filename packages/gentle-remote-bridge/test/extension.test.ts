@@ -17,7 +17,7 @@ class FakePi {
 	names(): string[] { return [...this.handlers.keys()]; }
 }
 
-interface Ctx { hasUI: boolean; mode: string; sessionManager: { getSessionId: () => string }; isIdle: () => boolean; ui: { notify: (message: string) => void } }
+interface Ctx { hasUI: boolean; mode: string; sessionManager: { getSessionId: () => string; getCwd?: () => string; getSessionName?: () => string | undefined }; isIdle: () => boolean; ui: { notify: (message: string) => void } }
 
 function setup(t: TestContext, options: { agentDir?: string; env?: NodeJS.ProcessEnv; failLifecycle?: boolean } = {}) {
 	const root = scratchDir("gre-");
@@ -187,4 +187,27 @@ test("a missed ui_prompt_end does not leave question_open stuck: agent_settled a
 	await pi.fire("session_start", { reason: "reload" }, c);
 	const again = await connect("s1");
 	assert.equal((await again.request({ cmd: "hello" })).question_open, false, "a new session starts with no open prompt");
+});
+
+test("the hello carries the session's cwd, name and last activity, and an older session manager still works", async (t) => {
+	const { pi, ctx, connect } = setup(t);
+	const c = ctx("s1", { sessionManager: { getSessionId: () => "s1", getCwd: () => "/work/app", getSessionName: () => "Fix login" } });
+	await pi.fire("session_start", { reason: "startup" }, c);
+	const client = await connect("s1");
+	const first = client.frames[0]!;
+	assert.deepEqual([first.cwd, first.title], ["/work/app", "Fix login"]);
+	assert.equal(typeof first.lastActivityMs, "number");
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	pi.fireSync("agent_start", {}, c);
+	await until("an event", () => client.events.length === 1);
+	assert.ok((await client.request({ cmd: "hello" })).lastActivityMs >= first.lastActivityMs);
+	// No getCwd/getSessionName at all (older host), and an unnamed session: both fields are omitted.
+	const bare = ctx("s2");
+	await pi.fire("session_start", { reason: "startup" }, bare);
+	const other = await connect("s2");
+	assert.ok(!("cwd" in other.frames[0]!) && !("title" in other.frames[0]!));
+	const unnamed = ctx("s3", { sessionManager: { getSessionId: () => "s3", getCwd: () => "/work/x", getSessionName: () => undefined } });
+	await pi.fire("session_start", { reason: "startup" }, unnamed);
+	const third = await connect("s3");
+	assert.deepEqual([third.frames[0]!.cwd, "title" in third.frames[0]!], ["/work/x", false]);
 });

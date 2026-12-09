@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { errorFrame, eventFrame, gapFrame, helloFrame, parseCommand, replayFrame } from "../src/protocol.ts";
+import { errorFrame, eventFrame, gapFrame, helloFrame, META_TEXT_MAX_BYTES, metaText, parseCommand, replayFrame } from "../src/protocol.ts";
 import { FIXTURE } from "./support.ts";
 
 const E = "00112233445566aa";
@@ -35,4 +35,35 @@ test("parseCommand echoes a string id on rejection and ignores non-string ids", 
 	assert.ok(!withId.ok && withId.error.id === "c9");
 	const badId = parseCommand(JSON.stringify({ id: { x: 1 }, cmd: 7 }));
 	assert.ok(!badId.ok && !("id" in badId.error));
+});
+
+const base = { epoch: E, rev: 0, oldestRev: 1, sessionId: "s", working: false, questionOpen: false };
+
+test("the hello carries cwd, title and lastActivityMs only when given, and stays golden without them", () => {
+	const frame = helloFrame({ ...base, cwd: "/work/app", title: "Fix login", lastActivityMs: 1_700_000_000_123 });
+	assert.deepEqual([frame.cwd, frame.title, frame.lastActivityMs], ["/work/app", "Fix login", 1_700_000_000_123]);
+	const bare = helloFrame(base);
+	for (const key of ["cwd", "title", "lastActivityMs"]) assert.ok(!(key in bare), key);
+	const partial = helloFrame({ ...base, cwd: "/work/app", title: "  ", lastActivityMs: Number.NaN });
+	for (const key of ["title", "lastActivityMs"]) assert.ok(!(key in partial), `${key} omitted when empty or not a finite non-negative integer`);
+});
+
+test("metaText replaces control characters and bounds the UTF-8 length without splitting a character", () => {
+	assert.equal(metaText("a\u0000b\nc\u001b[31md\u007fe\u0085f"), "a b c [31md e f");
+	assert.equal(metaText("  trimmed  "), "trimmed");
+	assert.equal(metaText(""), undefined);
+	assert.equal(metaText(42), undefined);
+	const long = metaText("x".repeat(5000))!;
+	assert.equal(Buffer.byteLength(long), META_TEXT_MAX_BYTES);
+	const wide = metaText("😀".repeat(1000))!;
+	assert.ok(Buffer.byteLength(wide) <= META_TEXT_MAX_BYTES);
+	assert.equal(wide, "😀".repeat(META_TEXT_MAX_BYTES / 4));
+	assert.ok(!wide.includes("\ufffd"));
+});
+
+test("the hello cwd must be absolute, and cwd and title are sanitized and bounded", () => {
+	assert.ok(!("cwd" in helloFrame({ ...base, cwd: "relative/dir" })));
+	const frame = helloFrame({ ...base, cwd: `/${"d".repeat(2000)}\n`, title: "t\u0007".repeat(1000) });
+	assert.ok(Buffer.byteLength(frame.cwd!) <= META_TEXT_MAX_BYTES && Buffer.byteLength(frame.title!) <= META_TEXT_MAX_BYTES);
+	assert.ok(!/[\u0000-\u001f\u007f]/.test(`${frame.cwd}${frame.title}`));
 });

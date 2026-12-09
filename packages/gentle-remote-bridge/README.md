@@ -19,10 +19,20 @@ Shared test vectors for both implementations: `docs/vectors/local-channel-handsh
 - Directory 0700, socket 0600, both owned by the user and never symlinks. A socket file is replaced only when it is ours and nobody listens on it; a live socket, a regular file or a symlink is refused (a bind or startup failure is reported through `ctx.ui.notify` and `console.error`, and the session keeps running without the bridge).
 
 ## Frames
-Server to client: `hello {epoch, rev, oldest_rev, sessionId, working, question_open}` (unsolicited once the ADR-0018 handshake completes, and again for a `hello` command), `event {epoch, rev, kind, data}` (kinds `message`, `tool_execution`, `agent`, `ui_prompt`, `session`), `replay {id, epoch, gap, frames}`, `gap {epoch, rev}` (live frames were dropped for a client that stopped reading), `error {id?, code, message}`.
+Server to client: `hello {epoch, rev, oldest_rev, sessionId, working, question_open, cwd?, title?, lastActivityMs?}` (unsolicited once the ADR-0018 handshake completes, and again for a `hello` command), `event {epoch, rev, kind, data}` (kinds `message`, `tool_execution`, `agent`, `ui_prompt`, `session`), `replay {id, epoch, gap, frames}`, `gap {epoch, rev}` (live frames were dropped for a client that stopped reading), `error {id?, code, message}`.
 Client to server: the three ADR-0018 auth frames first (`auth.init`, then `auth.proof`), then `{cmd:"hello", id}` and `{cmd:"replay", id, after, epoch?}`. Any other command is answered with `read_only` or `unknown_command`; before the handshake completes, anything but the expected auth frame closes the connection.
 
 Bounds: replay ring by bytes (default 2 MiB, max 4 MiB so a replay answer stays under the 8 MiB line cap); per-connection queued bytes (default 1 MiB, then live frames are dropped and a `gap` marker follows once the client drains; a single event is always sent when nothing else is queued); replay answers are bounded separately (twice the ring) so a legitimate replay never disconnects a healthy client, while a peer that keeps requesting replays without reading is still disconnected; 16 clients; commands up to 64 KiB. An event whose data cannot be serialised is sent as `{truncated:true}` and still takes its revision, so revisions stay contiguous.
+
+## Session metadata in the hello
+
+The three optional hello fields feed the phone's session list (`session.list`, see `docs/PROTOCOL.md`). Old clients ignore them and a hello without them stays valid.
+
+- `cwd`: the session's absolute working directory, from the host's `ctx.sessionManager.getCwd()`. Omitted when the host does not expose it or it is not absolute.
+- `title`: the session's display name, from `ctx.sessionManager.getSessionName()` (the name the user gave the session; absent when unnamed). Read at each hello, so a rename shows up.
+- `lastActivityMs`: epoch milliseconds of the most recent event the bridge emitted for this session, starting at socket open. The host API has no session timestamp, so the bridge keeps its own.
+
+`cwd` and `title` are single-line (control characters become spaces), trimmed and cut to 512 bytes of UTF-8 without splitting a character. No transcript content is ever in the hello.
 
 ## What leaves the extension
 Message text, tool arguments and prompt titles pass through `src/redact.ts` before they are streamed: private key blocks, bearer/basic tokens, JWTs, common API token prefixes, AWS access key ids, credentials in URLs and `password=`/`secret=`/`token=`/`api_key=` style assignments are replaced by `[REDACTED]`, then the text is clipped (never splitting a UTF-16 surrogate pair). **This is best effort and not a security boundary**: a secret with no recognisable shape passes through. The full redaction policy (what mobile may see, per-tool rules) is decided in EPIC-5; until then everything on the stream is treated as sensitive and must stay inside the end-to-end encrypted channel. Golden frames: `crates/protocol/fixtures/frames.json`, shared with the Rust crates.

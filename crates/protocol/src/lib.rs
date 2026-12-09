@@ -34,6 +34,19 @@ pub struct Hello {
     pub session_id: String,
     pub working: bool,
     pub question_open: bool,
+    /// The session's absolute working directory. Optional: an older bridge omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The session's display name, when it has one. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Epoch milliseconds of the most recent event the bridge observed. Optional.
+    #[serde(
+        default,
+        rename = "lastActivityMs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_activity_ms: Option<u64>,
 }
 
 /// One ordered session event. `rev` increments by exactly one within an `epoch`.

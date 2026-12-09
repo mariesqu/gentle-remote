@@ -38,7 +38,7 @@ const CLOSE_GRACE_MS = 500;
 /** Commands that exist later (M2) and are refused in the read-only M1 stream. */
 const MUTATING = new Set(["prompt", "steer", "abort", "permission.resolve"]);
 
-export interface SessionState { working: boolean; questionOpen: boolean }
+export interface SessionState { working: boolean; questionOpen: boolean; cwd?: string; title?: string }
 
 export interface BridgeServerOptions {
 	sockPath: string;
@@ -54,6 +54,8 @@ export interface BridgeServerOptions {
 	lockWaitMs?: number;
 	/** The ADR-0018 auth deadline counted from the accept (default 2000 ms); tests shorten it. */
 	authDeadlineMs?: number;
+	/** Wall clock in epoch ms for `lastActivityMs` (default `Date.now`); tests inject one. */
+	clock?: () => number;
 	/** Test seam for the monotonic clock of the auth deadline (default `performance.now`). */
 	now?: () => number;
 	/** Test seam for the secret write, returning the byte count like `fs.writeSync` (default: `fs.writeSync`). */
@@ -82,6 +84,8 @@ export class BridgeServer {
 	private readonly secretPath: string;
 	private readonly authDeadlineMs: number;
 	private readonly now: () => number;
+	private readonly clock: () => number;
+	private lastActivityMs: number;
 	private revision = 0;
 	private closed = false;
 	private dropped = 0;
@@ -100,6 +104,8 @@ export class BridgeServer {
 		this.secretPath = secretPath;
 		this.authDeadlineMs = resolveAuthDeadlineMs(options.authDeadlineMs);
 		this.now = options.now ?? performance.now.bind(performance);
+		this.clock = options.clock ?? Date.now;
+		this.lastActivityMs = this.clock();
 		this.options = {
 			...options,
 			ringMaxBytes: Math.min(options.ringMaxBytes ?? DEFAULT_RING_BYTES, MAX_RING_BYTES),
@@ -153,6 +159,7 @@ export class BridgeServer {
 	/** Appends one event to the stream. Returns its revision, or undefined once closed. */
 	emit(kind: EventKind, data: Record<string, unknown>): number | undefined {
 		if (this.closed) return undefined;
+		this.lastActivityMs = this.clock();
 		const rev = this.revision + 1;
 		const truncated: Record<string, unknown> = { truncated: true };
 		let body: EventBody = { epoch: this.epoch, rev, kind, data };
@@ -256,7 +263,7 @@ export class BridgeServer {
 	private hello(id?: string) {
 		let state: SessionState = { working: false, questionOpen: false };
 		try { state = this.options.state?.() ?? state; } catch { /* a stale ctx must not break hello */ }
-		return helloFrame({ id, epoch: this.epoch, rev: this.revision, oldestRev: this.oldestRev, sessionId: this.sessionId, working: state.working, questionOpen: state.questionOpen });
+		return helloFrame({ id, epoch: this.epoch, rev: this.revision, oldestRev: this.oldestRev, sessionId: this.sessionId, working: state.working, questionOpen: state.questionOpen, cwd: state.cwd, title: state.title, lastActivityMs: this.lastActivityMs });
 	}
 
 	private handle(client: Client, line: string): void {
