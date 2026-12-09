@@ -22,7 +22,8 @@ pub use client::{Client, Config, Item};
 pub use discover::{
     DirStatus, Limits, MAX_CANDIDATES, MAX_SESSIONS, SESSION_TIMEOUT, Scan, SessionState,
     SessionSummary, TOTAL_TIMEOUT, checked_socket_dir, default_agent_dir, discover_in, display_cwd,
-    folder_name, scan_in, scan_in_with_home, scan_sessions, session_socket_dir, socket_dir,
+    folder_name, open_session, scan_in, scan_in_with_home, scan_sessions, session_socket_dir,
+    socket_dir,
 };
 pub use error::Error;
 pub use guard::{check_peer, check_socket_file, current_uid, read_secret, secret_and_channel};

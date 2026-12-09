@@ -56,10 +56,14 @@ use crate::{
     pair_session::{recv, send},
     pair_wire::Request,
     sessions::{self, NoSessions, SessionSource},
+    subscribe::{NoFeeds, SessionFeeds, Subscriptions},
 };
 
 /// The read-only session list method (T10). Provisional, like the rest of this wire.
 pub const METHOD_SESSION_LIST: &str = "session.list";
+/// The read-only session event stream (T11) and its end. Provisional.
+pub const METHOD_SESSION_SUBSCRIBE: &str = "session.subscribe";
+pub const METHOD_SESSION_UNSUBSCRIBE: &str = "session.unsubscribe";
 
 /// Concurrent phones, including those still in the handshake. A phone needs one connection;
 /// four leaves room for a reconnect overlapping its stale connection and bounds the work an
@@ -75,6 +79,15 @@ pub const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Close a connection that sends no request for this long.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// While a phone follows a session, a sealed `{"event":"keepalive"}` (provisional) is written
+/// whenever nothing was pushed or received for this long. The phone's reading it is not
+/// required, but the write is: a connection whose write cannot complete within `WRITE_TIMEOUT`
+/// is closed, so a phone that stopped reading is gone at most this plus `WRITE_TIMEOUT` later.
+/// A leg that is dead but still accepts bytes is ended by the transport's own timeouts, which
+/// these periodic writes make it notice. No WebSocket ping is used: the host cannot rely on the
+/// relay forwarding a pong.
+///
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Why a phone was refused. Each category is a static text; none carries peer data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +307,7 @@ pub struct Serve {
     host: Arc<HostIdentity>,
     state: Mutex<State>,
     sessions: Arc<dyn SessionSource>,
+    feeds: Arc<dyn SessionFeeds>,
     /// The last session-directory state reported, so a state is reported once until it changes.
     dir_status: Mutex<DirStatus>,
     slots: Arc<Semaphore>,
@@ -335,6 +349,17 @@ impl Serve {
         sessions: Arc<dyn SessionSource>,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, &'static str> {
+        Self::open_full(registry, host, sessions, Arc::new(NoFeeds), events)
+    }
+
+    /// `open_with`, and `session.subscribe` follows the sessions `feeds` opens.
+    pub fn open_full(
+        registry: PathBuf,
+        host: Arc<HostIdentity>,
+        sessions: Arc<dyn SessionSource>,
+        feeds: Arc<dyn SessionFeeds>,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, &'static str> {
         const INVALID: &str = "could not verify approved device registry";
         let (seen, bytes) = read_stamped(&registry).map_err(|_| INVALID)?;
         let (loaded, head) = load_head(&bytes).map_err(|_| INVALID)?;
@@ -354,6 +379,7 @@ impl Serve {
                 generation: 0,
             }),
             sessions,
+            feeds,
             dir_status: Mutex::new(DirStatus::Ready),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             next_id: AtomicU64::new(1),
@@ -595,13 +621,48 @@ impl Serve {
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
     {
+        // Dropping it, on any way out of this function, closes every feed.
+        let mut subs = Subscriptions::default();
         loop {
-            let frame = tokio::select! {
+            // A phone with nothing followed is closed when idle; one that follows a session has
+            // nothing to say for long stretches, so it gets a keepalive write instead, which the
+            // write deadline in `reply` turns into a close if the phone stopped reading.
+            let idle = subs.is_empty();
+            let wait = if idle {
+                IDLE_TIMEOUT
+            } else {
+                KEEPALIVE_INTERVAL
+            };
+            // Cancel safety: `recv` awaits only `data.next()`, which loses nothing when dropped
+            // (the WebSocket stream keeps its partial frame), and decrypts synchronously after a
+            // whole message arrived, so the opener's counter moves once per frame. Dropping it
+            // here, when a push or the timer wins the select, never drops or half-reads a frame.
+            // A request split across reads is the WebSocket stream's to hold: tungstenite keeps
+            // the bytes of an incomplete frame in its own buffer and yields a message only when
+            // whole, so a cancelled `next()` leaves them there. There is no test that splits one
+            // sealed frame across a push: the harness hands over whole `Message`s, so the byte
+            // level below them is not reachable from it; the 50-push interleave test covers
+            // the cancellations that the select does cause.
+            let request = tokio::select! {
                 biased;
                 () = token.cancelled() => return,
-                frame = timeout(IDLE_TIMEOUT, recv(data, open)) => frame,
+                frame = timeout(wait, recv(data, open)) => match frame {
+                    Ok(Ok(request)) => request,
+                    Err(_) if !idle => {
+                        if !self.reply(data, seal, token, json!({"event": "keepalive"})).await {
+                            return;
+                        }
+                        continue;
+                    }
+                    _ => return,
+                },
+                pushed = subs.next_push(), if !idle => {
+                    if !self.reply(data, seal, token, pushed).await {
+                        return;
+                    }
+                    continue;
+                }
             };
-            let Ok(Ok(request)) = frame else { return };
             // The head is set with the gate; it is missing only while everyone is denied, and
             // then this connection is already closed.
             let Some(head) = self.lock().head.clone() else {
@@ -629,6 +690,17 @@ impl Serve {
                     } else {
                         json!({"error":"invalid"})
                     }
+                }
+                Ok(Request { method, params }) if method == METHOD_SESSION_SUBSCRIBE => {
+                    // Read-only, and cut short when the device is removed meanwhile.
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => return,
+                        reply = subs.subscribe(&self.feeds, &params) => reply,
+                    }
+                }
+                Ok(Request { method, params }) if method == METHOD_SESSION_UNSUBSCRIBE => {
+                    subs.unsubscribe(&params)
                 }
                 _ => dispatch(&request, &head),
             };
@@ -726,7 +798,7 @@ fn dispatch(request: &[u8], head: &Head) -> Value {
     };
     let mut result = json!({
         "versions": ["serve-provisional-1"],
-        "features": [METHOD_SESSION_LIST],
+        "features": [METHOD_SESSION_LIST, METHOD_SESSION_SUBSCRIBE],
         "head": {"counter": head.counter, "digest": hex::encode(head.digest)},
     });
     if include_head {

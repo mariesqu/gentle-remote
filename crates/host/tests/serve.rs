@@ -1,6 +1,8 @@
 //! T38a: the serve core over real E2EE v2 handshakes on an in-memory channel (no relay).
 #[path = "../../e2ee/tests/support/connection_keys.rs"]
 mod connection_keys;
+#[path = "support/feeds.rs"]
+mod feeds;
 
 use std::{
     path::PathBuf,
@@ -9,13 +11,17 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use feeds::{FakeFeeds, FakeSession};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use gentle_remote_e2ee::{
     Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, Zeroizing,
     derive_session_keys,
 };
-use gentle_remote_host::serve::{ADMISSION_TIMEOUT, IDLE_TIMEOUT, Serve, WRITE_TIMEOUT};
+use gentle_remote_host::serve::{
+    ADMISSION_TIMEOUT, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, Serve, WRITE_TIMEOUT,
+};
 use gentle_remote_host::sessions::{BridgeSessions, Listing, NoSessions, SessionSource};
+use gentle_remote_host::subscribe::{MAX_EVENT_BYTES, NoFeeds, SessionFeeds, Since, Step};
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter, load};
@@ -85,6 +91,14 @@ impl Env {
     }
 
     fn with_sessions(sessions: Arc<dyn SessionSource>) -> Self {
+        Self::build(sessions, Arc::new(NoFeeds))
+    }
+
+    fn with_feeds(feeds: Arc<dyn SessionFeeds>) -> Self {
+        Self::build(Arc::new(NoSessions), feeds)
+    }
+
+    fn build(sessions: Arc<dyn SessionSource>, feeds: Arc<dyn SessionFeeds>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry");
         let signer = SoftwareSigner::generate();
@@ -92,7 +106,7 @@ impl Env {
         let host = Arc::new(HostIdentity::generate());
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();
-        let serve = Serve::open_with(path.clone(), host.clone(), sessions, move |event| {
+        let serve = Serve::open_full(path.clone(), host.clone(), sessions, feeds, move |event| {
             log.lock().unwrap().push(event.line());
         })
         .unwrap();
@@ -191,8 +205,24 @@ impl Conn {
 
     async fn call(&mut self, request: Value) -> Value {
         self.send_request(request).await;
-        let reply = self.ws.next().await.unwrap().unwrap().into_data();
-        serde_json::from_slice(&self.open.open(Kind::Binary, &reply).unwrap()).unwrap()
+        self.next_frame().await
+    }
+
+    /// The next sealed frame from the host, reply or pushed event.
+    async fn next_frame(&mut self) -> Value {
+        let frame = timeout(Duration::from_secs(10), self.ws.next())
+            .await
+            .expect("a frame in time")
+            .unwrap()
+            .unwrap()
+            .into_data();
+        serde_json::from_slice(&self.open.open(Kind::Binary, &frame).unwrap()).unwrap()
+    }
+
+    /// No frame arrives within a short time (the connection stays open).
+    async fn silent(&mut self) {
+        let next = timeout(Duration::from_millis(300), self.ws.next()).await;
+        assert!(next.is_err(), "an unexpected frame or close: {next:?}");
     }
 
     async fn prove(&mut self, key: &SigningKey, transcript: Option<[u8; 32]>) -> Value {
@@ -244,7 +274,7 @@ async fn an_activated_device_gets_host_info_with_the_registry_head() {
     let info = conn.call(json!({"method":"host.info"})).await;
     assert_eq!(
         info,
-        json!({"result":{"versions":["serve-provisional-1"],"features":["session.list"],"head":head}})
+        json!({"result":{"versions":["serve-provisional-1"],"features":["session.list","session.subscribe"],"head":head}})
     );
     let info = conn
         .call(json!({"method":"host.info","params":{"include_head":true}}))
@@ -264,7 +294,7 @@ async fn an_activated_device_gets_host_info_with_the_registry_head() {
     }
     // Any other method is refused, and the connection stays usable.
     assert_eq!(
-        conn.call(json!({"method":"session.subscribe"})).await,
+        conn.call(json!({"method":"session.history"})).await,
         json!({"error":"unauthorized"})
     );
     assert_eq!(
@@ -987,4 +1017,496 @@ async fn a_bad_first_frame_is_a_handshake_refusal() {
         .serve_connection(slot, Message::text("not a hello"), host_side)
         .await;
     assert_eq!(env.lines(), ["Phone refused: secure handshake rejected"]);
+}
+
+fn subscribe(id: &str) -> Value {
+    json!({"method":"session.subscribe","params":{"session_id":id}})
+}
+
+fn unsubscribe(id: &str) -> Value {
+    json!({"method":"session.unsubscribe","params":{"session_id":id}})
+}
+
+fn subscribed(epoch: &str, revision: u64) -> Value {
+    json!({"result":{"subscribed":true,"epoch":epoch,"revision":revision}})
+}
+
+fn snapshot(id: &str, epoch: &str, revision: u64) -> Value {
+    json!({"event":"session.resync","session_id":id,"epoch":epoch,"revision":revision,
+           "snapshot":{"working":true,"question_open":false}})
+}
+
+fn event(id: &str, epoch: &str, revision: u64) -> Value {
+    json!({"event":"session.event","session_id":id,"epoch":epoch,"revision":revision,
+           "payload":{"kind":"message","data":{"n":revision}}})
+}
+
+/// Waits (at most 5 s) until `done` holds.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    timeout(Duration::from_secs(5), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A paired, admitted phone on a host that follows `feeds`.
+async fn subscriber(feeds: &Arc<FakeFeeds>) -> (Env, Phone, Conn) {
+    let env = Env::with_feeds(feeds.clone());
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let conn = admitted(&env, &phone).await;
+    (env, phone, conn)
+}
+
+/// Subscribes to `id` (at `epoch`, `revision`) and takes the reply and the snapshot.
+async fn watch(conn: &mut Conn, id: &str, epoch: &str, revision: u64) {
+    assert_eq!(conn.call(subscribe(id)).await, subscribed(epoch, revision));
+    assert_eq!(conn.next_frame().await, snapshot(id, epoch, revision));
+}
+
+#[tokio::test]
+async fn a_subscription_streams_a_snapshot_then_ordered_events_with_epoch_and_revision() {
+    let feeds = FakeFeeds::new();
+    let s1: Arc<FakeSession> = feeds.session("s1", "e1", 3);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 3).await;
+    s1.event(4);
+    s1.event(5);
+    assert_eq!(conn.next_frame().await, event("s1", "e1", 4));
+    assert_eq!(conn.next_frame().await, event("s1", "e1", 5));
+    assert_eq!(s1.opens(), [None]);
+}
+
+#[tokio::test]
+async fn a_matching_since_replays_without_a_snapshot_and_a_stale_one_gets_a_resync() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let s2 = feeds.session("s2", "e1", 3);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    let since = |id: &str, epoch: &str| {
+        json!({"method":"session.subscribe",
+               "params":{"session_id":id,"since":{"epoch":epoch,"revision":3}}})
+    };
+    assert_eq!(conn.call(since("s1", "e1")).await, subscribed("e1", 3));
+    conn.silent().await;
+    s1.event(4);
+    assert_eq!(conn.next_frame().await, event("s1", "e1", 4));
+    assert_eq!(
+        s1.opens(),
+        [Some(Since {
+            epoch: "e1".into(),
+            revision: 3
+        })]
+    );
+    // Another epoch: the phone must rebuild.
+    assert_eq!(conn.call(since("s2", "zz")).await, subscribed("e1", 3));
+    assert_eq!(conn.next_frame().await, snapshot("s2", "e1", 3));
+    drop(s2);
+}
+
+#[tokio::test]
+async fn an_epoch_change_gives_a_resync_with_the_new_epoch() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 3).await;
+    s1.restart("e2", 0);
+    s1.push(Step::Reopen);
+    assert_eq!(conn.next_frame().await, snapshot("s1", "e2", 0));
+    s1.event(1);
+    assert_eq!(conn.next_frame().await, event("s1", "e2", 1));
+    // A resync the bridge itself reports is forwarded as it is.
+    s1.push(Step::Resync {
+        epoch: "e2".into(),
+        revision: 9,
+        snapshot: json!({"working":false,"question_open":true}),
+    });
+    assert_eq!(
+        conn.next_frame().await,
+        json!({"event":"session.resync","session_id":"s1","epoch":"e2","revision":9,
+               "snapshot":{"working":false,"question_open":true}})
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_session_is_not_found_and_bad_params_are_invalid_and_open_nothing() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let (env, phone, mut conn) = subscriber(&feeds).await;
+    assert_eq!(
+        conn.call(subscribe("nope")).await,
+        json!({"error":"not_found"})
+    );
+    for params in [
+        json!(null),
+        json!({}),
+        json!({"session_id":""}),
+        json!({"session_id":7}),
+        json!({"session_id":"s1","extra":1}),
+        json!({"session_id":"s1","since":{"epoch":"e1"}}),
+    ] {
+        let reply = conn
+            .call(json!({"method":"session.subscribe","params":params}))
+            .await;
+        assert_eq!(reply, json!({"error":"invalid"}), "{params}");
+    }
+    assert!(s1.opens().is_empty());
+    // Before admission it is refused like any other method, and opens nothing.
+    let mut early = dial(&env).await;
+    assert_eq!(early.call(subscribe("s1")).await.to_string(), UNAUTHORIZED);
+    early.closed().await;
+    assert!(s1.opens().is_empty());
+    drop(phone);
+}
+
+#[tokio::test]
+async fn a_device_revoked_mid_stream_gets_no_further_frame_and_its_feed_is_closed() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let (env, phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 3).await;
+    assert_eq!(s1.live(), 1);
+    env.apply(Change::Revoke(phone.approval.clone()));
+    env.serve.poll_registry();
+    s1.event(4);
+    conn.closed().await;
+    until("the feed is closed", || s1.live() == 0).await;
+}
+
+#[tokio::test]
+async fn unsubscribing_closes_the_feed_and_nothing_more_is_pushed() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 3).await;
+    assert_eq!(
+        conn.call(unsubscribe("s1")).await,
+        json!({"result":{"unsubscribed":true}})
+    );
+    until("the feed is closed", || s1.live() == 0).await;
+    s1.event(4);
+    // The next frame is the answer to this call, not a stray event.
+    let info = conn.call(json!({"method":"host.info"})).await;
+    assert!(info["result"]["head"].is_object(), "{info}");
+    assert_eq!(
+        conn.call(unsubscribe("s1")).await,
+        json!({"error":"not_found"})
+    );
+    assert_eq!(
+        conn.call(json!({"method":"session.unsubscribe"})).await,
+        json!({"error":"invalid"})
+    );
+}
+
+#[tokio::test]
+async fn a_phone_that_disconnects_closes_its_feeds() {
+    let feeds = FakeFeeds::new();
+    let (s1, s2) = (feeds.session("s1", "e1", 3), feeds.session("s2", "e1", 7));
+    let (env, phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 3).await;
+    watch(&mut conn, "s2", "e1", 7).await;
+    drop(conn.ws);
+    timeout(Duration::from_secs(5), conn.task)
+        .await
+        .unwrap()
+        .unwrap();
+    until("both feeds are closed", || s1.live() + s2.live() == 0).await;
+    assert_eq!(
+        env.lines().last().unwrap(),
+        &format!("Phone disconnected: {}", phone.prefix())
+    );
+}
+
+#[tokio::test]
+async fn a_phone_holds_at_most_four_subscriptions() {
+    let feeds = FakeFeeds::new();
+    let sessions: Vec<_> = (1..=5)
+        .map(|n| feeds.session(&format!("s{n}"), "e1", n))
+        .collect();
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    for n in 1..=4 {
+        watch(&mut conn, &format!("s{n}"), "e1", n).await;
+    }
+    assert_eq!(conn.call(subscribe("s5")).await, json!({"error":"busy"}));
+    assert!(sessions[4].opens().is_empty());
+    // Subscribing again to one it already follows replaces it; it is not a fifth.
+    watch(&mut conn, "s1", "e1", 1).await;
+    until("the replaced feed is closed", || sessions[0].live() == 1).await;
+    // Freeing one makes room.
+    assert_eq!(
+        conn.call(unsubscribe("s2")).await,
+        json!({"result":{"unsubscribed":true}})
+    );
+    watch(&mut conn, "s5", "e1", 5).await;
+}
+
+#[tokio::test]
+async fn a_phone_that_falls_behind_gets_one_resync_and_the_queue_stays_bounded() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 0);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 0).await;
+    // A burst far past the queue, with the phone reading nothing.
+    let pad = "x".repeat(8 * 1024);
+    for revision in 1..=700 {
+        s1.event_with(revision, json!({"pad": pad}));
+    }
+    let mut revisions = Vec::new();
+    let resync = loop {
+        let frame = conn.next_frame().await;
+        match frame["event"].as_str().unwrap() {
+            "session.event" => revisions.push(frame["revision"].as_u64().unwrap()),
+            "session.resync" => break frame,
+            other => panic!("unexpected {other}"),
+        }
+    };
+    // What arrived before the resync is in order from the start, and not everything arrived:
+    // the rest was dropped, not buffered.
+    assert!(revisions.iter().zip(1..).all(|(got, want)| *got == want));
+    assert!(revisions.len() < 700, "{}", revisions.len());
+    assert_eq!(resync["revision"], 700);
+    assert_eq!(resync["snapshot"], snapshot("s1", "e1", 700)["snapshot"]);
+    // The stream continues from the snapshot, with no second resync.
+    s1.event(701);
+    assert_eq!(conn.next_frame().await, event("s1", "e1", 701));
+    conn.silent().await;
+    assert_eq!(s1.opens(), [None, None]);
+    assert_eq!(s1.live(), 1);
+}
+
+#[tokio::test]
+async fn a_bridge_that_closes_gives_session_ended_and_frees_the_slot() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 3).await;
+    s1.end();
+    assert_eq!(
+        conn.next_frame().await,
+        json!({"event":"session.ended","session_id":"s1"})
+    );
+    until("the feed is closed", || s1.live() == 0).await;
+    assert_eq!(
+        conn.call(unsubscribe("s1")).await,
+        json!({"error":"not_found"})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_phone_with_a_subscription_gets_keepalives_and_the_idle_close_waits_for_none() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let (env, phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 3).await;
+    // Two intervals of silence from the bridge: two keepalives, and the phone stays.
+    tokio::time::sleep(KEEPALIVE_INTERVAL * 2 + Duration::from_secs(5)).await;
+    s1.event(4);
+    for _ in 0..2 {
+        assert_eq!(conn.next_frame().await, json!({"event":"keepalive"}));
+    }
+    assert_eq!(conn.next_frame().await, event("s1", "e1", 4));
+    // Once nothing is subscribed, the idle deadline applies again.
+    assert_eq!(
+        conn.call(unsubscribe("s1")).await,
+        json!({"result":{"unsubscribed":true}})
+    );
+    tokio::time::sleep(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    conn.closed().await;
+    assert_eq!(
+        env.lines(),
+        [
+            format!("Phone connected: {}", phone.prefix()),
+            format!("Phone disconnected: {}", phone.prefix())
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_phone_with_a_subscription_is_closed_within_about_seventy_seconds() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let env = Env::with_feeds(feeds.clone());
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    // The host's writes stop completing after the snapshot: a phone that stopped reading.
+    let hold = Arc::new(Hold::default());
+    let held = hold.clone();
+    let mut conn = dial_via(&env, move |inner| Held {
+        inner,
+        ready: 0,
+        stall: 4,
+        hold: held,
+    })
+    .await;
+    let reply = conn.prove(&phone.key, None).await;
+    assert_eq!(reply, json!({"result":{"status":"authenticated"}}));
+    watch(&mut conn, "s1", "e1", 3).await;
+    tokio::time::sleep(KEEPALIVE_INTERVAL - Duration::from_secs(1)).await;
+    assert!(!conn.task.is_finished(), "closed before the keepalive");
+    // The keepalive is written at 60 s and cannot be sent; the write deadline ends it at 70 s.
+    tokio::time::sleep(WRITE_TIMEOUT + Duration::from_secs(2)).await;
+    conn.closed().await;
+    assert!(
+        env.lines()
+            .contains(&"Phone connection closed: write timed out".to_owned())
+    );
+    until("the feed is closed", || s1.live() == 0).await;
+}
+
+#[tokio::test]
+async fn requests_and_pushes_interleave_without_losing_or_misreading_a_frame() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 0);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 0).await;
+    // 50 pushes with 10 list requests among them; every frame must open under the E2EE counter.
+    for round in 0..10u64 {
+        for n in 1..=5 {
+            s1.event(round * 5 + n);
+        }
+        conn.send_request(json!({"method":"session.list"})).await;
+        tokio::task::yield_now().await;
+    }
+    let (mut lists, mut revisions) = (0, Vec::new());
+    while lists < 10 || revisions.len() < 50 {
+        let frame = conn.next_frame().await;
+        if frame["event"] == "session.event" {
+            revisions.push(frame["revision"].as_u64().unwrap());
+        } else {
+            assert_eq!(frame, json!({"result":{"sessions":[]}}));
+            lists += 1;
+        }
+    }
+    assert_eq!(revisions, (1..=50).collect::<Vec<u64>>());
+    // The stream is still in step afterwards.
+    assert!(conn.call(json!({"method":"host.info"})).await["result"].is_object());
+}
+
+#[tokio::test]
+async fn an_event_over_the_cap_is_marked_truncated_without_payload_and_the_stream_goes_on() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 0);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 0).await;
+    s1.event_with(1, json!({"pad": "x".repeat(MAX_EVENT_BYTES)}));
+    s1.event(2);
+    assert_eq!(
+        conn.next_frame().await,
+        json!({"event":"session.event","session_id":"s1","epoch":"e1","revision":1,
+               "payload":null,"truncated":true})
+    );
+    assert_eq!(conn.next_frame().await, event("s1", "e1", 2));
+    assert_eq!(s1.opens(), [None]);
+}
+
+#[tokio::test]
+async fn the_byte_budget_forces_a_resync_long_before_the_frame_count_would() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 0);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 0).await;
+    // Ten events of about 900 KiB (each under the cap) are 9 MiB; only a few frames, far fewer
+    // than the frame bound, fit the budget of one subscription.
+    let pad = "x".repeat(900 * 1024);
+    for revision in 1..=10 {
+        s1.event_with(revision, json!({"pad": pad}));
+    }
+    let mut delivered = 0;
+    let resync = loop {
+        let frame = conn.next_frame().await;
+        match frame["event"].as_str().unwrap() {
+            "session.event" => delivered += 1,
+            "session.resync" => break frame,
+            other => panic!("unexpected {other}"),
+        }
+    };
+    assert!((1..10).contains(&delivered), "{delivered}");
+    assert_eq!(resync["revision"], 10);
+    s1.event(11);
+    assert_eq!(conn.next_frame().await, event("s1", "e1", 11));
+    conn.silent().await;
+    assert_eq!(s1.opens(), [None, None]);
+}
+
+#[tokio::test]
+async fn a_burst_on_one_session_does_not_resync_another() {
+    let feeds = FakeFeeds::new();
+    let (a, b) = (feeds.session("a", "e1", 0), feeds.session("b", "e1", 0));
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "a", "e1", 0).await;
+    watch(&mut conn, "b", "e1", 0).await;
+    let pad = "x".repeat(8 * 1024);
+    for revision in 1..=700 {
+        a.event_with(revision, json!({"pad": pad}));
+        if revision % 10 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    b.event(1);
+    let (mut a_resync, mut b_frames) = (false, Vec::new());
+    while !a_resync || b_frames.is_empty() {
+        let frame = conn.next_frame().await;
+        match (
+            frame["session_id"].as_str().unwrap(),
+            frame["event"].as_str().unwrap(),
+        ) {
+            ("a", "session.resync") => a_resync = true,
+            ("a", _) => {}
+            ("b", _) => b_frames.push(frame),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(b_frames, [event("b", "e1", 1)]);
+    // A reopens once per drain of its own share, never per event; B is never touched.
+    assert_eq!(b.opens().len(), 1);
+    assert!(a.opens().len() <= 4, "{}", a.opens().len());
+}
+
+#[tokio::test]
+async fn a_slow_phone_and_a_chatty_session_reopen_once_per_drain_not_per_event() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 0);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 0).await;
+    // Events of 400 KiB with the phone reading nothing: the share fills and cannot drain.
+    let pad = "x".repeat(400 * 1024);
+    for revision in 1..=30 {
+        s1.event_with(revision, json!({"pad": pad}));
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+    }
+    assert!(s1.opens().len() <= 2, "{}", s1.opens().len());
+    // The phone reads: one resync, from the latest revision, once the backlog is out.
+    let mut resyncs = Vec::new();
+    while resyncs.is_empty() {
+        let frame = conn.next_frame().await;
+        if frame["event"] == "session.resync" {
+            resyncs.push(frame["revision"].clone());
+        }
+    }
+    assert_eq!(resyncs, [json!(30)]);
+    conn.silent().await;
+    assert_eq!(s1.opens().len(), 2);
+}
+
+#[tokio::test]
+async fn a_session_that_is_gone_when_the_feed_reopens_ends_the_subscription() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 3).await;
+    feeds.remove("s1");
+    s1.push(Step::Reopen);
+    assert_eq!(
+        conn.next_frame().await,
+        json!({"event":"session.ended","session_id":"s1"})
+    );
+    until("the feed is closed", || s1.live() == 0).await;
+    assert_eq!(
+        conn.call(unsubscribe("s1")).await,
+        json!({"error":"not_found"})
+    );
 }

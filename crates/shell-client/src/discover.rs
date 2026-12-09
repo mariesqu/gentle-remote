@@ -352,6 +352,45 @@ pub async fn scan_in_with_home(
     }
 }
 
+/// Connects to the live session `id` in `dir`: the first candidate socket that passes every
+/// [`Client::connect`] check and whose hello names `id`. `None` when there is no such session, the
+/// directory is not a private directory of `uid`, or the search runs out of `limits.total`. A
+/// socket that fails a check is skipped exactly as in [`scan_in`], so it reads as not found. The
+/// other candidates' connections are dropped.
+pub async fn open_session(dir: &Path, id: &str, limits: Limits, uid: u32) -> Option<Client> {
+    if dir_status(dir, uid) != DirStatus::Ready {
+        return None;
+    }
+    let config = Config {
+        expected_uid: uid,
+        handshake_timeout: limits.per_session,
+        ..Config::default()
+    };
+    let paths = candidates(dir, limits.max_candidates);
+    let search = async {
+        let mut pending = paths.iter();
+        let mut tasks = JoinSet::new();
+        loop {
+            while tasks.len() < CONCURRENCY {
+                let Some(path) = pending.next() else { break };
+                let (path, config) = (path.clone(), config.clone());
+                tasks.spawn(async move {
+                    timeout(limits.per_session, Client::connect(&path, config))
+                        .await
+                        .ok()?
+                        .ok()
+                });
+            }
+            match tasks.join_next().await {
+                Some(Ok(Some(client))) if client.hello().session_id == id => return Some(client),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    };
+    timeout(limits.total, search).await.ok().flatten()
+}
+
 /// Whether `dir` is a plain directory of `uid` with mode 0700, the only kind that is scanned.
 fn dir_status(dir: &Path, uid: u32) -> DirStatus {
     match std::fs::symlink_metadata(dir) {
