@@ -21,6 +21,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
 };
 
 use gentle_remote_protocol::Hello;
@@ -261,54 +262,45 @@ struct Share {
     drained: Notify,
 }
 
-/// A frame for one subscription: the session, the subscription's serial (so a frame of a
-/// subscription that was since replaced or removed is dropped), the frame, and its share with
-/// the cost counted against it (`None` for the few control frames, which wait for room instead).
+/// A frame of one subscription and the cost counted against its share.
 struct Pushed {
-    session_id: String,
-    serial: u64,
     frame: Value,
-    share: Arc<Share>,
-    cost: Option<usize>,
+    cost: usize,
 }
 
-/// One subscription's way into the queue.
+/// One subscription's way into its own queue. Each subscription has a channel of its own, so
+/// removing one drops its queued frames at once and they can never crowd out another.
 struct Lane {
     session_id: String,
-    serial: u64,
     share: Arc<Share>,
     tx: mpsc::Sender<Pushed>,
 }
 
 enum Queued {
     Yes,
-    /// Over this subscription's share (or the queue is full of stale frames).
+    /// Over this subscription's share.
     Behind,
     Closed,
 }
 
-impl Lane {
-    fn pushed(&self, frame: Value, cost: Option<usize>) -> Pushed {
-        Pushed {
-            session_id: self.session_id.clone(),
-            serial: self.serial,
-            frame,
-            share: self.share.clone(),
-            cost,
-        }
-    }
+/// `frame` and its serialized size, measured once.
+fn sized(frame: Value) -> (Value, usize) {
+    let cost = frame.to_string().len();
+    (frame, cost)
+}
 
+impl Lane {
     /// A control frame (snapshot or end), counted against the share like any other.
     fn control(&self, frame: Value) -> Pushed {
-        let cost = frame.to_string().len();
+        let (frame, cost) = sized(frame);
         self.share.frames.fetch_add(1, Ordering::SeqCst);
         self.share.bytes.fetch_add(cost, Ordering::SeqCst);
-        self.pushed(frame, Some(cost))
+        Pushed { frame, cost }
     }
 
-    /// Queues `frame` if it fits this subscription's share; never waits.
-    fn enqueue(&self, frame: Value) -> Queued {
-        let cost = frame.to_string().len();
+    /// Queues `frame` (of serialized size `cost`) if it fits this subscription's share; never
+    /// waits.
+    fn enqueue(&self, frame: Value, cost: usize) -> Queued {
         let share = &self.share;
         if share.frames.load(Ordering::SeqCst) >= SHARE_FRAMES
             || share.bytes.load(Ordering::SeqCst) + cost > SHARE_BYTES
@@ -317,7 +309,7 @@ impl Lane {
         }
         share.frames.fetch_add(1, Ordering::SeqCst);
         share.bytes.fetch_add(cost, Ordering::SeqCst);
-        match self.tx.try_send(self.pushed(frame, Some(cost))) {
+        match self.tx.try_send(Pushed { frame, cost }) {
             Ok(()) => Queued::Yes,
             Err(error) => {
                 share.frames.fetch_sub(1, Ordering::SeqCst);
@@ -331,29 +323,22 @@ impl Lane {
     }
 }
 
-/// One phone's subscriptions: a task per session reads its feed into one bounded queue, and the
-/// connection writes what comes out of it. Dropping this aborts every task, which closes every
-/// feed, so a connection that ends for any reason (disconnect, revocation, reload) leaves no
-/// bridge connection behind.
-pub struct Subscriptions {
-    active: BTreeMap<String, (u64, AbortHandle)>,
-    tasks: JoinSet<()>,
-    serial: u64,
-    tx: mpsc::Sender<Pushed>,
+struct Sub {
+    abort: AbortHandle,
     rx: mpsc::Receiver<Pushed>,
+    share: Arc<Share>,
 }
 
-impl Default for Subscriptions {
-    fn default() -> Self {
-        let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
-        Self {
-            active: BTreeMap::new(),
-            tasks: JoinSet::new(),
-            serial: 0,
-            tx,
-            rx,
-        }
-    }
+/// One phone's subscriptions: a task per session reads its feed into that subscription's own
+/// bounded queue, and the connection writes what comes out of them in turn. Dropping this aborts
+/// every task, which closes every feed, so a connection that ends for any reason (disconnect,
+/// revocation, reload) leaves no bridge connection behind.
+#[derive(Default)]
+pub struct Subscriptions {
+    active: BTreeMap<String, Sub>,
+    tasks: JoinSet<()>,
+    /// Where the next [`Self::next_push`] starts looking, so a chatty session cannot starve the rest.
+    turn: usize,
 }
 
 impl Subscriptions {
@@ -385,15 +370,15 @@ impl Subscriptions {
         };
         let position = feed.position().clone();
         self.stop(&session_id);
-        self.serial += 1;
+        let (tx, rx) = mpsc::channel(QUEUE_FRAMES / MAX_SUBSCRIPTIONS);
+        let share = Arc::<Share>::default();
         let lane = Lane {
             session_id: session_id.clone(),
-            serial: self.serial,
-            share: Arc::default(),
-            tx: self.tx.clone(),
+            share: share.clone(),
+            tx,
         };
-        let handle = self.tasks.spawn(follow(feeds.clone(), lane, feed));
-        self.active.insert(session_id, (self.serial, handle));
+        let abort = self.tasks.spawn(follow(feeds.clone(), lane, feed));
+        self.active.insert(session_id, Sub { abort, rx, share });
         json!({"result": {"subscribed": true, "epoch": position.epoch,
                          "revision": position.revision}})
     }
@@ -413,35 +398,38 @@ impl Subscriptions {
     }
 
     fn stop(&mut self, session_id: &str) -> bool {
-        let Some((_, handle)) = self.active.remove(session_id) else {
+        let Some(sub) = self.active.remove(session_id) else {
             return false;
         };
-        handle.abort();
+        sub.abort.abort();
         true
     }
 
     /// The next frame of a current subscription. A `session.ended` also ends the subscription.
     /// Cancel safe.
     pub async fn next_push(&mut self) -> Value {
-        loop {
-            // The sender lives in `self`, so the queue never closes.
-            let Some(pushed) = self.rx.recv().await else {
-                return std::future::pending().await;
-            };
-            if let Some(cost) = pushed.cost {
-                pushed.share.frames.fetch_sub(1, Ordering::SeqCst);
-                pushed.share.bytes.fetch_sub(cost, Ordering::SeqCst);
-                pushed.share.drained.notify_waiters();
+        let (session_id, pushed, share) = std::future::poll_fn(|cx| {
+            let count = self.active.len();
+            for step in 0..count {
+                let at = (self.turn + step) % count;
+                let Some((id, sub)) = self.active.iter_mut().nth(at) else {
+                    break;
+                };
+                if let Poll::Ready(Some(pushed)) = sub.rx.poll_recv(cx) {
+                    self.turn = at + 1;
+                    return Poll::Ready((id.clone(), pushed, sub.share.clone()));
+                }
             }
-            let current = self.active.get(&pushed.session_id).map(|(s, _)| *s);
-            if current != Some(pushed.serial) {
-                continue;
-            }
-            if pushed.frame["event"] == "session.ended" {
-                self.active.remove(&pushed.session_id);
-            }
-            return pushed.frame;
+            Poll::Pending
+        })
+        .await;
+        share.frames.fetch_sub(1, Ordering::SeqCst);
+        share.bytes.fetch_sub(pushed.cost, Ordering::SeqCst);
+        share.drained.notify_waiters();
+        if pushed.frame["event"] == "session.ended" {
+            self.active.remove(&session_id);
         }
+        pushed.frame
     }
 }
 
@@ -471,25 +459,31 @@ async fn follow(feeds: Arc<dyn SessionFeeds>, lane: Lane, mut feed: Box<dyn Feed
                 revision,
                 payload,
             } => {
-                let frame = event_frame(&session_id, &epoch, revision, &payload);
-                Some(if frame.to_string().len() > MAX_EVENT_BYTES {
-                    truncated_frame(&session_id, &epoch, revision)
+                // Measured once; the size is the cost counted against the share.
+                let (frame, cost) = sized(event_frame(&session_id, &epoch, revision, &payload));
+                Some(if cost > MAX_EVENT_BYTES {
+                    sized(truncated_frame(&session_id, &epoch, revision))
                 } else {
-                    frame
+                    (frame, cost)
                 })
             }
             Step::Resync {
                 epoch,
                 revision,
                 snapshot,
-            } => Some(resync_frame(&session_id, &epoch, revision, &snapshot)),
+            } => Some(sized(resync_frame(
+                &session_id,
+                &epoch,
+                revision,
+                &snapshot,
+            ))),
             Step::Reopen => None,
             Step::Ended => {
                 let _ = lane.tx.send(lane.control(ended_frame(&session_id))).await;
                 return;
             }
         };
-        let behind = match frame.map(|frame| lane.enqueue(frame)) {
+        let behind = match frame.map(|(frame, cost)| lane.enqueue(frame, cost)) {
             Some(Queued::Yes) => false,
             Some(Queued::Closed) => return,
             Some(Queued::Behind) | None => true,
@@ -652,6 +646,104 @@ mod tests {
         BridgeFeeds::in_dir(dir.path().to_owned())
             .open(id, since)
             .await
+    }
+
+    /// A feed the test drives step by step.
+    struct Scripted {
+        rx: mpsc::UnboundedReceiver<Step>,
+        position: Position,
+    }
+
+    impl Feed for Scripted {
+        fn position(&self) -> &Position {
+            &self.position
+        }
+
+        fn next(&mut self) -> Pin<Box<dyn Future<Output = Step> + Send + '_>> {
+            Box::pin(async move { self.rx.recv().await.unwrap_or(Step::Ended) })
+        }
+    }
+
+    #[derive(Default)]
+    struct ScriptedFeeds(std::sync::Mutex<BTreeMap<String, mpsc::UnboundedSender<Step>>>);
+
+    impl ScriptedFeeds {
+        fn push(&self, id: &str, n: u64) {
+            let step = Step::Event {
+                epoch: "e".into(),
+                revision: n,
+                payload: json!({"kind":"message","data":{"n":n}}),
+            };
+            let _ = self.0.lock().unwrap()[id].send(step);
+        }
+    }
+
+    impl SessionFeeds for ScriptedFeeds {
+        fn open(&self, id: &str, _since: Option<Since>) -> Opening<'_> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.0.lock().unwrap().insert(id.into(), tx);
+            let snapshot = json!({"working":false,"question_open":false});
+            let position = Position {
+                epoch: "e".into(),
+                revision: 0,
+                snapshot: Some(snapshot),
+            };
+            Box::pin(std::future::ready(Ok(
+                Box::new(Scripted { rx, position }) as Box<dyn Feed>
+            )))
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_subscriptions_backlog_never_crowds_out_a_live_one() {
+        let feeds = Arc::new(ScriptedFeeds::default());
+        let dynamic: Arc<dyn SessionFeeds> = feeds.clone();
+        let mut subs = Subscriptions::default();
+        let params = |id: &str| json!({"session_id": id});
+        // "old" has a full backlog that nothing reads, and is then removed.
+        subs.subscribe(&dynamic, &params("old")).await;
+        for n in 1..SHARE_FRAMES as u64 {
+            feeds.push("old", n);
+        }
+        settle().await;
+        assert_eq!(
+            subs.unsubscribe(&params("old")),
+            json!({"result":{"unsubscribed":true}})
+        );
+        // Four live subscriptions each use their whole share: snapshot plus 62 events.
+        for id in ["a", "b", "c", "d"] {
+            let reply = subs.subscribe(&dynamic, &params(id)).await;
+            assert_eq!(reply["result"]["subscribed"], true, "{reply}");
+            for n in 1..SHARE_FRAMES as u64 {
+                feeds.push(id, n);
+            }
+        }
+        settle().await;
+        let mut seen: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        while let Ok(frame) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), subs.next_push()).await
+        {
+            let counts = seen
+                .entry(frame["session_id"].as_str().unwrap().to_owned())
+                .or_default();
+            match frame["event"].as_str().unwrap() {
+                "session.resync" => counts.0 += 1,
+                "session.event" => counts.1 += 1,
+                other => panic!("unexpected {other}"),
+            }
+        }
+        // Each got its snapshot once and every event: none was behind, none was reopened.
+        let all = |id| (id, (1, SHARE_FRAMES - 1));
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            ["a", "b", "c", "d"].map(|id| all(id.to_owned())).to_vec()
+        );
     }
 
     #[tokio::test]

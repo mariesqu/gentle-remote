@@ -637,6 +637,12 @@ impl Serve {
             // (the WebSocket stream keeps its partial frame), and decrypts synchronously after a
             // whole message arrived, so the opener's counter moves once per frame. Dropping it
             // here, when a push or the timer wins the select, never drops or half-reads a frame.
+            // A request split across reads is the WebSocket stream's to hold: tungstenite keeps
+            // the bytes of an incomplete frame in its own buffer and yields a message only when
+            // whole, so a cancelled `next()` leaves them there. There is no test that splits one
+            // sealed frame across a push: the harness hands over whole `Message`s, so the byte
+            // level below them is not reachable from it; the 50-push interleave test covers
+            // the cancellations that the select does cause.
             let request = tokio::select! {
                 biased;
                 () = token.cancelled() => return,
