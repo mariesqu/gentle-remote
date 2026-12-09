@@ -20,8 +20,9 @@ mod guard;
 pub use auth::{DOMAIN, MAC_BYTES, compute_mac};
 pub use client::{Client, Config, Item};
 pub use discover::{
-    Limits, MAX_CANDIDATES, MAX_SESSIONS, SESSION_TIMEOUT, SessionState, SessionSummary,
-    TOTAL_TIMEOUT, default_agent_dir, discover_in, discover_sessions, socket_dir,
+    DirStatus, Limits, MAX_CANDIDATES, MAX_SESSIONS, SESSION_TIMEOUT, Scan, SessionState,
+    SessionSummary, TOTAL_TIMEOUT, default_agent_dir, discover_in, scan_in, scan_sessions,
+    session_socket_dir, socket_dir,
 };
 pub use error::Error;
 pub use guard::{check_peer, check_socket_file, current_uid, read_secret, secret_and_channel};
