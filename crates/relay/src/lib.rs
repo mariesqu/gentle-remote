@@ -39,8 +39,8 @@ mod tls;
 pub use assign::{Assignment, assign, http_client};
 pub use backoff::BackoffConfig;
 pub use control::{
-    ActiveInfo, CloseReason, ControlConfig, ControlEvent, ControlSession, DataAttacher, DataSocket,
-    ResumeState, connect,
+    ActiveInfo, CloseReason, ControlConfig, ControlEvent, ControlHandle, ControlSession,
+    DataAttacher, DataSocket, InstallError, ResumeState, connect,
 };
 pub use identity::{HostIdentity, TokenError, TokenIdentity, TokenProvider};
 pub use origin::TransportPolicy;

@@ -13,6 +13,9 @@ registerHooks({
     if (name.startsWith('@orca-shared/')) return next(new URL(name.slice(13) + '.ts', shared).href, context)
     if (name === 'expo-modules-core') return next('data:text/javascript,export const requireNativeModule = () => globalThis.pairingKeys', context)
     if (name === '@react-native-async-storage/async-storage') return next('data:text/javascript,export default globalThis.pairingStorage', context)
+    if (name === 'expo-secure-store') {
+      return next('data:text/javascript,export const setItemAsync=(k,v)=>globalThis.pairingSecrets.set(k,v),getItemAsync=k=>globalThis.pairingSecrets.get(k),deleteItemAsync=k=>globalThis.pairingSecrets.remove(k)', context)
+    }
     if (name === 'expo-crypto') {
       return next('data:text/javascript,export { randomBytes as getRandomBytes } from "node:crypto"', context)
     }
@@ -255,14 +258,26 @@ globalThis.pairingKeys = {
   delete: async alias => { aliases.delete(alias) },
 }
 
-const activation = { result: { status: 'activated', head: { counter: 43, digest: '08'.repeat(32) } } }
+// The secure store stands in for expo-secure-store (Android Keystore-wrapped); it is not the journal.
+const secrets = new Map()
+globalThis.pairingSecrets = {
+  get: async key => secrets.get(key) ?? null,
+  set: async (key, value) => { secrets.set(key, value) },
+  remove: async key => { secrets.delete(key) },
+}
+const TOKEN = Buffer.alloc(32, 7).toString('base64url')
+const head = { counter: 43, digest: '08'.repeat(32) }
+const activation = { result: { status: 'activated', head, resume_token: TOKEN } }
+const withoutToken = { result: { status: 'activated', head } }
+const RECONNECT_LOST = '; reconnect unavailable, re-pair later'
 const confirmFailures = { declined: 'Host refused activation', retryCleanup: 'Restart the app to clear pending pairing keys' }
 const unconfirmed = 'Not confirmed — check the host; if it shows `Committed registry head`, the phone is paired. Otherwise re-pair.'
 const earlier = { conn: 'gr-conn-' + '1'.repeat(32), approve: 'gr-approve-' + '2'.repeat(32), state: 'activated' }
-for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'badFingerprint', 'software', 'retryCleanup', 'lost', 'silent', 'badFrame', 'declined', 'late', 'markerFails', 'slotsFail', 'unrecorded', 'killed', 'killedOne', 'corrupt', 'dropAfterRegister', 'protectFails', 'protectOne']) {
+for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'badFingerprint', 'software', 'retryCleanup', 'lost', 'silent', 'badFrame', 'declined', 'late', 'markerFails', 'slotsFail', 'unrecorded', 'killed', 'killedOne', 'corrupt', 'dropAfterRegister', 'protectFails', 'protectOne', 'noToken', 'badToken', 'secretFails']) {
   test(`attested registration: ${mode}`, async t => {
     const { pairWithHost, recoverPairingAliases } = await import('../src/pairing-registration.ts')
     let snapshot
+    secrets.clear()
     const requests = [], statuses = [], generated = [], deleted = []
     for (const [index, name, prefix] of [[0, 'generateConnection', 'conn'], [1, 'generateApproval', 'approve']]) {
       globalThis.pairingKeys[name] = async (alias, hex) => {
@@ -271,6 +286,8 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
         assert.equal(hex, challenges[index].toString('hex'))
         if (mode === 'software') throw { code: 'ERR_SOFTWARE_ONLY' }
         generated.push(alias)
+        // A token left under an alias that is later deleted must go with it.
+        if (prefix === 'conn' && (mode === 'declined' || mode === 'retryCleanup')) secrets.set(`gentle-resume-${alias}`, TOKEN)
         const key = fixtureKey(index)
         aliases.set(alias, key)
         return key
@@ -310,6 +327,8 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       late: () => { f.push(activation); f.hangup(1005) }, markerFails: () => f.push(activation), slotsFail: () => f.push(activation),
       retryCleanup: () => f.push(refusal), declined: () => f.push(refusal),
       badFrame: () => f.push({ result: { status: 'activated' } }), unrecorded: () => f.hangup(1005), killed: () => f.push(refusal),
+      noToken: () => f.push(withoutToken), badToken: () => f.push({ result: { ...activation.result, resume_token: 'short' } }),
+      secretFails: () => f.push(activation),
       killedOne: () => f.push(refusal), corrupt: () => f.push(activation),
     }[mode]
     // An earlier attempt died after `pending`: post-pending slots, no record. The host may have committed them.
@@ -342,6 +361,9 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       if (key.startsWith('gentle-pairing-pending-') && statuses.some(status => status.startsWith('awaiting host confirmation'))) throw new Error('storage detail')
       journal.delete(key)
     })
+    if (mode === 'secretFails') {
+      t.mock.method(globalThis.pairingSecrets, 'set', async () => { throw new Error('keystore detail') })
+    }
     const flow = pairWithHost(f.code, 'Fixture phone', status => {
       statuses.push(status)
       if (status.startsWith('awaiting host confirmation') && afterConfirm) setTimeout(afterConfirm, mode === 'late' ? 600 : 5)
@@ -362,7 +384,7 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       journal.clear()
     } else if (mode === 'markerFails' || mode === 'slotsFail' || mode === 'unrecorded') {
       // The host already trusts these keys: never delete them, whatever the local record does.
-      assert.deepEqual(await flow, { fingerprint, outcome: mode === 'unrecorded' ? 'unconfirmed' : 'activated' })
+      assert.deepEqual(await flow, { fingerprint, outcome: mode === 'unrecorded' ? 'unconfirmed' : 'activated', reconnect: mode !== 'unrecorded' })
       assert.deepEqual(statuses, [...prelude, mode === 'unrecorded' ? `${unconfirmed} (local record failed; keys kept)`
         : 'activated (local record failed; keys kept)'])
       assert.deepEqual(deleted, [])
@@ -385,9 +407,16 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       assert.equal(journal.has('gentle-pairing-paired'), false)
       assert.equal(await recoverPairingAliases(), true)
       assert.equal(journal.size, 0)
-    } else if (mode === 'activated' || mode === 'late' || mode === 'corrupt') {
-      assert.deepEqual(await flow, { fingerprint, outcome: 'activated' })
-      assert.deepEqual(statuses, [...prelude, `activated (head 43, digest ${'08'.repeat(4)})`])
+    } else if (['activated', 'late', 'corrupt', 'noToken', 'secretFails'].includes(mode)) {
+      // Without a stored token the pairing still activates, and the result says reconnecting is unavailable.
+      const reconnect = !['noToken', 'secretFails'].includes(mode)
+      assert.deepEqual(await flow, { fingerprint, outcome: 'activated', reconnect })
+      assert.deepEqual(statuses, [...prelude, `activated (head 43, digest ${'08'.repeat(4)})${reconnect ? '' : RECONNECT_LOST}`])
+      const { resumeTokenFor } = await import('../src/resume-credential.ts')
+      assert.equal(await resumeTokenFor(generated[0]), reconnect ? TOKEN : null)
+      // The token lives only in the secure store, keyed by the connection alias; never in the marker or slots.
+      assert.deepEqual([...secrets.keys()], reconnect ? [`gentle-resume-${generated[0]}`] : [])
+      assert.ok(![...journal.values()].some(value => value.includes(TOKEN)))
       assert.deepEqual(deleted, [])
       assert.equal(aliases.size, 2)
       // Pending slots are cleared; the only record is a marker holding aliases and head, no key material.
@@ -401,11 +430,14 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       assert.equal(aliases.size, 2)
       aliases.clear() // Kept keys must not leak into later cases.
       journal.clear()
-    } else if (['lost', 'silent', 'badFrame', 'badFingerprint', 'dropAfterRegister'].includes(mode)) {
+    } else if (['lost', 'silent', 'badFrame', 'badFingerprint', 'dropAfterRegister', 'badToken'].includes(mode)) {
       // Ambiguous: the host may have committed, so keep both keys as `unconfirmed`. A malformed or
       // missing reply to `register` does not prove the host refused, and has no fingerprint to return.
       const early = mode === 'badFingerprint' || mode === 'dropAfterRegister'
-      assert.deepEqual(await flow, { fingerprint: early ? null : fingerprint, outcome: 'unconfirmed' })
+      // A malformed token is a malformed activation: the host may have committed, so keys are kept
+      // as `unconfirmed` and nothing is stored (the same rule as any malformed activation frame).
+      assert.deepEqual(await flow, { fingerprint: early ? null : fingerprint, outcome: 'unconfirmed', reconnect: false })
+      assert.equal(secrets.size, 0)
       assert.deepEqual(statuses, [...(early ? prelude.slice(0, 2) : prelude), unconfirmed])
       if (mode === 'dropAfterRegister') {
         for (const slot of ['conn', 'approve']) assert.equal(JSON.parse(snapshot.get(`gentle-pairing-pending-${slot}`)).phase, 'post-pending')
@@ -428,7 +460,10 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
     } else if (mode in confirmFailures) {
       await assert.rejects(flow, { message: confirmFailures[mode] })
       assert.deepEqual(statuses, prelude)
-      if (mode === 'declined') assert.deepEqual(deleted.sort(), [...generated].sort())
+      if (mode === 'declined') {
+        assert.deepEqual(deleted.sort(), [...generated].sort())
+        assert.equal(secrets.size, 0, 'abandoning a pairing removes a token stored under its alias')
+      }
       if (mode === 'retryCleanup') {
         assert.deepEqual([...aliases.keys()], [generated[0]])
         assert.deepEqual([...journal.values()], [generated[0]])
@@ -455,6 +490,17 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
     assert.equal(journal.size, 0)
   })
 }
+
+test('removeResumeToken forgets a stored token and tolerates a missing one', async () => {
+  const { storeResumeToken, resumeTokenFor, removeResumeToken } = await import('../src/resume-credential.ts')
+  secrets.clear()
+  await storeResumeToken('gr-conn-a', TOKEN)
+  assert.equal(await resumeTokenFor('gr-conn-a'), TOKEN)
+  await removeResumeToken('gr-conn-a')
+  assert.equal(await resumeTokenFor('gr-conn-a'), null)
+  await removeResumeToken('gr-conn-a')
+  assert.equal(secrets.size, 0)
+})
 
 test('a wire error recorded before the unsolicited frame is still surfaced', async () => {
   const f = fixture()

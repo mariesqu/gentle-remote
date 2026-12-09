@@ -1,5 +1,6 @@
 //! Control WebSocket: `host-hello`, host proof, `host-hello-ack`, heartbeat and auth-refresh.
 use std::{
+    collections::VecDeque,
     fmt,
     future::Future,
     pin::Pin,
@@ -13,7 +14,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{net::TcpStream, time::Instant};
+use tokio::{net::TcpStream, sync::mpsc, time::Instant};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
@@ -176,6 +177,12 @@ pub struct ControlSession<P> {
     active: ActiveInfo,
     resume: Option<ResumeState>,
     rebound: bool,
+    /// Frames an install read while waiting for its answer; `next_event` returns them first.
+    backlog: VecDeque<Value>,
+    handle: ControlHandle,
+    commands: mpsc::UnboundedReceiver<Value>,
+    /// A command taken off `commands` and not yet fully sent.
+    outgoing: Option<Value>,
     next_refresh: Instant,
     /// When the current token was last used (dial or refresh); paces refreshes of short-TTL tokens.
     last_token_at: Instant,
@@ -185,6 +192,57 @@ pub struct ControlSession<P> {
     /// The shortest token lifetime the floor-above-lifetime warning was logged for.
     floor_warned_for: Option<Duration>,
     last_rx: Instant,
+}
+
+fn random_id() -> Result<String, RelayError> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| RelayError::Protocol("randomness unavailable"))?;
+    Ok(URL_SAFE_NO_PAD.encode(b))
+}
+
+/// Why a resume credential could not be installed. Never carries relay text: a refusal names
+/// its code only when it is one of the relay's own known codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallError {
+    Timeout,
+    Refused(Option<&'static str>),
+    Closed,
+}
+
+fn known_code(code: &str) -> Option<&'static str> {
+    [
+        "invalid_relay_basis",
+        "invalid_direct_authorization",
+        "current_hash_mismatch",
+        "rate_limit_exceeded",
+        "authorization_expired",
+        "database_transient",
+        "control_operation_failed",
+        "unknown_control_message",
+    ]
+    .into_iter()
+    .find(|known| *known == code)
+}
+
+/// Sends control commands into a session that another task is polling.
+#[derive(Clone, Debug)]
+pub struct ControlHandle(mpsc::UnboundedSender<Value>);
+
+impl ControlHandle {
+    /// A handle and the queue its session drains (also usable to test a caller of `revoke_device`).
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<Value>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self(tx), rx)
+    }
+
+    /// Queue `device-revoke` for a relay device; returns its request ID. The relay answers
+    /// `device-revoked` (or `control-error`) with that ID. `None` when it could not be queued.
+    pub fn revoke_device(&self, relay_device_id: &str) -> Option<String> {
+        let req_id = random_id().ok()?;
+        let frame =
+            json!({"type": "device-revoke", "reqId": req_id, "relayDeviceId": relay_device_id});
+        self.0.send(frame).ok().map(|()| req_id)
+    }
 }
 
 type FetchFuture =
@@ -378,6 +436,7 @@ async fn dial<P: TokenProvider>(
     };
 
     let now = Instant::now();
+    let (handle, commands) = ControlHandle::channel();
     let mut session = ControlSession {
         ws,
         cell_url: assignment.cell_url.clone(),
@@ -392,6 +451,10 @@ async fn dial<P: TokenProvider>(
         }),
         active,
         rebound: false,
+        backlog: VecDeque::new(),
+        handle,
+        commands,
+        outgoing: None,
         next_refresh: now,
         last_token_at: now,
         fetch: None,
@@ -687,6 +750,60 @@ impl<P: TokenProvider> ControlSession<P> {
         self.ws.send(text_frame(v)).await.map_err(transport)
     }
 
+    /// Installs the hash of a phone's resume credential (`newResumeTokenHash`, the unpadded
+    /// base64url SHA-256 of the token text). The host's authenticated control session authorizes
+    /// it (`authenticated-direct`): the relay-basis alternative expires with the invite lease,
+    /// which the local confirmation can outlast. Replaces any current credential of the device.
+    /// Waits for the matching `device-credential-installed`. Every other frame that arrives
+    /// meanwhile (a `conn-open`, say) is kept and returned by the next `next_event`; a
+    /// `control-error` with no request ID cannot be matched to anything, so it fails the
+    /// install at once.
+    pub async fn install_resume_credential(
+        &mut self,
+        relay_device_id: &str,
+        token_hash: &str,
+        within: Duration,
+    ) -> Result<(), InstallError> {
+        let (req_id, direct_auth_id) = (
+            random_id().map_err(|_| InstallError::Closed)?,
+            random_id().map_err(|_| InstallError::Closed)?,
+        );
+        self.send(&json!({
+            "type": "device-credential-install", "v": 1, "reqId": req_id,
+            "relayDeviceId": relay_device_id, "newResumeTokenHash": token_hash,
+            "authorization": {"mode": "authenticated-direct", "directAuthId": direct_auth_id},
+        }))
+        .await
+        .map_err(|_| InstallError::Closed)?;
+        let answered = async {
+            loop {
+                match self.poll_event().await {
+                    ControlEvent::Message(v) => {
+                        let ours = v["reqId"] == req_id;
+                        match frame_type(&v) {
+                            "device-credential-installed" if ours => return Ok(()),
+                            "control-error" if ours || v.get("reqId").is_none() => {
+                                let code = v["code"].as_str().and_then(known_code);
+                                return Err(InstallError::Refused(code));
+                            }
+                            _ => self.backlog.push_back(v),
+                        }
+                    }
+                    ControlEvent::Closed(_) => return Err(InstallError::Closed),
+                }
+            }
+        };
+        tokio::time::timeout(within, answered)
+            .await
+            .map_err(|_| InstallError::Timeout)?
+    }
+
+    /// A cloneable sender for control commands that can be issued while another task polls
+    /// `next_event`; the session sends them in its own loop.
+    pub fn handle(&self) -> ControlHandle {
+        self.handle.clone()
+    }
+
     fn schedule_refresh(&mut self) {
         let wait = refresh_delay(
             self.identity.exp,
@@ -762,6 +879,13 @@ impl<P: TokenProvider> ControlSession<P> {
     /// cancellation, and returns the next frame the caller must handle. After `Closed` the session
     /// must not be polled again.
     pub async fn next_event(&mut self) -> ControlEvent {
+        match self.backlog.pop_front() {
+            Some(kept) => ControlEvent::Message(kept),
+            None => self.poll_event().await,
+        }
+    }
+
+    async fn poll_event(&mut self) -> ControlEvent {
         loop {
             let silence_at = self.last_rx + self.cfg.silence_timeout;
             let cancel = self.cancel.clone();
@@ -770,6 +894,24 @@ impl<P: TokenProvider> ControlSession<P> {
                 () = cancel.cancelled() => {
                     self.close_gracefully().await;
                     return ControlEvent::Closed(CloseReason::Cancelled);
+                }
+                // Cancel-safe: the command moves into `outgoing` with no await in between, and
+                // leaves it only after the send; a poll cancelled mid-send sends it again (at
+                // least once; a repeated `device-revoke` is harmless).
+                () = async {
+                    if self.outgoing.is_none() {
+                        match self.commands.recv().await {
+                            Some(frame) => self.outgoing = Some(frame),
+                            None => std::future::pending().await,
+                        }
+                    }
+                } => {
+                    if let Some(frame) = &self.outgoing {
+                        if let Err(e) = self.ws.send(text_frame(frame)).await {
+                            return ControlEvent::Closed(CloseReason::Transport(e.to_string()));
+                        }
+                        self.outgoing = None;
+                    }
                 }
                 () = tokio::time::sleep_until(self.next_refresh), if self.fetch.is_none() => {
                     self.start_fetch();
@@ -854,7 +996,12 @@ mod tests {
         let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
             .await
             .unwrap();
+        wrap(ws, cell_url)
+    }
+
+    fn wrap(ws: Ws, cell_url: String) -> ControlSession<NoTokens> {
         let now = Instant::now();
+        let (handle, commands) = ControlHandle::channel();
         ControlSession {
             ws,
             cell_url,
@@ -876,6 +1023,10 @@ mod tests {
             },
             resume: None,
             rebound: false,
+            backlog: VecDeque::new(),
+            handle,
+            commands,
+            outgoing: None,
             next_refresh: now,
             last_token_at: now,
             fetch: None,
@@ -1120,5 +1271,157 @@ mod tests {
         assert!(floor_warning_due(s(94), floor, Some(s(100))));
         // a much shorter one warns
         assert!(floor_warning_due(s(10), floor, Some(s(60))));
+    }
+
+    /// A relay that reads one control frame, sends it to the test, then sends each of `replies`
+    /// (a `$req` string is replaced by the frame's `reqId`).
+    async fn relay_answering(
+        replies: Vec<Value>,
+    ) -> (
+        ControlSession<NoTokens>,
+        tokio::sync::oneshot::Receiver<Value>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, frame) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                return;
+            };
+            let sent: Value = serde_json::from_str(text.as_str()).unwrap();
+            for mut reply in replies {
+                if reply["reqId"] == "$req" {
+                    reply["reqId"] = sent["reqId"].clone();
+                }
+                ws.send(text_frame(&reply)).await.unwrap();
+            }
+            let _ = seen.send(sent);
+            std::future::pending::<()>().await;
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        (wrap(ws, "http://127.0.0.1:1".into()), frame)
+    }
+
+    const HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[tokio::test]
+    async fn a_resume_credential_install_sends_the_contract_message_and_waits_for_its_answer() {
+        let (mut s, frame) = relay_answering(vec![
+            json!({"type":"device-credential-installed", "reqId":"someone-else", "v":1}),
+            json!({"type":"device-credential-installed", "reqId":"$req", "v":1}),
+        ])
+        .await;
+        s.install_resume_credential("dev-1", HASH, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let sent = frame.await.unwrap();
+        let (req, auth) = (sent["reqId"].as_str().unwrap(), &sent["authorization"]);
+        assert_eq!(
+            sent,
+            json!({
+                "type":"device-credential-install", "v":1, "reqId":req,
+                "relayDeviceId":"dev-1", "newResumeTokenHash":HASH,
+                "authorization":{"mode":"authenticated-direct", "directAuthId":auth["directAuthId"]},
+            })
+        );
+        assert!(!req.is_empty() && auth["directAuthId"].as_str().is_some_and(|d| d != req));
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_unanswered_resume_credential_install_is_an_error() {
+        let (mut s, _) = relay_answering(vec![
+            json!({"type":"control-error", "reqId":"$req", "code":"invalid_direct_authorization"}),
+        ])
+        .await;
+        let refused = s
+            .install_resume_credential("dev-1", HASH, Duration::from_secs(5))
+            .await;
+        assert_eq!(
+            refused,
+            Err(InstallError::Refused(Some("invalid_direct_authorization")))
+        );
+        // A code outside the known static set is not echoed.
+        let (mut s, _) = relay_answering(vec![
+            json!({"type":"control-error", "reqId":"$req", "code":"secret-detail"}),
+        ])
+        .await;
+        let unknown = s
+            .install_resume_credential("dev-1", HASH, Duration::from_secs(5))
+            .await;
+        assert_eq!(unknown, Err(InstallError::Refused(None)));
+        let (mut s, _) = relay_answering(vec![]).await;
+        let silent = s
+            .install_resume_credential("dev-1", HASH, Duration::from_millis(100))
+            .await;
+        assert_eq!(silent, Err(InstallError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn an_install_keeps_unrelated_frames_for_the_next_event() {
+        let (mut s, _) = relay_answering(vec![
+            json!({"type":"conn-open", "connId":"c1", "kind":"resume"}),
+            json!({"type":"device-credential-installed", "reqId":"$req", "v":1}),
+        ])
+        .await;
+        s.install_resume_credential("dev-1", HASH, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let ControlEvent::Message(kept) = s.next_event().await else {
+            panic!("the interleaved conn-open was dropped");
+        };
+        assert_eq!(kept["type"], "conn-open");
+        assert_eq!(kept["connId"], "c1");
+    }
+
+    #[tokio::test]
+    async fn a_control_error_without_a_request_id_fails_the_install_at_once() {
+        let (mut s, _) = relay_answering(vec![
+            json!({"type":"control-error", "code":"unknown_control_message"}),
+        ])
+        .await;
+        let started = Instant::now();
+        let failed = s
+            .install_resume_credential("dev-1", HASH, Duration::from_secs(30))
+            .await;
+        assert_eq!(
+            failed,
+            Err(InstallError::Refused(Some("unknown_control_message")))
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_command_taken_off_the_queue_survives_a_cancelled_poll() {
+        let (mut s, frame) =
+            relay_answering(vec![json!({"type":"device-revoked", "reqId":"$req"})]).await;
+        // What a poll cancelled mid-send leaves behind: the command is in the slot, not queued.
+        let lost = json!({"type":"device-revoke", "reqId":"r1", "relayDeviceId":"dev-1"});
+        s.outgoing = Some(lost.clone());
+        let ControlEvent::Message(answer) = s.next_event().await else {
+            panic!("control closed");
+        };
+        assert_eq!(answer, json!({"type":"device-revoked", "reqId":"r1"}));
+        assert_eq!(frame.await.unwrap(), lost);
+        assert!(s.outgoing.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_handle_revokes_a_device_while_the_session_is_polled() {
+        let (mut s, frame) =
+            relay_answering(vec![json!({"type":"device-revoked", "reqId":"$req"})]).await;
+        let handle = s.handle();
+        let req = handle.revoke_device("dev-1").unwrap();
+        let ControlEvent::Message(answer) = s.next_event().await else {
+            panic!("control closed");
+        };
+        assert_eq!(answer, json!({"type":"device-revoked", "reqId":req}));
+        assert_eq!(
+            frame.await.unwrap(),
+            json!({"type":"device-revoke", "reqId":req, "relayDeviceId":"dev-1"})
+        );
     }
 }
