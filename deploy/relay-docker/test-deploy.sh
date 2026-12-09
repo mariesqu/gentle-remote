@@ -110,7 +110,11 @@ mint_case() {
     case $3 in
         on) [[ $rc == 0 ]] && grep -q ' -f compose.yaml -f compose.mint.yaml config --format json$' "$calls" &&
             [[ $(grep -c '^    networks:' <<<"$issuer") == 2 ]] && grep -Fq 'networks: [private, traefik]' <<<"$issuer" &&
-            grep -Fq -- '-mint.rule=Host(' <<<"$issuer" && grep -Fq -- '-mint.middlewares=' <<<"$issuer" ;;
+            grep -Fq -- '-mint.rule=Host(' <<<"$issuer" &&
+            grep -Fq -- '-mint.middlewares=${ROUTER_PREFIX:-gentle-relay}-mint-inflight,${ROUTER_PREFIX:-gentle-relay}-mint-rate"' <<<"$issuer" &&
+            grep -Fq -- '-mint-inflight.inflightreq.amount=10"' <<<"$issuer" &&
+            grep -Fq -- '-mint-rate.ratelimit.average=10"' <<<"$issuer" &&
+            grep -Fq -- '-mint-rate.ratelimit.burst=20"' <<<"$issuer" ;;
         off) [[ $rc == 0 ]] && ! grep -q 'compose.mint.yaml' "$calls" &&
             [[ $(grep '^    networks:' <<<"$issuer") == '    networks: [private]' ]] &&
             ! grep -q 'traefik.http' <<<"$issuer" && grep -Fq 'traefik.enable=false' <<<"$issuer" ;;
@@ -125,6 +129,10 @@ mint_case single-quoted "ISSUER_MINT_ENABLED='true'" on
 mint_case crlf $'ISSUER_MINT_ENABLED=true\r' on
 mint_case spaced 'ISSUER_MINT_ENABLED = true # note' on
 mint_case quoted-false 'ISSUER_MINT_ENABLED="false"' off
+mint_case hash-no-space 'ISSUER_MINT_ENABLED=true#x' fail
+mint_case hash-after-space 'ISSUER_MINT_ENABLED=true # c' on
+mint_case hash-tab $'ISSUER_MINT_ENABLED=true\t# c' on
+mint_case spaces-around-equals 'ISSUER_MINT_ENABLED  =  false  # c' off
 mint_case capitalised ISSUER_MINT_ENABLED=True fail
 mint_case yes ISSUER_MINT_ENABLED=yes fail
 mint_case empty ISSUER_MINT_ENABLED= fail

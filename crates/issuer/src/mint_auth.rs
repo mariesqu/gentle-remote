@@ -10,6 +10,7 @@
 //! them to a static 401, 429 or 500 and never says why.
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroUsize,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -39,7 +40,13 @@ pub const NONCE_MIN_BYTES: usize = 16;
 pub const NONCE_MAX_BYTES: usize = 32;
 /// Mint requests handled at once (blocking work included); more are refused with a 429 before any
 /// parsing, so an unauthenticated flood cannot pile up in the blocking pool.
-pub const MAX_IN_FLIGHT_MINTS: usize = 32;
+pub const MAX_IN_FLIGHT_MINTS: NonZeroUsize = NonZeroUsize::new(32).expect("32 is not zero");
+/// What the caller logs, throttled, when it refuses for [`MAX_IN_FLIGHT_MINTS`]. Static.
+pub const BUSY_LOG: &str = "mint busy; refusing";
+/// `Retry-After` for a full nonce cache. The cache only drains after [`NONCE_TTL_SECS`], but a host
+/// that backs off that long would miss its token refresh margin (tokens last 300 s); a short wait
+/// just earns another cheap 429 until room returns.
+pub const CACHE_FULL_RETRY_AFTER_SECS: u64 = 30;
 /// Requests with a larger body are refused (413) before any of this runs.
 pub const MAX_BODY_BYTES: usize = 1024;
 /// Per host: a burst of 6, then one mint per 10 s.
@@ -73,7 +80,7 @@ impl MintError {
         match self {
             Self::RateLimited => Some(HOST_REFILL_SECS),
             Self::GlobalLimited => Some(GLOBAL_REFILL_SECS),
-            Self::CacheFull => Some(NONCE_TTL_SECS),
+            Self::CacheFull => Some(CACHE_FULL_RETRY_AFTER_SECS),
             Self::Unauthorized | Self::Internal => None,
         }
     }
