@@ -970,6 +970,7 @@ dependencies = [
  "gentle-remote-host-trust",
  "gentle-remote-issuer",
  "gentle-remote-pairing",
+ "gentle-remote-protocol",
  "gentle-remote-registration",
  "gentle-remote-registry-writer",
  "gentle-remote-relay",

@@ -12,6 +12,8 @@ mod common;
 
 #[path = "../../e2ee/tests/support/connection_keys.rs"]
 mod connection_keys;
+#[path = "support/feeds.rs"]
+mod feeds;
 
 use std::{
     os::unix::fs::PermissionsExt,
@@ -36,6 +38,8 @@ use gentle_remote_host::{
     revoke,
     serve::Serve,
     serve_run::{self, FileTokens, RelayLink},
+    sessions::NoSessions,
+    subscribe::{NoFeeds, SessionFeeds},
 };
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
@@ -145,6 +149,19 @@ impl Stage {
     /// `removed`: the phone is already out of the registry when `serve` starts, but its relay
     /// device is still recorded beside it (as after a `revoke` while `serve` was not running).
     async fn start_with(phone: &Phone, removed: bool) -> Option<Self> {
+        Self::start_full(phone, removed, Arc::new(NoFeeds)).await
+    }
+
+    /// `start`, with `serve` following the sessions of `feeds`.
+    async fn start_feeds(phone: &Phone, feeds: Arc<dyn SessionFeeds>) -> Option<Self> {
+        Self::start_full(phone, false, feeds).await
+    }
+
+    async fn start_full(
+        phone: &Phone,
+        removed: bool,
+        feeds: Arc<dyn SessionFeeds>,
+    ) -> Option<Self> {
         if let Some(why) = common::missing_prerequisite() {
             assert!(
                 common::skip_allowed(
@@ -196,10 +213,16 @@ impl Stage {
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let status = Arc::new(Mutex::new(Vec::new()));
-        let serve = Serve::open(registry.clone(), fx.identity.clone(), {
-            let events = events.clone();
-            move |event| events.lock().unwrap().push(event.line())
-        })
+        let serve = Serve::open_full(
+            registry.clone(),
+            fx.identity.clone(),
+            Arc::new(NoSessions),
+            feeds,
+            {
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event.line())
+            },
+        )
         .unwrap();
         let cancel = CancellationToken::new();
         // The loop's future is not `Send` (the control session is not `Sync`), so it runs on a
@@ -337,7 +360,12 @@ impl Conn {
             .seal(Kind::Binary, request.to_string().as_bytes())
             .unwrap();
         self.ws.send(Message::binary(frame)).await.unwrap();
-        let reply = within(15, "reply", self.ws.next()).await.unwrap().unwrap();
+        self.next_frame().await
+    }
+
+    /// The next sealed frame from the host, reply or pushed event.
+    async fn next_frame(&mut self) -> Value {
+        let reply = within(15, "frame", self.ws.next()).await.unwrap().unwrap();
         serde_json::from_slice(&self.open.open(Kind::Binary, &reply.into_data()).unwrap()).unwrap()
     }
 
@@ -382,20 +410,68 @@ async fn a_paired_phone_reconnects_through_the_relay_and_gets_host_info() {
     assert_eq!(head["counter"], 2, "{info}");
     assert_eq!(head["digest"].as_str().unwrap().len(), 64);
     assert!(info["result"]["head_record"].is_string());
-    assert_eq!(info["result"]["features"], json!(["session.list"]));
+    assert_eq!(
+        info["result"]["features"],
+        json!(["session.list", "session.subscribe"])
+    );
     // The stage serves no sessions, so the list is empty (the sources are tested in-memory).
     assert_eq!(
         conn.call(json!({"method":"session.list"})).await,
         json!({"result":{"sessions":[]}})
     );
     assert_eq!(
-        conn.call(json!({"method":"session.subscribe"})).await,
+        conn.call(json!({"method":"session.history"})).await,
         json!({"error":"unauthorized"})
     );
     assert_eq!(
         stage.events.lock().unwrap().clone(),
         [format!("Phone connected: {}", phone.prefix())]
     );
+    drop(conn);
+    stage.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn a_paired_phone_follows_a_session_through_the_relay_and_unsubscribing_closes_its_feed() {
+    let phone = Phone::new(1);
+    let feeds = feeds::FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 3);
+    let Some(stage) = Stage::start_feeds(&phone, feeds).await else {
+        return;
+    };
+    let mut conn = stage.connect().await;
+    assert_eq!(
+        conn.prove(&phone.key).await,
+        json!({"result":{"status":"authenticated"}})
+    );
+    let subscribe = json!({"method":"session.subscribe","params":{"session_id":"s1"}});
+    assert_eq!(
+        conn.call(subscribe).await,
+        json!({"result":{"subscribed":true,"epoch":"e1","revision":3}})
+    );
+    assert_eq!(
+        conn.next_frame().await,
+        json!({"event":"session.resync","session_id":"s1","epoch":"e1","revision":3,
+               "snapshot":{"working":true,"question_open":false}})
+    );
+    s1.event(4);
+    assert_eq!(
+        conn.next_frame().await,
+        json!({"event":"session.event","session_id":"s1","epoch":"e1","revision":4,
+               "payload":{"kind":"message","data":{"n":4}}})
+    );
+    let unsubscribe = json!({"method":"session.unsubscribe","params":{"session_id":"s1"}});
+    assert_eq!(
+        conn.call(unsubscribe).await,
+        json!({"result":{"unsubscribed":true}})
+    );
+    within(15, "the feed is closed", async {
+        while s1.live() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     drop(conn);
     stage.stop().await;
 }
