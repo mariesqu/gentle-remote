@@ -30,15 +30,37 @@ test("the socket is private: dir 0700, socket 0600, owned by this user, path und
 });
 
 test("a connection gets hello with epoch, rev, oldest_rev and sessionId; an explicit hello is answered with the same state", async (t) => {
-	const { server, sock } = await open(t, { state: () => ({ working: true, questionOpen: false }) });
+	const { server, sock } = await open(t, { state: () => ({ working: true, questionOpen: false }), clock: () => 1000 });
 	assert.match(server.epoch, /^[0-9a-f]{16}$/);
 	const client = await connect(t, sock);
 	const hello = client.frames[0]!;
-	assert.deepEqual(hello, { type: "hello", epoch: server.epoch, rev: 0, oldest_rev: 1, sessionId: "session-1", working: true, question_open: false });
+	assert.deepEqual(hello, { type: "hello", epoch: server.epoch, rev: 0, oldest_rev: 1, sessionId: "session-1", working: true, question_open: false, lastActivityMs: 1000 });
 	server.emit("agent", { state: "start" });
 	const again = await client.request({ cmd: "hello" });
 	assert.equal(again.type, "hello");
 	assert.deepEqual([again.epoch, again.rev, again.oldest_rev, again.sessionId], [server.epoch, 1, 1, "session-1"]);
+});
+
+test("the hello reports the cwd and title the session gives and the last event time, which advances on events", async (t) => {
+	let clock = 1000;
+	const { server, sock } = await open(t, { state: () => ({ working: false, questionOpen: false, cwd: "/work/app", title: "Fix\nlogin" }), clock: () => clock });
+	const client = await connect(t, sock);
+	assert.deepEqual([client.frames[0]!.cwd, client.frames[0]!.title, client.frames[0]!.lastActivityMs], ["/work/app", "Fix login", 1000]);
+	clock = 2500;
+	assert.equal((await client.request({ cmd: "hello" })).lastActivityMs, 1000, "no event yet: unchanged");
+	server.emit("message", { phase: "end" });
+	assert.equal((await client.request({ cmd: "hello" })).lastActivityMs, 2500);
+	clock = 4000;
+	server.emit("agent", { state: "start" });
+	assert.equal((await client.request({ cmd: "hello" })).lastActivityMs, 4000);
+	assert.ok(!JSON.stringify(client.frames[0]).includes("phase"), "no event content in the hello");
+});
+
+test("a hello without session metadata has no cwd or title, and a throwing state reader does not break it", async (t) => {
+	const { sock } = await open(t, { state: () => { throw new Error("stale ctx"); } });
+	const client = await connect(t, sock);
+	assert.ok(!("cwd" in client.frames[0]!) && !("title" in client.frames[0]!));
+	assert.equal(typeof client.frames[0]!.lastActivityMs, "number");
 });
 
 test("events stream in order with the epoch and a contiguous revision, to every client", async (t) => {

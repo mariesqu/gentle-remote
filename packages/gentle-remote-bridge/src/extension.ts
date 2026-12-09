@@ -38,7 +38,16 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 		// Prompts can overlap (a permission dialog while a select is open): a count, not a flag.
 		let openPrompts = 0;
 		const status = { working: false };
-		const sessionState = (): SessionState => ({ working: status.working, questionOpen: openPrompts > 0 });
+		// The host exposes the working directory (sessionManager.getCwd) and the user's session name
+		// (getSessionName); both are read at hello time so a rename shows up, and either may be missing.
+		const meta = { ctx: undefined as ExtensionContext | undefined };
+		const sessionState = (): SessionState => {
+			const state: SessionState = { working: status.working, questionOpen: openPrompts > 0 };
+			const manager = meta.ctx?.sessionManager as Partial<Pick<ExtensionContext["sessionManager"], "getCwd" | "getSessionName">> | undefined;
+			try { const cwd = manager?.getCwd?.(); if (typeof cwd === "string") state.cwd = cwd; } catch { /* stale ctx */ }
+			try { const title = manager?.getSessionName?.(); if (typeof title === "string") state.title = title; } catch { /* stale ctx */ }
+			return state;
+		};
 		let live: Live | undefined;
 		let generation = 0;
 
@@ -63,6 +72,7 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 			if (!sessionId) return;
 			status.working = (() => { try { return ctx.isIdle() === false; } catch { return false; } })();
 			openPrompts = 0;
+			meta.ctx = ctx;
 			try {
 				// Inside the try: a path that cannot be made safely (no per-user temp dir) is a surfaced start failure.
 				const socketDirPath = ensureSocketDir(agentDir, env);
