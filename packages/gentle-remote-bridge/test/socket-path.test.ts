@@ -49,6 +49,35 @@ test("socketDir matches the vectors the Rust host checks, including the threshol
 	for (const [agent, env, expected] of vectors) assert.equal(socketDir(agent, env), expected, `${agent.length} chars ${JSON.stringify(env)}`);
 });
 
+// The same layout runs against the host's `checked_socket_dir` in crates/shell-client/tests/discover.rs
+// (`an_unsafe_fallback_base_is_skipped_like_the_bridge_does`). Change both together.
+test("socketDir with verify skips an unsafe TMPDIR for a safe XDG_RUNTIME_DIR, as the host assumes", () => {
+	const root = scratchDir();
+	try {
+		const agent = `/${"a".repeat(73)}`;
+		const make = (name: string, mode: number): string => {
+			const dir = join(root, name);
+			mkdirSync(dir);
+			chmodSync(dir, mode);
+			return dir;
+		};
+		const [priv, shared, sticky, group, plain] = [make("private", 0o700), make("shared", 0o777), make("sticky", 0o1777), make("group", 0o770), make("plain", 0o755)];
+		const file = join(root, "file");
+		writeFileSync(file, "x");
+		const link = join(root, "link");
+		symlinkSync(priv, link);
+		const fallback = (base: string): string => join(base, "gentle-remote", "63aa963111");
+		const pick = (tmp: string, xdg: string): string => socketDir(agent, { TMPDIR: tmp, XDG_RUNTIME_DIR: xdg }, true);
+		for (const unsafe of [shared, sticky, group, file, join(root, "absent"), "rel"]) assert.equal(pick(unsafe, priv), fallback(priv), unsafe);
+		assert.equal(pick(plain, priv), fallback(plain));
+		assert.equal(pick(link, plain), fallback(link));
+		assert.equal(pick(priv, shared), fallback(priv));
+		assert.throws(() => pick(shared, sticky), startError("unsafe_dir"), "no safe base: the bridge refuses to start");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("ensureSocketDir creates a 0700 owned dir, tightens a loose one and refuses a symlink", () => {
 	const root = scratchDir();
 	try {

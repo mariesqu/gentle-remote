@@ -161,7 +161,27 @@ pub fn session_socket_dir(agent_dir: &Path) -> PathBuf {
         .iter()
         .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
         .collect();
-    socket_dir(agent_dir, &bases)
+    checked_socket_dir(agent_dir, &bases, crate::current_uid())
+}
+
+/// [`socket_dir`] over the `candidates` (`TMPDIR`, then `XDG_RUNTIME_DIR`) that pass the
+/// bridge's check of a fallback base, `ensureOwnedBase` in `socket-path.ts`, which its startup
+/// applies to each in turn: the base must exist (a symlink is followed), be a directory, be owned
+/// by `uid` and not be writable by group or others (so a shared, sticky `/tmp` is skipped). If
+/// none passes the bridge refuses to start, so there is nothing to find and the primary
+/// directory is returned. Read-only: unlike the bridge, nothing is created or tightened.
+pub fn checked_socket_dir(agent_dir: &Path, candidates: &[PathBuf], uid: u32) -> PathBuf {
+    let usable: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|base| {
+            base.is_absolute()
+                && std::fs::metadata(base).is_ok_and(|meta| {
+                    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0
+                })
+        })
+        .cloned()
+        .collect();
+    socket_dir(agent_dir, &usable)
 }
 
 /// Scans the sessions of `agent_dir`, with the default bounds and this process's uid.
