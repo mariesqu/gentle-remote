@@ -30,7 +30,10 @@ use gentle_remote_shell_client::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    sync::mpsc::{self, error::TrySendError},
+    sync::{
+        Notify,
+        mpsc::{self, error::TrySendError},
+    },
     task::{AbortHandle, JoinSet},
 };
 
@@ -46,7 +49,9 @@ pub const QUEUE_BYTES: usize = 8 << 20;
 /// `"payload":null,"truncated":true`: its revision still counts, so the sequence has no gap and
 /// no resync (which could not bring the content back anyway) is needed.
 pub const MAX_EVENT_BYTES: usize = 1 << 20;
-const SHARE_FRAMES: usize = QUEUE_FRAMES / MAX_SUBSCRIPTIONS;
+/// One slot per subscription is kept for its one control frame (snapshot or end), so the
+/// shares together never exceed the channel and a frame under its share never finds it full.
+const SHARE_FRAMES: usize = QUEUE_FRAMES / MAX_SUBSCRIPTIONS - 1;
 const SHARE_BYTES: usize = QUEUE_BYTES / MAX_SUBSCRIPTIONS;
 /// Longest session ID accepted from a phone, like the list's.
 const MAX_ID_BYTES: usize = 128;
@@ -252,6 +257,8 @@ fn valid_id(id: &str) -> bool {
 struct Share {
     frames: AtomicUsize,
     bytes: AtomicUsize,
+    /// Signalled whenever the connection takes one of this subscription's frames.
+    drained: Notify,
 }
 
 /// A frame for one subscription: the session, the subscription's serial (so a frame of a
@@ -289,6 +296,14 @@ impl Lane {
             share: self.share.clone(),
             cost,
         }
+    }
+
+    /// A control frame (snapshot or end), counted against the share like any other.
+    fn control(&self, frame: Value) -> Pushed {
+        let cost = frame.to_string().len();
+        self.share.frames.fetch_add(1, Ordering::SeqCst);
+        self.share.bytes.fetch_add(cost, Ordering::SeqCst);
+        self.pushed(frame, Some(cost))
     }
 
     /// Queues `frame` if it fits this subscription's share; never waits.
@@ -416,6 +431,7 @@ impl Subscriptions {
             if let Some(cost) = pushed.cost {
                 pushed.share.frames.fetch_sub(1, Ordering::SeqCst);
                 pushed.share.bytes.fetch_sub(cost, Ordering::SeqCst);
+                pushed.share.drained.notify_waiters();
             }
             let current = self.active.get(&pushed.session_id).map(|(s, _)| *s);
             if current != Some(pushed.serial) {
@@ -444,7 +460,7 @@ async fn follow(feeds: Arc<dyn SessionFeeds>, lane: Lane, mut feed: Box<dyn Feed
     let first = feed.position().clone();
     if let Some(snapshot) = &first.snapshot {
         let frame = resync_frame(&session_id, &first.epoch, first.revision, snapshot);
-        if lane.tx.send(lane.pushed(frame, None)).await.is_err() {
+        if lane.tx.send(lane.control(frame)).await.is_err() {
             return;
         }
     }
@@ -469,10 +485,7 @@ async fn follow(feeds: Arc<dyn SessionFeeds>, lane: Lane, mut feed: Box<dyn Feed
             } => Some(resync_frame(&session_id, &epoch, revision, &snapshot)),
             Step::Reopen => None,
             Step::Ended => {
-                let _ = lane
-                    .tx
-                    .send(lane.pushed(ended_frame(&session_id), None))
-                    .await;
+                let _ = lane.tx.send(lane.control(ended_frame(&session_id))).await;
                 return;
             }
         };
@@ -483,6 +496,15 @@ async fn follow(feeds: Arc<dyn SessionFeeds>, lane: Lane, mut feed: Box<dyn Feed
         };
         if behind {
             drop(feed);
+            // Reopen only once the phone has taken this subscription's backlog: at most one
+            // reopen per drain, however many events the bridge produces meanwhile.
+            loop {
+                let drained = lane.share.drained.notified();
+                if lane.share.frames.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                drained.await;
+            }
             let Ok(permit) = lane.tx.reserve().await else {
                 return;
             };
@@ -491,11 +513,11 @@ async fn follow(feeds: Arc<dyn SessionFeeds>, lane: Lane, mut feed: Box<dyn Feed
                     let at = fresh.position().clone();
                     let snapshot = at.snapshot.unwrap_or(Value::Null);
                     let frame = resync_frame(&session_id, &at.epoch, at.revision, &snapshot);
-                    permit.send(lane.pushed(frame, None));
+                    permit.send(lane.control(frame));
                     feed = fresh;
                 }
                 Err(_) => {
-                    permit.send(lane.pushed(ended_frame(&session_id), None));
+                    permit.send(lane.control(ended_frame(&session_id)));
                     return;
                 }
             }

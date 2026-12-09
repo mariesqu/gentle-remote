@@ -1441,6 +1441,9 @@ async fn a_burst_on_one_session_does_not_resync_another() {
     let pad = "x".repeat(8 * 1024);
     for revision in 1..=700 {
         a.event_with(revision, json!({"pad": pad}));
+        if revision % 10 == 0 {
+            tokio::task::yield_now().await;
+        }
     }
     b.event(1);
     let (mut a_resync, mut b_frames) = (false, Vec::new());
@@ -1457,7 +1460,36 @@ async fn a_burst_on_one_session_does_not_resync_another() {
         }
     }
     assert_eq!(b_frames, [event("b", "e1", 1)]);
-    assert_eq!((a.opens().len(), b.opens().len()), (2, 1));
+    // A reopens once per drain of its own share, never per event; B is never touched.
+    assert_eq!(b.opens().len(), 1);
+    assert!(a.opens().len() <= 4, "{}", a.opens().len());
+}
+
+#[tokio::test]
+async fn a_slow_phone_and_a_chatty_session_reopen_once_per_drain_not_per_event() {
+    let feeds = FakeFeeds::new();
+    let s1 = feeds.session("s1", "e1", 0);
+    let (_env, _phone, mut conn) = subscriber(&feeds).await;
+    watch(&mut conn, "s1", "e1", 0).await;
+    // Events of 400 KiB with the phone reading nothing: the share fills and cannot drain.
+    let pad = "x".repeat(400 * 1024);
+    for revision in 1..=30 {
+        s1.event_with(revision, json!({"pad": pad}));
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+    }
+    assert!(s1.opens().len() <= 2, "{}", s1.opens().len());
+    // The phone reads: one resync, from the latest revision, once the backlog is out.
+    let mut resyncs = Vec::new();
+    while resyncs.is_empty() {
+        let frame = conn.next_frame().await;
+        if frame["event"] == "session.resync" {
+            resyncs.push(frame["revision"].clone());
+        }
+    }
+    assert_eq!(resyncs, [json!(30)]);
+    conn.silent().await;
+    assert_eq!(s1.opens().len(), 2);
 }
 
 #[tokio::test]
