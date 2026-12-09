@@ -50,15 +50,24 @@ function parseSlot(raw: string | null): { alias: string; phase: Phase } | null {
 // TODO(A3): reconcile `unconfirmed` records against host.info include_head: delete the keys absent
 // from the registry, promote the present ones to `activated`, then pin the head. Either side of a
 // record may be absent (an adopted one-sided attempt); both are protected from deletion.
+// What a reconnect dials, kept from the offer at pairing: no secret (the resume token is in the secure
+// store). Absent on records written before reconnect existed; those phones must re-pair.
+const https = z.url({ protocol: /^https$/ })
+const hostDial = z.strictObject({
+  cellUrl: https, directorUrl: https,
+  relayHostId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  hostKeyB64: z.string().regex(/^[A-Za-z0-9+/]{43}=$/),
+})
 const record = z.object({
   conn: z.string().optional(), approve: z.string().optional(), state: z.enum(['activated', 'unconfirmed']),
   head: z.object({ counter: z.number(), digest: z.string() }).optional(),
+  host: hostDial.optional(),
 })
-type PairedRecord = z.infer<typeof record>
+export type PairedRecord = z.infer<typeof record>
 const aliasesOf = (records: PairedRecord[]) => records.flatMap(r => [r.conn, r.approve]).filter(a => a !== undefined)
 // An unreadable or unknown-version marker is copied (appended) to the quarantine key BEFORE the reset;
 // if that copy fails nothing is reset. Every alias named anywhere in it stays protected as `unconfirmed`.
-async function loadRecords(): Promise<PairedRecord[]> {
+export async function loadRecords(): Promise<PairedRecord[]> {
   const raw = await AsyncStorage.getItem(PAIRED_KEY)
   if (raw === null) return []
   try { return z.object({ v: z.literal(1), records: z.array(record) }).parse(JSON.parse(raw)).records } catch { /* quarantine */ }
@@ -175,9 +184,9 @@ const UNCONFIRMED = 'Not confirmed — check the host; if it shows `Committed re
 
 type Aliases = { conn: string; approve: string }
 // Marker first; the slots are cleared only after it is durable, so a double failure keeps the keys.
-async function keep(aliases: Aliases, state: PairedRecord['state'], head?: PairedRecord['head']) {
+async function keep(aliases: Aliases, state: PairedRecord['state'], head?: PairedRecord['head'], host?: PairedRecord['host']) {
   try {
-    await addRecord({ ...aliases, state, ...(head && { head }) })
+    await addRecord({ ...aliases, state, ...(head && { head }), ...(host && { host }) })
     await Promise.all(slots.map(slot => pending(slot).removeItem()))
     return true
   } catch { return false }
@@ -216,7 +225,7 @@ async function confirmActivation(
   const reconnect = resume_token !== undefined
     && await storeResumeToken(aliases.conn, resume_token).then(() => true, () => false)
   const note = reconnect ? '' : RECONNECT_UNAVAILABLE
-  showStatus(await keep(aliases, 'activated', head)
+  showStatus(await keep(aliases, 'activated', head, channel.host)
     ? `activated (head ${head.counter}, digest ${head.digest.slice(0, 8)})${note}`
     : `activated (local record failed; keys kept)${note}`)
   return { outcome: 'activated', reconnect }

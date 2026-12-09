@@ -5,9 +5,9 @@ import { websocketPayloadToUint8 } from '@orca-mobile/src/transport/encryption/w
 import { RelayPhoneHelloSchema } from '@orca-shared/remote-runtime/relay/mobile-relay-phone-protocol'
 import { z } from 'zod'
 
-const MAX_FRAME = 256 * 1024 // host pair_wire::MAX_REQUEST includes the sealed frame overhead
+export const MAX_FRAME = 256 * 1024 // host pair_wire::MAX_REQUEST includes the sealed frame overhead
 const admitted = z.strictObject({ result: z.strictObject({ status: z.literal('admitted') }) })
-class PairingError extends Error {}
+export class PairingError extends Error {}
 
 const GENTLE_SCHEME = /^gentle-remote:\/\//i
 
@@ -20,7 +20,7 @@ function toOrcaScheme(input: string): string {
 
 type PairingSocket = Pick<WebSocket, 'binaryType' | 'readyState' | 'send' | 'close' |
   'onopen' | 'onmessage' | 'onclose' | 'onerror'>
-type Options = {
+export type Options = {
   createSocket?: (url: string) => PairingSocket
   handshakeTimeoutMs?: number
   replyTimeoutMs?: number
@@ -29,6 +29,8 @@ type Options = {
 }
 
 export type PairingSession = {
+  /** What a later reconnect dials: everything but the single-use invite. */
+  readonly host: { cellUrl: string; directorUrl: string; relayHostId: string; hostKeyB64: string }
   /** Standard padded base64, as returned by Orca. */
   readonly transcriptHash: string
   /** One request at a time: call receive before sending the next request. */
@@ -37,21 +39,22 @@ export type PairingSession = {
   close(): void
 }
 
-// One frame of lookahead keeps back-to-back events ordered without an unbounded queue.
-function socketInbox(socket: PairingSocket) {
+// A bounded queue keeps back-to-back events ordered while the reader works. Pairing keeps one frame
+// of lookahead; a connection that may be sent bursts passes its worst case. Past `capacity` it closes.
+export function socketInbox(socket: PairingSocket, capacity = 1) {
   const opened = Symbol('opened')
   let closed: PairingError | undefined
   let orderly = false
-  let queued: { data: unknown; arrivedAt: number } | undefined
-  let waiter: { timer: ReturnType<typeof setTimeout>; deadline: number; timeout: string; resolve: (data: unknown) => void; reject: (error: Error) => void } | undefined
+  const queued: { data: unknown; arrivedAt: number }[] = []
+  let waiter: { timer: ReturnType<typeof setTimeout> | undefined; deadline: number | undefined; timeout: string; resolve: (data: unknown) => void; reject: (error: Error) => void } | undefined
   function close(error = new PairingError('Pairing connection closed'), drain = false) {
     if (closed) {
-      if (orderly && !drain) { orderly = false; closed = error; queued = undefined }
+      if (orderly && !drain) { orderly = false; closed = error; queued.length = 0 }
       return
     }
     closed = error
     orderly = drain
-    if (!orderly) queued = undefined
+    if (!orderly) queued.length = 0
     if (waiter) {
       clearTimeout(waiter.timer)
       waiter.reject(error)
@@ -64,12 +67,12 @@ function socketInbox(socket: PairingSocket) {
     if (closed) return
     const arrivedAt = Date.now()
     if (waiter) {
-      if (arrivedAt > waiter.deadline) return close(new PairingError(waiter.timeout))
+      if (waiter.deadline !== undefined && arrivedAt > waiter.deadline) return close(new PairingError(waiter.timeout))
       clearTimeout(waiter.timer)
       const { resolve } = waiter
       waiter = undefined
       resolve(data)
-    } else if (!queued) queued = { data, arrivedAt }
+    } else if (queued.length < capacity) queued.push({ data, arrivedAt })
     else close(new PairingError('Unexpected pairing frame'))
   }
   socket.onopen = () => push(opened)
@@ -80,18 +83,21 @@ function socketInbox(socket: PairingSocket) {
   return {
     opened, close,
     check(allowDrain = false) { if (closed && !(allowDrain && orderly)) throw closed },
-    async next(deadline: number, timeout: string) {
-      if (queued) {
-        const { data, arrivedAt } = queued
-        queued = undefined
-        if (arrivedAt > deadline) throw new PairingError(timeout)
-        return data
+    /** The next frame. Without a `deadline` the wait never expires and queued frames are never stale. */
+    async next(deadline: number | undefined, timeout: string) {
+      const first = queued.shift()
+      if (first) {
+        if (deadline !== undefined && first.arrivedAt > deadline) throw new PairingError(timeout)
+        return first.data
       }
       if (closed) throw closed
-      const delay = deadline - Date.now()
-      if (delay <= 0) throw new PairingError(timeout)
+      const delay = deadline === undefined ? undefined : deadline - Date.now()
+      if (delay !== undefined && delay <= 0) throw new PairingError(timeout)
       return new Promise<unknown>((resolve, reject) => {
-        waiter = { resolve, reject, deadline, timeout, timer: setTimeout(() => close(new PairingError(timeout)), delay) }
+        waiter = {
+          resolve, reject, deadline, timeout,
+          timer: delay === undefined ? undefined : setTimeout(() => close(new PairingError(timeout)), delay),
+        }
       })
     },
   }
@@ -102,6 +108,64 @@ function parseJson(value: unknown, message: string): unknown {
     try { return JSON.parse(value) } catch { /* only report the stage */ }
   }
   throw new PairingError(message)
+}
+
+export type ChannelParams = {
+  cellUrl: string; relayHostId: string; hostKeyB64: string
+  /** The relay connect credential: a pairing invite or a resume token. */
+  credential: string; credentialKind: 'invite' | 'resume'
+  /** Messages for a relay that refuses the credential or kind, and for a handshake past `deadline`. */
+  refusal: string; timeout: string; deadline: number
+  createSocket?: Options['createSocket']
+  /** Frames the inbox may hold while the reader is busy (default 1). */
+  capacity?: number
+}
+
+/** Dial the relay, authenticate with the credential and finish the Orca E2EE v2 initiator handshake
+ * to the host key. Returns the sealed channel; on any failure the socket is closed and a PairingError thrown. */
+export async function openChannel(params: ChannelParams) {
+  let wire: ReturnType<typeof socketInbox> | undefined
+  try {
+    const url = relayConnectWebSocketUrl(params.cellUrl, params.relayHostId)
+    const socket = params.createSocket ? params.createSocket(url) : new WebSocket(url)
+    const inbox = wire = socketInbox(socket, params.capacity)
+    socket.binaryType = 'arraybuffer'
+    const next = () => inbox.next(params.deadline, params.timeout)
+    const session = MobileE2EEV2ClientSession.create({
+      desktopPublicKeyB64: params.hostKeyB64, transport: 'relay', relayHostId: params.relayHostId,
+    })
+    function transmit(frame: string | Uint8Array<ArrayBuffer>) {
+      inbox.check()
+      if (socket.readyState !== 1) throw new PairingError('Pairing connection closed')
+      if (frame.length > MAX_FRAME) throw new PairingError('Pairing frame too large')
+      socket.send(frame)
+    }
+    async function openJson(raw: unknown, delivered = false) {
+      // We asked for ArrayBuffer; don't accept text or unbounded async Blob conversion.
+      const bytes = raw instanceof ArrayBuffer || raw instanceof Uint8Array
+        ? await websocketPayloadToUint8(raw) : null
+      // A frame already handed to a waiting receive stays valid even if a non-1000 close follows it.
+      if (!delivered) inbox.check(true)
+      const plaintext = bytes && bytes.length <= MAX_FRAME ? session.openBinary(bytes) : null
+      if (!plaintext) throw new PairingError('Invalid encrypted pairing frame')
+      return parseJson(new TextDecoder('utf-8', { fatal: true }).decode(plaintext), 'Invalid pairing JSON')
+    }
+
+    if (await next() !== inbox.opened) throw new PairingError('Expected pairing socket open')
+    transmit(JSON.stringify({ type: 'relay-auth', v: 1, mode: 'connect', credential: params.credential }))
+    const hello = RelayPhoneHelloSchema.safeParse(parseJson(await next(), 'Invalid relay hello'))
+    if (!hello.success) throw new PairingError('Invalid relay hello')
+    if (!hello.data.ok || hello.data.credentialKind !== params.credentialKind) throw new PairingError(params.refusal)
+    transmit(JSON.stringify(session.hello))
+    if (!session.acceptReady(parseJson(await next(), 'Invalid E2EE v2 ready'))) {
+      throw new PairingError('Invalid E2EE v2 ready')
+    }
+    return { wire: inbox, session, transmit, openJson, next }
+  } catch (error) {
+    const failure = error instanceof PairingError ? error : new PairingError('Could not establish secure pairing')
+    wire?.close(failure)
+    throw failure
+  }
 }
 
 export async function connectPairing(input: string, options: Options = {}): Promise<PairingSession> {
@@ -115,46 +179,16 @@ export async function connectPairing(input: string, options: Options = {}): Prom
   const replyTimeout = options.replyTimeoutMs ?? 10_000
   let inbox: ReturnType<typeof socketInbox> | undefined
   try {
-    const url = relayConnectWebSocketUrl(cellUrl, relayHostId)
-    const socket = options.createSocket ? options.createSocket(url) : new WebSocket(url)
-    const wire = inbox = socketInbox(socket)
-    socket.binaryType = 'arraybuffer'
-    const nextHandshakeFrame = () => wire.next(deadline, 'Pairing handshake timed out')
-    const session = MobileE2EEV2ClientSession.create({
-      desktopPublicKeyB64: offer.publicKeyB64, transport: 'relay', relayHostId,
+    const { wire, session, transmit, openJson, next } = await openChannel({
+      cellUrl, relayHostId, hostKeyB64: offer.publicKeyB64, credential: inviteToken, credentialKind: 'invite',
+      refusal: 'Relay did not accept the pairing invite', timeout: 'Pairing handshake timed out', deadline,
+      createSocket: options.createSocket,
     })
-    function transmit(frame: string | Uint8Array<ArrayBuffer>) {
-      wire.check()
-      if (socket.readyState !== 1) throw new PairingError('Pairing connection closed')
-      if (frame.length > MAX_FRAME) throw new PairingError('Pairing frame too large')
-      socket.send(frame)
-    }
+    inbox = wire
     const encoder = new TextEncoder()
-    async function openJson(raw: unknown, delivered = false) {
-      // We asked for ArrayBuffer; don't accept text or unbounded async Blob conversion.
-      const bytes = raw instanceof ArrayBuffer || raw instanceof Uint8Array
-        ? await websocketPayloadToUint8(raw) : null
-      // A frame already handed to a waiting receive stays valid even if a non-1000 close follows it.
-      if (!delivered) wire.check(true)
-      const plaintext = bytes && bytes.length <= MAX_FRAME ? session.openBinary(bytes) : null
-      if (!plaintext) throw new PairingError('Invalid encrypted pairing frame')
-      return parseJson(new TextDecoder('utf-8', { fatal: true }).decode(plaintext), 'Invalid pairing JSON')
-    }
-
-    if (await nextHandshakeFrame() !== wire.opened) throw new PairingError('Expected pairing socket open')
-    transmit(JSON.stringify({ type: 'relay-auth', v: 1, mode: 'connect', credential: inviteToken }))
-    const hello = RelayPhoneHelloSchema.safeParse(parseJson(await nextHandshakeFrame(), 'Invalid relay hello'))
-    if (!hello.success) throw new PairingError('Invalid relay hello')
-    if (!hello.data.ok || hello.data.credentialKind !== 'invite') {
-      throw new PairingError('Relay did not accept the pairing invite')
-    }
-    transmit(JSON.stringify(session.hello))
-    if (!session.acceptReady(parseJson(await nextHandshakeFrame(), 'Invalid E2EE v2 ready'))) {
-      throw new PairingError('Invalid E2EE v2 ready')
-    }
     // Gentle's provisional envelope is not Orca's text e2ee_auth protocol.
     transmit(session.sealBinary(encoder.encode(offer.deviceToken)))
-    if (!admitted.safeParse(await openJson(await nextHandshakeFrame())).success) {
+    if (!admitted.safeParse(await openJson(await next())).success) {
       throw new PairingError('Host refused pairing admission')
     }
     wire.check()
@@ -162,6 +196,7 @@ export async function connectPairing(input: string, options: Options = {}): Prom
     let replyDeadline: number | undefined
     let receiving = false
     return {
+      host: { cellUrl, directorUrl: offer.relay.directorUrl, relayHostId, hostKeyB64: offer.publicKeyB64 },
       transcriptHash: session.transcriptHashB64,
       send(value) {
         wire.check()
