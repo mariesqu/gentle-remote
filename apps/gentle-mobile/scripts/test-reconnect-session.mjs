@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
 import { bytesToHex } from '@noble/hashes/utils'
-import { journal, keys, secrets } from './mobile-test-hooks.mjs'
-import { chainOf, fakeHost, headAt, pinAt } from './registry-chain.mjs'
+import { journal, keys, secrets, storage } from './mobile-test-hooks.mjs'
+import { b64, chainOf, fakeHost, headAt, pinAt } from './registry-chain.mjs'
 import { encodePin } from '../src/registry-pin.ts'
 
 const { reconnectSession } = await import('../src/reconnect-session.ts')
 const { ReconnectError } = await import('../src/reconnect.ts')
 const { PinStoreError, loadPin, removePin, savePin } = await import('../src/pin-store.ts')
 const { loadRecords, recoverPairingAliases, updateRecord } = await import('../src/pairing-registration.ts')
+const { clearRevoked, confirmPin } = await import('../src/reconnect-session.ts')
+const { Refusal } = await import('../src/registry-pin.ts')
 
 const ALIAS = 'gr-conn-' + '1'.repeat(32)
 const OTHER = 'gr-conn-' + '3'.repeat(32)
@@ -17,6 +19,14 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 const encoded = pin => bytesToHex(encodePin(pin))
 const storedPin = async () => { const pin = await loadPin(ALIAS); return pin && encoded(pin) }
 const recordOf = (chain, counter) => ({ conn: ALIAS, state: 'activated', head: headAt(chain, counter) })
+const APPROVE = 'gr-approve-' + '2'.repeat(32)
+const PAIRED = 'gentle-pairing-paired'
+/** Store one paired record in the marker and return it as the loader gives it. */
+async function seed(fields) {
+  journal.set(PAIRED, JSON.stringify({ v: 1, records: [{ conn: ALIAS, approve: APPROVE, ...fields }] }))
+  return (await loadRecords())[0]
+}
+const stateOnDisk = async () => (await loadRecords())[0].state
 
 beforeEach(() => { secrets.clear(); journal.clear() })
 
@@ -92,13 +102,166 @@ test('first pin: a host that sends no pinned record is refused', async () => {
   assert.equal(await storedPin(), null)
 })
 
-test('a record with no pin and no head cannot be pinned yet: nothing is asked of the host', async () => {
-  const host = fakeHost(chainOf(3))
+// ---- confirmation (no pin, no head) -------------------------------------------------------------
+
+test('a record with no pin and no head asks the host for its head, closes, and pins nothing', async () => {
+  const chain = chainOf(3)
+  const host = fakeHost(chain)
   const { connect, log } = dialer(host.call)
   const result = await reconnectSession({ conn: ALIAS, state: 'unconfirmed' }, { connect })
-  assert.deepEqual(result, { kind: 'trust_list_changed', code: 'NoConfirmedHead' })
-  assert.deepEqual(host.calls, [])
+  assert.equal(result.kind, 'needs_confirmation')
+  assert.deepEqual(result.head, headAt(chain, 3))
+  assert.equal(Buffer.from(result.headRecord).toString('hex'), Buffer.from(chain[2]).toString('hex'))
+  assert.deepEqual(host.calls, [{ include_head: true }])
+  assert.equal(await storedPin(), null)
   assert.equal(log.closes, 1)
+})
+
+test('confirmPin pins the record whose digest the owner confirmed; the next reconnect keeps it', async () => {
+  const chain = chainOf(3)
+  const { connect } = dialer(fakeHost(chain).call)
+  const result = await reconnectSession({ conn: ALIAS, state: 'activated' }, { connect })
+  assert.deepEqual(await confirmPin(ALIAS, result, headAt(chain, 3).digest), headAt(chain, 3))
+  assert.equal(await storedPin(), encoded(pinAt(chain, 3)))
+  const next = await reconnectSession({ conn: ALIAS, state: 'activated' }, { connect })
+  assert.deepEqual([next.kind, next.pinned], ['ready', 'kept'])
+})
+
+test('confirmPin with a wrong digest is ConfirmedDigestMismatch and pins nothing', async () => {
+  const chain = chainOf(3)
+  const { connect } = dialer(fakeHost(chain).call)
+  const result = await reconnectSession({ conn: ALIAS, state: 'activated' }, { connect })
+  const wrong = headAt(chainOf(3, 1), 3).digest
+  await assert.rejects(confirmPin(ALIAS, result, wrong), error => error instanceof Refusal && error.code === 'ConfirmedDigestMismatch')
+  await assert.rejects(confirmPin(ALIAS, result, 'not hex'), error => error instanceof Refusal && error.code === 'ConfirmedDigestMismatch')
+  assert.equal(await storedPin(), null)
+})
+
+test('a head reply whose record is not the head it names is refused', async () => {
+  const chain = chainOf(3)
+  const host = fakeHost(chain)
+  const { connect, log } = dialer(async params => ({ ...(await host.call(params)), head_record: b64(chain[0]) }))
+  assert.deepEqual(await reconnectSession({ conn: ALIAS, state: 'activated' }, { connect }), { kind: 'trust_list_changed', code: 'ConfirmedDigestMismatch' })
+  assert.equal(log.closes, 1)
+})
+
+// ---- promotion ---------------------------------------------------------------------------------
+
+test('promotion: an unconfirmed record is pinned first and then activated; an activated one reports promoted false', async () => {
+  const chain = chainOf(3)
+  const { connect } = dialer(fakeHost(chain).call)
+  const unconfirmed = await seed({ state: 'unconfirmed', head: headAt(chain, 3) })
+  const first = await reconnectSession(unconfirmed, { connect })
+  assert.deepEqual([first.kind, first.pinned, first.promoted], ['ready', 'first', true])
+  assert.equal(await stateOnDisk(), 'activated')
+  assert.equal(await storedPin(), encoded(pinAt(chain, 3)))
+  const again = await reconnectSession((await loadRecords())[0], { connect })
+  assert.deepEqual([again.pinned, again.promoted], ['kept', false])
+})
+
+test('promotion: an unconfirmed record that already has a pin is verified, then activated', async () => {
+  const chain = chainOf(4)
+  await savePin(ALIAS, pinAt(chain, 2))
+  const { connect } = dialer(fakeHost(chain).call)
+  const result = await reconnectSession(await seed({ state: 'unconfirmed' }), { connect })
+  assert.deepEqual([result.pinned, result.promoted], ['advanced', true])
+  assert.equal(await stateOnDisk(), 'activated')
+})
+
+test('promotion: a refused chain leaves an unconfirmed record unconfirmed', async () => {
+  const mine = chainOf(2)
+  await savePin(ALIAS, pinAt(mine, 2))
+  const { connect } = dialer(fakeHost(chainOf(4, 1)).call)
+  const result = await reconnectSession(await seed({ state: 'unconfirmed' }), { connect })
+  assert.equal(result.kind, 'trust_list_changed')
+  assert.equal(await stateOnDisk(), 'unconfirmed')
+})
+
+test('crash: a failed pin write leaves the record unchanged and is a retry', async () => {
+  const chain = chainOf(3)
+  const { connect, log } = dialer(fakeHost(chain).call)
+  const record = await seed({ state: 'unconfirmed', head: headAt(chain, 3) })
+  const before = journal.get(PAIRED)
+  const set = secrets.set
+  secrets.set = () => { throw new Error('store unavailable') }
+  try {
+    const result = await reconnectSession(record, { connect })
+    assert.deepEqual([result.kind, result.why], ['retry', 'transient'])
+  } finally { secrets.set = set }
+  assert.equal(journal.get(PAIRED), before)
+  assert.equal(await storedPin(), null)
+  assert.equal(log.closes, 1)
+})
+
+test('crash: a failed record write after the pin is a retry; the next reconnect verifies the zero-length extension and promotes', async () => {
+  const chain = chainOf(3)
+  const { connect, log } = dialer(fakeHost(chain).call)
+  const record = await seed({ state: 'unconfirmed', head: headAt(chain, 3) })
+  const setItem = storage.setItem
+  storage.setItem = async () => { throw new Error('disk full') }
+  try {
+    const result = await reconnectSession(record, { connect })
+    assert.deepEqual([result.kind, result.why], ['retry', 'transient'])
+  } finally { storage.setItem = setItem }
+  assert.equal(await stateOnDisk(), 'unconfirmed')
+  assert.equal(await storedPin(), encoded(pinAt(chain, 3)))
+  assert.equal(log.closes, 1)
+  const next = await reconnectSession(record, { connect })
+  assert.deepEqual([next.kind, next.pinned, next.promoted], ['ready', 'kept', true])
+  assert.equal(await stateOnDisk(), 'activated')
+})
+
+// ---- revocation --------------------------------------------------------------------------------
+
+const refusing = code => {
+  const log = { dials: 0 }
+  return { log, connect: async () => { log.dials++; throw new ReconnectError(code, 'refused') } }
+}
+
+test('proof_refused marks the record revoked, deletes nothing, and a revoked record is never dialled again', async () => {
+  const chain = chainOf(3)
+  await savePin(ALIAS, pinAt(chain, 3))
+  secrets.set(`gentle-resume-${ALIAS}`, 'R'.repeat(43))
+  const secretsBefore = [...secrets.entries()]
+  const { connect, log } = refusing('proof_refused')
+  const record = await seed({ state: 'activated', head: headAt(chain, 3) })
+  assert.deepEqual(await reconnectSession(record, { connect }), { kind: 'revoked' })
+  assert.equal(log.dials, 1)
+  assert.equal(await stateOnDisk(), 'revoked')
+  assert.deepEqual([...secrets.entries()], secretsBefore)
+  const stored = (await loadRecords())[0]
+  assert.deepEqual(await reconnectSession(stored, { connect }), { kind: 'revoked' })
+  // Even a stale copy that still says activated is not dialled: the stored state wins.
+  assert.deepEqual(await reconnectSession(record, { connect }), { kind: 'revoked' })
+  assert.equal(log.dials, 1)
+})
+
+test('a revoked record is not dialled even when it was never refused in this run', async () => {
+  const { connect, log } = refusing('proof_refused')
+  assert.deepEqual(await reconnectSession(await seed({ state: 'revoked' }), { connect }), { kind: 'revoked' })
+  assert.equal(log.dials, 0)
+})
+
+test('other connect failures revoke nothing', async () => {
+  for (const code of ['relay_refused', 'timeout', 'closed', 'repair_needed']) {
+    const record = await seed({ state: 'activated' })
+    await assert.rejects(reconnectSession(record, { connect: refusing(code).connect }), error => error.code === code)
+    assert.equal(await stateOnDisk(), 'activated')
+  }
+})
+
+test('clearRevoked turns a revoked record back to unconfirmed so the next reconnect re-proves it; others are left alone', async () => {
+  const chain = chainOf(3)
+  await seed({ state: 'revoked', head: headAt(chain, 3) })
+  assert.equal(await clearRevoked(ALIAS), true)
+  assert.equal(await stateOnDisk(), 'unconfirmed')
+  assert.equal(await clearRevoked(ALIAS), false)
+  assert.equal(await clearRevoked(OTHER), false)
+  const { connect, log } = dialer(fakeHost(chain).call)
+  const result = await reconnectSession((await loadRecords())[0], { connect })
+  assert.deepEqual([result.kind, result.promoted], ['ready', true])
+  assert.equal(log.dials, 1)
+  assert.equal(await stateOnDisk(), 'activated')
 })
 
 // ---- a stored pin -------------------------------------------------------------------------------

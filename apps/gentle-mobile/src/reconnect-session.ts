@@ -1,21 +1,29 @@
 import { decodeCanonicalBase64Bytes } from '@orca-mobile/src/transport/encryption/base64-byte-codec'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils'
 import { loadPin, PinStoreError, savePin, serialized } from './pin-store'
-import type { PairedRecord } from './pairing-registration'
+import { loadRecords, updateRecord, type PairedRecord } from './pairing-registration'
 import { connect, ReconnectError, type HostInfoPageParams, type Reconnected, type ReconnectOptions } from './reconnect'
 import { pinFromPairing, Refusal, verifyExtension, type Pin, type RefusalCode } from './registry-pin'
 
 export type SessionHead = { counter: number; digest: string }
 
 /** What a reconnect with the registry pin check came to. Only `ready` hands out the connection; every
- * other result has closed it, and none of them changed the stored pin except `ready` (first or advanced).
- * Transport failures that precede the check (`repair_needed`, `relay_refused`, `proof_refused`, ...) are
- * thrown as ReconnectError by `connect` and are not caught here. */
+ * other result has closed it (or never opened it), and none of them changed the stored pin except `ready`
+ * (first or advanced). Transport failures that precede the check (`repair_needed`, `relay_refused`, ...)
+ * are thrown as ReconnectError by `connect` and are not caught here; `proof_refused` is the exception:
+ * it revokes the record and is the `revoked` result. */
 export type SessionResult =
-  | { kind: 'ready'; conn: Reconnected; head: SessionHead; pinned: 'first' | 'advanced' | 'kept' }
+  /** `promoted`: this reconnect turned an `unconfirmed` record into an `activated` one. */
+  | { kind: 'ready'; conn: Reconnected; head: SessionHead; pinned: 'first' | 'advanced' | 'kept'; promoted: boolean }
+  /** The host refused the device proof (or the record is already revoked): never dialled again until
+   * `clearRevoked`. Nothing is deleted. */
+  | { kind: 'revoked' }
+  /** No pin and no head to bind one to: the host's head record, for the owner to compare with the digest
+   * the Mac shows, then `confirmPin`. */
+  | { kind: 'needs_confirmation'; head: SessionHead; headRecord: Uint8Array }
   /** The Mac's registry head does not extend the stored pin (or the pin cannot be read, or the host's
    * answer was malformed): refused, the old pin kept, no automatic retry. */
-  | { kind: 'trust_list_changed'; code: RefusalCode | PinStoreError['code'] | 'NoConfirmedHead' }
+  | { kind: 'trust_list_changed'; code: RefusalCode | PinStoreError['code'] }
   /** Try again on the next reconnect: the head moved while paging, or the check failed for a transient reason. */
   | { kind: 'retry'; why: 'head_changed' | 'transient'; error?: Error }
 
@@ -44,36 +52,95 @@ async function firstPin(head: NonNullable<PairedRecord['head']>, call: ReturnTyp
   return verifyExtension(pin, call)
 }
 
-async function check(
-  record: Pick<PairedRecord, 'conn' | 'head'>, conn: Reconnected,
-): Promise<Omit<Extract<SessionResult, { kind: 'ready' }>, 'conn'> | Exclude<SessionResult, { kind: 'ready' }>> {
+// The pin step: verify (and store) the head, or ask for the head record when there is nothing to bind to.
+async function pinStep(
+  record: Pick<PairedRecord, 'conn' | 'head'>, call: ReturnType<typeof asCall>,
+): Promise<{ head: SessionHead; pinned: 'first' | 'advanced' | 'kept' } | Extract<SessionResult, { kind: 'needs_confirmation' }>> {
   const alias = record.conn!
-  const call = asCall(conn)
   const stored = await loadPin(alias)
   if (stored) {
     const next = await verifyExtension(stored, call)
     const advanced = next.counter > stored.counter
     if (advanced) await savePin(alias, next)
-    return { kind: 'ready', head: headOf(next), pinned: advanced ? 'advanced' : 'kept' }
+    return { head: headOf(next), pinned: advanced ? 'advanced' : 'kept' }
   }
-  // Slice B replaces this with `needs_confirmation` for a record that never learned its head.
-  if (!record.head) return { kind: 'trust_list_changed', code: 'NoConfirmedHead' }
+  if (!record.head) return needsConfirmation(call)
   const next = await firstPin(record.head, call)
   await savePin(alias, next)
-  return { kind: 'ready', head: headOf(next), pinned: 'first' }
+  return { head: headOf(next), pinned: 'first' }
+}
+
+async function needsConfirmation(call: ReturnType<typeof asCall>): Promise<Extract<SessionResult, { kind: 'needs_confirmation' }>> {
+  const page = await call({ include_head: true }) as { error?: unknown; head_record?: string }
+  if (page.error !== undefined || page.head_record === undefined) throw new Refusal('MalformedReply')
+  const headRecord = decodeCanonicalBase64Bytes(page.head_record)
+  const head = (page as { head?: SessionHead }).head
+  if (!headRecord || !head) throw new Refusal('MalformedReply')
+  // The record must be the head the host names (digest and counter); the owner still confirms the digest.
+  const pin = pinFromPairing(headRecord, hexToBytes(head.digest))
+  if (pin.counter !== BigInt(head.counter)) throw new Refusal('MalformedReply')
+  return { kind: 'needs_confirmation', head: headOf(pin), headRecord }
+}
+
+// Pin first, then promote: both are idempotent, so a crash between them is repaired by the next reconnect
+// (which verifies a zero-length extension and promotes).
+async function check(
+  record: Pick<PairedRecord, 'conn' | 'head'>, state: PairedRecord['state'], conn: Reconnected,
+): Promise<Omit<Extract<SessionResult, { kind: 'ready' }>, 'conn'> | Exclude<SessionResult, { kind: 'ready' } | { kind: 'revoked' }>> {
+  const step = await pinStep(record, asCall(conn))
+  if ('kind' in step) return step
+  const promoted = state === 'unconfirmed'
+  if (promoted) await updateRecord(record.conn!, { state: 'activated' })
+  return { kind: 'ready', ...step, promoted }
+}
+
+const revokedMessage = 'This phone was revoked by the Mac'
+
+/** Let a revoked record be dialled again (T14c's "Try again"). It comes back `unconfirmed`, so the next
+ * reconnect re-proves the device and only then activates it. False when the record is not revoked. */
+export function clearRevoked(conn: string): Promise<boolean> {
+  return serialized(conn, async () => {
+    if ((await loadRecords()).find(r => r.conn === conn)?.state !== 'revoked') return false
+    await updateRecord(conn, { state: 'unconfirmed' })
+    return true
+  })
+}
+
+/** The owner compared the digest the Mac shows with the one the phone fetched: pin the head record if
+ * it matches (`ConfirmedDigestMismatch` otherwise; nothing is stored). `shownDigest` is bytes or hex. */
+export function confirmPin(
+  conn: string, result: Extract<SessionResult, { kind: 'needs_confirmation' }>, shownDigest: Uint8Array | string,
+): Promise<SessionHead> {
+  return serialized(conn, async () => {
+    let digest: Uint8Array
+    try { digest = typeof shownDigest === 'string' ? hexToBytes(shownDigest) : shownDigest } catch { throw new Refusal('ConfirmedDigestMismatch') }
+    const pin = pinFromPairing(result.headRecord, digest)
+    await savePin(conn, pin)
+    return headOf(pin)
+  })
 }
 
 /** Reconnect to a paired Mac and check its registry head against the phone's pin before any session data
  * flows (S10, S12). Reconnects of one connection alias run one at a time. */
 export async function reconnectSession(
-  record: Pick<PairedRecord, 'conn' | 'host' | 'head'>, options: SessionOptions = {},
+  record: Pick<PairedRecord, 'conn' | 'host' | 'head' | 'state'>, options: SessionOptions = {},
 ): Promise<SessionResult> {
   const { connect: dial = connect, ...rest } = options
   if (!record.conn) throw new ReconnectError('repair_needed', 'This phone was paired before reconnect existed; pair it again')
-  return serialized(record.conn, async () => {
-    const conn = await dial(record, rest)
+  const alias = record.conn
+  return serialized(alias, async () => {
+    // The stored state wins over the caller's copy: a revoked phone is never dialled.
+    const state = (await loadRecords()).find(r => r.conn === alias)?.state ?? record.state
+    if (state === 'revoked') return { kind: 'revoked' }
+    let conn: Reconnected
+    try { conn = await dial(record, rest) } catch (error) {
+      if (!(error instanceof ReconnectError) || error.code !== 'proof_refused') throw error
+      // Best effort: the refusal is the answer even if the mark could not be written; the next dial asks again.
+      await updateRecord(alias, { state: 'revoked' }).catch(() => {})
+      return { kind: 'revoked' }
+    }
     let outcome: Awaited<ReturnType<typeof check>>
-    try { outcome = await check(record, conn) } catch (error) {
+    try { outcome = await check(record, state, conn) } catch (error) {
       conn.close()
       if (error instanceof Refusal) {
         return error.code === 'HeadChanged' ? { kind: 'retry', why: 'head_changed' } : { kind: 'trust_list_changed', code: error.code }
