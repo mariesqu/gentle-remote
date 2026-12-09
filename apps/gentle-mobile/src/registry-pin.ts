@@ -51,7 +51,7 @@ export type RefusalCode =
   | 'LowerCounter' | 'RecordsWithheld' | 'BeyondHead' | 'HeadDigestMismatch'
   | 'Chain.CounterGap' | 'Chain.PrevMismatch' | 'Chain.WrongSigner' | 'Chain.BadSignature' | 'Chain.HighS'
   // Driver-only refusals (no Rust counterpart): see verifyExtension.
-  | 'MalformedReply' | 'NoProgress' | 'TooManyPages' | 'PinUnsupported'
+  | 'MalformedReply' | 'NoProgress' | 'TooManyPages' | 'PinUnsupported' | 'HeadChanged'
 
 /** A final refusal of the host: no retry, no re-pin. `code` equals the vector `refusal` string. */
 export class Refusal extends Error {
@@ -242,7 +242,8 @@ function parseWire(wire: unknown, wantPinned: boolean): { reply: Reply; pinned: 
   if (typeof counter !== 'number' || !Number.isSafeInteger(counter) || counter < 0) throw new Refusal('MalformedReply')
   if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) throw new Refusal('MalformedReply')
   if (raw.length > MAX_HOST_INFO_RECORDS) throw new Refusal('MalformedReply')
-  const pinned = wantPinned && obj.pinned_record !== undefined ? decodeWireRecord(obj.pinned_record) : null
+  // JSON null is an absent pinned_record (PinnedRecordMissing), not a malformed one.
+  const pinned = wantPinned && obj.pinned_record != null ? decodeWireRecord(obj.pinned_record) : null
   return {
     reply: { kind: 'page', head: { counter, digest: hexToBytes(digest) }, records: raw.map(decodeWireRecord) },
     pinned,
@@ -254,6 +255,10 @@ function parseWire(wire: unknown, wantPinned: boolean): { reply: Reply; pinned: 
  * until the chain reaches the reported head, and return the new pin; the input pin is never
  * changed. Pages are bounded by (head − pin counter) / 256 + 1 and by HARD_PAGE_CAP, and a page
  * that does not advance the cursor is refused.
+ *
+ * The head reported on page 1 is the target of the whole verification: a later page that reports
+ * another head (counter or digest, higher or lower) is refused with HeadChanged, which keeps the
+ * page budget valid. The phone retries the whole verification on its next reconnect.
  */
 export async function verifyExtension(
   pin: Pin,
@@ -262,14 +267,20 @@ export async function verifyExtension(
   if (pin.counter < 1n || pin.counter > BigInt(Number.MAX_SAFE_INTEGER)) throw new Refusal('PinUnsupported')
   let cursor: Pin = pin
   let maxPages = HARD_PAGE_CAP
+  let firstHead: Head | null = null
   for (let page = 0; page < maxPages; page++) {
     const first = page === 0
     const wire = await call(first
       ? { since_counter: Number(cursor.counter), include_pinned: true }
       : { since_counter: Number(cursor.counter) })
     const { reply, pinned } = parseWire(wire, first)
+    if (!first && reply.kind === 'page' && firstHead
+      && (BigInt(reply.head.counter) !== BigInt(firstHead.counter) || !same(reply.head.digest, firstHead.digest))) {
+      throw new Refusal('HeadChanged')
+    }
     const checked = first ? checkFirstPage(pin, pinned, reply) : checkNextPage(cursor, reply)
     if (first && reply.kind === 'page') {
+      firstHead = reply.head
       const gap = BigInt(reply.head.counter) - pin.counter
       const bound = Number(gap / BigInt(MAX_HOST_INFO_RECORDS)) + 1
       maxPages = Math.min(bound, HARD_PAGE_CAP)
