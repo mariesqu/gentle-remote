@@ -18,14 +18,15 @@ use gentle_remote_e2ee::{
     derive_session_keys,
 };
 use gentle_remote_host::serve::{
-    ADMISSION_TIMEOUT, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, Serve, WRITE_TIMEOUT,
+    ADMISSION_TIMEOUT, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_HOST_INFO_RECORDS, Serve,
+    WRITE_TIMEOUT,
 };
 use gentle_remote_host::sessions::{BridgeSessions, Listing, NoSessions, SessionSource};
 use gentle_remote_host::subscribe::{MAX_EVENT_BYTES, NoFeeds, SessionFeeds, Since, Step};
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_phone_pin::{Checked, Head as PinHead, Pin as PhonePin, Reply};
-use gentle_remote_registry::{Record, SigningDomain};
+use gentle_remote_registry::{RECORD_LEN, Record, SigningDomain};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter, load};
 use gentle_remote_relay::HostIdentity;
 use gentle_remote_shell_client::{DirStatus, SessionState, SessionSummary};
@@ -958,13 +959,20 @@ fn grow(env: &Env, phone: &Phone, n: usize) {
     }
 }
 
+/// Registry file layout, from `registry-writer`'s `store.rs` (`encode_file`): 4 magic bytes and
+/// 1 version byte, a u32 big-endian record count, `RECORD_LEN` bytes per record, then the device
+/// list. `store.rs` keeps these constants private; `load` below rejects a file that drifts.
+const COUNT_AT: usize = 5;
+const HEADER_LEN: usize = 9;
+
 /// Rewrite the registry file as a chain of `total` records: the current chain, then more
-/// records ending in the current head's device list. The writer fsyncs every record, which is too slow for hundreds; the earlier
-/// records only chain and sign (their device digests are arbitrary), which is all `load` checks.
+/// records ending in the current head's device list. The writer fsyncs every record, which is
+/// too slow for hundreds; the earlier records only chain and sign (their device digests are
+/// arbitrary), which is all `load` checks.
 fn long_chain(env: &Env, total: u64) {
     let bytes = std::fs::read(&env.path).unwrap();
     let old = load(&env.path).unwrap();
-    let tail = &bytes[9 + old.records.len() * 233..];
+    let tail = &bytes[HEADER_LEN + old.records.len() * RECORD_LEN..];
     let key = VerifyingKey::from_sec1_bytes(&env.signer.public_key()).unwrap();
     let last_devices = old.records.last().unwrap().devices;
     let mut records = old.records.clone();
@@ -984,13 +992,14 @@ fn long_chain(env: &Env, total: u64) {
         record.signature = env.signer.sign(&msg).unwrap();
         records.push(record);
     }
-    let mut file = bytes[..5].to_vec();
+    let mut file = bytes[..COUNT_AT].to_vec();
     file.extend_from_slice(&u32::try_from(total).unwrap().to_be_bytes());
     for r in &records {
         file.extend_from_slice(&r.encode());
     }
     file.extend_from_slice(tail);
     std::fs::write(&env.path, file).unwrap();
+    assert_eq!(load(&env.path).unwrap().records.len() as u64, total);
 }
 
 #[tokio::test]
@@ -1080,20 +1089,26 @@ async fn a_phone_pages_a_long_gap_and_the_pin_check_accepts_the_head() {
     let env = Env::new();
     let phone = Phone::new(1);
     phone.pair(&env);
-    long_chain(&env, 301);
+    // A full page after the pin at 1, then a short one of 44 records.
+    let max = MAX_HOST_INFO_RECORDS as u64;
+    let total = 1 + max + 44;
+    long_chain(&env, total);
     env.serve.poll_registry();
     let all = load(&env.path).unwrap().records;
-    assert_eq!(all.len(), 301);
+    assert_eq!(all.len() as u64, total);
     let mut conn = admitted(&env, &phone).await;
-    // At most 256 records per response, the first of them right after `since_counter`.
+    // At most `MAX_HOST_INFO_RECORDS` per response, the first right after `since_counter`.
     let reply = conn.call(info(json!({"since_counter":1}))).await;
     let first = wire_records(&reply["result"]["records"]);
-    assert_eq!(first.len(), 256);
-    assert_eq!((first[0].counter, first[255].counter), (2, 257));
-    assert_eq!(reply["result"]["head"]["counter"], 301);
-    let reply = conn.call(info(json!({"since_counter":257}))).await;
+    assert_eq!(first.len() as u64, max);
+    assert_eq!(
+        (first[0].counter, first[first.len() - 1].counter),
+        (2, max + 1)
+    );
+    assert_eq!(reply["result"]["head"]["counter"], total);
+    let reply = conn.call(info(json!({"since_counter":max + 1}))).await;
     let second = wire_records(&reply["result"]["records"]);
-    assert_eq!((second[0].counter, second.len()), (258, 44));
+    assert_eq!((second[0].counter, second.len()), (max + 2, 44));
     // The phone-pin reference check follows the pages to the head.
     let genesis = &all[0];
     let mut pin = PhonePin::from_pairing(&genesis.encode(), &genesis.digest()).unwrap();
@@ -1129,8 +1144,8 @@ async fn a_phone_pages_a_long_gap_and_the_pin_check_accepts_the_head() {
         }
     };
     assert_eq!(pages, 2);
-    assert_eq!(done.counter, 301);
-    assert_eq!(done.digest, all[300].digest());
+    assert_eq!(done.counter, total);
+    assert_eq!(done.digest, all[all.len() - 1].digest());
 }
 
 #[tokio::test]
