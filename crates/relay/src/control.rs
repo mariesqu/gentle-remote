@@ -687,6 +687,55 @@ impl<P: TokenProvider> ControlSession<P> {
         self.ws.send(text_frame(v)).await.map_err(transport)
     }
 
+    /// Installs the hash of a phone's resume credential (`newResumeTokenHash`, the unpadded
+    /// base64url SHA-256 of the token text). The host's authenticated control session authorizes
+    /// it (`authenticated-direct`): the relay-basis alternative expires with the invite lease,
+    /// which the local confirmation can outlast. Replaces any current credential of the device.
+    /// Waits for the matching `device-credential-installed`; other frames are not kept.
+    pub async fn install_resume_credential(
+        &mut self,
+        relay_device_id: &str,
+        token_hash: &str,
+        within: Duration,
+    ) -> Result<(), RelayError> {
+        let id = || {
+            let mut b = [0u8; 16];
+            getrandom::fill(&mut b).map_err(|_| RelayError::Protocol("randomness unavailable"))?;
+            Ok::<_, RelayError>(URL_SAFE_NO_PAD.encode(b))
+        };
+        let (req_id, direct_auth_id) = (id()?, id()?);
+        self.send(&json!({
+            "type": "device-credential-install", "v": 1, "reqId": req_id,
+            "relayDeviceId": relay_device_id, "newResumeTokenHash": token_hash,
+            "authorization": {"mode": "authenticated-direct", "directAuthId": direct_auth_id},
+        }))
+        .await?;
+        let answered = async {
+            loop {
+                match self.next_event().await {
+                    ControlEvent::Message(v) if v["reqId"] == req_id => match frame_type(&v) {
+                        "device-credential-installed" => return Ok(()),
+                        "control-error" => {
+                            return Err(RelayError::Protocol(
+                                "relay refused the resume credential",
+                            ));
+                        }
+                        _ => {}
+                    },
+                    ControlEvent::Message(_) => {}
+                    ControlEvent::Closed(_) => {
+                        return Err(RelayError::Protocol(
+                            "relay control closed during resume credential install",
+                        ));
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(within, answered)
+            .await
+            .map_err(|_| RelayError::Protocol("resume credential install timed out"))?
+    }
+
     fn schedule_refresh(&mut self) {
         let wait = refresh_delay(
             self.identity.exp,
@@ -854,6 +903,10 @@ mod tests {
         let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
             .await
             .unwrap();
+        wrap(ws, cell_url)
+    }
+
+    fn wrap(ws: Ws, cell_url: String) -> ControlSession<NoTokens> {
         let now = Instant::now();
         ControlSession {
             ws,
@@ -1120,5 +1173,92 @@ mod tests {
         assert!(floor_warning_due(s(94), floor, Some(s(100))));
         // a much shorter one warns
         assert!(floor_warning_due(s(10), floor, Some(s(60))));
+    }
+
+    /// A relay that reads one control frame, sends it to the test, then sends each of `replies`
+    /// (a `$req` string is replaced by the frame's `reqId`).
+    async fn relay_answering(
+        replies: Vec<Value>,
+    ) -> (
+        ControlSession<NoTokens>,
+        tokio::sync::oneshot::Receiver<Value>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, frame) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                return;
+            };
+            let sent: Value = serde_json::from_str(text.as_str()).unwrap();
+            for mut reply in replies {
+                if reply["reqId"] == "$req" {
+                    reply["reqId"] = sent["reqId"].clone();
+                }
+                ws.send(text_frame(&reply)).await.unwrap();
+            }
+            let _ = seen.send(sent);
+            std::future::pending::<()>().await;
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        (wrap(ws, "http://127.0.0.1:1".into()), frame)
+    }
+
+    const HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[tokio::test]
+    async fn a_resume_credential_install_sends_the_contract_message_and_waits_for_its_answer() {
+        let (mut s, frame) = relay_answering(vec![
+            json!({"type":"device-credential-installed", "reqId":"someone-else", "v":1}),
+            json!({"type":"device-credential-installed", "reqId":"$req", "v":1}),
+        ])
+        .await;
+        s.install_resume_credential("dev-1", HASH, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let sent = frame.await.unwrap();
+        let (req, auth) = (sent["reqId"].as_str().unwrap(), &sent["authorization"]);
+        assert_eq!(
+            sent,
+            json!({
+                "type":"device-credential-install", "v":1, "reqId":req,
+                "relayDeviceId":"dev-1", "newResumeTokenHash":HASH,
+                "authorization":{"mode":"authenticated-direct", "directAuthId":auth["directAuthId"]},
+            })
+        );
+        assert!(!req.is_empty() && auth["directAuthId"].as_str().is_some_and(|d| d != req));
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_unanswered_resume_credential_install_is_an_error() {
+        let (mut s, _) = relay_answering(vec![
+            json!({"type":"control-error", "reqId":"$req", "code":"invalid_direct_authorization"}),
+        ])
+        .await;
+        let refused = s
+            .install_resume_credential("dev-1", HASH, Duration::from_secs(5))
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(RelayError::Protocol("relay refused the resume credential"))
+            ),
+            "{refused:?}"
+        );
+        let (mut s, _) = relay_answering(vec![]).await;
+        let silent = s
+            .install_resume_credential("dev-1", HASH, Duration::from_millis(100))
+            .await;
+        assert!(
+            matches!(
+                silent,
+                Err(RelayError::Protocol("resume credential install timed out"))
+            ),
+            "{silent:?}"
+        );
     }
 }

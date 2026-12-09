@@ -20,7 +20,9 @@ use gentle_remote_registration::{
     Registrar,
     provisional::{RegistrationCall, RegistrationReply, Reject},
 };
-use gentle_remote_relay::{ControlSession, HostIdentity, TokenProvider, control::DataSocket};
+use gentle_remote_relay::{
+    ControlSession, HostIdentity, RelayError, TokenProvider, control::DataSocket,
+};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
@@ -28,6 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     pair_commit::Commit,
+    pair_resume::{self, ResumeToken},
     pair_transport::with_live_control,
     pair_wire::{self, MAX_REQUEST, Request},
 };
@@ -38,9 +41,16 @@ pub struct PairSession {
     head: (u64, [u8; 32]),
     last_rejection: Option<&'static str>,
     attested: Option<([u8; 32], Sealer)>,
+    relay_device: Option<String>,
 }
 
 impl PairSession {
+    /// The pairing's relay device ID, the one the invite was created for. Without it `activate`
+    /// installs no resume credential.
+    pub fn set_relay_device(&mut self, device: &str) {
+        self.relay_device = Some(device.to_owned());
+    }
+
     pub fn new(
         verifier: Arc<Verifier>,
         expected: ExpectedApp,
@@ -57,6 +67,7 @@ impl PairSession {
             registrar,
             last_rejection: None,
             attested: None,
+            relay_device: None,
             head: (counter, *digest),
         })
     }
@@ -161,6 +172,10 @@ impl PairSession {
 
     /// Activate only the attested transcript, and only after both local prompts and
     /// the install rendezvous. `installing` tells the CLI not to abandon the outcome.
+    /// After the commit it installs a relay resume credential for the pairing's relay device
+    /// (`set_relay_device`) and seals the token into the activation reply. The registry is already
+    /// committed, so a failed install is not rolled back: the activation is sent without a
+    /// token and the fourth result is `false`.
     pub async fn activate<P: TokenProvider>(
         &mut self,
         control: &mut ControlSession<P>,
@@ -169,7 +184,7 @@ impl PairSession {
         signer: PassphraseSigner,
         mut prompt: impl ConfirmPrompt + Send + 'static,
         installing: &Cell<bool>,
-    ) -> Result<(u64, String, bool), &'static str> {
+    ) -> Result<(u64, String, bool, bool), &'static str> {
         let (hash, mut seal) = self.attested.take().ok_or("no attested pairing")?;
         let pending = self.pending.clone();
         let head = self.head;
@@ -223,9 +238,17 @@ impl PairSession {
                 |_| "registry outcome unknown; check the registry before re-running pair",
             )??,
         };
+        let device = self.relay_device.take();
+        let token = pair_resume::provision(|hash| async move {
+            let device = device.ok_or(RelayError::Protocol("no relay device"))?;
+            control
+                .install_resume_credential(&device, &hash, RESUME_INSTALL_TIMEOUT)
+                .await
+        })
+        .await;
         // The commit is durable regardless of whether the phone receives this reply.
-        let replied = deliver_activation(data, &mut seal, counter, &digest).await;
-        Ok((counter, digest, replied))
+        let replied = deliver_activation(data, &mut seal, counter, &digest, token.as_ref()).await;
+        Ok((counter, digest, replied, token.is_some()))
     }
 }
 
@@ -310,17 +333,20 @@ pub(crate) async fn recv(
     }
 }
 
+const RESUME_INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn deliver_activation(
     data: &mut (impl Sink<Message> + Unpin),
     seal: &mut Sealer,
     counter: u64,
     digest: &str,
+    token: Option<&ResumeToken>,
 ) -> bool {
     tokio::time::timeout(Duration::from_secs(2), async {
         send(
             data,
             seal,
-            json!({"result":{"status":"activated","head":{"counter":counter,"digest":digest}}}),
+            pair_resume::activation_frame(counter, digest, token),
         )
         .await?;
         data.send(Message::Close(None))
@@ -355,7 +381,7 @@ async fn failed_close_makes_activation_delivery_uncertain() {
         std::future::ready(result)
     }));
     let mut seal = Sealer::new(&[1; 32], &[2; 32], Direction::DesktopToMobile);
-    let replied = deliver_activation(&mut data, &mut seal, 1, &"ab".repeat(32)).await;
+    let replied = deliver_activation(&mut data, &mut seal, 1, &"ab".repeat(32), None).await;
     drop(data);
     assert!(frames[0].is_binary() && frames[1].is_close());
     assert!(!replied);

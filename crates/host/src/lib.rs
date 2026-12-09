@@ -1,5 +1,6 @@
 pub mod init;
 mod pair_commit;
+mod pair_resume;
 pub mod pair_session;
 pub mod pair_transport;
 mod pair_wire;

@@ -503,3 +503,12 @@ T38b findings and owner decision (2026-12-08):
 - Gap: `pair` installs no relay resume credential, so a real phone cannot reconnect through the relay yet. New task T45; it is on the demo path.
 - Relay passes: the issuer caps tokens at 600 s, and `serve` re-reads the token file on every refresh; the runbook shows an SSH mint loop for the demo. Owner choice for the long term: "Mac fetches its own passes from the VPS (Recommended)". New task T46.
 - Slice boundary: T38b came to about 1,950 authored lines over two review rounds (`review-66e47e50926cfcaf`, 6 advisories; `review-82e754abfd1fb961`, 5 advisories; all fixed): the command, control loop, token provider, runbook, a relay API addition (`DataAttacher`, `AssignProxyBlock`) and about 750 lines of pinned, CLI and fake-session tests. Over the ~400 target; kept together because the tests prove the loop end to end. The pinned relay suite cannot run in CI (no relay-it job), so non-ignored fake-session tests cover `drive()`.
+
+### L33
+
+T45 result (2026-12-08): at activation `pair` mints a 32-byte resume token, installs its SHA-256 at the relay with `device-credential-install` (authenticated-direct, because a relay-basis install is only valid inside the invite lease and local confirmation plus the passphrase can outlast it), and seals the token into the activation result as the provisional `resume_token`. The phone keeps it in `expo-secure-store` (Keystore-wrapped, readable while locked, as T14 needs), never in the AsyncStorage marker. If the install fails, the registry stays committed and both sides say the reconnect credential is missing; the fix is to pair again.
+
+Follow-ups:
+- T42 (revoke) must also revoke the relay credential (`device-revoke` by relay device ID). The registry does not store that ID yet, so it needs persisting; until then `serve` still refuses a removed device at the connection-key proof.
+- The relay credential expires after 30 days unless the host sends `device-resume-confirm` on a resume connection; `serve` does not yet, so T14 and `serve` take this.
+- Pair then reconnect then `host.info` is proven in two pinned tests (`pinned.rs`: the pair token is accepted by the relay as a resume credential; `serve_pinned.rs`: a credential installed through the same call reaches `host.info`), not one chained test.
