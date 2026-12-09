@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { connectionProof, keystore, keystoreErrorCode } from './keystore'
 import { connectPairing } from './pairing-transport'
 import { clearPendingAlias } from './pending-alias'
+import { removePin } from './pin-store'
 import { removeResumeToken, resumeTokenSchema, storeResumeToken } from './resume-credential'
 
 class RegistrationError extends Error {}
@@ -30,7 +31,8 @@ const pending = (slot: Slot) => ({
   // Every deletion of a pairing key (an abandoned attempt, launch recovery) also drops a token held
   // under that alias. Best effort: a secure-store failure must not keep the key from being deleted.
   deleteKey: async (alias: string) => {
-    const token = alias.startsWith('gr-conn-') ? removeResumeToken(alias).catch(() => {}) : undefined
+    const token = alias.startsWith('gr-conn-')
+      ? Promise.all([removeResumeToken(alias), removePin(alias)]).catch(() => {}) : undefined
     try { await keystore.delete(alias) } finally { await token }
   },
   publicKey: (alias: string) => keystore.publicKey(alias),
@@ -88,8 +90,29 @@ export async function loadRecords(): Promise<PairedRecord[]> {
   await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: fresh }))
   return fresh
 }
+// Every read-modify-write of the marker runs here, one at a time, so two writers cannot lose each other's change.
+let writes: Promise<unknown> = Promise.resolve()
+function queued<T>(task: () => Promise<T>): Promise<T> {
+  const run = writes.then(task)
+  writes = run.then(() => {}, () => {})
+  return run
+}
 async function addRecord(entry: PairedRecord) {
-  await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: [...await loadRecords(), entry] }))
+  await queued(async () => {
+    await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: [...await loadRecords(), entry] }))
+  })
+}
+
+/** Change fields of the record that owns connection alias `conn`, leaving every other record as it was.
+ * Throws when no record has that alias. */
+export async function updateRecord(conn: string, patch: Partial<Omit<PairedRecord, 'conn' | 'approve'>>): Promise<void> {
+  await queued(async () => {
+    const records = await loadRecords()
+    if (!records.some(r => r.conn === conn)) throw new RegistrationError('No paired record for this connection')
+    await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({
+      v: 1, records: records.map(r => (r.conn === conn ? { ...r, ...patch } : r)),
+    }))
+  })
 }
 
 // Launch recovery keeps post-pending keys: the host may already have committed them.

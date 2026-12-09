@@ -229,6 +229,21 @@ test('hostInfo without includeHead sends no params', async () => {
   live.close()
 })
 
+test('hostInfoPage sends the pin parameters as given and keeps records, pinned_record and head_record; invalid is host_error', async () => {
+  arrange()
+  const page = { head: info.head, records: ['AAAA'], pinned_record: 'BBBB', head_record: 'CCCC' }
+  const f = fixture({ respond: (_, index) => (index === 0 ? [result(page)] : [{ error: 'invalid' }]) })
+  const live = await connect(paired, f.options())
+  assert.deepEqual(await live.hostInfoPage({ since_counter: 2, include_pinned: true }), page)
+  await assert.rejects(live.hostInfoPage({ since_counter: 9 }), error => error instanceof ReconnectError
+    && error.code === 'host_error' && error.detail === 'invalid')
+  assert.deepEqual(f.requests, [
+    { method: 'host.info', params: { since_counter: 2, include_pinned: true } },
+    { method: 'host.info', params: { since_counter: 9 } },
+  ])
+  live.close()
+})
+
 test('refuses a relay hello of the wrong credential kind', async () => {
   arrange()
   const f = fixture({ kind: 'invite' })
