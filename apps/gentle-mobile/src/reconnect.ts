@@ -25,6 +25,10 @@ export type PushFrame = { event: string; [key: string]: unknown }
 export type ReconnectOptions = Pick<Options, 'createSocket' | 'handshakeTimeoutMs'> & {
   /** Deadline for each request's reply. */
   requestTimeoutMs?: number
+  /** With no frame received for this long (default 25 s) and no request pending, probe with `host.info`. */
+  idleProbeMs?: number
+  /** Without any frame this long after the probe (default 10 s) the connection ends with `timeout`. */
+  probeTimeoutMs?: number
   /** Every sealed frame with an `event` key, including `keepalive`, in arrival order. */
   onPush?: (frame: PushFrame) => void
   /** Once, when the connection ends for any reason but a local `close()`. */
@@ -34,6 +38,14 @@ export type ReconnectOptions = Pick<Options, 'createSocket' | 'handshakeTimeoutM
 const REFUSED = 'Relay did not accept the reconnect credential'
 const HANDSHAKE_TIMEOUT = 'Reconnect handshake timed out'
 const REPLY_TIMEOUT = 'Reconnect reply timed out'
+
+/** Settle with `promise`, or reject with a `timeout` error once `deadline` passes. */
+function before<T>(promise: Promise<T>, deadline: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new ReconnectError('timeout', HANDSHAKE_TIMEOUT)), Math.max(0, deadline - Date.now()))
+    promise.then(value => { clearTimeout(timer); resolve(value) }, error => { clearTimeout(timer); reject(error) })
+  })
+}
 // The host's worst burst while the reader decrypts: 4 subscriptions x 64 queued frames, plus replies
 // and keepalive. More than this in one go is a protocol violation.
 const INBOX_CAPACITY = 260
@@ -107,8 +119,11 @@ export async function connect(
     let proofDer: string
     try {
       const hash = decodeCanonicalBase64Bytes(session.transcriptHashB64)
-      proofDer = encodeBase64Bytes(hexToBytes(await connectionProof(conn, hash!)))
-    } catch { throw new ReconnectError('key_unavailable', 'The connection key could not sign') }
+      // A hung keystore call ends the connection at the handshake deadline.
+      proofDer = encodeBase64Bytes(hexToBytes(await before(connectionProof(conn, hash!), deadline)))
+    } catch (error) {
+      throw error instanceof ReconnectError ? error : new ReconnectError('key_unavailable', 'The connection key could not sign')
+    }
     seal({ proof: { spki_der: spki, proof_der: proofDer } })
     const reply = await openJson(await next())
     if (typeof reply === 'object' && reply !== null && 'error' in reply && reply.error === 'unauthorized') {
@@ -122,9 +137,42 @@ export async function connect(
 
   let ended: ReconnectError | undefined
   let inflight: { settle: (frame: unknown) => void; fail: (error: ReconnectError) => void } | undefined
+  const idleProbe = options.idleProbeMs ?? 25_000
+  const probeTimeout = options.probeTimeoutMs ?? 10_000
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let probeTimer: ReturnType<typeof setTimeout> | undefined
+  let pending = 0
+  let tail: Promise<unknown> = Promise.resolve()
+  const startProbeTimer = () => setTimeout(() => end(new ReconnectError('timeout', REPLY_TIMEOUT)), probeTimeout)
+  // Any received frame, keepalive included, proves the link: restart the idle clock and a running probe's.
+  function heard() {
+    if (ended) return
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(onIdle, idleProbe)
+    if (probeTimer) { clearTimeout(probeTimer); probeTimer = startProbeTimer() }
+  }
+  function onIdle() {
+    if (ended) return
+    // A pending request has its own deadline; probe only a connection with nothing to do.
+    if (pending > 0) return heard()
+    pending++
+    tail = tail.then(probe).finally(() => { pending-- })
+  }
+  // Queued like a request so replies stay in order; its reply is dropped, never given to a caller.
+  async function probe() {
+    if (ended) return
+    await new Promise<void>(resolve => {
+      probeTimer = startProbeTimer()
+      const done = () => { clearTimeout(probeTimer); probeTimer = undefined; resolve() }
+      inflight = { settle: done, fail: done }
+      try { seal({ method: 'host.info' }) } catch (error) { end(classify(error)) }
+    })
+  }
   function end(reason: ReconnectError, notify = true) {
     if (ended) return
     ended = reason
+    clearTimeout(idleTimer)
+    clearTimeout(probeTimer)
     wire.close(new PairingError('Reconnect connection closed'))
     const waiting = inflight
     inflight = undefined
@@ -136,6 +184,7 @@ export async function connect(
     try {
       for (;;) {
         const frame = await openJson(await wire.next(undefined, REPLY_TIMEOUT), true)
+        heard()
         if (typeof frame === 'object' && frame !== null && 'event' in frame) {
           if (typeof frame.event !== 'string') throw new ReconnectError('protocol', 'Invalid push frame')
           try { options.onPush?.(frame as PushFrame) } catch { /* a callback failure must not close the connection */ }
@@ -148,7 +197,7 @@ export async function connect(
     } catch (error) { end(classify(error)) }
   })()
 
-  let tail: Promise<unknown> = Promise.resolve()
+  heard()
   function request<T>(method: string, params: object | undefined, schema: z.ZodType<T>): Promise<T> {
     const run = async (): Promise<T> => {
       if (ended) throw ended
@@ -171,8 +220,9 @@ export async function connect(
       }
       return parsed.data.result
     }
+    pending++
     const result = tail.then(run)
-    tail = result.catch(() => {})
+    tail = result.catch(() => {}).finally(() => { pending-- })
     return result
   }
 
