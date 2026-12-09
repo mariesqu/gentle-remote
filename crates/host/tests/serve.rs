@@ -706,6 +706,38 @@ async fn the_post_authentication_hook_runs_once_and_only_after_the_proof_is_acce
 }
 
 #[tokio::test]
+async fn the_hook_fingerprint_finds_the_entry_pair_wrote_to_the_relay_device_sidecar() {
+    use gentle_remote_host::relay_devices::{self, RelayDevices};
+    use gentle_remote_registration::provisional::RegistrationReply;
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    // `pair` records the relay device under the key of the pending registration's reply.
+    let reply = RegistrationReply::Pending {
+        fingerprint: phone.approval.fingerprint(),
+    };
+    let RegistrationReply::Pending { fingerprint } = &reply else {
+        unreachable!()
+    };
+    let devices = RelayDevices::new(relay_devices::beside(&env.path));
+    devices
+        .insert(&relay_devices::sidecar_key(fingerprint), "dev-a")
+        .unwrap();
+    let seen = Seen::default();
+    let mut conn = dial_hooked(&env, bump(&seen)).await;
+    conn.prove(&phone.key, None).await;
+    ran(&seen, 1).await;
+    // What `serve` is told on authentication, looked up in what the real reader loads.
+    let key = seen.lock().unwrap()[0].clone();
+    assert_eq!(
+        devices.load().unwrap().get(&key).map(String::as_str),
+        Some("dev-a")
+    );
+    // And the registry's own view of the phone uses the same key (the reload revokes by it).
+    assert_eq!(env.serve.registered().unwrap(), [key].into());
+}
+
+#[tokio::test]
 async fn the_post_authentication_hook_never_runs_for_a_refused_connection() {
     let env = Env::new();
     let (paired, unknown) = (Phone::new(1), Phone::new(2));

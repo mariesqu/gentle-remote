@@ -8,7 +8,7 @@
 //! Connections the relay announced while the control was down (`pendingConns`) are not attached;
 //! a phone whose attach was lost dials again.
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -190,6 +190,8 @@ impl Announcer {
 const RENEWED: &str = "Phone reconnect credential renewed";
 const RENEW_FAILED: &str =
     "Phone reconnect credential not renewed; it lapses 30 days after its last renewal";
+const RENEW_NO_RELAY_DEVICE: &str = "Phone reconnect credential not renewed; the relay did not name the connection's device; renewal skipped (relay too old?)";
+const RENEW_NO_RECORD: &str = "Phone reconnect credential not renewed; this phone has no relay device on record; re-pair it to keep reconnect working past 30 days";
 const RENEW_MISMATCH: &str = "Phone reconnect credential not renewed; the relay device of the connection is not the one recorded for the phone that authenticated";
 /// Renewal requests whose answer is still awaited; the oldest is forgotten past this.
 const MAX_RENEWALS: usize = 32;
@@ -265,12 +267,37 @@ impl Renewer {
         relay_device: Option<&str>,
         fingerprint: &str,
     ) {
-        match self.devices.load() {
-            Ok(known)
-                if relay_device.is_some()
-                    && known.get(fingerprint).map(String::as_str) == relay_device => {}
-            Ok(_) => return self.notes.note(RENEW_MISMATCH),
-            Err(_) => return self.notes.note(RENEW_FAILED),
+        self.confirm_via(
+            &|| self.devices.load(),
+            epoch,
+            conn_id,
+            relay_device,
+            fingerprint,
+        );
+    }
+
+    /// `confirm` with the sidecar read through `load`. It blocks on file I/O, so the caller
+    /// runs it on the blocking pool. A failed read is tried once more: the writers replace the
+    /// file atomically (temporary file, then rename) so a reader never sees a partial one, and
+    /// the retry only covers a transient open or read error.
+    fn confirm_via(
+        &self,
+        load: &dyn Fn() -> Result<BTreeMap<String, String>, &'static str>,
+        epoch: Option<u64>,
+        conn_id: &str,
+        relay_device: Option<&str>,
+        fingerprint: &str,
+    ) {
+        let Ok(known) = load().or_else(|_| load()) else {
+            return self.notes.note(RENEW_FAILED);
+        };
+        let Some(relay_device) = relay_device else {
+            return self.notes.note(RENEW_NO_RELAY_DEVICE);
+        };
+        match known.get(fingerprint) {
+            None => return self.notes.note(RENEW_NO_RECORD),
+            Some(recorded) if recorded != relay_device => return self.notes.note(RENEW_MISMATCH),
+            Some(_) => {}
         }
         let queued = {
             let mut inner = self.lock();
@@ -562,9 +589,13 @@ async fn drive<C: Control>(
                 Ok(conn) => {
                     notes.clear();
                     // Renew only once the phone has proved its connection key.
+                    // The sidecar read is blocking I/O, so it runs on the blocking pool.
                     let renew = |fingerprint: &str| {
-                        if let Some((id, device, epoch)) = &basis {
-                            renewer.confirm(*epoch, id, device.as_deref(), fingerprint);
+                        if let Some((id, device, epoch)) = basis {
+                            let (renewer, fingerprint) = (renewer.clone(), fingerprint.to_owned());
+                            tokio::task::spawn_blocking(move || {
+                                renewer.confirm(epoch, &id, device.as_deref(), &fingerprint);
+                            });
                         }
                     };
                     attacher.serve(&serve, slot, conn, renew).await;
@@ -1070,18 +1101,78 @@ mod tests {
 
     #[test]
     fn only_the_relay_device_of_the_authenticated_phone_is_renewed() {
+        // Each refusal has its own static line, said once per streak, and queues nothing.
+        let cases: [(Option<&str>, &str, &str); 3] = [
+            // The relay's conn-open named no device (an old relay).
+            (None, "fp-a", RENEW_NO_RELAY_DEVICE),
+            // The sidecar has no entry for this phone (paired before T45, or pair again).
+            (Some("dev-a"), "fp-unknown", RENEW_NO_RECORD),
+            // Another phone's credential.
+            (Some("dev-b"), "fp-a", RENEW_MISMATCH),
+        ];
+        for (device, fingerprint, line) in cases {
+            let (renewer, mut queue, lines, _dir) = renewer();
+            for _ in 0..2 {
+                renewer.confirm(renewer.epoch(), "c1", device, fingerprint);
+            }
+            assert!(queue.try_recv().is_err());
+            assert_eq!(*lines.lock().unwrap(), [line]);
+        }
         let (renewer, mut queue, lines, _dir) = renewer();
-        let epoch = renewer.epoch();
-        // Another phone's credential, no relay device on the connection, a phone the sidecar
-        // does not know: none renews, and the line is once per streak.
-        renewer.confirm(epoch, "c1", Some("dev-b"), "fp-a");
-        renewer.confirm(epoch, "c1", None, "fp-a");
-        renewer.confirm(epoch, "c1", Some("dev-a"), "fp-unknown");
-        assert!(queue.try_recv().is_err());
-        assert_eq!(*lines.lock().unwrap(), [RENEW_MISMATCH]);
-        // The right pair renews.
-        renewer.confirm(epoch, "c1", Some("dev-a"), "fp-a");
+        // The right pair renews, quietly.
+        confirm(&renewer, "c1");
         assert_eq!(queue.try_recv().unwrap()["basisConnId"], "c1");
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_refusal_lines_are_static_and_distinct() {
+        let lines = [
+            RENEW_FAILED,
+            RENEW_NO_RELAY_DEVICE,
+            RENEW_NO_RECORD,
+            RENEW_MISMATCH,
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            assert!(lines[i + 1..].iter().all(|other| other != line));
+        }
+        assert_eq!(
+            RENEW_NO_RELAY_DEVICE,
+            "Phone reconnect credential not renewed; the relay did not name the connection's device; renewal skipped (relay too old?)"
+        );
+        assert_eq!(
+            RENEW_NO_RECORD,
+            "Phone reconnect credential not renewed; this phone has no relay device on record; re-pair it to keep reconnect working past 30 days"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_load_that_fails_once_is_retried_and_a_second_failure_says_so() {
+        let known = || Ok(BTreeMap::from([("fp-a".to_owned(), "dev-a".to_owned())]));
+        let (renewer, mut queue, lines, _dir) = renewer();
+        let calls = std::cell::Cell::new(0);
+        let flaky = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err("transient")
+            } else {
+                known()
+            }
+        };
+        renewer.confirm_via(&flaky, renewer.epoch(), "c1", Some("dev-a"), "fp-a");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(queue.try_recv().unwrap()["basisConnId"], "c1");
+        assert!(lines.lock().unwrap().is_empty());
+        // Down both times: one retry, then the generic line, and nothing queued.
+        calls.set(0);
+        let down = || {
+            calls.set(calls.get() + 1);
+            Err("down")
+        };
+        renewer.confirm_via(&down, renewer.epoch(), "c1", Some("dev-a"), "fp-a");
+        assert_eq!(calls.get(), 2);
+        assert!(queue.try_recv().is_err());
+        assert_eq!(*lines.lock().unwrap(), [RENEW_FAILED]);
     }
 
     #[test]
