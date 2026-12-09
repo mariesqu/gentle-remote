@@ -1,0 +1,28 @@
+{
+  "title": "Gentle Mobile: production UI",
+  "brief": "Production-ready Android UI for Gentle Mobile (pairing by scan, all-live-sessions list, live session view, signed reply composer, approval sheet with BiometricPrompt, connection states). Baseline: Gentle Shell Desktop PWA by Alan / Gentleman Programming.",
+  "feature": "odd/tasks/epic-4-walking-skeleton.md",
+  "artboards": [
+    {
+      "file": "01-dusk.html",
+      "title": "Dusk: Alan's palette on Material 3",
+      "tradeoff": "Warm, recognisably Gentle Shell and friendly; cards and grouping cost density and use more colour",
+      "width": 1560,
+      "height": 6400
+    },
+    {
+      "file": "02-paper.html",
+      "title": "Paper: quiet ink-and-paper",
+      "tradeoff": "Calmer, denser and closer to Orca/T3 minimalism; less Gentle Shell identity, status relies on small colour accents",
+      "width": 1560,
+      "height": 6400
+    },
+    {
+      "file": "03-mix.html",
+      "title": "Mix: Dusk colours, Paper density (owner choice)",
+      "tradeoff": "Brand plum and petal pink with a flat ruled list, status rail and squarer controls; follows the Android theme. Less card warmth than Dusk, more colour than Paper",
+      "width": 1560,
+      "height": 6400
+    }
+  ]
+}
