@@ -56,6 +56,14 @@ enum Command {
         #[arg(long)]
         host_id: String,
     },
+    /// Drop revoked records (their key ids stay refused). Needs --older-than-days or --all.
+    #[command(group(clap::ArgGroup::new("age").required(true).args(["older_than_days", "all"])))]
+    Prune {
+        #[arg(long)]
+        older_than_days: Option<u64>,
+        #[arg(long)]
+        all: bool,
+    },
     /// Stop an enrolled key minting (idempotent).
     Revoke {
         #[arg(long)]
@@ -116,8 +124,15 @@ async fn run(cli: Cli) -> Result<(), IssuerError> {
             };
             println!("enrolled keyid={}", store.enrol(&pubkey, &who, now())?);
         }
+        Command::Prune {
+            older_than_days,
+            all: _,
+        } => {
+            let age = older_than_days.map_or(0, |d| d.saturating_mul(86_400));
+            println!("pruned {}", store.prune(age, now())?);
+        }
         Command::Revoke { keyid } => {
-            store.revoke(&keyid)?;
+            store.revoke(&keyid, now())?;
             println!("revoked keyid={keyid}");
         }
         Command::List => {

@@ -3,9 +3,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_issuer::{
     EnrolStatus, Enrolment,
     mint_auth::{
-        GLOBAL_BURST, HOST_BURST, HOST_REFILL_SECS, MintError, MintGate, NONCE_TTL_SECS,
-        NonceCache, RateLimiter, SKEW_SECS, SignedHeaders, authenticate, canonical_message,
-        keyid_of,
+        GLOBAL_BURST, HOST_BURST, HOST_REFILL_SECS, MintError, MintGate, MonoClock,
+        NONCE_PER_KEY_CAP, NONCE_TTL_SECS, NonceCache, RateLimiter, SKEW_SECS, SignedHeaders,
+        authenticate, canonical_message, keyid_of,
     },
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
@@ -33,6 +33,7 @@ fn enrolment(seed: u8, status: EnrolStatus) -> Enrolment {
         org: None,
         relay_host_id: format!("host-{seed}"),
         status,
+        revoked_at: None,
         created: 1,
     }
 }
@@ -225,7 +226,7 @@ fn a_high_s_signature_is_refused_even_though_it_verifies_mathematically() {
 
 #[test]
 fn nonces_replay_expire_and_saturate_without_evicting_live_ones() {
-    let mut c = NonceCache::new(2, NONCE_TTL_SECS);
+    let mut c = NonceCache::new(2, 2, NONCE_TTL_SECS);
     assert_eq!(c.insert("k", b"n1", 100), Ok(()));
     assert_eq!(c.insert("k", b"n1", 101), Err(MintError::Unauthorized));
     assert_eq!(c.insert("other", b"n1", 101), Ok(()), "scoped per key");
@@ -275,6 +276,17 @@ fn the_global_cap_limits_all_hosts_and_a_denied_host_does_not_spend_it() {
     }
 }
 
+/// Admits `r` at wall time `NOW` and monotonic second `mono`.
+fn admit(
+    gate: &mut MintGate,
+    r: &Req,
+    store: &[Enrolment],
+    mono: u64,
+) -> Result<String, MintError> {
+    gate.admit(&r.headers()?, &r.body, store, NOW, mono)
+        .map(|e| e.keyid.clone())
+}
+
 #[test]
 fn the_gate_spends_nonces_and_limits_only_for_authenticated_requests() {
     let mut gate = MintGate::new();
@@ -282,28 +294,161 @@ fn the_gate_spends_nonces_and_limits_only_for_authenticated_requests() {
     let mut bad = req(1, NOW, &NONCE, b"");
     bad.sig = sign(&key(2), &bad.keyid, NOW, &NONCE, b"");
     for _ in 0..(HOST_BURST + 2) {
-        let r = gate.admit(&bad.headers().unwrap(), &bad.body, &store, NOW);
-        assert_eq!(r.err(), Some(MintError::Unauthorized));
+        assert_eq!(admit(&mut gate, &bad, &store, 0), UNAUTH);
     }
     let good = req(1, NOW, &NONCE, b"");
-    let h = good.headers().unwrap();
-    assert_eq!(
-        gate.admit(&h, &good.body, &store, NOW).unwrap().sub,
-        "alice"
-    );
-    let replay = gate.admit(&h, &good.body, &store, NOW);
-    assert_eq!(replay.err(), Some(MintError::Unauthorized));
+    assert!(admit(&mut gate, &good, &store, 0).is_ok());
+    assert_eq!(admit(&mut gate, &good, &store, 0), UNAUTH, "replay");
     for i in 1..HOST_BURST {
-        let r = req(1, NOW, &[i as u8; 16], b"");
-        assert!(
-            gate.admit(&r.headers().unwrap(), &r.body, &store, NOW)
-                .is_ok()
-        );
+        assert!(admit(&mut gate, &req(1, NOW, &[i as u8; 16], b""), &store, 0).is_ok());
     }
     let r = req(1, NOW, &[99; 16], b"");
-    let limited = gate.admit(&r.headers().unwrap(), &r.body, &store, NOW);
-    assert_eq!(limited.err(), Some(MintError::RateLimited));
+    assert_eq!(admit(&mut gate, &r, &store, 0), Err(MintError::RateLimited));
     let revoked = vec![enrolment(1, EnrolStatus::Revoked)];
-    let after = gate.admit(&r.headers().unwrap(), &r.body, &revoked, NOW);
-    assert_eq!(after.err(), Some(MintError::Unauthorized));
+    assert_eq!(admit(&mut gate, &r, &revoked, 0), UNAUTH);
+}
+
+#[test]
+fn a_rate_limited_request_never_occupies_a_nonce_slot() {
+    let mut gate = MintGate::new();
+    let store = active();
+    for i in 0..HOST_BURST {
+        admit(&mut gate, &req(1, NOW, &[i as u8; 16], b""), &store, 0).unwrap();
+    }
+    let flooded = req(1, NOW, &[200; 16], b"");
+    for _ in 0..20 {
+        assert_eq!(
+            admit(&mut gate, &flooded, &store, 0),
+            Err(MintError::RateLimited)
+        );
+    }
+    // Had any attempt stored the nonce, this would now be a replay.
+    assert!(admit(&mut gate, &flooded, &store, HOST_REFILL_SECS).is_ok());
+}
+
+#[test]
+fn a_replay_spends_no_rate_limit_token() {
+    let mut gate = MintGate::new();
+    let store = active();
+    let first = req(1, NOW, &[1; 16], b"");
+    admit(&mut gate, &first, &store, 0).unwrap();
+    for _ in 0..30 {
+        assert_eq!(admit(&mut gate, &first, &store, 0), UNAUTH);
+    }
+    for i in 2..=HOST_BURST {
+        assert!(
+            admit(&mut gate, &req(1, NOW, &[i as u8; 16], b""), &store, 0).is_ok(),
+            "{i}"
+        );
+    }
+    let over = req(1, NOW, &[99; 16], b"");
+    assert_eq!(
+        admit(&mut gate, &over, &store, 0),
+        Err(MintError::RateLimited)
+    );
+}
+
+#[test]
+fn one_key_can_hold_only_its_share_of_the_nonce_cache() {
+    let mut c = NonceCache::new(NONCE_PER_KEY_CAP * 2 + 1, NONCE_PER_KEY_CAP, NONCE_TTL_SECS);
+    for i in 0..NONCE_PER_KEY_CAP {
+        assert_eq!(c.insert("flood", &i.to_be_bytes(), 0), Ok(()));
+    }
+    assert_eq!(c.insert("flood", b"more", 0), Err(MintError::RateLimited));
+    assert_eq!(
+        c.insert("other", b"n", 0),
+        Ok(()),
+        "another key still has room"
+    );
+    assert_eq!(
+        c.check_unseen("flood", &0usize.to_be_bytes(), 1),
+        Err(MintError::Unauthorized)
+    );
+    assert_eq!(c.check_unseen("flood", b"fresh", 1), Ok(()));
+    assert_eq!(
+        c.insert("flood", b"more", NONCE_TTL_SECS),
+        Ok(()),
+        "room returns on expiry"
+    );
+}
+
+#[test]
+fn a_host_that_floods_leaves_other_hosts_able_to_mint() {
+    let mut gate = MintGate::new();
+    let store = vec![
+        enrolment(1, EnrolStatus::Active),
+        enrolment(2, EnrolStatus::Active),
+    ];
+    let mut ok = 0;
+    for i in 0..200u8 {
+        match admit(&mut gate, &req(1, NOW, &[i; 16], b""), &store, 0) {
+            Ok(_) => ok += 1,
+            Err(e) => assert_eq!(e, MintError::RateLimited),
+        }
+    }
+    assert_eq!(ok, HOST_BURST);
+    assert!(admit(&mut gate, &req(2, NOW, &[1; 16], b""), &store, 0).is_ok());
+}
+
+#[test]
+fn a_backward_wall_clock_step_locks_nothing_out() {
+    let mut gate = MintGate::new();
+    let store = active();
+    for i in 0..HOST_BURST {
+        let r = req(1, NOW, &[i as u8; 16], b"");
+        gate.admit(&r.headers().unwrap(), &r.body, &store, NOW, 0)
+            .unwrap();
+    }
+    // The wall clock jumps back 1000 s while the monotonic clock moves on 10 s.
+    let back = NOW - 1000;
+    let r = req(1, back, &[50; 16], b"");
+    let h = r.headers().unwrap();
+    assert!(
+        gate.admit(&h, &r.body, &store, back, HOST_REFILL_SECS)
+            .is_ok()
+    );
+    let again = req(1, back, &[51; 16], b"");
+    let h = again.headers().unwrap();
+    assert_eq!(
+        gate.admit(&h, &again.body, &store, back, HOST_REFILL_SECS)
+            .err(),
+        Some(MintError::RateLimited)
+    );
+    assert!(
+        gate.admit(&h, &again.body, &store, back, 2 * HOST_REFILL_SECS)
+            .is_ok()
+    );
+    // And nonces expire on the monotonic clock whatever the wall clock did.
+    let old = req(1, back, &[0; 16], b"");
+    assert!(admit_at(&mut gate, &old, &store, back, NONCE_TTL_SECS + 1).is_ok());
+}
+
+fn admit_at(
+    g: &mut MintGate,
+    r: &Req,
+    s: &[Enrolment],
+    wall: u64,
+    mono: u64,
+) -> Result<String, MintError> {
+    g.admit(&r.headers()?, &r.body, s, wall, mono)
+        .map(|e| e.keyid.clone())
+}
+
+#[test]
+fn the_monotonic_clock_starts_near_zero_and_never_goes_back() {
+    let c = MonoClock::new();
+    let (a, b) = (c.secs(), c.secs());
+    assert!(a <= 1 && b >= a);
+}
+
+#[test]
+fn an_undecodable_stored_pubkey_is_internal_not_unauthorized() {
+    let r = req(1, NOW, &NONCE, b"");
+    for pubkey in ["!!!", "AAAA", ""] {
+        let e = Enrolment {
+            pubkey: pubkey.into(),
+            ..enrolment(1, EnrolStatus::Active)
+        };
+        assert_eq!(check(&r, &[e], NOW), Err(MintError::Internal));
+    }
 }

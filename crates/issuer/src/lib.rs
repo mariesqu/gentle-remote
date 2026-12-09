@@ -41,7 +41,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub use enrol::{EnrolCache, EnrolStatus, Enrolment};
+pub use enrol::{EnrolCache, EnrolStatus, Enrolment, MAX_ENROL_FILE_BYTES};
 pub use server::{DRAIN_TIMEOUT, serve, serve_with_drain};
 pub use store::{KeyStore, Rotation};
 
@@ -69,6 +69,8 @@ pub enum IssuerError {
     WrongOwner(String),
     #[error("key file {0} is not a regular file")]
     NotRegularFile(String),
+    #[error("enrolment file {0} is too large (over 1 MiB); remove revoked records with `prune`")]
+    EnrolTooLarge(String),
     #[error("key file is corrupt or unsupported: {0}")]
     Corrupt(&'static str),
     #[error(

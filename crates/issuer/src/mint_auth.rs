@@ -3,9 +3,14 @@
 //! A request carries a key id, a Unix timestamp, a nonce and an ECDSA P-256 signature over
 //! [`canonical_message`]. [`MintGate::admit`] is the whole decision: authenticate, then spend the
 //! nonce, then rate limit, so only a request that proves a valid key can fill the nonce cache or
-//! use up a host's bucket. Every failure is one of three opaque [`MintError`]s; the caller maps
+//! use up a host's bucket. Rate limited requests never store their nonce, and a replay never spends
+//! a token. Buckets and nonce expiry run on a monotonic clock ([`MonoClock`], whole seconds) so a
+//! wall clock step cannot lock anyone out; the wall clock is used only for the skew check. Every failure is one of three opaque [`MintError`]s; the caller maps
 //! them to a static 401, 429 or 500 and never says why.
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Instant,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
@@ -22,6 +27,9 @@ pub const SKEW_SECS: u64 = 60;
 /// A nonce is remembered for the whole window in which its timestamp could still be accepted.
 pub const NONCE_TTL_SECS: u64 = 2 * SKEW_SECS + 30;
 pub const NONCE_CACHE_CAP: usize = 8192;
+/// Most nonces one key can hold: what its bucket can admit within [`NONCE_TTL_SECS`].
+pub const NONCE_PER_KEY_CAP: usize =
+    HOST_BURST as usize + (NONCE_TTL_SECS / HOST_REFILL_SECS) as usize + 1;
 pub const NONCE_MIN_BYTES: usize = 16;
 pub const NONCE_MAX_BYTES: usize = 32;
 /// Requests with a larger body are refused (413) before any of this runs.
@@ -153,44 +161,66 @@ pub fn authenticate<'a>(
 pub struct NonceCache {
     seen: HashMap<(String, Vec<u8>), u64>,
     order: VecDeque<((String, Vec<u8>), u64)>,
+    per_key: HashMap<String, usize>,
     cap: usize,
+    per_key_cap: usize,
     ttl: u64,
 }
 
 impl Default for NonceCache {
     fn default() -> Self {
-        Self::new(NONCE_CACHE_CAP, NONCE_TTL_SECS)
+        Self::new(NONCE_CACHE_CAP, NONCE_PER_KEY_CAP, NONCE_TTL_SECS)
     }
 }
 
 impl NonceCache {
-    pub fn new(cap: usize, ttl_secs: u64) -> Self {
+    pub fn new(cap: usize, per_key_cap: usize, ttl_secs: u64) -> Self {
         Self {
             seen: HashMap::new(),
             order: VecDeque::new(),
+            per_key: HashMap::new(),
             cap,
+            per_key_cap,
             ttl: ttl_secs,
         }
     }
 
-    /// Records `(keyid, nonce)` at `now`. A repeat that is still remembered is `Unauthorized`; a
-    /// full cache is `RateLimited`.
-    pub fn insert(&mut self, keyid: &str, nonce: &[u8], now: u64) -> Result<(), MintError> {
+    fn expire(&mut self, now: u64) {
         while let Some((_, expires)) = self.order.front() {
             if *expires > now {
                 break;
             }
-            if let Some((k, _)) = self.order.pop_front() {
-                self.seen.remove(&k);
+            if let Some(((keyid, nonce), _)) = self.order.pop_front() {
+                if let Some(n) = self.per_key.get_mut(&keyid) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.per_key.remove(&keyid);
+                    }
+                }
+                self.seen.remove(&(keyid, nonce));
             }
         }
-        let k = (keyid.to_owned(), nonce.to_vec());
-        if self.seen.contains_key(&k) {
+    }
+
+    /// `Unauthorized` if `(keyid, nonce)` is still remembered; stores nothing.
+    pub fn check_unseen(&mut self, keyid: &str, nonce: &[u8], now: u64) -> Result<(), MintError> {
+        self.expire(now);
+        if self.seen.contains_key(&(keyid.to_owned(), nonce.to_vec())) {
             return Err(MintError::Unauthorized);
         }
-        if self.seen.len() >= self.cap {
+        Ok(())
+    }
+
+    /// Records `(keyid, nonce)` at `now`. A repeat that is still remembered is `Unauthorized`; a
+    /// full cache, or a key already holding its share, is `RateLimited`.
+    pub fn insert(&mut self, keyid: &str, nonce: &[u8], now: u64) -> Result<(), MintError> {
+        self.check_unseen(keyid, nonce, now)?;
+        let held = self.per_key.get(keyid).copied().unwrap_or(0);
+        if self.seen.len() >= self.cap || held >= self.per_key_cap {
             return Err(MintError::RateLimited);
         }
+        let k = (keyid.to_owned(), nonce.to_vec());
+        *self.per_key.entry(keyid.to_owned()).or_insert(0) += 1;
         let expires = now.saturating_add(self.ttl);
         self.seen.insert(k.clone(), expires);
         self.order.push_back((k, expires));
@@ -271,6 +301,25 @@ impl RateLimiter {
     }
 }
 
+/// Whole seconds since the clock was created, from the monotonic clock: it never steps back.
+pub struct MonoClock(Instant);
+
+impl Default for MonoClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MonoClock {
+    pub fn new() -> Self {
+        Self(Instant::now())
+    }
+
+    pub fn secs(&self) -> u64 {
+        self.0.elapsed().as_secs()
+    }
+}
+
 /// Authentication, replay protection and rate limiting in the one order that is safe.
 #[derive(Default)]
 pub struct MintGate {
@@ -283,7 +332,9 @@ impl MintGate {
         Self::default()
     }
 
-    /// Admits one request. The caller holds the gate behind a lock and mints a token for the
+    /// Admits one request at wall time `now` (skew check only) and monotonic second `mono`
+    /// (nonces and buckets). Order: authenticate, nonce not already seen, host bucket, global
+    /// bucket, store the nonce. The caller holds the gate behind a lock and mints a token for the
     /// returned record only.
     pub fn admit<'a>(
         &mut self,
@@ -291,10 +342,12 @@ impl MintGate {
         body: &[u8],
         enrolments: &'a [Enrolment],
         now: u64,
+        mono: u64,
     ) -> Result<&'a Enrolment, MintError> {
         let e = authenticate(h, body, enrolments, now)?;
-        self.nonces.insert(&h.keyid, &h.nonce, now)?;
-        self.limits.check(&e.relay_host_id, now)?;
+        self.nonces.check_unseen(&h.keyid, &h.nonce, mono)?;
+        self.limits.check(&e.relay_host_id, mono)?;
+        self.nonces.insert(&h.keyid, &h.nonce, mono)?;
         Ok(e)
     }
 }

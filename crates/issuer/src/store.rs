@@ -75,6 +75,7 @@ pub(crate) struct PublicCache(Mutex<Option<(Fingerprint, Arc<PublicKeys>)>>);
 pub struct KeyStore {
     path: PathBuf,
     lock_timeout: Duration,
+    enrol_limit: u64,
     /// Test hook: make the directory fsync after publishing fail.
     #[cfg(feature = "test-helpers")]
     fail_dir_sync: bool,
@@ -122,6 +123,7 @@ impl KeyStore {
         Self {
             path: path.into(),
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            enrol_limit: crate::MAX_ENROL_FILE_BYTES,
             #[cfg(feature = "test-helpers")]
             fail_dir_sync: false,
         }
@@ -134,6 +136,18 @@ impl KeyStore {
     pub fn with_failing_dir_sync(mut self) -> Self {
         self.fail_dir_sync = true;
         self
+    }
+
+    /// Lowers the enrolment file size cap so a test can reach it. Never used outside tests.
+    #[cfg(feature = "test-helpers")]
+    #[must_use]
+    pub fn with_enrol_limit(mut self, bytes: u64) -> Self {
+        self.enrol_limit = bytes;
+        self
+    }
+
+    pub(crate) fn enrol_limit(&self) -> u64 {
+        self.enrol_limit
     }
 
     /// How long `keygen` and `rotate` wait for the advisory lock before failing with

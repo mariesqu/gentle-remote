@@ -2,7 +2,10 @@
 //!
 //! One JSON file, `<key file>.enrol`, owner-only like the key file and changed under the same
 //! advisory lock with the same atomic replace. A key is never removed: `revoke` flips its status,
-//! so a revoked key can't be enrolled again. Several active keys may share one `relayHostId`
+//! so a revoked key can't be enrolled again until `prune` drops the record, and `prune` keeps the
+//! bare key id as a tombstone so it still can't. The file is capped at [`MAX_ENROL_FILE_BYTES`]
+//! (read and write); tombstones are 46 bytes each, so the cap bounds them too (about 22,000
+//! pruned keys, far beyond a self-hosted relay) and `enrol` refuses before the file outgrows it. Several active keys may share one `relayHostId`
 //! (rotation: enrol the new key, then revoke the old one).
 use std::{
     io::Read,
@@ -19,6 +22,10 @@ use crate::{
 };
 
 const FILE_VERSION: u32 = 1;
+/// Largest enrolment file `serve` and the CLI will read, and the most `enrol` will write.
+pub const MAX_ENROL_FILE_BYTES: u64 = 1024 * 1024;
+/// What a later `revoke` adds to one record (`,"revoked_at":<u64>` and a longer status).
+const REVOKE_HEADROOM: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +45,9 @@ pub struct Enrolment {
     pub org: Option<String>,
     pub relay_host_id: String,
     pub status: EnrolStatus,
+    /// When `revoke` ran; absent on records revoked before it was recorded.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub revoked_at: Option<u64>,
     pub created: u64,
 }
 
@@ -57,23 +67,48 @@ impl Enrolment {
 struct EnrolFile {
     version: u32,
     hosts: Vec<Enrolment>,
+    /// Key ids of pruned records, so they can never be enrolled again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tombstones: Vec<String>,
 }
 
 /// Last parsed enrolment file version; see [`KeyStore::enrolments`].
 #[derive(Default)]
 pub struct EnrolCache(Mutex<Option<(Fingerprint, Arc<Vec<Enrolment>>)>>);
 
-fn parse(f: &mut std::fs::File, path: &std::path::Path) -> Result<Vec<Enrolment>, IssuerError> {
+fn parse(
+    f: &mut std::fs::File,
+    path: &std::path::Path,
+    limit: u64,
+) -> Result<EnrolFile, IssuerError> {
     let mut buf = Vec::new();
-    f.take(1024 * 1024)
+    f.take(limit + 1)
         .read_to_end(&mut buf)
         .map_err(|e| io_err(path, e))?;
+    if buf.len() as u64 > limit {
+        return Err(IssuerError::EnrolTooLarge(path.display().to_string()));
+    }
     let file: EnrolFile = serde_json::from_slice(&buf)
         .map_err(|_| IssuerError::Corrupt("not valid enrolment file json"))?;
     if file.version != FILE_VERSION {
         return Err(IssuerError::Corrupt("unsupported enrolment file version"));
     }
-    Ok(file.hosts)
+    Ok(file)
+}
+
+fn text_ok(s: &str) -> bool {
+    (1..=256).contains(&s.len())
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
+}
+
+/// The relay's `relayHostId`: 16 characters of base64url.
+fn host_id_ok(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn not_found(e: &IssuerError) -> bool {
@@ -86,34 +121,34 @@ impl KeyStore {
     }
 
     /// Reads the file (checked like the key file); a missing file is an empty store.
-    fn read_enrol(&self) -> Result<Vec<Enrolment>, IssuerError> {
+    fn read_enrol(&self) -> Result<EnrolFile, IssuerError> {
         let path = self.enrol_path();
         match self.open_checked_at(&path) {
-            Ok((mut f, _)) => parse(&mut f, &path),
-            Err(e) if not_found(&e) => Ok(Vec::new()),
+            Ok((mut f, _)) => parse(&mut f, &path, self.enrol_limit()),
+            Err(e) if not_found(&e) => Ok(EnrolFile {
+                version: FILE_VERSION,
+                hosts: Vec::new(),
+                tombstones: Vec::new(),
+            }),
             Err(e) => Err(e),
         }
     }
 
-    fn write_enrol(&self, hosts: Vec<Enrolment>) -> Result<(), IssuerError> {
-        let file = EnrolFile {
-            version: FILE_VERSION,
-            hosts,
-        };
-        self.write_to(&self.enrol_path(), &file)
+    fn write_enrol(&self, file: &EnrolFile) -> Result<(), IssuerError> {
+        self.write_to(&self.enrol_path(), file)
     }
 
     /// Enrols a host credential key (`pubkey`: base64url SEC1 uncompressed point) for exactly
     /// `who`. Refuses a key that is already enrolled, revoked or not. Returns the `keyid`.
     pub fn enrol(&self, pubkey: &str, who: &MintRequest, now: u64) -> Result<String, IssuerError> {
-        let bad = |s: &str| s.is_empty() || s.len() > 256;
-        if bad(&who.sub)
-            || bad(&who.prof)
-            || bad(&who.relay_host_id)
-            || who.org.as_deref().is_some_and(bad)
-        {
+        if !text_ok(&who.sub) || !text_ok(&who.prof) || !who.org.as_deref().is_none_or(text_ok) {
             return Err(IssuerError::InvalidRequest(
-                "sub, prof, org and host id must be 1..=256 bytes",
+                "sub, prof and org must be 1..=256 bytes without control or invisible characters",
+            ));
+        }
+        if !host_id_ok(&who.relay_host_id) {
+            return Err(IssuerError::InvalidRequest(
+                "host id must be 16 characters of A-Z a-z 0-9 _ -",
             ));
         }
         let raw = URL_SAFE_NO_PAD
@@ -125,11 +160,11 @@ impl KeyStore {
             ))?;
         let keyid = keyid_of(&raw);
         let _lock = self.lock()?;
-        let mut hosts = self.read_enrol()?;
-        if hosts.iter().any(|h| h.keyid == keyid) {
+        let mut file = self.read_enrol()?;
+        if file.hosts.iter().any(|h| h.keyid == keyid) || file.tombstones.contains(&keyid) {
             return Err(IssuerError::InvalidRequest("key is already enrolled"));
         }
-        hosts.push(Enrolment {
+        file.hosts.push(Enrolment {
             keyid: keyid.clone(),
             pubkey: pubkey.to_owned(),
             sub: who.sub.clone(),
@@ -137,17 +172,27 @@ impl KeyStore {
             org: who.org.clone(),
             relay_host_id: who.relay_host_id.clone(),
             status: EnrolStatus::Active,
+            revoked_at: None,
             created: now,
         });
-        self.write_enrol(hosts)?;
+        // Leave room for every record to be revoked later: `revoke` must always fit.
+        let size = serde_json::to_vec(&file).map_or(usize::MAX, |v| v.len());
+        let active = file.hosts.len();
+        if size.saturating_add(active * REVOKE_HEADROOM) as u64 > self.enrol_limit() {
+            return Err(IssuerError::InvalidRequest(
+                "enrolment file would exceed 1 MiB; remove revoked records",
+            ));
+        }
+        self.write_enrol(&file)?;
         Ok(keyid)
     }
 
     /// Stops `keyid` minting. Idempotent; an unknown `keyid` changes nothing and is an error.
-    pub fn revoke(&self, keyid: &str) -> Result<(), IssuerError> {
+    pub fn revoke(&self, keyid: &str, now: u64) -> Result<(), IssuerError> {
         let _lock = self.lock()?;
-        let mut hosts = self.read_enrol()?;
-        let host = hosts
+        let mut file = self.read_enrol()?;
+        let host = file
+            .hosts
             .iter_mut()
             .find(|h| h.keyid == keyid)
             .ok_or(IssuerError::InvalidRequest("unknown keyid"))?;
@@ -155,15 +200,37 @@ impl KeyStore {
             return Ok(());
         }
         host.status = EnrolStatus::Revoked;
-        self.write_enrol(hosts)
+        host.revoked_at = Some(now);
+        self.write_enrol(&file)
+    }
+
+    /// Drops revoked records revoked at least `min_age_secs` ago (0 drops all of them), keeping
+    /// their key ids as tombstones so they still can't be enrolled. Returns how many it dropped.
+    pub fn prune(&self, min_age_secs: u64, now: u64) -> Result<usize, IssuerError> {
+        let _lock = self.lock()?;
+        let mut file = self.read_enrol()?;
+        let (drop, keep): (Vec<_>, Vec<_>) = file.hosts.drain(..).partition(|h| {
+            h.status == EnrolStatus::Revoked
+                && now.saturating_sub(h.revoked_at.unwrap_or(h.created)) >= min_age_secs
+        });
+        file.hosts = keep;
+        if drop.is_empty() {
+            return Ok(0);
+        }
+        file.tombstones.extend(drop.iter().map(|h| h.keyid.clone()));
+        self.write_enrol(&file)?;
+        Ok(drop.len())
     }
 
     pub fn list(&self) -> Result<Vec<Enrolment>, IssuerError> {
-        self.read_enrol()
+        Ok(self.read_enrol()?.hosts)
     }
 
     /// Current enrolments for `serve`: the file is opened and checked on every call but parsed only
     /// when its identity (inode, size, mtime) changed, so `revoke` applies to the next request.
+    /// A changed file that is corrupt, of another version or over the size cap is an error on
+    /// every call until it is valid again: the previously parsed version is never served in its
+    /// place, so a damaged file fails closed instead of silently honouring revoked keys.
     pub fn enrolments(&self, cache: &EnrolCache) -> Result<Arc<Vec<Enrolment>>, IssuerError> {
         let path = self.enrol_path();
         let (mut f, meta) = match self.open_checked_at(&path) {
@@ -178,7 +245,7 @@ impl KeyStore {
         {
             return Ok(Arc::clone(hosts));
         }
-        let hosts = Arc::new(parse(&mut f, &path)?);
+        let hosts = Arc::new(parse(&mut f, &path, self.enrol_limit())?.hosts);
         *slot = Some((fingerprint, Arc::clone(&hosts)));
         Ok(hosts)
     }
