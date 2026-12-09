@@ -230,7 +230,7 @@ pub const CMD_LIMIT: Duration = Duration::from_secs(30);
 
 /// Runs `sh -c cmd` in its own process group and returns its output. On timeout the whole group
 /// is killed and the error names `label`.
-async fn run_cmd(
+pub async fn run_cmd(
     label: &str,
     cmd: &str,
     env: &[(&str, &str)],
@@ -244,15 +244,32 @@ async fn run_cmd(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = spawn_grouped(c).map_err(|e| format!("{label} did not start: {e}"))?;
-    let pid = child.id();
+    // Kills the whole group when this future is dropped, not only on our own timeout: a caller's
+    // shorter timeout cancels us, and `kill_on_drop` reaches only the `sh`, not e.g. its ssh.
+    let mut guard = GroupGuard(child.id());
     match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(out)) => Ok(out),
+        Ok(Ok(out)) => {
+            guard.disarm(); // exited: its group id may be reused, never signal it
+            Ok(out)
+        }
         Ok(Err(e)) => Err(format!("{label} failed: {e}")),
-        Err(_) => {
-            if let Some(p) = pid {
-                kill_group(p);
-            }
-            Err(format!("{label} timed out after {limit:?}"))
+        Err(_) => Err(format!("{label} timed out after {limit:?}")),
+    }
+}
+
+/// SIGKILLs the process group of a spawned command on drop unless disarmed.
+struct GroupGuard(Option<u32>);
+
+impl GroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            kill_group(pid);
         }
     }
 }
