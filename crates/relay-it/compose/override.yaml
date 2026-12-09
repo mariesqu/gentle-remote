@@ -1,0 +1,20 @@
+# Test-only overlay for deploy/relay-docker/compose.yaml, used by crates/relay-it/scripts/run-compose.sh.
+# Same images, same hardening (read-only, cap_drop, private issuer network); only the origin the
+# stack claims and one loopback port change, so the suite can dial it without Traefik or TLS.
+#
+# RELAY_IT_PUBLIC_PORT: the loopback port hosts dial. The relay's public origin, the JWT issuer and
+#   the admin audience all name it, because the host client compares the dialled origin byte for
+#   byte with the one the relay announces. A client-side proxy listens there (network-drop test).
+# RELAY_IT_DIRECT_PORT: where the relay container is actually published, loopback only.
+services:
+  issuer:
+    environment:
+      ISSUER_ORIGIN: "http://127.0.0.1:${RELAY_IT_PUBLIC_PORT:?set RELAY_IT_PUBLIC_PORT}"
+  relay:
+    ports:
+      - "127.0.0.1:${RELAY_IT_DIRECT_PORT:?set RELAY_IT_DIRECT_PORT}:18080"
+    environment:
+      ORCA_RELAY_PUBLIC_URL: "http://127.0.0.1:${RELAY_IT_PUBLIC_PORT:?set RELAY_IT_PUBLIC_PORT}"
+      ORCA_RELAY_CELL_URL: "http://127.0.0.1:${RELAY_IT_PUBLIC_PORT:?set RELAY_IT_PUBLIC_PORT}"
+      ORCA_RELAY_AUTH_ISSUER: "http://127.0.0.1:${RELAY_IT_PUBLIC_PORT:?set RELAY_IT_PUBLIC_PORT}"
+      ORCA_RELAY_ADMIN_AUDIENCE: "http://127.0.0.1:${RELAY_IT_PUBLIC_PORT:?set RELAY_IT_PUBLIC_PORT}/v1/admin/disabled"

@@ -57,8 +57,10 @@ Use exactly `https://<relay-host>` for the phone and host, both Orca URLs, and t
 Use the dedicated-host [outside checks](../relay/README.md#outside-checks-t4-evidence) with these differences: HTTP must redirect to canonical HTTPS (status can differ); HTTPS health and non-degraded readiness must pass; public `/jwks.json` and admin paths must not be routed (expect 404 or Traefik's 503 `no available server`; a 503 alone is not proof that a route is absent). Run the [authenticated WSS verifier](../relay/README.md#authenticated-wss-verifier-check), using this command **instead** of the dedicated-host mint command. Stream its stdout directly into the verifier's private stdin over approved SSH; do not log the token, the separate lease, or frames:
 
 ```bash
-docker compose --env-file "$HOME/.config/gentle-relay/relay-settings" -f deploy/relay-docker/compose.yaml exec -T issuer gentle-remote-issuer mint --sub '<test-subject>' --prof '<test-profile>' --host-id '<relay-host-id>'
+docker compose --env-file "$HOME/.config/gentle-relay/relay-settings" -f deploy/relay-docker/compose.yaml exec -T issuer gentle-remote-issuer mint --sub '<test-subject>' --prof '<test-profile>' --host-id='<relay-host-id>'
 ```
+
+Write `--host-id=...` with the `=`: a relay host id can start with `-`, which the argument parser otherwise reads as a flag.
 
 Verify assignment returns the exact origin and hand the verifier both the assignment epoch and the separate lease as described there. Scan the **VPS origin addresses**, not proxy IPs; 18080/18081 must not be externally reachable, and any other reachable port must already be approved for the host. A wildcard listener diff is supplementary, not proof against Docker forwarding. Confirm both IPv4 and IPv6 where configured.
 

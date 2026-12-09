@@ -1,0 +1,10 @@
+# Test-only settings for scripts/run-compose.sh (placeholders and localhost only).
+# The script copies this to a private temp file and appends the throwaway assignment key and the
+# loopback ports; nothing here is a real host or secret.
+RELAY_HOST=relay-it.invalid
+ROUTER_PREFIX=gentle-relay-it
+TRAEFIK_NETWORK=gentle-relay-it-edge
+TRAEFIK_CERTRESOLVER=letsencrypt
+VPS_PUBLIC_IPS=""
+DNS_PROXIED=false
+BUILD_TAG=local
