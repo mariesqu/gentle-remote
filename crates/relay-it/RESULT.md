@@ -17,6 +17,8 @@ History: the first attempt stopped at the issuer image build because the Mac had
 
 ### (b) TLS against the real public origin: PASS, 5 run, 4 skipped as designed, 0 failed (157 s)
 
+**To be re-done:** review follow-up R3-002 scoped the clean-shutdown relay-log assertion to this test's own host (`control closed host=<digest>`) and bounded every operator command with a timeout. The run below predates that change; rerun remote mode, and compose (9/9 again after the change, 183 s) is already current.
+
 Run 2026-12-09 against the owner's self-hosted public origin (https through the deployed Traefik, the Docker relay bundle at the pinned Orca commit, Let's Encrypt certificate verified through the OS trust store), `RELAY_IT_TARGET=remote --ignored --test-threads=1`. Tokens were minted per request on the VPS issuer over SSH (`mint --host-id=<id>`, TTL as the test asks); every test used a freshly generated throwaway host identity, so no paired phone or existing relay host id was touched. The relay log was read for the clean-shutdown assertion.
 
 Ran and passed: `register_and_active_with_our_issuer`, `heartbeat_pings_keep_the_session_alive`, `auth_refresh_keeps_a_short_lived_token_session_past_its_expiry`, `an_oversize_frame_on_the_data_path_closes_the_splice_with_4408` (sender 1009, peer 4408), `clean_shutdown_closes_the_control_socket_and_returns_ok` (relay log asserted).

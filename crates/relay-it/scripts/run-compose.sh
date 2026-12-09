@@ -101,11 +101,16 @@ compose() {
 
 network=$(sed -n 's/^TRAEFIK_NETWORK=//p' "$env_file")
 created_network=0
+# Set only right before THIS invocation starts the stack: a refusal (the project already has
+# containers from another run) must never tear that run down.
+started=0
 cleanup() {
     local rc=$?
     trap - EXIT INT TERM
-    echo "run-compose: tearing down" >&2
-    compose down --volumes --remove-orphans >&2 || echo "run-compose: compose down failed; check 'docker ps -a' for project gentle-relay-it" >&2
+    if [[ $started == 1 ]]; then
+        echo "run-compose: tearing down" >&2
+        compose down --volumes --remove-orphans >&2 || echo "run-compose: compose down failed; check 'docker ps -a' for project gentle-relay-it" >&2
+    fi
     if [[ $created_network == 1 ]]; then
         docker network rm "$network" >/dev/null 2>&1 || echo "run-compose: could not remove network $network" >&2
     fi
@@ -115,7 +120,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-if [[ -n "$(compose ps --all --quiet 2>/dev/null)" ]]; then
+# By the project label, not `compose ps`: that one only sees stacks started from this checkout.
+if [[ -n "$(docker ps --all --quiet --filter label=com.docker.compose.project=gentle-relay-it)" ]]; then
     echo "run-compose: project gentle-relay-it already has containers; remove them first" >&2
     exit 1
 fi
@@ -125,6 +131,7 @@ if ! docker network inspect "$network" >/dev/null 2>&1; then
 fi
 
 echo "run-compose: building and starting the bundle (public 127.0.0.1:$public_port, relay published on 127.0.0.1:$direct_port)" >&2
+started=1
 compose up --detach --build --wait >&2
 curl -fsS --max-time 5 "http://127.0.0.1:$direct_port/ready" >/dev/null
 

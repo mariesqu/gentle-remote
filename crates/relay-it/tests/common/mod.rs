@@ -219,27 +219,78 @@ impl KeyProvider {
 /// returns the JWT it prints. The token is never echoed: errors carry only the exit status and a
 /// bounded stderr excerpt.
 async fn run_token_cmd(cmd: &str, host_id: &str, ttl: u64) -> Result<String, TokenError> {
-    let out = Command::new("sh")
-        .arg("-c")
+    run_token_cmd_within(cmd, host_id, ttl, TOKEN_CMD_LIMIT).await
+}
+
+/// Bound on one `RELAY_IT_TOKEN_CMD` run (documented in the README).
+pub const TOKEN_CMD_LIMIT: Duration = Duration::from_secs(10);
+/// Bounds on the other operator commands: restart (relay must be healthy again) and the rest.
+pub const RESTART_CMD_LIMIT: Duration = Duration::from_secs(120);
+pub const CMD_LIMIT: Duration = Duration::from_secs(30);
+
+/// Runs `sh -c cmd` in its own process group and returns its output. On timeout the whole group
+/// is killed and the error names `label`.
+async fn run_cmd(
+    label: &str,
+    cmd: &str,
+    env: &[(&str, &str)],
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    let mut c = Command::new("sh");
+    c.arg("-c")
         .arg(cmd)
-        .env("RELAY_IT_HOST_ID", host_id)
-        .env("RELAY_IT_TTL", ttl.to_string())
-        .env("RELAY_IT_SUB", SUB)
-        .env("RELAY_IT_PROF", PROF)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| TokenError(format!("token command did not start: {e}")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let err: String = err.chars().take(300).collect();
-        return Err(TokenError(format!(
-            "token command failed ({}): {err}",
-            out.status
-        )));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = spawn_grouped(c).map_err(|e| format!("{label} did not start: {e}"))?;
+    let pid = child.id();
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(format!("{label} failed: {e}")),
+        Err(_) => {
+            if let Some(p) = pid {
+                kill_group(p);
+            }
+            Err(format!("{label} timed out after {limit:?}"))
+        }
     }
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+}
+
+/// `run_cmd` returning stdout; a failure carries the status and a bounded stderr excerpt only.
+async fn run_sh(
+    label: &str,
+    cmd: &str,
+    env: &[(&str, &str)],
+    limit: Duration,
+) -> Result<String, String> {
+    let out = run_cmd(label, cmd, env, limit).await?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err: String = err.chars().take(300).collect();
+    Err(format!("{label} failed ({}): {err}", out.status))
+}
+
+/// [`run_token_cmd`] with an explicit time limit (tests shorten it).
+pub async fn run_token_cmd_within(
+    cmd: &str,
+    host_id: &str,
+    ttl: u64,
+    limit: Duration,
+) -> Result<String, TokenError> {
+    let ttl = ttl.to_string();
+    let env = [
+        ("RELAY_IT_HOST_ID", host_id),
+        ("RELAY_IT_TTL", ttl.as_str()),
+        ("RELAY_IT_SUB", SUB),
+        ("RELAY_IT_PROF", PROF),
+    ];
+    let out = run_sh("token command", cmd, &env, limit)
+        .await
+        .map_err(TokenError)?;
+    let token = out.trim().to_owned();
     if token.split('.').count() != 3 || token.contains(char::is_whitespace) {
         return Err(TokenError(
             "token command did not print exactly one JWT on stdout".into(),
@@ -739,14 +790,15 @@ impl Rig {
 
     /// Direct access to the issuer key file: native always, external only when the operator
     /// supplied `RELAY_IT_ISSUER_KEY_FILE`.
-    pub fn keystore(&self) -> Option<KeyStore> {
+    pub async fn keystore(&self) -> Option<KeyStore> {
         match target() {
             Some(ext) => {
                 let path = ext.key_file.clone()?;
                 if let Some(cmd) = &ext.key_cmd {
                     // The issuer's key file changes during the run (rotation): re-copy it.
-                    refresh_key_file(cmd, &path)
-                        .unwrap_or_else(|e| panic!("RELAY_IT_KEY_CMD failed: {e}"));
+                    refresh_key_file(cmd, &path, CMD_LIMIT)
+                        .await
+                        .unwrap_or_else(|e| panic!("{e}"));
                 }
                 Some(KeyStore::new(path))
             }
@@ -780,19 +832,21 @@ impl Rig {
     }
 
     /// The relay's log, or an explicit note when an external target has no log command.
-    pub fn log(&self) -> String {
+    pub async fn log(&self) -> String {
         match (&self.relay, target()) {
             (Some(r), _) => r.log(),
-            (None, Some(ext)) => ext.log_cmd.as_deref().map_or_else(
-                || "(no RELAY_IT_RELAY_LOG_CMD: relay log not available)".into(),
-                |c| run_sh(c, &[]).unwrap_or_else(|e| format!("(log command failed: {e})")),
-            ),
+            (None, Some(ext)) => match ext.log_cmd.as_deref() {
+                None => "(no RELAY_IT_RELAY_LOG_CMD: relay log not available)".into(),
+                Some(c) => run_sh("RELAY_IT_RELAY_LOG_CMD", c, &[], CMD_LIMIT)
+                    .await
+                    .unwrap_or_else(|e| format!("({e})")),
+            },
             (None, None) => String::new(),
         }
     }
 
-    pub fn log_tail(&self, lines: usize) -> String {
-        let s = self.log();
+    pub async fn log_tail(&self, lines: usize) -> String {
+        let s = self.log().await;
         let all: Vec<&str> = s.lines().collect();
         all[all.len().saturating_sub(lines)..].join("\n")
     }
@@ -806,10 +860,9 @@ impl Rig {
         let cmd = target()
             .and_then(|t| t.restart_cmd.clone())
             .expect("RELAY_IT_RESTART_CMD");
-        tokio::task::spawn_blocking(move || run_sh(&cmd, &[]))
+        run_sh("RELAY_IT_RESTART_CMD", &cmd, &[], RESTART_CMD_LIMIT)
             .await
-            .expect("restart task")
-            .unwrap_or_else(|e| panic!("RELAY_IT_RESTART_CMD failed: {e}"));
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// Publishes a new issuer key that signs after `delay_secs` and returns its `kid`.
@@ -824,15 +877,15 @@ impl Rig {
         let cmd = target()
             .and_then(|t| t.rotate_cmd.clone())
             .expect("RELAY_IT_ROTATE_CMD");
-        let out = tokio::task::spawn_blocking(move || {
-            run_sh(
-                &cmd,
-                &[("RELAY_IT_ACTIVATE_DELAY", &delay_secs.to_string())],
-            )
-        })
+        let delay = delay_secs.to_string();
+        let out = run_sh(
+            "RELAY_IT_ROTATE_CMD",
+            &cmd,
+            &[("RELAY_IT_ACTIVATE_DELAY", delay.as_str())],
+            CMD_LIMIT,
+        )
         .await
-        .expect("rotate task")
-        .unwrap_or_else(|e| panic!("RELAY_IT_ROTATE_CMD failed: {e}"));
+        .unwrap_or_else(|e| panic!("{e}"));
         parse_rotated_kid(&out).unwrap_or_else(|| panic!("no `rotated kid=<kid>` in: {out}"))
     }
 }
@@ -845,11 +898,15 @@ pub fn parse_rotated_kid(out: &str) -> Option<String> {
 }
 
 /// Rewrites `path` (mode 0600, like the issuer's own key file) with the command's output.
-fn refresh_key_file(cmd: &str, path: &std::path::Path) -> Result<(), String> {
+pub async fn refresh_key_file(
+    cmd: &str,
+    path: &std::path::Path,
+    limit: Duration,
+) -> Result<(), String> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let key = run_sh(cmd, &[])?;
+    let key = run_sh("RELAY_IT_KEY_CMD", cmd, &[], limit).await?;
     if key.trim().is_empty() {
-        return Err("empty key file".into());
+        return Err("RELAY_IT_KEY_CMD printed an empty key file".into());
     }
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -861,24 +918,26 @@ fn refresh_key_file(cmd: &str, path: &std::path::Path) -> Result<(), String> {
     f.write_all(key.as_bytes()).map_err(|e| e.to_string())
 }
 
-fn run_sh(cmd: &str, env: &[(&str, &str)]) -> Result<String, String> {
-    let out = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(format!(
-            "{}: {}",
-            out.status,
-            err.chars().take(300).collect::<String>()
-        ))
-    }
+/// The relay's log tags a host by `sha256(relayHostId)[..12]` (hex), not by its id: see
+/// `relayHostLogDigest` in the relay (`host=<digest>` on every `control closed` line).
+pub async fn host_log_digest(host_id: &str) -> String {
+    let out = run_sh(
+        "sha256 of the host id",
+        r#"printf %s "$RELAY_IT_ID" | { shasum -a 256 2>/dev/null || sha256sum; }"#,
+        &[("RELAY_IT_ID", host_id)],
+        CMD_LIMIT,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    out.chars().take(12).collect()
+}
+
+/// Whether `log` has the relay's clean-close line (`code=1000 reason="host shutdown"`) for the
+/// host with this log digest, so another host's close does not count.
+pub fn shutdown_logged(log: &str, digest: &str) -> bool {
+    let tag = format!("control closed host={digest} ");
+    log.lines()
+        .any(|l| l.contains(&tag) && l.contains("code=1000 reason=\"host shutdown\""))
 }
 
 // ---- external target (RELAY_IT_TARGET=compose|remote) ----

@@ -60,7 +60,7 @@ The default run above is unchanged. To run the same tests against a deployment i
 | `RELAY_IT_ROTATE_CMD` | no | rotates the issuer key with `RELAY_IT_ACTIVATE_DELAY` seconds; its stdout must contain the CLI line `rotated kid=<kid> ...` |
 | `RELAY_IT_ISSUER_KEY_FILE` | no | an issuer key file (mode 0600) the suite may sign with |
 | `RELAY_IT_KEY_CMD` | no | prints the issuer's current key file; the suite rewrites `RELAY_IT_ISSUER_KEY_FILE` from it on every use (set it when the key can change during the run) |
-| `RELAY_IT_RELAY_LOG_CMD` | no | prints the relay log |
+| `RELAY_IT_RELAY_LOG_CMD` | no | prints the relay log; the clean-shutdown test looks for the `control closed host=<digest>` line of its own host (digest = first 12 hex of `sha256(relay host id)`, as the relay logs it), not any host's |
 | `RELAY_IT_PROXY_BIND` + `RELAY_IT_PROXY_UPSTREAM` | no (together) | a client-side TCP proxy in front of the relay (`host:port` each); the origin must resolve to the bind address |
 | `RELAY_IT_SKIP_LOG` | no | file that also receives every `SKIPPED ...` line |
 
