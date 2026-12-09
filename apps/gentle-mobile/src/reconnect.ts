@@ -1,0 +1,188 @@
+import { decodeCanonicalBase64Bytes, encodeBase64Bytes } from '@orca-mobile/src/transport/encryption/base64-byte-codec'
+import { hexToBytes } from '@noble/hashes/utils'
+import { z } from 'zod'
+import { connectionProof, keystore } from './keystore'
+import { openChannel, PairingError, type Options } from './pairing-transport'
+import type { PairedRecord } from './pairing-registration'
+import { resumeTokenFor } from './resume-credential'
+
+/** `repair_needed`: nothing to dial with (no host data or resume token on the record, or the connection
+ * key is gone); the phone must pair again. `relay_refused`: the relay did not accept the resume
+ * credential. `proof_refused`: the host answered the device proof with `unauthorized`. */
+export type ReconnectErrorCode =
+  | 'repair_needed' | 'relay_refused' | 'proof_refused' | 'protocol' | 'timeout' | 'closed' | 'key_unavailable' | 'host_error'
+
+export class ReconnectError extends Error {
+  /** `host_error` only: the host's own short error code (`invalid`, `not_found`, `busy`, `unauthorized`). */
+  readonly detail?: string
+  constructor(readonly code: ReconnectErrorCode, message: string, detail?: string) {
+    super(message)
+    this.detail = detail
+  }
+}
+
+export type PushFrame = { event: string; [key: string]: unknown }
+export type ReconnectOptions = Pick<Options, 'createSocket' | 'handshakeTimeoutMs'> & {
+  /** Deadline for each request's reply. */
+  requestTimeoutMs?: number
+  /** Every sealed frame with an `event` key, including `keepalive`, in arrival order. */
+  onPush?: (frame: PushFrame) => void
+  /** Once, when the connection ends for any reason but a local `close()`. */
+  onClose?: (reason: ReconnectError) => void
+}
+
+const REFUSED = 'Relay did not accept the reconnect credential'
+const HANDSHAKE_TIMEOUT = 'Reconnect handshake timed out'
+const REPLY_TIMEOUT = 'Reconnect reply timed out'
+// The host's worst burst while the reader decrypts: 4 subscriptions x 64 queued frames, plus replies
+// and keepalive. More than this in one go is a protocol violation.
+const INBOX_CAPACITY = 260
+
+const authenticated = z.strictObject({ result: z.strictObject({ status: z.literal('authenticated') }) })
+const hostInfo = z.object({
+  versions: z.array(z.string()), features: z.array(z.string()),
+  head: z.object({ counter: z.number().int().nonnegative(), digest: z.string().regex(/^[0-9a-f]{64}$/) }),
+  head_record: z.string().optional(),
+})
+const sessionList = z.object({
+  sessions: z.array(z.object({
+    id: z.string(), title_or_folder: z.string().nullable(), cwd_display: z.string().nullable(),
+    state: z.enum(['working', 'waiting_approval', 'idle', 'unknown']),
+    last_activity_ms: z.number().int().nullable(), pending_approvals: z.number().int().nonnegative(),
+  })),
+  unavailable: z.boolean().optional(),
+})
+const subscribed = z.object({ subscribed: z.literal(true), epoch: z.string(), revision: z.number().int().nonnegative() })
+const unsubscribed = z.object({ unsubscribed: z.literal(true) })
+
+export type HostInfo = z.infer<typeof hostInfo>
+export type SessionList = z.infer<typeof sessionList>
+export type Subscribed = z.infer<typeof subscribed>
+
+export type Reconnected = {
+  hostInfo(params?: { includeHead?: boolean }): Promise<HostInfo>
+  sessionList(): Promise<SessionList>
+  subscribe(sessionId: string, since?: { epoch: string; revision: number }): Promise<Subscribed>
+  unsubscribe(sessionId: string): Promise<void>
+  /** Local close: rejects a request in flight and does not call `onClose`. */
+  close(): void
+}
+
+function classify(error: unknown): ReconnectError {
+  if (error instanceof ReconnectError) return error
+  if (error instanceof PairingError) {
+    if (error.message === REFUSED) return new ReconnectError('relay_refused', REFUSED)
+    if (error.message === HANDSHAKE_TIMEOUT || error.message === REPLY_TIMEOUT) return new ReconnectError('timeout', error.message)
+    if (/closed|failed/.test(error.message)) return new ReconnectError('closed', 'Reconnect connection closed')
+  }
+  return new ReconnectError('protocol', 'Reconnect protocol violation')
+}
+
+/** Dial a paired phone's host again: relay resume credential, a fresh E2EE v2 handshake, the signed
+ * connection proof, then request/reply with host pushes. Nothing survives the returned object. */
+export async function connect(
+  paired: Pick<PairedRecord, 'conn' | 'host'>, options: ReconnectOptions = {},
+): Promise<Reconnected> {
+  const { host, conn } = paired
+  if (!host || !conn) throw new ReconnectError('repair_needed', 'This phone was paired before reconnect existed; pair it again')
+  const token = await resumeTokenFor(conn)
+  if (token === null) throw new ReconnectError('repair_needed', 'No reconnect credential is stored; pair this phone again')
+  const spki = await keystore.publicKey(conn).catch(() => null)
+  if (spki === null) throw new ReconnectError('repair_needed', 'The connection key is gone; pair this phone again')
+
+  const deadline = Date.now() + (options.handshakeTimeoutMs ?? 20_000)
+  const requestTimeout = options.requestTimeoutMs ?? 10_000
+  let channel: Awaited<ReturnType<typeof openChannel>>
+  try {
+    channel = await openChannel({
+      cellUrl: host.cellUrl, relayHostId: host.relayHostId, hostKeyB64: host.hostKeyB64,
+      credential: token, credentialKind: 'resume', refusal: REFUSED, timeout: HANDSHAKE_TIMEOUT, deadline,
+      createSocket: options.createSocket, capacity: INBOX_CAPACITY,
+    })
+  } catch (error) { throw classify(error) }
+  const { wire, session, transmit, openJson, next } = channel
+  const encoder = new TextEncoder()
+  const seal = (value: unknown) => transmit(session.sealBinary(encoder.encode(JSON.stringify(value))))
+  try {
+    let proofDer: string
+    try {
+      const hash = decodeCanonicalBase64Bytes(session.transcriptHashB64)
+      proofDer = encodeBase64Bytes(hexToBytes(await connectionProof(conn, hash!)))
+    } catch { throw new ReconnectError('key_unavailable', 'The connection key could not sign') }
+    seal({ proof: { spki_der: spki, proof_der: proofDer } })
+    const reply = await openJson(await next())
+    if (typeof reply === 'object' && reply !== null && 'error' in reply && reply.error === 'unauthorized') {
+      throw new ReconnectError('proof_refused', 'Host refused the device proof')
+    }
+    if (!authenticated.safeParse(reply).success) throw new ReconnectError('protocol', 'Invalid authentication reply')
+  } catch (error) {
+    wire.close(classify(error))
+    throw classify(error)
+  }
+
+  let ended: ReconnectError | undefined
+  let inflight: { settle: (frame: unknown) => void; fail: (error: ReconnectError) => void } | undefined
+  function end(reason: ReconnectError, notify = true) {
+    if (ended) return
+    ended = reason
+    wire.close(new PairingError('Reconnect connection closed'))
+    const waiting = inflight
+    inflight = undefined
+    waiting?.fail(reason)
+    if (notify) try { options.onClose?.(reason) } catch { /* a callback failure must not hide the close */ }
+  }
+  // One reader for the whole connection: replies go to the request in flight, events to onPush.
+  void (async () => {
+    try {
+      for (;;) {
+        const frame = await openJson(await wire.next(undefined, REPLY_TIMEOUT), true)
+        if (typeof frame === 'object' && frame !== null && 'event' in frame) {
+          if (typeof frame.event !== 'string') throw new ReconnectError('protocol', 'Invalid push frame')
+          try { options.onPush?.(frame as PushFrame) } catch { /* a callback failure must not close the connection */ }
+        } else if (inflight) {
+          const waiting = inflight
+          inflight = undefined
+          waiting.settle(frame)
+        } else throw new ReconnectError('protocol', 'Unexpected reply')
+      }
+    } catch (error) { end(classify(error)) }
+  })()
+
+  let tail: Promise<unknown> = Promise.resolve()
+  function request<T>(method: string, params: object | undefined, schema: z.ZodType<T>): Promise<T> {
+    const run = async (): Promise<T> => {
+      if (ended) throw ended
+      const reply = await new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => end(new ReconnectError('timeout', REPLY_TIMEOUT)), requestTimeout)
+        inflight = {
+          settle: frame => { clearTimeout(timer); resolve(frame) },
+          fail: error => { clearTimeout(timer); reject(error) },
+        }
+        try { seal(params === undefined ? { method } : { method, params }) } catch (error) { end(classify(error)) }
+      })
+      if (typeof reply === 'object' && reply !== null && 'error' in reply && typeof reply.error === 'string') {
+        throw new ReconnectError('host_error', 'Host refused the request', reply.error.slice(0, 32))
+      }
+      const parsed = z.strictObject({ result: schema }).safeParse(reply)
+      if (!parsed.success) {
+        const violation = new ReconnectError('protocol', 'Invalid reply')
+        end(violation)
+        throw violation
+      }
+      return parsed.data.result
+    }
+    const result = tail.then(run)
+    tail = result.catch(() => {})
+    return result
+  }
+
+  return {
+    hostInfo: ({ includeHead = false } = {}) =>
+      request('host.info', includeHead ? { include_head: true } : undefined, hostInfo),
+    sessionList: () => request('session.list', undefined, sessionList),
+    subscribe: (sessionId, since) =>
+      request('session.subscribe', since ? { session_id: sessionId, since } : { session_id: sessionId }, subscribed),
+    unsubscribe: async sessionId => { await request('session.unsubscribe', { session_id: sessionId }, unsubscribed) },
+    close: () => end(new ReconnectError('closed', 'Reconnect connection closed'), false),
+  }
+}
