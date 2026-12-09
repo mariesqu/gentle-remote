@@ -544,18 +544,20 @@ impl Serve {
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
     {
-        self.serve_connection_with(slot, first, data, || {}).await;
+        self.serve_connection_with(slot, first, data, |_: &str| {})
+            .await;
     }
 
     /// `serve_connection`, running `authenticated` once, after the phone's proof was accepted
     /// and its `authenticated` reply was written (T14a: `serve` asks the relay to renew the
-    /// phone's resume credential then). It never runs for a refused connection.
+    /// phone's resume credential then). It is given the phone's approval-key fingerprint (the
+    /// key of the relay-device sidecar) and never runs for a refused connection.
     pub async fn serve_connection_with<S>(
         &self,
         slot: OwnedSemaphorePermit,
         first: Message,
         mut data: S,
-        authenticated: impl FnOnce(),
+        authenticated: impl FnOnce(&str),
     ) where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
     {
@@ -566,7 +568,7 @@ impl Serve {
             Err(_) => return self.emit(Event::Refused(Refusal::Timeout)),
         };
         let (registration, mut seal, mut open) = admitted;
-        authenticated();
+        authenticated(&registration.device.approval_key().fingerprint().to_string());
         let prefix = registration.device.approval_key().fingerprint().to_string()[..19].to_owned();
         self.emit(Event::Connected(prefix.clone()));
         self.session(&mut data, &mut seal, &mut open, &registration.token)
