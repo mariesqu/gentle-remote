@@ -30,7 +30,10 @@ function makeConn(options = {}) {
       if (options.subscribeError) throw options.subscribeError
       return { subscribed: true, epoch: 'e', revision: 1 }
     },
-    async unsubscribe(id) { conn.unsubscribes.push(id); conn.ops.push('unsubscribe') },
+    async unsubscribe(id) {
+      conn.unsubscribes.push(id); conn.ops.push('unsubscribe')
+      if (options.unsubscribeError) throw options.unsubscribeError
+    },
     async hostInfo() { conn.infos++; if (options.infoError) throw options.infoError; return {} },
   }
   return conn
@@ -567,6 +570,21 @@ test('a followed session missing from the new list is dropped, not subscribed', 
   assert.equal(r.c.followed, null)
   assert.ok(r.logs().some(m => m.includes('gone')))
   assert.equal(r.c.state.kind, 'ready')
+})
+
+test('a followed session that already ended (unsubscribe not_found) does not stop following the new one', async () => {
+  const r = rig()
+  const notFound = Object.assign(new Error('x'), { code: 'host_error', detail: 'not_found' })
+  const conn = makeConn({ unsubscribeError: notFound })
+  r.script.push(ready(conn))
+  r.c.start()
+  await settle()
+  await r.c.follow('s1')
+  await r.c.follow('s2')
+  assert.deepEqual(conn.unsubscribes, ['s1'])
+  assert.deepEqual(conn.subscribes, [['s1'], ['s2']])
+  assert.equal(r.c.followed, 's2')
+  assert.equal(conn.closes, 0)
 })
 
 test('following another session unsubscribes the first; follow(null) unsubscribes', async () => {
