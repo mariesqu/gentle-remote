@@ -33,6 +33,7 @@ use crate::{
     pair_resume::{self, Cause, ResumeToken},
     pair_transport::with_live_control,
     pair_wire::{self, MAX_REQUEST, Request},
+    relay_devices::Written,
     relay_devices::{self, RelayDevices},
 };
 
@@ -193,7 +194,7 @@ impl PairSession {
         signer: PassphraseSigner,
         mut prompt: impl ConfirmPrompt + Send + 'static,
         installing: &Cell<bool>,
-    ) -> Result<(u64, String, bool, Result<(), &'static str>), &'static str> {
+    ) -> Result<(u64, String, bool, Result<bool, &'static str>), &'static str> {
         let (hash, mut seal) = self.attested.take().ok_or("no attested pairing")?;
         let sidecar = RelayDevices::new(relay_devices::beside(&registry));
         let pending = self.pending.clone();
@@ -249,9 +250,7 @@ impl PairSession {
             )??,
         };
         let record = self.relay_device.take().zip(self.fingerprint.take());
-        let record = record
-            .as_ref()
-            .map(|(d, f)| (&sidecar, f.as_str(), d.as_str()));
+        let record = record.map(|(device, fingerprint)| (sidecar, fingerprint, device));
         // The commit is durable regardless of whether the phone receives this reply.
         let (replied, reconnect) = finish_activation(
             control,
@@ -284,31 +283,44 @@ impl<P: TokenProvider> CredentialInstaller for ControlSession<P> {
 
 /// After the registry commit: record the relay device, install the credential, and send the
 /// activation reply (with the token only if the relay accepted its hash). Returns whether the
-/// reply was written and why no credential exists. A failed install removes the record again.
+/// reply was written and why no credential exists (`Ok` says whether the device record is also
+/// durable). Only an explicit refusal removes the record again: after a timeout or a lost
+/// control connection the relay may still hold the credential, so the record stays and `serve`
+/// can revoke it if the phone is removed. The record's file I/O (it can wait for the lock)
+/// runs on the blocking pool, off the async thread that drives the relay control session.
 async fn finish_activation(
     installer: &mut impl CredentialInstaller,
-    record: Option<(&RelayDevices, &str, &str)>,
+    record: Option<(RelayDevices, String, String)>,
     data: &mut (impl Sink<Message> + Unpin),
     seal: &mut Sealer,
     (counter, digest): (u64, &str),
     wait: Duration,
-) -> (bool, Result<(), Cause>) {
-    let installed = pair_resume::provision(|hash| async move {
-        let (list, fingerprint, device) = record.ok_or(Cause::NoDevice)?;
-        list.insert(fingerprint, device)
-            .map_err(|_| Cause::NotRecorded)?;
-        let result = match tokio::time::timeout(wait, installer.install(device, &hash)).await {
-            Ok(result) => result.map_err(Cause::Install),
-            Err(_) => Err(Cause::Install(InstallError::Timeout)),
-        };
-        if result.is_err() {
-            let _ = list.remove(fingerprint);
+) -> (bool, Result<bool, Cause>) {
+    let durable = std::cell::Cell::new(true);
+    let installed = pair_resume::provision(|hash| {
+        let durable = &durable;
+        async move {
+            let (list, fingerprint, device) = record.ok_or(Cause::NoDevice)?;
+            let write = {
+                let (list, fingerprint, device) =
+                    (list.clone(), fingerprint.clone(), device.clone());
+                tokio::task::spawn_blocking(move || list.insert(&fingerprint, &device))
+            };
+            let written = write.await.ok().and_then(Result::ok);
+            durable.set(written.ok_or(Cause::NotRecorded)? == Written::Durable);
+            let result = match tokio::time::timeout(wait, installer.install(&device, &hash)).await {
+                Ok(result) => result.map_err(Cause::Install),
+                Err(_) => Err(Cause::Install(InstallError::Timeout)),
+            };
+            if matches!(result, Err(Cause::Install(InstallError::Refused(_)))) {
+                let _ = tokio::task::spawn_blocking(move || list.remove(&fingerprint)).await;
+            }
+            result
         }
-        result
     })
     .await;
     let replied = deliver_activation(data, seal, counter, digest, installed.as_ref().ok()).await;
-    (replied, installed.map(|_| ()))
+    (replied, installed.map(|_| durable.get()))
 }
 
 async fn watch_peer(data: &mut DataSocket) -> &'static str {
@@ -479,7 +491,7 @@ mod activation_tests {
 
     struct Outcome {
         replied: bool,
-        reconnect: Result<(), Cause>,
+        reconnect: Result<bool, Cause>,
         reply: Value,
         hash: Option<String>,
         list: Result<std::collections::BTreeMap<String, String>, &'static str>,
@@ -506,7 +518,7 @@ mod activation_tests {
         let mut seal = Sealer::new(&[1; 32], &[2; 32], Direction::DesktopToMobile);
         let (replied, reconnect) = finish_activation(
             &mut fake,
-            record.then_some((&list, "fp-1", "dev-1")),
+            record.then(|| (list.clone(), "fp-1".to_owned(), "dev-1".to_owned())),
             &mut data,
             &mut seal,
             (7, &"ab".repeat(32)),
@@ -527,22 +539,21 @@ mod activation_tests {
         }
     }
 
-    fn without_token(o: &Outcome) {
+    /// The activation went out without a token. `kept`: the device record is still there.
+    fn without_token(o: &Outcome, kept: bool) {
         assert!(o.replied);
         assert_eq!(
             o.reply,
             json!({"result":{"status":"activated","head":{"counter":7,"digest":"ab".repeat(32)}}})
         );
-        assert!(
-            o.list.as_ref().is_ok_and(|l| l.is_empty()),
-            "no record is left"
-        );
+        let records = o.list.as_ref().map_or(0, |l| l.len());
+        assert_eq!(records, usize::from(kept), "device record kept: {kept}");
     }
 
     #[tokio::test]
     async fn an_accepted_install_seals_the_token_whose_hash_it_installed_and_keeps_the_record() {
         let o = run(Some(Ok(())), true, false).await;
-        assert!(o.replied && o.reconnect.is_ok());
+        assert!(o.replied && o.reconnect == Ok(true));
         let token = o.reply["result"]["resume_token"].as_str().unwrap();
         use base64::Engine as _;
         let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -558,7 +569,8 @@ mod activation_tests {
     async fn a_refused_install_still_activates_without_a_token_and_names_why() {
         let refused = InstallError::Refused(Some("invalid_direct_authorization"));
         let o = run(Some(Err(refused)), true, false).await;
-        without_token(&o);
+        // An explicit refusal proves the relay holds nothing, so the record is removed again.
+        without_token(&o, false);
         assert_eq!(o.reconnect, Err(Cause::Install(refused)));
         assert_eq!(
             o.reconnect.unwrap_err().text(),
@@ -567,16 +579,19 @@ mod activation_tests {
     }
 
     #[tokio::test]
-    async fn a_silent_relay_times_out_and_the_phone_still_gets_its_activation() {
+    async fn a_silent_or_dropped_relay_keeps_the_record_because_it_may_hold_the_credential() {
         let o = run(None, true, false).await;
-        without_token(&o);
+        without_token(&o, true);
         assert_eq!(o.reconnect, Err(Cause::Install(InstallError::Timeout)));
+        let o = run(Some(Err(InstallError::Closed)), true, false).await;
+        without_token(&o, true);
+        assert_eq!(o.reconnect, Err(Cause::Install(InstallError::Closed)));
     }
 
     #[tokio::test]
     async fn no_relay_device_or_an_unwritable_record_means_no_install_is_attempted() {
         let o = run(Some(Ok(())), false, false).await;
-        without_token(&o);
+        without_token(&o, false);
         assert_eq!((o.reconnect, o.hash), (Err(Cause::NoDevice), None));
         let o = run(Some(Ok(())), true, true).await;
         assert!(o.replied && o.reply["result"].get("resume_token").is_none());

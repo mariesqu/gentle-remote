@@ -45,7 +45,9 @@ gentle-remote pair \
    - `relay refused: <code>` or `relay refused`: the relay answered with an error. `invalid_direct_authorization` and `authorization_expired` mean the control session was not authorized or had lapsed; `rate_limit_exceeded` and `database_transient` are temporary (wait, then pair again); `current_hash_mismatch`, `invalid_relay_basis`, `control_operation_failed` and `unknown_control_message` point at a relay that differs from the pinned build (check its version). Plain `relay refused` carries a code this host does not know; the relay's own log has it.
    - `relay control closed`: the control connection dropped during the install.
    - `no relay device`: this pairing had no relay device or approval-key fingerprint to record (a host bug; please report it).
-   - `device record could not be saved`: the file `<registry>.relay-devices` next to the registry is unwritable or damaged; fix its permissions or restore it, then pair again. No credential was installed, so nothing is left at the relay.
+   - `device record could not be saved`: the file `<registry>.relay-devices` next to the registry is unwritable, damaged or locked by another process for over 3 s; fix its permissions, restore it or retry, then pair again. No credential was installed, so nothing is left at the relay.
+
+   After `timed out` or `relay control closed` the relay may still have stored the credential, so the device record is kept and `serve` will revoke it if you later remove the phone; after an explicit refusal the record is removed. If the host also prints `warning: relay device record written but not durable (directory sync failed)`, the record is written but a crash right now could lose it.
 4. If the host says the write may have committed or the reply was not delivered, **do not blindly retry**. Verify the registry chain and look for the expected phone entry and head first. An unchanged, verified registry allows a new attempt with a new offer; an existing entry is not undone by a missing reply. Do not overwrite or reinitialize trust to recover from an ambiguous outcome.
 
 After pairing, keep the phone connected with [`gentle-remote serve`](serve.md).

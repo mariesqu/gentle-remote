@@ -181,6 +181,8 @@ pub struct ControlSession<P> {
     backlog: VecDeque<Value>,
     handle: ControlHandle,
     commands: mpsc::UnboundedReceiver<Value>,
+    /// A command taken off `commands` and not yet fully sent.
+    outgoing: Option<Value>,
     next_refresh: Instant,
     /// When the current token was last used (dial or refresh); paces refreshes of short-TTL tokens.
     last_token_at: Instant,
@@ -452,6 +454,7 @@ async fn dial<P: TokenProvider>(
         backlog: VecDeque::new(),
         handle,
         commands,
+        outgoing: None,
         next_refresh: now,
         last_token_at: now,
         fetch: None,
@@ -892,9 +895,22 @@ impl<P: TokenProvider> ControlSession<P> {
                     self.close_gracefully().await;
                     return ControlEvent::Closed(CloseReason::Cancelled);
                 }
-                Some(frame) = self.commands.recv() => {
-                    if let Err(e) = self.ws.send(text_frame(&frame)).await {
-                        return ControlEvent::Closed(CloseReason::Transport(e.to_string()));
+                // Cancel-safe: the command moves into `outgoing` with no await in between, and
+                // leaves it only after the send; a poll cancelled mid-send sends it again (at
+                // least once; a repeated `device-revoke` is harmless).
+                () = async {
+                    if self.outgoing.is_none() {
+                        match self.commands.recv().await {
+                            Some(frame) => self.outgoing = Some(frame),
+                            None => std::future::pending().await,
+                        }
+                    }
+                } => {
+                    if let Some(frame) = &self.outgoing {
+                        if let Err(e) = self.ws.send(text_frame(frame)).await {
+                            return ControlEvent::Closed(CloseReason::Transport(e.to_string()));
+                        }
+                        self.outgoing = None;
                     }
                 }
                 () = tokio::time::sleep_until(self.next_refresh), if self.fetch.is_none() => {
@@ -1010,6 +1026,7 @@ mod tests {
             backlog: VecDeque::new(),
             handle,
             commands,
+            outgoing: None,
             next_refresh: now,
             last_token_at: now,
             fetch: None,
@@ -1375,6 +1392,21 @@ mod tests {
             Err(InstallError::Refused(Some("unknown_control_message")))
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_command_taken_off_the_queue_survives_a_cancelled_poll() {
+        let (mut s, frame) =
+            relay_answering(vec![json!({"type":"device-revoked", "reqId":"$req"})]).await;
+        // What a poll cancelled mid-send leaves behind: the command is in the slot, not queued.
+        let lost = json!({"type":"device-revoke", "reqId":"r1", "relayDeviceId":"dev-1"});
+        s.outgoing = Some(lost.clone());
+        let ControlEvent::Message(answer) = s.next_event().await else {
+            panic!("control closed");
+        };
+        assert_eq!(answer, json!({"type":"device-revoked", "reqId":"r1"}));
+        assert_eq!(frame.await.unwrap(), lost);
+        assert!(s.outgoing.is_none());
     }
 
     #[tokio::test]
