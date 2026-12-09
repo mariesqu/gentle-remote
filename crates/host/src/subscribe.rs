@@ -701,6 +701,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_saturated_subscription_cannot_starve_another() {
+        let feeds = Arc::new(ScriptedFeeds::default());
+        let dynamic: Arc<dyn SessionFeeds> = feeds.clone();
+        let mut subs = Subscriptions::default();
+        let params = |id: &str| json!({"session_id": id});
+        subs.subscribe(&dynamic, &params("a")).await;
+        subs.subscribe(&dynamic, &params("b")).await;
+        settle().await;
+        // Both snapshots out; then A is saturated and kept full, and B has one event queued.
+        for _ in 0..2 {
+            subs.next_push().await;
+        }
+        for n in 1..SHARE_FRAMES as u64 {
+            feeds.push("a", n);
+        }
+        feeds.push("b", 1);
+        settle().await;
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            let frame = subs.next_push().await;
+            if frame["session_id"] == "b" {
+                break;
+            }
+            feeds.push("a", 100 + calls);
+            settle().await;
+            assert!(calls <= 3, "B waited behind A for {calls} frames");
+        }
+    }
+
+    #[tokio::test]
     async fn a_removed_subscriptions_backlog_never_crowds_out_a_live_one() {
         let feeds = Arc::new(ScriptedFeeds::default());
         let dynamic: Arc<dyn SessionFeeds> = feeds.clone();

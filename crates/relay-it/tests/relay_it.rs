@@ -871,13 +871,24 @@ async fn cancelling_an_operator_command_kills_its_whole_process_group() {
     let pidfile = dir.path().join("pid");
     // A grandchild (like the ssh behind a log command) that outlives its `sh` unless the group dies.
     let cmd = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
-    // The caller's own (shorter) timeout cancels the future before the command's limit fires.
-    let r = tokio::time::timeout(
-        Duration::from_millis(500),
-        common::run_cmd("op", &cmd, &[], Duration::from_secs(30)),
-    )
-    .await;
-    assert!(r.is_err(), "the outer timeout cancels first");
+    // Cancel only once the shell has written the pid (bounded wait, so a slow runner cannot
+    // cancel it first), long before the command's own 30 s limit fires.
+    let mut run = Box::pin(common::run_cmd("op", &cmd, &[], Duration::from_secs(30)));
+    let written = async {
+        for _ in 0..50 {
+            let text = std::fs::read_to_string(&pidfile).unwrap_or_default();
+            if text.trim().parse::<u32>().is_ok() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    };
+    tokio::select! {
+        _ = &mut run => panic!("the command ended before it was cancelled"),
+        written = written => assert!(written, "the command wrote its pid"),
+    }
+    drop(run);
     let pid = background_pid(&pidfile).await;
     let mut gone = false;
     for _ in 0..50 {
