@@ -14,9 +14,9 @@ use std::{
 };
 
 use gentle_remote_relay::{
-    BackoffConfig, ControlConfig, ControlEvent, ControlSession, HostIdentity, RelayError,
-    ResumeState, TokenError, TokenIdentity, TokenProvider, assign, backoff::backoff_delay, connect,
-    http_client,
+    BackoffConfig, ControlConfig, ControlEvent, ControlSession, DataAttacher, HostIdentity,
+    RelayError, ResumeState, TokenError, TokenIdentity, TokenProvider, assign,
+    backoff::backoff_delay, connect, control::Splice, http_client,
 };
 use serde_json::Value;
 use tokio::{
@@ -300,11 +300,48 @@ fn failure_message(error: &RelayError, assigning: bool) -> &'static str {
     }
 }
 
+/// The part of a control session that `drive` uses; a seam so the loop can be tested without a
+/// relay.
+trait Control {
+    type Attacher: Attach;
+    async fn next_event(&mut self) -> ControlEvent;
+    fn attacher(&self) -> Self::Attacher;
+}
+
+/// Attaches one data leg, within [`ATTACH_BUDGET`].
+trait Attach: Send + 'static {
+    fn attach(
+        &self,
+        conn_id: &str,
+        ticket: &str,
+    ) -> impl Future<Output = Result<Splice, RelayError>> + Send;
+}
+
+impl<P: TokenProvider> Control for ControlSession<P> {
+    type Attacher = DataAttacher;
+
+    async fn next_event(&mut self) -> ControlEvent {
+        ControlSession::next_event(self).await
+    }
+
+    fn attacher(&self) -> DataAttacher {
+        self.data_attacher()
+    }
+}
+
+impl Attach for DataAttacher {
+    async fn attach(&self, conn_id: &str, ticket: &str) -> Result<Splice, RelayError> {
+        let deadline = Instant::now() + ATTACH_BUDGET;
+        self.attach_data(conn_id, ticket, deadline, ATTACH_BUDGET, None)
+            .await
+    }
+}
+
 /// Pump one control session until it closes. Each routed connection attaches and is served on
 /// its own task, so a peer that never speaks costs the control socket nothing. At either bound
 /// the relay's own attach deadline retires the connection.
-async fn drive<P: TokenProvider>(
-    session: &mut ControlSession<P>,
+async fn drive<C: Control>(
+    session: &mut C,
     serve: &Arc<Serve>,
     pending: &Arc<Semaphore>,
     notes: &Arc<Announcer>,
@@ -326,13 +363,10 @@ async fn drive<P: TokenProvider>(
             continue;
         };
         let (conn_id, ticket) = (conn_id.to_owned(), ticket.to_owned());
-        let attacher = session.data_attacher();
+        let attacher = session.attacher();
         let (serve, notes) = (serve.clone(), notes.clone());
         tokio::spawn(async move {
-            let deadline = Instant::now() + ATTACH_BUDGET;
-            let attached = attacher
-                .attach_data(&conn_id, &ticket, deadline, ATTACH_BUDGET, None)
-                .await;
+            let attached = attacher.attach(&conn_id, &ticket).await;
             drop(waiting);
             match attached {
                 Ok((data, first)) => {
@@ -350,6 +384,7 @@ async fn drive<P: TokenProvider>(
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use gentle_remote_relay::CloseReason;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
@@ -447,6 +482,173 @@ mod tests {
         let tokens = FileTokens::open(&path).unwrap();
         let shown = format!("{tokens:?}");
         assert!(!shown.contains(&token) && !shown.contains(token.split('.').nth(1).unwrap()));
+    }
+
+    /// A control session that yields what the test sends and ends when cancelled, as the real
+    /// one does.
+    struct Fake {
+        events: tokio::sync::mpsc::UnboundedReceiver<ControlEvent>,
+        cancel: CancellationToken,
+        attach: FakeAttach,
+    }
+
+    #[derive(Clone)]
+    struct FakeAttach {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail: bool,
+    }
+
+    impl Control for Fake {
+        type Attacher = FakeAttach;
+
+        async fn next_event(&mut self) -> ControlEvent {
+            tokio::select! {
+                () = self.cancel.cancelled() => ControlEvent::Closed(CloseReason::Cancelled),
+                event = self.events.recv() => {
+                    event.unwrap_or(ControlEvent::Closed(CloseReason::Cancelled))
+                }
+            }
+        }
+
+        fn attacher(&self) -> FakeAttach {
+            self.attach.clone()
+        }
+    }
+
+    impl Attach for FakeAttach {
+        async fn attach(&self, _: &str, _: &str) -> Result<Splice, RelayError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(RelayError::DataUpgrade);
+            }
+            std::future::pending().await
+        }
+    }
+
+    struct Drive {
+        _dir: tempfile::TempDir,
+        serve: Arc<Serve>,
+        events: Arc<Mutex<Vec<String>>>,
+        status: Arc<Mutex<Vec<String>>>,
+        notes: Arc<Announcer>,
+        cancel: CancellationToken,
+        send: tokio::sync::mpsc::UnboundedSender<ControlEvent>,
+        fake: Option<Fake>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn drive_harness(fail: bool) -> Drive {
+        use gentle_remote_host_signer::SoftwareSigner;
+        use gentle_remote_registry_writer::{DeviceList, RegistryWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry");
+        RegistryWriter::create(&path, &SoftwareSigner::generate(), DeviceList::default()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let serve = Serve::open(path, Arc::new(HostIdentity::generate()), {
+            let events = events.clone();
+            move |event| events.lock().unwrap().push(event.line())
+        })
+        .unwrap();
+        let status = Arc::new(Mutex::new(Vec::new()));
+        let notes = Arc::new(Announcer::new({
+            let status = status.clone();
+            Arc::new(move |line: &str| status.lock().unwrap().push(line.to_owned()))
+        }));
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake = Fake {
+            events: receive,
+            cancel: cancel.clone(),
+            attach: FakeAttach {
+                calls: calls.clone(),
+                fail,
+            },
+        };
+        Drive {
+            _dir: dir,
+            serve,
+            events,
+            status,
+            notes,
+            cancel,
+            send,
+            fake: Some(fake),
+            calls,
+        }
+    }
+
+    impl Drive {
+        fn conn_open(&self) {
+            let open = json!({"type":"conn-open","kind":"resume","connId":"c1","connTicket":"t"});
+            let _ = self.send.send(ControlEvent::Message(open));
+        }
+
+        /// Run `drive` beside `scenario`, which cancels at its end; `drive` must then return.
+        async fn run(&mut self, scenario: impl Future<Output = ()>) {
+            let pending = Arc::new(Semaphore::new(MAX_PENDING));
+            let mut fake = self.fake.take().unwrap();
+            let driven = drive(&mut fake, &self.serve, &pending, &self.notes);
+            let scenario = async {
+                scenario.await;
+                self.cancel.cancel();
+            };
+            let both = async { tokio::join!(driven, scenario) };
+            tokio::time::timeout(Duration::from_secs(5), both)
+                .await
+                .expect("drive ends once the session is cancelled");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_ends_drive_while_it_waits_for_the_next_event() {
+        let mut harness = drive_harness(false);
+        let cancel = harness.cancel.clone();
+        harness
+            .run(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(!cancel.is_cancelled());
+            })
+            .await;
+        assert_eq!(harness.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_fifth_attach_is_refused_before_attaching_and_announced_once() {
+        let mut harness = drive_harness(false);
+        let (events, calls, status) = (
+            harness.events.clone(),
+            harness.calls.clone(),
+            harness.status.clone(),
+        );
+        for _ in 0..6 {
+            harness.conn_open();
+        }
+        harness
+            .run(tokio::time::sleep(Duration::from_millis(200)))
+            .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(*status.lock().unwrap(), [HOST_FULL]);
+        // The attach bound refused them; the connection bound was never asked.
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_attaches_are_announced_once_per_streak() {
+        let mut harness = drive_harness(true);
+        let (calls, status) = (harness.calls.clone(), harness.status.clone());
+        let send = harness.send.clone();
+        let scenario = async move {
+            for _ in 0..3 {
+                let open =
+                    json!({"type":"conn-open","kind":"resume","connId":"c1","connTicket":"t"});
+                let _ = send.send(ControlEvent::Message(open));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        harness.run(scenario).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(*status.lock().unwrap(), [ATTACH_FAILED]);
     }
 
     #[test]

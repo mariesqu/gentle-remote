@@ -38,6 +38,7 @@ Start the loop first and let it write the file once before starting `serve`. The
 | Line | Meaning |
 |---|---|
 | `Relay connected` | The control connection to the relay is up. Printed again after every reconnect. |
+| `Output dropped <N> lines (stdout was blocked)` | The terminal stopped reading and the 256-line output queue filled; N lines were not printed. Printed when output flows again and at exit, if it can be. Serving is never held up by the terminal. |
 | `Attach failed; connection dropped` / `Host full; connection refused before attach` | A phone's connection could not be attached, or was refused because the host is at its connection bound. Once per streak; a successful attach starts a new streak. |
 | `relay … failed; retrying` | A connection attempt failed (once per streak of the same failure). `serve` retries with a growing, jittered delay, up to 30 s. |
 | `Relay connection lost; reconnecting` | An established control connection dropped. Phones already connected stay up unless the relay closes them. |
