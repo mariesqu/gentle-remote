@@ -32,6 +32,12 @@ export interface KeyPolicy {
 
 interface KeystoreModule {
   isDebuggable(): boolean
+  /** `KeyguardManager.isDeviceLocked` now; null when unavailable. */
+  isDeviceLocked(): boolean | null
+  /** Start the foreground service that holds the relay connection, or update its notification text.
+   * Call while the app is visible (Android refuses a background start). Fixed text, never session content. */
+  startConnectionService(title: string, text: string): void
+  stopConnectionService(): void
   generate(profile: KeyProfile, alias: string): Promise<GeneratedKey>
   generateConnection(alias: string, challengeHex: string): Promise<AttestedKey>
   generateApproval(alias: string, challengeHex: string): Promise<AttestedKey>

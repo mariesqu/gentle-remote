@@ -3,8 +3,10 @@ import { Button, Linking, Text, TextInput, View } from 'react-native'
 import { CameraView, useCameraPermissions } from 'expo-camera'
 import { linkGate, oneShot, pairingLinkFrom } from './pairing-link'
 import { runSelfCheck } from './self-check'
+import { ReconnectDebug } from './ReconnectDebug'
+import type { Reconnect } from './reconnect-wiring'
 
-function PairingDebug({ ready }: { ready: boolean | null }) {
+function PairingDebug({ ready, onPaired }: { ready: boolean | null; onPaired: () => void }) {
   const [code, setCode] = useState('')
   const [label, setLabel] = useState('')
   const [status, setStatus] = useState('')
@@ -52,7 +54,11 @@ function PairingDebug({ ready }: { ready: boolean | null }) {
     const registration = await import('./pairing-registration').catch(() => null)
     try {
       if (!registration) setStatus('Could not load pairing registration')
-      else setPaired((await registration.pairWithHost(code, label.trim(), setStatus)).outcome === 'activated')
+      else {
+        const activated = (await registration.pairWithHost(code, label.trim(), setStatus)).outcome === 'activated'
+        setPaired(activated)
+        if (activated) onPaired()
+      }
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not complete pairing')
     } finally {
@@ -95,6 +101,20 @@ export function App() {
   const [status, setStatus] = useState('Checking…')
   const [keystoreStatus, setKeystoreStatus] = useState('Checking…')
   const [pairingReady, setPairingReady] = useState<boolean | null>(null)
+  const [reconnect, setReconnect] = useState<Reconnect | null>(null)
+  // Reconnect (and the foreground service that keeps it alive while locked) runs in every build, once
+  // the pending pairing keys are settled. It is loaded lazily so a native load failure cannot stop the app.
+  useEffect(() => {
+    if (pairingReady !== true) return
+    let live = true
+    let started: Reconnect | null = null
+    void import('./reconnect-wiring').then(({ startReconnect }) => {
+      if (!live) return
+      started = startReconnect()
+      setReconnect(started)
+    }, () => console.log('reconnect: could not start'))
+    return () => { live = false; started?.dispose() }
+  }, [pairingReady])
   useEffect(() => {
     void import('./pairing-registration')
       .then(({ recoverPairingAliases }) => recoverPairingAliases())
@@ -119,7 +139,8 @@ export function App() {
           <Text accessibilityLiveRegion="polite">{keystoreStatus}</Text>
         </View>
       )}
-      {__DEV__ && <PairingDebug ready={pairingReady} />}
+      {__DEV__ && <PairingDebug ready={pairingReady} onPaired={() => void reconnect?.manager.refresh()} />}
+      {__DEV__ && reconnect && <ReconnectDebug reconnect={reconnect} />}
     </View>
   )
 }

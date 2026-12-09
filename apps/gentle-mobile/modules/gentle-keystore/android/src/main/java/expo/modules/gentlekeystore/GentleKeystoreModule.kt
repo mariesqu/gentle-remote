@@ -184,6 +184,23 @@ class GentleKeystoreModule : Module() {
 
     Function("isDebuggable") { isDebuggable() }
 
+    // Keyguard state at this instant; null when the service is unavailable.
+    Function("isDeviceLocked") {
+      (appContext.reactContext?.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isDeviceLocked
+    }
+
+    // The title and text are shown as the permanent notification: short, fixed strings, never session content.
+    Function("startConnectionService") { title: String, text: String ->
+      if (title.isEmpty() || title.length > 64 || text.isEmpty() || text.length > 120) fail(Failure.ERR_INVALID_ARGUMENT)
+      val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
+      try { ConnectionService.start(context, title, text) } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
+    }
+
+    Function("stopConnectionService") {
+      val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
+      try { ConnectionService.stop(context) } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
+    }
+
     AsyncFunction("generate") { profile: String, alias: String ->
       requireOrdinaryAlias(alias)
       withStore(alias) { store -> generate(store, profileFor(profile), alias) }
