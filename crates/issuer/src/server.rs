@@ -20,10 +20,15 @@ use tokio::net::TcpListener;
 
 use crate::{
     DEFAULT_TTL_SECS, EnrolCache, Enrolment, KeyStore, MintRequest,
-    mint_auth::{CACHE_FULL_LOG, Clocks, MAX_BODY_BYTES, MintError, MintGate, PATH, SignedHeaders},
+    mint_auth::{
+        BUSY_LOG, CACHE_FULL_LOG, Clocks, MAX_BODY_BYTES, MintError, MintGate, PATH, SignedHeaders,
+    },
     store::PublicCache,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    num::NonZeroUsize,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 /// The same failure is logged at most this often; a polling relay would otherwise flood the log.
 const LOG_REPEAT: Duration = Duration::from_secs(30);
@@ -211,6 +216,7 @@ async fn mint(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byte
     // Before any parsing or signature check: unauthenticated requests are not rate limited by the
     // gate, so this keeps them from piling up in the blocking pool.
     let Some(permit) = try_permit(&state.in_flight, state.max_in_flight) else {
+        state.log_mint(BUSY_LOG);
         return too_many(BUSY_RETRY_AFTER_SECS);
     };
     let worker = Arc::clone(&state);
@@ -273,7 +279,7 @@ pub async fn serve_with_mint<C: Clocks + Send + 'static>(
     key_file: PathBuf,
     shutdown: impl Future<Output = ()> + Send + 'static,
     gate: MintGate<C>,
-    max_in_flight: usize,
+    max_in_flight: NonZeroUsize,
     log: Option<LogSink>,
 ) -> std::io::Result<()> {
     KeyStore::new(key_file.clone())
@@ -284,7 +290,7 @@ pub async fn serve_with_mint<C: Clocks + Send + 'static>(
         key_file,
         shutdown,
         DRAIN_TIMEOUT,
-        Some((Box::new(gate), max_in_flight)),
+        Some((Box::new(gate), max_in_flight.get())),
         log,
     )
     .await

@@ -47,7 +47,7 @@ settings_file=$config_dir/$(basename -- "$settings_file")
 [[ $(mode_owner "$settings_file") == "600:$(id -u)" ]] || fail 'Settings file must be owned by the caller and mode 600'
 # The settings file is not shell-sourceable, so read the one switch that selects an override the way
 # Compose reads an env file: the last assignment wins; quotes, whitespace, a CR and a trailing
-# `# comment` are not part of the value. Absent means false.
+# ` # comment` (whitespace before the `#`) are not part of the value. Absent means false.
 mint_setting() {
     local line value=false
     while IFS= read -r line || [[ -n $line ]]; do
@@ -58,7 +58,8 @@ mint_setting() {
         case $value in
             \"*) value=${value#\"}; value=${value%%\"*} ;;
             \'*) value=${value#\'}; value=${value%%\'*} ;;
-            *) value=${value%%#*}; value=${value%"${value##*[![:space:]]}"} ;;
+            # Unquoted: a `#` starts a comment only after whitespace, so `true#x` stays literal.
+            *) value=${value%%[[:space:]]#*}; value=${value%"${value##*[![:space:]]}"} ;;
         esac
     done <"$1"
     printf '%s' "$value"

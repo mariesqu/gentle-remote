@@ -3,9 +3,10 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_issuer::{
     EnrolStatus, Enrolment,
     mint_auth::{
-        CACHE_FULL_LOG, Clocks, GLOBAL_BURST, GLOBAL_REFILL_SECS, HOST_BURST, HOST_REFILL_SECS,
-        MintError, MintGate, NONCE_PER_KEY_CAP, NONCE_TTL_SECS, NonceCache, RateLimiter, SKEW_SECS,
-        SignedHeaders, Stamp, SystemClocks, authenticate, canonical_message, keyid_of,
+        CACHE_FULL_LOG, CACHE_FULL_RETRY_AFTER_SECS, Clocks, GLOBAL_BURST, GLOBAL_REFILL_SECS,
+        HOST_BURST, HOST_REFILL_SECS, MintError, MintGate, NONCE_PER_KEY_CAP, NONCE_TTL_SECS,
+        NonceCache, RateLimiter, SKEW_SECS, SignedHeaders, Stamp, SystemClocks, authenticate,
+        canonical_message, keyid_of,
     },
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
@@ -624,8 +625,9 @@ fn each_refusal_says_how_long_until_it_can_clear() {
     );
     assert_eq!(
         MintError::CacheFull.retry_after_secs(),
-        Some(NONCE_TTL_SECS)
+        Some(CACHE_FULL_RETRY_AFTER_SECS)
     );
+    assert_eq!(CACHE_FULL_RETRY_AFTER_SECS, 30);
     assert_eq!(MintError::Unauthorized.retry_after_secs(), None);
     assert_eq!(MintError::Internal.retry_after_secs(), None);
 }

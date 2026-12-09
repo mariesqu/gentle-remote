@@ -62,6 +62,10 @@ Optional ([ADR-0025](../../docs/adr/0025-host-fetches-its-own-relay-passes.md)):
 
 The issuer refuses to start if the enrolment file exists but is unreadable or not `0600`; a missing file is an empty one. A `revoke` applies to the next request without a restart.
 
+### Upgrade note
+
+`deploy.sh` now reads `ISSUER_MINT_ENABLED` strictly. A settings file whose `ISSUER_MINT_ENABLED` is anything other than `true` or `false` (for example `True`, `yes`, an empty value, or `true#x` with no space before the `#`) now fails the deploy, including `--check` and `rollback`, before any Docker call. Fix the value (or remove the line) and run again.
+
 ## Outside checks and recovery
 
 Use the dedicated-host [outside checks](../relay/README.md#outside-checks-t4-evidence) with these differences: HTTP must redirect to canonical HTTPS (status can differ); HTTPS health and non-degraded readiness must pass; public `/jwks.json` and admin paths must not be routed (expect 404 or Traefik's 503 `no available server`; a 503 alone is not proof that a route is absent). Run the [authenticated WSS verifier](../relay/README.md#authenticated-wss-verifier-check), using this command **instead** of the dedicated-host mint command. Stream its stdout directly into the verifier's private stdin over approved SSH; do not log the token, the separate lease, or frames:

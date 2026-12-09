@@ -9,8 +9,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_issuer::{
     KeyStore, MintRequest,
     mint_auth::{
-        CACHE_FULL_LOG, Clocks, GLOBAL_REFILL_SECS, HOST_REFILL_SECS, MAX_IN_FLIGHT_MINTS,
-        MintGate, NONCE_TTL_SECS, NonceCache, canonical_message, keyid_of,
+        BUSY_LOG, CACHE_FULL_LOG, Clocks, GLOBAL_REFILL_SECS, HOST_REFILL_SECS,
+        MAX_IN_FLIGHT_MINTS, MintGate, NonceCache, canonical_message, keyid_of,
     },
     serve, serve_with_mint,
 };
@@ -102,7 +102,10 @@ impl Fixture {
         Self::with_limit(gate, MAX_IN_FLIGHT_MINTS).await
     }
 
-    async fn with_limit<C: Clocks + Send + 'static>(gate: MintGate<C>, max: usize) -> Self {
+    async fn with_limit<C: Clocks + Send + 'static>(
+        gate: MintGate<C>,
+        max: std::num::NonZeroUsize,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = KeyStore::new(dir.path().join("key.json"));
         store.generate(ISSUER, unix_now()).unwrap();
@@ -288,7 +291,7 @@ async fn a_full_nonce_cache_answers_429_and_logs_one_throttled_static_line() {
     for n in 0..2 {
         let res = f.post(&signed(1, unix_now(), n, b""), vec![]).await;
         assert_eq!(res.status(), 429);
-        assert_eq!(res.headers()["retry-after"], NONCE_TTL_SECS.to_string());
+        assert_eq!(res.headers()["retry-after"], "30");
     }
     let logs = f.logs();
     assert_eq!(logs.len(), 1, "{logs:?}");
@@ -349,7 +352,7 @@ async fn mints_beyond_the_in_flight_bound_are_refused_at_once_with_a_429() {
         entered,
         release: Arc::clone(&release),
     });
-    let f = Arc::new(Fixture::with_limit(gate, 1).await);
+    let f = Arc::new(Fixture::with_limit(gate, std::num::NonZeroUsize::MIN).await);
     f.enrol(1);
     let first = tokio::spawn({
         let f = Arc::clone(&f);
@@ -366,7 +369,10 @@ async fn mints_beyond_the_in_flight_bound_are_refused_at_once_with_a_429() {
     release.1.notify_all();
     assert_eq!(first.await.unwrap(), 200);
     assert_eq!(f.status(1, 3).await, 200, "the permit is returned");
-    assert!(f.logs().is_empty());
+    let logs = f.logs();
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(logs[0].ends_with(BUSY_LOG), "{logs:?}");
+    assert_eq!(BUSY_LOG, "mint busy; refusing");
 }
 
 #[tokio::test]
