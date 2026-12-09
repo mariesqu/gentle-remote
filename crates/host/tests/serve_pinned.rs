@@ -476,6 +476,51 @@ async fn a_paired_phone_follows_a_session_through_the_relay_and_unsubscribing_cl
     stage.stop().await;
 }
 
+const RENEWED: &str = "Phone reconnect credential renewed";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn the_relay_renews_the_resume_credential_only_for_an_authenticated_connection() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    // A refused proof is never confirmed to the relay.
+    let mut refused = stage.connect().await;
+    assert_eq!(
+        refused.prove(&connection_keys::signing_key(9)).await,
+        json!({"error":"unauthorized"})
+    );
+    refused.closed().await;
+    stage
+        .wait_event("Phone refused: device not authorized")
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(Stage::count(&stage.status, RENEWED), 0);
+    // An authenticated one is: the relay answers `device-resume-confirmed` with `renewed`.
+    let mut conn = stage.connect().await;
+    assert_eq!(
+        conn.prove(&phone.key).await,
+        json!({"result":{"status":"authenticated"}})
+    );
+    stage.wait_status(RENEWED, 1).await;
+    // The renewal is not a gate: the connection keeps working, and no failure was said.
+    assert_eq!(
+        conn.call(json!({"method":"host.info"})).await["result"]["versions"],
+        json!(["serve-provisional-1"])
+    );
+    assert!(
+        !stage
+            .status
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("not renewed"))
+    );
+    drop(conn);
+    stage.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the pinned relay build"]
 async fn an_unknown_device_is_refused() {
