@@ -853,6 +853,71 @@ async fn a_hung_operator_command_times_out_and_is_named() {
     assert!(!path.exists(), "a timed-out key command writes nothing");
 }
 
+async fn background_pid(pidfile: &std::path::Path) -> u32 {
+    for _ in 0..50 {
+        if let Ok(s) = std::fs::read_to_string(pidfile)
+            && let Ok(pid) = s.trim().parse()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the command never wrote its background pid");
+}
+
+#[tokio::test]
+async fn cancelling_an_operator_command_kills_its_whole_process_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("pid");
+    // A grandchild (like the ssh behind a log command) that outlives its `sh` unless the group dies.
+    let cmd = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+    // The caller's own (shorter) timeout cancels the future before the command's limit fires.
+    let r = tokio::time::timeout(
+        Duration::from_millis(500),
+        common::run_cmd("op", &cmd, &[], Duration::from_secs(30)),
+    )
+    .await;
+    assert!(r.is_err(), "the outer timeout cancels first");
+    let pid = background_pid(&pidfile).await;
+    let mut gone = false;
+    for _ in 0..50 {
+        if !common::pid_alive(pid) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !gone {
+        common::kill_group(pid); // do not leak the sleeper when the assertion fails
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status();
+    }
+    assert!(gone, "the grandchild died with the cancelled command");
+}
+
+#[tokio::test]
+async fn a_command_that_exits_normally_is_not_signalled_afterwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("pid");
+    let cmd = format!(
+        "sleep 30 >/dev/null 2>&1 & echo $! > {}; echo done",
+        pidfile.display()
+    );
+    let out = common::run_cmd("op", &cmd, &[], Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    let pid = background_pid(&pidfile).await;
+    // The guard is disarmed after a normal exit: nothing signals the (reusable) group id.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let alive = common::pid_alive(pid);
+    let _ = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status();
+    assert!(alive, "a finished command's group is left alone");
+}
+
 #[tokio::test]
 async fn the_key_file_is_refreshed_privately_and_never_from_nothing() {
     use std::os::unix::fs::PermissionsExt;
