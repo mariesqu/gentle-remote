@@ -16,6 +16,8 @@ export interface BridgeOptions {
 	maxBufferedBytes?: number;
 	/** Startup/bind failures. Defaults to console.error; the UI is notified as well when there is one. */
 	onError?: (message: string) => void;
+	/** Wall clock in epoch ms for the hello's `lastActivityMs` (default `Date.now`); tests inject one. */
+	clock?: () => number;
 	/** Observes lifecycle for tests and diagnostics. */
 	onLifecycle?: (event: { kind: "open" | "close"; epoch: string; sessionId: string; sockPath: string }) => void;
 }
@@ -38,7 +40,16 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 		// Prompts can overlap (a permission dialog while a select is open): a count, not a flag.
 		let openPrompts = 0;
 		const status = { working: false };
-		const sessionState = (): SessionState => ({ working: status.working, questionOpen: openPrompts > 0 });
+		// The host exposes the working directory (sessionManager.getCwd) and the user's session name
+		// (getSessionName); both are read at hello time so a rename shows up, and either may be missing.
+		const meta = { ctx: undefined as ExtensionContext | undefined };
+		const sessionState = (): SessionState => {
+			const state: SessionState = { working: status.working, questionOpen: openPrompts > 0 };
+			const manager = meta.ctx?.sessionManager as Partial<Pick<ExtensionContext["sessionManager"], "getCwd" | "getSessionName">> | undefined;
+			try { const cwd = manager?.getCwd?.(); if (typeof cwd === "string") state.cwd = cwd; } catch { /* stale ctx */ }
+			try { const title = manager?.getSessionName?.(); if (typeof title === "string") state.title = title; } catch { /* stale ctx */ }
+			return state;
+		};
 		let live: Live | undefined;
 		let generation = 0;
 
@@ -63,13 +74,14 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 			if (!sessionId) return;
 			status.working = (() => { try { return ctx.isIdle() === false; } catch { return false; } })();
 			openPrompts = 0;
+			meta.ctx = ctx;
 			try {
 				// Inside the try: a path that cannot be made safely (no per-user temp dir) is a surfaced start failure.
 				const socketDirPath = ensureSocketDir(agentDir, env);
 				const sockPath = join(socketDirPath, sessionSocketName(sessionId));
 				const serverOptions: BridgeServerOptions = {
 					sockPath, sessionId,
-					ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes,
+					ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes, clock: options.clock,
 					state: sessionState,
 					onError: (error) => surface(ctx, error),
 				};
@@ -80,7 +92,8 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 				// path's lock while we start) and never our own path. Launched before the steps below so that one
 				// throwing does not skip it. Best effort in the background; only a count is logged.
 				void sweepStaleSockets(socketDirPath, { skip: sockPath }).then((count) => { if (count > 0) console.error(`gentle-remote-bridge: removed ${count} stale socket(s)`); }, () => undefined);
-				server.emit("session", { phase: "start", reason: typeof reason === "string" ? reason : "startup" });
+				// The bridge's own start marker is not session activity: a session with no events yet reports none.
+				server.emit("session", { phase: "start", reason: typeof reason === "string" ? reason : "startup" }, false);
 				options.onLifecycle?.({ kind: "open", epoch: server.epoch, sessionId, sockPath });
 			} catch (error) {
 				if (mine === generation) surface(ctx, error);

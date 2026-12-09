@@ -21,6 +21,17 @@ pub enum Frame {
     Error(ErrorFrame),
 }
 
+/// Deserializes an informational field leniently: a value of the wrong type is `None`, so a
+/// mistyped extra never makes the whole frame (and its session) unreadable. Required fields stay strict.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(T::deserialize(value).ok())
+}
+
 /// Snapshot of the stream position: the epoch of this bridge instance, the latest revision and
 /// the oldest revision a `replay` can still serve (`rev + 1` when the ring is empty).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +45,28 @@ pub struct Hello {
     pub session_id: String,
     pub working: bool,
     pub question_open: bool,
+    /// The session's absolute working directory. Optional: an older bridge omits it.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cwd: Option<String>,
+    /// The session's display name, when it has one. Optional.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<String>,
+    /// Epoch milliseconds of the most recent event the bridge observed. Optional.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        rename = "lastActivityMs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_activity_ms: Option<u64>,
 }
 
 /// One ordered session event. `rev` increments by exactly one within an `epoch`.

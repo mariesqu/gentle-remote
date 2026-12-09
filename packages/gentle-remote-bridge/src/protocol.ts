@@ -27,6 +27,11 @@ export interface HelloFrame {
 	sessionId: string;
 	working: boolean;
 	question_open: boolean;
+	/** Session metadata, all optional: older clients ignore them, older bridges omit them. Never transcript content. */
+	cwd?: string;
+	title?: string;
+	/** Epoch ms of the most recent event the bridge observed for this session. */
+	lastActivityMs?: number;
 }
 export interface EventFrame extends EventBody { type: "event" }
 export interface ReplayFrame { type: "replay"; id: string; epoch: string; gap: boolean; frames: EventBody[] }
@@ -36,9 +41,45 @@ export type ServerFrame = HelloFrame | EventFrame | ReplayFrame | GapFrame | Err
 
 export interface Command { cmd: string; id?: string; epoch?: string; after?: unknown; [key: string]: unknown }
 
-export function helloFrame(input: { id?: string; epoch: string; rev: number; oldestRev: number; sessionId: string; working: boolean; questionOpen: boolean }): HelloFrame {
+/** Longest cwd or title in a hello, in UTF-8 bytes. */
+export const META_TEXT_MAX_BYTES = 512;
+
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const FORMAT = /\p{Cf}/u;
+
+/** A short single-line string for the hello: Unicode format characters (category Cf: bidi overrides and isolates,
+ * zero width, BOM) are removed, control characters (C0, DEL, C1) become spaces, the result is trimmed and cut to
+ * META_TEXT_MAX_BYTES of UTF-8 without splitting a character. Undefined when not a string or empty. */
+export function metaText(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const text = value.replace(/\p{Cf}/gu, "").replace(new RegExp(CONTROL.source, "g"), " ").trim();
+	let out = "";
+	let bytes = 0;
+	for (const char of text) { // iterates by code point
+		const size = Buffer.byteLength(char);
+		if (bytes + size > META_TEXT_MAX_BYTES) break;
+		out += char;
+		bytes += size;
+	}
+	return out.length === 0 ? undefined : out;
+}
+
+/** A working directory is a path, so it is kept exactly or not at all: it must be absolute, within
+ * META_TEXT_MAX_BYTES, and need no sanitizing (no control or format characters, no leading or trailing whitespace). */
+export function metaPath(value: unknown): string | undefined {
+	if (typeof value !== "string" || !value.startsWith("/") || Buffer.byteLength(value) > META_TEXT_MAX_BYTES) return undefined;
+	if (CONTROL.test(value) || FORMAT.test(value) || value !== value.trim()) return undefined;
+	return value;
+}
+
+export function helloFrame(input: { id?: string; epoch: string; rev: number; oldestRev: number; sessionId: string; working: boolean; questionOpen: boolean; cwd?: unknown; title?: unknown; lastActivityMs?: unknown }): HelloFrame {
 	const frame: HelloFrame = { type: "hello", epoch: input.epoch, rev: input.rev, oldest_rev: input.oldestRev, sessionId: input.sessionId, working: input.working, question_open: input.questionOpen };
 	if (input.id !== undefined) frame.id = input.id;
+	const cwd = metaPath(input.cwd);
+	if (cwd !== undefined) frame.cwd = cwd;
+	const title = metaText(input.title);
+	if (title !== undefined) frame.title = title;
+	if (typeof input.lastActivityMs === "number" && Number.isSafeInteger(input.lastActivityMs) && input.lastActivityMs >= 0) frame.lastActivityMs = input.lastActivityMs;
 	return frame;
 }
 export const eventFrame = (body: EventBody): EventFrame => ({ type: "event", epoch: body.epoch, rev: body.rev, kind: body.kind, data: body.data });

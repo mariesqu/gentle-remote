@@ -8,8 +8,9 @@
 //! not answer in time, is skipped silently.
 //!
 //! Only the bridge's `hello` is read: no event and no transcript content is ever requested, so
-//! [`SessionSummary`] cannot carry any. The hello holds the session ID and two flags, so the
-//! title, folder and last activity are `None` until the bridge reports them.
+//! [`SessionSummary`] cannot carry any. The hello holds the session ID, two flags and, from a
+//! newer bridge, the working directory, a display title and the last activity time; an older
+//! bridge omits them and those fields are `None`.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -87,12 +88,13 @@ pub struct Scan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSummary {
     pub id: String,
-    /// `None`: the bridge does not report a title or folder yet.
+    /// The session's title, else the last component of its working directory; `None` when the
+    /// bridge reports neither.
     pub title_or_folder: Option<String>,
-    /// `None`: the bridge does not report a working directory yet.
+    /// The working directory, with this user's home shown as `~`; `None` when not reported.
     pub cwd_display: Option<String>,
     pub state: SessionState,
-    /// `None`: the bridge does not report activity times yet.
+    /// Epoch ms of the most recent event the bridge saw; `None` when not reported.
     pub last_activity_ms: Option<u64>,
     /// The bridge reports only whether a prompt is open, so this is 0 or 1.
     pub pending_approvals: u32,
@@ -225,13 +227,88 @@ pub async fn scan_sessions(agent_dir: &Path) -> Scan {
     .await
 }
 
+/// Longest cwd or title taken from a hello, in bytes: the bridge cuts at 512, so more is not from
+/// a healthy bridge and the value is dropped, not cut.
+const MAX_META_BYTES: usize = 512;
+
+/// `cwd` with `home` shown as `~`, only when `home` is an absolute path other than `/` and is a
+/// whole-component prefix of `cwd` (`/home/u2` is not under `/home/u`). A trailing separator on
+/// `home` is ignored.
+pub fn display_cwd(cwd: &str, home: Option<&Path>) -> String {
+    let home = home
+        .and_then(Path::to_str)
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| h.starts_with('/') && !h.is_empty());
+    match home.and_then(|h| cwd.strip_prefix(h)) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ => cwd.to_owned(),
+    }
+}
+
+/// The last non-empty component of `cwd`; `None` for `/` or an empty path.
+pub fn folder_name(cwd: &str) -> Option<String> {
+    cwd.rsplit('/')
+        .find(|part| !part.is_empty())
+        .map(str::to_owned)
+}
+
+/// Unicode format characters (category Cf): soft hyphen, Arabic marks, bidi embeddings, overrides
+/// and isolates, zero width, BOM, interlinear annotation, musical and tag characters. The bridge
+/// removes these from a title and refuses a cwd that holds one; this host rejects them as "not
+/// reported" (it never edits what it shows), so a healthy bridge never trips it.
+fn is_format(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{8E2}'
+        | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}'
+        | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}'
+        | '\u{E0020}'..='\u{E007F}')
+}
+
+/// A hello string that is safe to show: non-empty, within [`MAX_META_BYTES`], no control or
+/// format characters. Never altered.
+fn plain(text: Option<&str>) -> Option<&str> {
+    text.filter(|t| {
+        !t.is_empty()
+            && t.len() <= MAX_META_BYTES
+            && !t.chars().any(|c| c.is_control() || is_format(c))
+    })
+}
+
+/// The title-or-folder and the cwd to show for one hello's metadata.
+fn describe(
+    title: Option<&str>,
+    cwd: Option<&str>,
+    home: Option<&Path>,
+) -> (Option<String>, Option<String>) {
+    // A path is shown exactly or not at all: padding with whitespace refuses it.
+    let cwd = plain(cwd).filter(|c| c.starts_with('/') && c.trim() == *c);
+    let title = plain(title.map(str::trim))
+        .map(str::to_owned)
+        .or_else(|| cwd.and_then(folder_name));
+    (title, cwd.map(|c| display_cwd(c, home)))
+}
+
 /// [`scan_in`], keeping only the sessions.
 pub async fn discover_in(dir: &Path, limits: Limits, uid: u32) -> Vec<SessionSummary> {
     scan_in(dir, limits, uid).await.sessions
 }
 
-/// Scans one socket directory. Never fails: whatever cannot be read is left out.
+/// Scans one socket directory, showing `$HOME` as `~`. Never fails: whatever cannot be read is
+/// left out.
 pub async fn scan_in(dir: &Path, limits: Limits, uid: u32) -> Scan {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    scan_in_with_home(dir, limits, uid, home).await
+}
+
+/// [`scan_in`] with an explicit home directory to show as `~` (`None`: show paths in full).
+pub async fn scan_in_with_home(
+    dir: &Path,
+    limits: Limits,
+    uid: u32,
+    home: Option<PathBuf>,
+) -> Scan {
     let dir_status = dir_status(dir, uid);
     let candidates = if dir_status == DirStatus::Ready {
         candidates(dir, limits.max_candidates)
@@ -248,13 +325,26 @@ pub async fn scan_in(dir: &Path, limits: Limits, uid: u32) -> Scan {
     // connects still in flight.
     let _ = timeout(
         limits.total,
-        probe_all(&candidates, &config, limits.per_session, &mut found),
+        probe_all(
+            &candidates,
+            &config,
+            limits.per_session,
+            home.as_deref(),
+            &mut found,
+        ),
     )
     .await;
     found.sort_by(|a, b| a.id.cmp(&b.id));
     found.dedup_by(|a, b| a.id == b.id);
     // Truncate after ranking, so the sessions that need attention are the last ones dropped.
-    found.sort_by(|a, b| a.state.rank().cmp(&b.state.rank()).then(a.id.cmp(&b.id)));
+    // Within a state the most recent activity comes first, unknown last, then the ID.
+    found.sort_by(|a, b| {
+        a.state
+            .rank()
+            .cmp(&b.state.rank())
+            .then(b.last_activity_ms.cmp(&a.last_activity_ms))
+            .then(a.id.cmp(&b.id))
+    });
     found.truncate(limits.max_sessions);
     Scan {
         sessions: found,
@@ -304,6 +394,7 @@ async fn probe_all(
     candidates: &[PathBuf],
     config: &Config,
     per_session: Duration,
+    home: Option<&Path>,
     found: &mut Vec<SessionSummary>,
 ) {
     let mut pending = candidates.iter();
@@ -311,9 +402,9 @@ async fn probe_all(
     loop {
         while tasks.len() < CONCURRENCY {
             let Some(path) = pending.next() else { break };
-            let (path, config) = (path.clone(), config.clone());
+            let (path, config, home) = (path.clone(), config.clone(), home.map(Path::to_owned));
             tasks.spawn(async move {
-                timeout(per_session, probe(&path, config))
+                timeout(per_session, probe(&path, config, home.as_deref()))
                     .await
                     .ok()
                     .flatten()
@@ -328,7 +419,7 @@ async fn probe_all(
 }
 
 /// One session's hello, mapped. `None` for anything that is not a healthy bridge.
-async fn probe(path: &Path, config: Config) -> Option<SessionSummary> {
+async fn probe(path: &Path, config: Config, home: Option<&Path>) -> Option<SessionSummary> {
     let client = Client::connect(path, config).await.ok()?;
     let hello = client.hello();
     if hello.session_id.is_empty() || hello.session_id.len() > MAX_ID_BYTES {
@@ -341,12 +432,14 @@ async fn probe(path: &Path, config: Config) -> Option<SessionSummary> {
     } else {
         (SessionState::Idle, 0)
     };
+    let (title_or_folder, cwd_display) =
+        describe(hello.title.as_deref(), hello.cwd.as_deref(), home);
     Some(SessionSummary {
         id: hello.session_id.clone(),
-        title_or_folder: None,
-        cwd_display: None,
+        title_or_folder,
+        cwd_display,
         state,
-        last_activity_ms: None,
+        last_activity_ms: hello.last_activity_ms,
         pending_approvals,
     })
 }
