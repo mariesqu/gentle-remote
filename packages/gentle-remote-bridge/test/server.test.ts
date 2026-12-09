@@ -34,7 +34,7 @@ test("a connection gets hello with epoch, rev, oldest_rev and sessionId; an expl
 	assert.match(server.epoch, /^[0-9a-f]{16}$/);
 	const client = await connect(t, sock);
 	const hello = client.frames[0]!;
-	assert.deepEqual(hello, { type: "hello", epoch: server.epoch, rev: 0, oldest_rev: 1, sessionId: "session-1", working: true, question_open: false, lastActivityMs: 1000 });
+	assert.deepEqual(hello, { type: "hello", epoch: server.epoch, rev: 0, oldest_rev: 1, sessionId: "session-1", working: true, question_open: false });
 	server.emit("agent", { state: "start" });
 	const again = await client.request({ cmd: "hello" });
 	assert.equal(again.type, "hello");
@@ -45,9 +45,10 @@ test("the hello reports the cwd and title the session gives and the last event t
 	let clock = 1000;
 	const { server, sock } = await open(t, { state: () => ({ working: false, questionOpen: false, cwd: "/work/app", title: "Fix\nlogin" }), clock: () => clock });
 	const client = await connect(t, sock);
-	assert.deepEqual([client.frames[0]!.cwd, client.frames[0]!.title, client.frames[0]!.lastActivityMs], ["/work/app", "Fix login", 1000]);
+	assert.deepEqual([client.frames[0]!.cwd, client.frames[0]!.title], ["/work/app", "Fix login"]);
+	assert.ok(!("lastActivityMs" in client.frames[0]!), "no event yet: no activity is reported");
 	clock = 2500;
-	assert.equal((await client.request({ cmd: "hello" })).lastActivityMs, 1000, "no event yet: unchanged");
+	assert.ok(!("lastActivityMs" in await client.request({ cmd: "hello" })), "time passing is not activity");
 	server.emit("message", { phase: "end" });
 	assert.equal((await client.request({ cmd: "hello" })).lastActivityMs, 2500);
 	clock = 4000;
@@ -57,10 +58,21 @@ test("the hello reports the cwd and title the session gives and the last event t
 });
 
 test("a hello without session metadata has no cwd or title, and a throwing state reader does not break it", async (t) => {
-	const { sock } = await open(t, { state: () => { throw new Error("stale ctx"); } });
+	const { server, sock } = await open(t, { state: () => { throw new Error("stale ctx"); } });
 	const client = await connect(t, sock);
 	assert.ok(!("cwd" in client.frames[0]!) && !("title" in client.frames[0]!));
-	assert.equal(typeof client.frames[0]!.lastActivityMs, "number");
+	assert.ok(!("lastActivityMs" in client.frames[0]!));
+	server.emit("agent", { state: "start" });
+	assert.equal(typeof (await client.request({ cmd: "hello" })).lastActivityMs, "number");
+});
+
+test("an event emitted with countsAsActivity=false does not set lastActivityMs", async (t) => {
+	const { server, sock } = await open(t, { clock: () => 7 });
+	const client = await connect(t, sock);
+	server.emit("session", { phase: "start" }, false);
+	assert.ok(!("lastActivityMs" in await client.request({ cmd: "hello" })));
+	server.emit("session", { phase: "compact" });
+	assert.equal((await client.request({ cmd: "hello" })).lastActivityMs, 7);
 });
 
 test("events stream in order with the epoch and a contiguous revision, to every client", async (t) => {

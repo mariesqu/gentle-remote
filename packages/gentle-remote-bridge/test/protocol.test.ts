@@ -61,9 +61,23 @@ test("metaText replaces control characters and bounds the UTF-8 length without s
 	assert.ok(!wide.includes("\ufffd"));
 });
 
+test("metaText removes Unicode format characters (bidi overrides and isolates, zero-width, BOM)", () => {
+	assert.equal(metaText("a\u202eb\u202ac\u2066d\u2069e\u200bf\u200fg\ufeffh"), "abcdefgh");
+	assert.equal(metaText("\u202e\u200b"), undefined);
+});
+
 test("the hello cwd must be absolute, and cwd and title are sanitized and bounded", () => {
 	assert.ok(!("cwd" in helloFrame({ ...base, cwd: "relative/dir" })));
-	const frame = helloFrame({ ...base, cwd: `/${"d".repeat(2000)}\n`, title: "t\u0007".repeat(1000) });
-	assert.ok(Buffer.byteLength(frame.cwd!) <= META_TEXT_MAX_BYTES && Buffer.byteLength(frame.title!) <= META_TEXT_MAX_BYTES);
-	assert.ok(!/[\u0000-\u001f\u007f]/.test(`${frame.cwd}${frame.title}`));
+	const frame = helloFrame({ ...base, cwd: "/work/app", title: "t\u0007\u202e".repeat(1000) });
+	assert.ok(Buffer.byteLength(frame.title!) <= META_TEXT_MAX_BYTES);
+	assert.ok(!/[\u0000-\u001f\u007f\u202e]/.test(frame.title!));
+});
+
+test("a cwd is never altered: one that is too long or needs sanitizing is dropped, not cut or trimmed", () => {
+	const cwdOf = (cwd: string) => helloFrame({ ...base, cwd }).cwd;
+	assert.equal(cwdOf("/work/app"), "/work/app");
+	assert.equal(cwdOf(`/${"d".repeat(META_TEXT_MAX_BYTES - 1)}`)?.length, META_TEXT_MAX_BYTES);
+	for (const bad of [`/${"d".repeat(META_TEXT_MAX_BYTES)}`, "/work/app\n", "/work/\u0007app", "/work/\u202eapp", "/work/\u200bapp", " /work/app", "/work/app ", "/wörk/\u0085x"]) {
+		assert.equal(cwdOf(bad), undefined, JSON.stringify(bad));
+	}
 });

@@ -155,7 +155,26 @@ async fn a_cwd_or_title_that_is_not_plain_is_left_out() {
         false,
         json!({"cwd": "/x".repeat(600), "title": "", "lastActivityMs": 9}),
     );
+    // Unicode format characters (bidi override, zero width) and a padded cwd are not plain either.
+    let _c = live_meta(
+        dir.path(),
+        "s-c.sock",
+        "gamma",
+        false,
+        json!({"cwd": "/work/\u{202e}app", "title": "a\u{200b}b"}),
+    );
+    let _d = live_meta(
+        dir.path(),
+        "s-d.sock",
+        "delta",
+        false,
+        json!({"cwd": "/work/app ", "title": "\u{feff}"}),
+    );
     let found = scan_home(dir.path()).await;
+    for id in ["gamma", "delta"] {
+        let s = found.iter().find(|s| s.id == id).unwrap();
+        assert_eq!((&s.title_or_folder, &s.cwd_display), (&None, &None), "{id}");
+    }
     let a = found.iter().find(|s| s.id == "alpha").unwrap();
     assert_eq!((&a.title_or_folder, &a.cwd_display), (&None, &None));
     let b = found.iter().find(|s| s.id == "beta").unwrap();
