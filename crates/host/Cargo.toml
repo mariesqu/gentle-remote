@@ -30,6 +30,7 @@ gentle-remote-registration = { path = "../registration" }
 gentle-remote-registry-writer = { path = "../registry-writer" }
 gentle-remote-relay = { path = "../relay" }
 gentle-remote-revocation = { path = "../revocation" }
+gentle-remote-shell-client = { path = "../shell-client" }
 getrandom = "0.4.3"
 qrcode = { version = "=0.14.1", default-features = false }
 hex = "0.4.3"
