@@ -39,6 +39,10 @@ export function fakeHost(chain, { size = 256, claim } = {}) {
   const calls = []
   const call = async (params) => {
     calls.push(params)
+    if (params.include_head) {
+      const last = chain[chain.length - 1]
+      return { head: { counter: claim ?? chain.length, digest: bytesToHex(sha256(last)) }, head_record: b64(last) }
+    }
     const since = params.since_counter
     if (!Number.isInteger(since) || since < 1 || since > chain.length) return { error: 'invalid' }
     const records = chain.slice(since, since + size).map(b64)
