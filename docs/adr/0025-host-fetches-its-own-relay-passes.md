@@ -1,6 +1,6 @@
 # ADR-0025: Host fetches its own relay passes
 
-Status: Proposed 2026-12-09 (owner sign-off pending). Extends [ADR-0002](0002-reuse-orca-relay.md); [ADR-0012](0012-outbound-only.md) still holds.
+Status: Accepted 2026-12-09 (owner merged PR #94). Extends [ADR-0002](0002-reuse-orca-relay.md); [ADR-0012](0012-outbound-only.md) still holds.
 
 ## Context
 
