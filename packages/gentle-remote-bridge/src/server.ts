@@ -85,7 +85,8 @@ export class BridgeServer {
 	private readonly authDeadlineMs: number;
 	private readonly now: () => number;
 	private readonly clock: () => number;
-	private lastActivityMs: number;
+	/** Unset until the first event that counts as activity, so a quiet session reports none. */
+	private lastActivityMs: number | undefined;
 	private revision = 0;
 	private closed = false;
 	private dropped = 0;
@@ -105,7 +106,6 @@ export class BridgeServer {
 		this.authDeadlineMs = resolveAuthDeadlineMs(options.authDeadlineMs);
 		this.now = options.now ?? performance.now.bind(performance);
 		this.clock = options.clock ?? Date.now;
-		this.lastActivityMs = this.clock();
 		this.options = {
 			...options,
 			ringMaxBytes: Math.min(options.ringMaxBytes ?? DEFAULT_RING_BYTES, MAX_RING_BYTES),
@@ -157,9 +157,9 @@ export class BridgeServer {
 	}
 
 	/** Appends one event to the stream. Returns its revision, or undefined once closed. */
-	emit(kind: EventKind, data: Record<string, unknown>): number | undefined {
+	emit(kind: EventKind, data: Record<string, unknown>, countsAsActivity = true): number | undefined {
 		if (this.closed) return undefined;
-		this.lastActivityMs = this.clock();
+		if (countsAsActivity) this.lastActivityMs = this.clock();
 		const rev = this.revision + 1;
 		const truncated: Record<string, unknown> = { truncated: true };
 		let body: EventBody = { epoch: this.epoch, rev, kind, data };

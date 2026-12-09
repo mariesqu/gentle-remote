@@ -121,16 +121,48 @@ fn an_unknown_extra_hello_field_is_ignored() {
 }
 
 #[test]
-fn a_hello_with_a_mistyped_metadata_field_is_rejected() {
+fn a_mistyped_metadata_field_becomes_none_and_the_hello_still_parses() {
+    let all = json!({"cwd": 7, "title": ["x"], "lastActivityMs": "soon"});
     for extra in [
         json!({"lastActivityMs": "soon"}),
         json!({"lastActivityMs": -1}),
+        json!({"lastActivityMs": 1.5}),
         json!({"cwd": 7}),
+        json!({"title": {"a": 1}}),
+        json!({"title": null}),
+        all,
     ] {
+        let Frame::Hello(h) = serde_json::from_value::<Frame>(hello_with(extra.clone()))
+            .unwrap_or_else(|e| panic!("{extra}: {e}"))
+        else {
+            panic!("not a hello");
+        };
+        assert_eq!(h.session_id, "session-1", "{extra}");
+        let bad = extra.as_object().unwrap();
+        assert!(bad.get("cwd").is_none() || h.cwd.is_none(), "{extra}");
+        assert!(bad.get("title").is_none() || h.title.is_none(), "{extra}");
         assert!(
-            serde_json::from_value::<Frame>(hello_with(extra.clone())).is_err(),
+            bad.get("lastActivityMs").is_none() || h.last_activity_ms.is_none(),
             "{extra}"
         );
+        // None is not serialized: the frame is the golden one again.
+        assert_eq!(
+            serde_json::to_value(Frame::Hello(h)).unwrap(),
+            frame("hello_unsolicited")
+        );
+    }
+}
+
+#[test]
+fn a_mistyped_required_hello_field_is_still_rejected() {
+    for (key, value) in [
+        ("working", json!("yes")),
+        ("sessionId", json!(7)),
+        ("rev", json!("1")),
+    ] {
+        let mut hello = frame("hello_unsolicited");
+        hello[key] = value;
+        assert!(serde_json::from_value::<Frame>(hello).is_err(), "{key}");
     }
 }
 

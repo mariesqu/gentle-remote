@@ -252,10 +252,28 @@ pub fn folder_name(cwd: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A hello string that is safe to show: non-empty, within [`MAX_META_BYTES`], no control characters.
+/// Unicode format characters (category Cf): soft hyphen, Arabic marks, bidi embeddings, overrides
+/// and isolates, zero width, BOM, interlinear annotation, musical and tag characters. The bridge
+/// removes these from a title and refuses a cwd that holds one; this host rejects them as "not
+/// reported" (it never edits what it shows), so a healthy bridge never trips it.
+fn is_format(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{8E2}'
+        | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}'
+        | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}'
+        | '\u{E0020}'..='\u{E007F}')
+}
+
+/// A hello string that is safe to show: non-empty, within [`MAX_META_BYTES`], no control or
+/// format characters. Never altered.
 fn plain(text: Option<&str>) -> Option<&str> {
-    text.map(str::trim)
-        .filter(|t| !t.is_empty() && t.len() <= MAX_META_BYTES && !t.chars().any(char::is_control))
+    text.filter(|t| {
+        !t.is_empty()
+            && t.len() <= MAX_META_BYTES
+            && !t.chars().any(|c| c.is_control() || is_format(c))
+    })
 }
 
 /// The title-or-folder and the cwd to show for one hello's metadata.
@@ -264,8 +282,9 @@ fn describe(
     cwd: Option<&str>,
     home: Option<&Path>,
 ) -> (Option<String>, Option<String>) {
-    let cwd = plain(cwd).filter(|c| c.starts_with('/'));
-    let title = plain(title)
+    // A path is shown exactly or not at all: padding with whitespace refuses it.
+    let cwd = plain(cwd).filter(|c| c.starts_with('/') && c.trim() == *c);
+    let title = plain(title.map(str::trim))
         .map(str::to_owned)
         .or_else(|| cwd.and_then(folder_name));
     (title, cwd.map(|c| display_cwd(c, home)))

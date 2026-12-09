@@ -16,6 +16,8 @@ export interface BridgeOptions {
 	maxBufferedBytes?: number;
 	/** Startup/bind failures. Defaults to console.error; the UI is notified as well when there is one. */
 	onError?: (message: string) => void;
+	/** Wall clock in epoch ms for the hello's `lastActivityMs` (default `Date.now`); tests inject one. */
+	clock?: () => number;
 	/** Observes lifecycle for tests and diagnostics. */
 	onLifecycle?: (event: { kind: "open" | "close"; epoch: string; sessionId: string; sockPath: string }) => void;
 }
@@ -79,7 +81,7 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 				const sockPath = join(socketDirPath, sessionSocketName(sessionId));
 				const serverOptions: BridgeServerOptions = {
 					sockPath, sessionId,
-					ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes,
+					ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes, clock: options.clock,
 					state: sessionState,
 					onError: (error) => surface(ctx, error),
 				};
@@ -90,7 +92,8 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 				// path's lock while we start) and never our own path. Launched before the steps below so that one
 				// throwing does not skip it. Best effort in the background; only a count is logged.
 				void sweepStaleSockets(socketDirPath, { skip: sockPath }).then((count) => { if (count > 0) console.error(`gentle-remote-bridge: removed ${count} stale socket(s)`); }, () => undefined);
-				server.emit("session", { phase: "start", reason: typeof reason === "string" ? reason : "startup" });
+				// The bridge's own start marker is not session activity: a session with no events yet reports none.
+				server.emit("session", { phase: "start", reason: typeof reason === "string" ? reason : "startup" }, false);
 				options.onLifecycle?.({ kind: "open", epoch: server.epoch, sessionId, sockPath });
 			} catch (error) {
 				if (mine === generation) surface(ctx, error);

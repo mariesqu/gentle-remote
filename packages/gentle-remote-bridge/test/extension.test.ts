@@ -19,7 +19,7 @@ class FakePi {
 
 interface Ctx { hasUI: boolean; mode: string; sessionManager: { getSessionId: () => string; getCwd?: () => string; getSessionName?: () => string | undefined }; isIdle: () => boolean; ui: { notify: (message: string) => void } }
 
-function setup(t: TestContext, options: { agentDir?: string; env?: NodeJS.ProcessEnv; failLifecycle?: boolean } = {}) {
+function setup(t: TestContext, options: { agentDir?: string; env?: NodeJS.ProcessEnv; failLifecycle?: boolean; clock?: () => number } = {}) {
 	const root = scratchDir("gre-");
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const agentDir = options.agentDir ?? join(root, "agent");
@@ -28,7 +28,7 @@ function setup(t: TestContext, options: { agentDir?: string; env?: NodeJS.Proces
 	const errors: string[] = [];
 	const notices: string[] = [];
 	const lifecycle: Array<{ kind: string; epoch: string; sessionId: string; sockPath: string }> = [];
-	createBridgeExtension({ agentDir, env, onError: (m) => errors.push(m), onLifecycle: (e) => { if (options.failLifecycle && e.kind === "open") throw new Error("lifecycle boom"); lifecycle.push(e); } })(pi as never);
+	createBridgeExtension({ agentDir, env, clock: options.clock, onError: (m) => errors.push(m), onLifecycle: (e) => { if (options.failLifecycle && e.kind === "open") throw new Error("lifecycle boom"); lifecycle.push(e); } })(pi as never);
 	const ctx = (sessionId: string, extra: Partial<Ctx> = {}): Ctx => ({
 		hasUI: true, mode: "tui", sessionManager: { getSessionId: () => sessionId }, isIdle: () => true, ui: { notify: (m) => notices.push(m) }, ...extra,
 	});
@@ -190,17 +190,23 @@ test("a missed ui_prompt_end does not leave question_open stuck: agent_settled a
 });
 
 test("the hello carries the session's cwd, name and last activity, and an older session manager still works", async (t) => {
-	const { pi, ctx, connect } = setup(t);
+	let now = 1000;
+	const { pi, ctx, connect } = setup(t, { clock: () => now });
 	const c = ctx("s1", { sessionManager: { getSessionId: () => "s1", getCwd: () => "/work/app", getSessionName: () => "Fix login" } });
 	await pi.fire("session_start", { reason: "startup" }, c);
 	const client = await connect("s1");
 	const first = client.frames[0]!;
 	assert.deepEqual([first.cwd, first.title], ["/work/app", "Fix login"]);
-	assert.equal(typeof first.lastActivityMs, "number");
-	await new Promise((resolve) => setTimeout(resolve, 5));
+	// The bridge's own session-start event is not activity: nothing is reported until a real event.
+	assert.ok(!("lastActivityMs" in first));
+	now = 5000;
 	pi.fireSync("agent_start", {}, c);
 	await until("an event", () => client.events.length === 1);
-	assert.ok((await client.request({ cmd: "hello" })).lastActivityMs >= first.lastActivityMs);
+	assert.equal((await client.request({ cmd: "hello" })).lastActivityMs, 5000);
+	now = 9000;
+	pi.fireSync("agent_settled", {}, c);
+	await until("a second event", () => client.events.length === 2);
+	assert.equal((await client.request({ cmd: "hello" })).lastActivityMs, 9000);
 	// No getCwd/getSessionName at all (older host), and an unnamed session: both fields are omitted.
 	const bare = ctx("s2");
 	await pi.fire("session_start", { reason: "startup" }, bare);
