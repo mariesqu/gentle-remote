@@ -2,7 +2,9 @@
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use gentle_remote_issuer::{EnrolCache, EnrolStatus, IssuerError, KeyStore, MintRequest};
+use gentle_remote_issuer::{
+    EnrolCache, EnrolStatus, IssuerError, KeyStore, MAX_ENROL_FILE_BYTES, MintRequest,
+};
 use p256::ecdsa::SigningKey;
 
 fn pubkey(seed: u8) -> String {
@@ -60,7 +62,7 @@ fn enrol_list_revoke_round_trip_with_a_private_file_and_no_leftovers() {
             & 0o777,
         0o600
     );
-    ks.revoke(&keyid).unwrap();
+    ks.revoke(&keyid, 10).unwrap();
     assert_eq!(ks.list().unwrap()[0].status, EnrolStatus::Revoked);
     let names: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -76,11 +78,11 @@ fn enrol_list_revoke_round_trip_with_a_private_file_and_no_leftovers() {
 fn revoke_is_idempotent_and_an_unknown_keyid_changes_nothing() {
     let (dir, ks) = store();
     let keyid = ks.enrol(&pubkey(1), &who("a"), 1).unwrap();
-    ks.revoke(&keyid).unwrap();
+    ks.revoke(&keyid, 10).unwrap();
     let before = std::fs::read(enrol_path(&dir)).unwrap();
-    ks.revoke(&keyid).unwrap();
+    ks.revoke(&keyid, 10).unwrap();
     assert_eq!(std::fs::read(enrol_path(&dir)).unwrap(), before);
-    assert_eq!(invalid(ks.revoke("nope")), "unknown keyid");
+    assert_eq!(invalid(ks.revoke("nope", 10)), "unknown keyid");
     assert_eq!(std::fs::read(enrol_path(&dir)).unwrap(), before);
 }
 
@@ -94,7 +96,7 @@ fn a_key_cannot_be_enrolled_twice_not_even_after_revocation() {
         "key is already enrolled"
     );
     assert_eq!(std::fs::read(enrol_path(&dir)).unwrap(), before);
-    ks.revoke(&keyid).unwrap();
+    ks.revoke(&keyid, 10).unwrap();
     let revoked = std::fs::read(enrol_path(&dir)).unwrap();
     invalid(ks.enrol(&pubkey(1), &who("a"), 3));
     assert_eq!(std::fs::read(enrol_path(&dir)).unwrap(), revoked);
@@ -181,7 +183,7 @@ fn the_cache_serves_one_parse_until_the_file_changes_then_follows_revoke() {
     let first = ks.enrolments(&cache).unwrap();
     assert_eq!(first.len(), 1);
     assert!(Arc::ptr_eq(&first, &ks.enrolments(&cache).unwrap()));
-    ks.revoke(&keyid).unwrap();
+    ks.revoke(&keyid, 10).unwrap();
     let after = ks.enrolments(&cache).unwrap();
     assert_eq!(after[0].status, EnrolStatus::Revoked);
 }
@@ -219,7 +221,7 @@ fn cli_enrol_list_revoke_and_list_never_prints_a_public_key() {
         "alice",
         "--prof",
         "p1",
-        "--host-id=-hostid",
+        "--host-id=-AAAAAAAAAAAAAAA",
     ]);
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8(out.stdout).unwrap();
@@ -232,7 +234,14 @@ fn cli_enrol_list_revoke_and_list_never_prints_a_public_key() {
     assert!(!text.contains(&pk));
     assert_eq!(
         text.trim().split('\t').collect::<Vec<_>>()[..6],
-        [keyid.as_str(), "active", "alice", "p1", "-", "-hostid"]
+        [
+            keyid.as_str(),
+            "active",
+            "alice",
+            "p1",
+            "-",
+            "-AAAAAAAAAAAAAAA"
+        ]
     );
     let dup = run(&[
         "enrol",
@@ -243,7 +252,7 @@ fn cli_enrol_list_revoke_and_list_never_prints_a_public_key() {
         "--prof",
         "p1",
         "--host-id",
-        "h",
+        "BBBBBBBBBBBBBBBB",
     ]);
     assert_eq!(dup.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&dup.stderr).contains("already enrolled"));
@@ -258,4 +267,207 @@ fn cli_enrol_list_revoke_and_list_never_prints_a_public_key() {
             .contains("\trevoked\t")
     );
     assert_eq!(run(&["revoke", "--keyid", "nope"]).status.code(), Some(1));
+}
+
+#[test]
+fn control_and_invisible_characters_are_refused_and_the_host_id_shape_is_enforced() {
+    let (dir, ks) = store();
+    for bad in [
+        "a\tb",
+        "a\nb",
+        "a\rb",
+        "a\u{7f}",
+        "a\u{0}",
+        "a\u{85}",
+        "a\u{200b}b",
+        "a\u{202e}b",
+        "a\u{feff}",
+    ] {
+        invalid(ks.enrol(&pubkey(1), &who(bad), 1));
+        invalid(ks.enrol(
+            &pubkey(1),
+            &MintRequest {
+                prof: bad.into(),
+                ..who("a")
+            },
+            1,
+        ));
+        invalid(ks.enrol(
+            &pubkey(1),
+            &MintRequest {
+                org: Some(bad.into()),
+                ..who("a")
+            },
+            1,
+        ));
+    }
+    for bad in [
+        "ABCDEFGHIJKLMNO",
+        "ABCDEFGHIJKLMNOPQ",
+        "ABCDEFGHIJKLMNO\n",
+        "ABCDEFGHIJKLMN P",
+        "ABCDEFGHIJKLMNO!",
+        "ABCDEFGHIJKLMNOé",
+        "ABCDEFGHIJKLMNO\u{200b}",
+    ] {
+        let r = MintRequest {
+            relay_host_id: bad.into(),
+            ..who("a")
+        };
+        invalid(ks.enrol(&pubkey(1), &r, 1));
+    }
+    assert!(!enrol_path(&dir).exists(), "nothing was written");
+    let ok = MintRequest {
+        org: Some("Org é 1".into()),
+        relay_host_id: "-_Az09-_Az09-_Az".into(),
+        ..who("ali ce@example.test")
+    };
+    ks.enrol(&pubkey(1), &ok, 1).unwrap();
+}
+
+#[test]
+fn a_write_past_the_size_cap_is_refused_and_prune_recovers() {
+    let (dir, ks) = store();
+    let ks = ks.with_enrol_limit(2500);
+    let mut keyids = Vec::new();
+    let msg = loop {
+        let seed = keyids.len() as u8 + 1;
+        match ks.enrol(&pubkey(seed), &who("a"), 1) {
+            Ok(k) => keyids.push(k),
+            Err(e) => break invalid(Err::<(), _>(e)),
+        }
+    };
+    assert_eq!(
+        msg,
+        "enrolment file would exceed 1 MiB; remove revoked records"
+    );
+    assert!(keyids.len() >= 2);
+    let size = std::fs::metadata(enrol_path(&dir)).unwrap().len();
+    assert!(size <= 2500, "{size}");
+    assert_eq!(ks.list().unwrap().len(), keyids.len());
+    for k in &keyids {
+        ks.revoke(k, 5).unwrap();
+    }
+    assert_eq!(ks.prune(0, 6).unwrap(), keyids.len());
+    assert!(ks.list().unwrap().is_empty());
+    ks.enrol(&pubkey(200), &who("a"), 7).unwrap();
+}
+
+#[test]
+fn prune_removes_old_revoked_records_only_and_a_pruned_key_never_comes_back() {
+    let (dir, ks) = store();
+    let a = ks.enrol(&pubkey(1), &who("a"), 1).unwrap();
+    let b = ks.enrol(&pubkey(2), &who("a"), 1).unwrap();
+    let live = ks.enrol(&pubkey(3), &who("a"), 1).unwrap();
+    ks.revoke(&a, 100).unwrap();
+    ks.revoke(&b, 1000).unwrap();
+    let before = std::fs::read(enrol_path(&dir)).unwrap();
+    assert_eq!(ks.prune(5000, 1100).unwrap(), 0, "too young");
+    assert_eq!(std::fs::read(enrol_path(&dir)).unwrap(), before);
+    assert_eq!(ks.prune(500, 1100).unwrap(), 1);
+    let ids: Vec<_> = ks.list().unwrap().into_iter().map(|e| e.keyid).collect();
+    assert_eq!(ids, [b.clone(), live.clone()]);
+    assert_eq!(
+        invalid(ks.enrol(&pubkey(1), &who("a"), 2)),
+        "key is already enrolled"
+    );
+    assert_eq!(invalid(ks.revoke(&a, 2)), "unknown keyid");
+    assert_eq!(ks.prune(0, 1100).unwrap(), 1);
+    assert_eq!(ks.prune(0, 1100).unwrap(), 0);
+    let left = ks.list().unwrap();
+    assert_eq!((left.len(), left[0].keyid.as_str()), (1, live.as_str()));
+    invalid(ks.enrol(&pubkey(2), &who("a"), 2));
+}
+
+#[test]
+fn an_oversized_file_is_too_large_not_corrupt_and_is_never_served() {
+    let (dir, ks) = store();
+    ks.enrol(&pubkey(1), &who("a"), 1).unwrap();
+    let path = enrol_path(&dir);
+    let mut big = br#"{"version":1,"hosts":[]}"#.to_vec();
+    big.resize(MAX_ENROL_FILE_BYTES as usize + 1, b' ');
+    std::fs::write(&path, &big).unwrap();
+    for r in [
+        ks.list().map(drop),
+        ks.enrolments(&EnrolCache::default()).map(drop),
+    ] {
+        let e = r.unwrap_err();
+        assert!(matches!(e, IssuerError::EnrolTooLarge(_)), "{e:?}");
+        assert!(e.to_string().contains("too large"), "{e}");
+    }
+    big.truncate(MAX_ENROL_FILE_BYTES as usize);
+    std::fs::write(&path, &big).unwrap();
+    assert!(ks.list().unwrap().is_empty(), "exactly the cap is readable");
+}
+
+#[test]
+fn a_file_that_turns_corrupt_after_a_good_read_is_an_error_every_time_never_stale_data() {
+    let (dir, ks) = store();
+    let cache = EnrolCache::default();
+    ks.enrol(&pubkey(1), &who("a"), 1).unwrap();
+    assert_eq!(ks.enrolments(&cache).unwrap().len(), 1);
+    let path = enrol_path(&dir);
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, br#"{"version":2,"hosts":[]}"#).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            ks.enrolments(&cache),
+            Err(IssuerError::Corrupt(_))
+        ));
+    }
+    std::fs::write(&path, b"{").unwrap();
+    assert!(matches!(
+        ks.enrolments(&cache),
+        Err(IssuerError::Corrupt(_))
+    ));
+    std::fs::write(&path, &good).unwrap();
+    assert_eq!(
+        ks.enrolments(&cache).unwrap().len(),
+        1,
+        "recovers when the file is valid again"
+    );
+}
+
+#[test]
+fn cli_prune_needs_exactly_one_selector_and_reports_the_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_gentle-remote-issuer"))
+            .env_clear()
+            .arg("--key-file")
+            .arg(dir.path().join("key.json"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[
+        "enrol",
+        "--pubkey",
+        &pubkey(1),
+        "--sub",
+        "a",
+        "--prof",
+        "p",
+        "--host-id",
+        "BBBBBBBBBBBBBBBB",
+    ]);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let keyid = stdout
+        .trim()
+        .strip_prefix("enrolled keyid=")
+        .unwrap()
+        .to_owned();
+    run(&["revoke", "--keyid", &keyid]);
+    assert_eq!(run(&["prune"]).status.code(), Some(2));
+    assert_eq!(
+        run(&["prune", "--all", "--older-than-days", "1"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let young = run(&["prune", "--older-than-days", "1"]);
+    assert_eq!(String::from_utf8(young.stdout).unwrap().trim(), "pruned 0");
+    let all = run(&["prune", "--all"]);
+    assert_eq!(String::from_utf8(all.stdout).unwrap().trim(), "pruned 1");
+    assert!(String::from_utf8(run(&["list"]).stdout).unwrap().is_empty());
 }
