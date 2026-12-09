@@ -28,6 +28,7 @@ gentle-remote-host-trust = { path = "../host-trust" }
 gentle-remote-pairing = { path = "../pairing" }
 gentle-remote-protocol = { path = "../protocol" }
 gentle-remote-registration = { path = "../registration" }
+gentle-remote-registry = { path = "../registry" }
 gentle-remote-registry-writer = { path = "../registry-writer" }
 gentle-remote-relay = { path = "../relay" }
 gentle-remote-revocation = { path = "../revocation" }
@@ -55,6 +56,7 @@ gentle-remote-attestation = { path = "../attestation", features = ["test-support
 gentle-remote-e2ee = { path = "../e2ee", features = ["test-support"] }
 gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
 gentle-remote-issuer = { path = "../issuer", features = ["test-helpers"] }
+gentle-remote-phone-pin = { path = "../phone-pin" }
 p256.workspace = true
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring"] }
 tempfile = { version = "3.27.0", default-features = false }
