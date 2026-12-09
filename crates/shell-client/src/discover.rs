@@ -11,6 +11,8 @@
 //! [`SessionSummary`] cannot carry any. The hello holds the session ID and two flags, so the
 //! title, folder and last activity are `None` until the bridge reports them.
 
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -134,18 +136,47 @@ pub fn default_agent_dir(var: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBu
 /// long for a unix socket. `bases` are the per-user temp directories (`TMPDIR`, then
 /// `XDG_RUNTIME_DIR`); the first absolute one is used.
 pub fn socket_dir(agent_dir: &Path, bases: &[PathBuf]) -> PathBuf {
-    let primary = agent_dir.join("remote");
+    let primary = join_remote(agent_dir);
     if primary.as_os_str().len() + 1 + SOCKET_NAME_BYTES <= SAFE_PATH_BYTES {
         return primary;
     }
-    let digest = hex_prefix(
-        &Sha256::digest(agent_dir.as_os_str().as_encoded_bytes()),
-        10,
-    );
+    // The bridge hashes the agent directory as given, not its normalized form.
+    let digest = hex_prefix(&Sha256::digest(agent_dir.as_os_str().as_bytes()), 10);
     match bases.iter().find(|base| base.is_absolute()) {
         Some(base) => base.join("gentle-remote").join(digest),
         None => primary,
     }
+}
+
+/// Node's `path.posix.join(agent_dir, "remote")`, which is what the bridge uses for its primary
+/// directory and its length check: repeated separators collapse, `.` segments drop, `..` resolves
+/// lexically (it goes nowhere at the root of an absolute path and stays at the start of a relative
+/// one), and a trailing separator is dropped. The file system is never consulted.
+fn join_remote(agent_dir: &Path) -> PathBuf {
+    let raw = agent_dir.as_os_str().as_bytes();
+    let absolute = raw.starts_with(b"/");
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in raw.split(|b| *b == b'/').chain([&b"remote"[..]]) {
+        match part {
+            b"" | b"." => {}
+            b".." => match parts.last() {
+                Some(last) if *last != b".." => {
+                    parts.pop();
+                }
+                _ if absolute => {}
+                _ => parts.push(part),
+            },
+            _ => parts.push(part),
+        }
+    }
+    let mut joined = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        if absolute || i > 0 {
+            joined.push(b'/');
+        }
+        joined.extend_from_slice(part);
+    }
+    PathBuf::from(OsString::from_vec(joined))
 }
 
 fn hex_prefix(bytes: &[u8], len: usize) -> String {

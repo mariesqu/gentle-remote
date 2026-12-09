@@ -464,15 +464,63 @@ fn the_socket_directory_matches_the_bridge_vectors() {
             "/run/t/gentle-remote/25bf4be20d".into(),
         ),
     ];
+    // path.join normalizes the primary path before the length check, and the fallback hashes the
+    // agent directory exactly as given. Expected values come from the bridge's `socketDir`.
+    let t = Some("/run/t");
+    let a80 = "a".repeat(80);
+    let fb = |hash: &str| format!("/run/t/gentle-remote/{hash}");
+    let normalized: Vec<(String, Option<&str>, Option<&str>, String)> = vec![
+        (format!("{a73}/../agent"), t, None, "/agent/remote".into()),
+        (
+            "/home//u///.pi/agent".into(),
+            None,
+            None,
+            "/home/u/.pi/agent/remote".into(),
+        ),
+        (
+            format!("/{}agent", "/".repeat(80)),
+            t,
+            None,
+            "/agent/remote".into(),
+        ),
+        (
+            "/home/./u/./agent".into(),
+            None,
+            None,
+            "/home/u/agent/remote".into(),
+        ),
+        (
+            format!("/agent{}", "/.".repeat(50)),
+            t,
+            None,
+            "/agent/remote".into(),
+        ),
+        ("/../x".into(), None, None, "/x/remote".into()),
+        ("/../../x/..".into(), None, None, "/remote".into()),
+        ("rel/../x".into(), None, None, "x/remote".into()),
+        ("../x".into(), None, None, "../x/remote".into()),
+        (
+            "/home/u/agent//".into(),
+            None,
+            None,
+            "/home/u/agent/remote".into(),
+        ),
+        (format!("/{a80}"), t, None, fb("585db4ff6d")),
+        (format!("/{a80}//./"), t, None, fb("f33786e1d7")),
+        (format!("/{a80}/../{a80}"), t, None, fb("c125dc7901")),
+    ];
+    let vectors = vectors.into_iter().chain(normalized);
     for (agent, tmp, xdg, expected) in vectors {
         let bases: Vec<PathBuf> = [tmp, xdg]
             .into_iter()
             .flatten()
             .map(PathBuf::from)
             .collect();
+        // Compared as text: `Path` equality would hide a repeated separator.
+        let dir = socket_dir(Path::new(&agent), &bases);
         assert_eq!(
-            socket_dir(Path::new(&agent), &bases),
-            Path::new(&expected),
+            dir.to_str(),
+            Some(expected.as_str()),
             "{agent} {tmp:?} {xdg:?}"
         );
     }
