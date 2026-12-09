@@ -556,20 +556,27 @@ fn limit_messages_use_readable_units() {
     );
 }
 
+fn enrol_record(i: usize) -> String {
+    format!(
+        r#"{{"keyid":"k{i:06}","pubkey":"P","sub":"{}","prof":"p","relay_host_id":"GutExPD1wgwE4-X9","status":"active","created":1}}"#,
+        "s".repeat(200)
+    )
+}
+
+/// A valid file of the largest whole number of records that fits in `target` bytes.
 fn filled_enrol_file(target: usize) -> Vec<u8> {
+    let rec_len = enrol_record(0).len();
     let mut body = String::from(r#"{"version":2,"hosts":["#);
     let mut i = 0;
-    while body.len() < target {
+    while body.len() + rec_len + 3 <= target {
         if i > 0 {
             body.push(',');
         }
-        body.push_str(&format!(
-            r#"{{"keyid":"k{i:06}","pubkey":"P","sub":"{}","prof":"p","relay_host_id":"GutExPD1wgwE4-X9","status":"active","created":1}}"#,
-            "s".repeat(200)
-        ));
+        body.push_str(&enrol_record(i));
         i += 1;
     }
     body.push_str("]}");
+    assert!(body.len() <= target);
     body.into_bytes()
 }
 
@@ -586,7 +593,7 @@ fn cli_enrol_on_a_full_file_exits_nonzero_with_the_message_and_changes_nothing()
             .output()
             .unwrap()
     };
-    let full = filled_enrol_file(MAX_ENROL_FILE_BYTES as usize - 40_000);
+    let full = filled_enrol_file(MAX_ENROL_FILE_BYTES as usize - enrol_record(0).len());
     write_private(&path, &full);
     let out = run(&[
         "enrol",

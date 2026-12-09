@@ -218,20 +218,21 @@ impl NonceCache {
             return;
         }
         self.scanned = Some((at.mono, at.wall));
-        for entry in std::mem::take(&mut self.entries) {
-            let ((keyid, nonce), mono_exp, wall_until) = &entry;
-            if *mono_exp > at.mono || *wall_until >= at.wall {
-                self.entries.push(entry);
-                continue;
-            }
-            if let Some(n) = self.per_key.get_mut(keyid) {
-                *n -= 1;
-                if *n == 0 {
-                    self.per_key.remove(keyid);
+        let (seen, per_key) = (&mut self.seen, &mut self.per_key);
+        self.entries
+            .retain(|((keyid, nonce), mono_exp, wall_until)| {
+                if *mono_exp > at.mono || *wall_until >= at.wall {
+                    return true;
                 }
-            }
-            self.seen.remove(&(keyid.clone(), nonce.clone()));
-        }
+                if let Some(n) = per_key.get_mut(keyid) {
+                    *n -= 1;
+                    if *n == 0 {
+                        per_key.remove(keyid);
+                    }
+                }
+                seen.remove(&(keyid.clone(), nonce.clone()));
+                false
+            });
     }
 
     /// `Unauthorized` if `(keyid, nonce)` is still remembered; stores nothing.
