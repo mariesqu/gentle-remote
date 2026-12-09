@@ -57,4 +57,4 @@ gentle-remote-issuer = { path = "../issuer", features = ["test-helpers"] }
 p256.workspace = true
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring"] }
 tempfile = { version = "3.27.0", default-features = false }
-tokio = { version = "1.54.1", features = ["process", "io-util", "test-util"] }
+tokio = { version = "1.54.1", features = ["process", "io-util", "net", "test-util"] }

@@ -40,6 +40,7 @@ use gentle_remote_pairing::METHOD_HOST_INFO;
 use gentle_remote_registry_writer::{Loaded, WriterError, load_bytes, read_registry};
 use gentle_remote_relay::HostIdentity;
 use gentle_remote_revocation::{DeviceRef, RevocationGate, SessionId, SessionRegistry};
+use gentle_remote_shell_client::DirStatus;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -117,6 +118,8 @@ pub enum Event {
     ReloadFailed,
     /// A retry succeeded after `ReloadFailed`.
     ReloadRecovered,
+    /// The session directory changed state; reported once per change, never per request.
+    SessionDir(DirStatus),
 }
 
 impl Event {
@@ -131,6 +134,17 @@ impl Event {
             Self::WriteStalled => "Phone connection closed: write timed out".into(),
             Self::ReloadFailed => "Registry reload failed; all phones refused".into(),
             Self::ReloadRecovered => "Registry reload recovered".into(),
+            Self::SessionDir(status) => match status {
+                DirStatus::Ready => "Session list available",
+                DirStatus::Missing => "Session list: session directory not found",
+                DirStatus::NotPrivate => {
+                    "Session list unavailable: session directory is not private"
+                }
+                DirStatus::ForeignOwner => {
+                    "Session list unavailable: session directory is owned by another user"
+                }
+            }
+            .into(),
         }
     }
 }
@@ -280,6 +294,8 @@ pub struct Serve {
     host: Arc<HostIdentity>,
     state: Mutex<State>,
     sessions: Arc<dyn SessionSource>,
+    /// The last session-directory state reported, so a state is reported once until it changes.
+    dir_status: Mutex<DirStatus>,
     slots: Arc<Semaphore>,
     next_id: AtomicU64,
     events: Box<dyn Fn(Event) + Send + Sync>,
@@ -338,6 +354,7 @@ impl Serve {
                 generation: 0,
             }),
             sessions,
+            dir_status: Mutex::new(DirStatus::Ready),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             next_id: AtomicU64::new(1),
             events: Box::new(events),
@@ -381,6 +398,20 @@ impl Serve {
     pub fn poll_registry(&self) {
         let reload = self.refresh();
         self.note(reload);
+    }
+
+    /// Reports a session-directory state once, until it changes.
+    fn note_session_dir(&self, status: DirStatus) {
+        let previous = std::mem::replace(
+            &mut *self
+                .dir_status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            status,
+        );
+        if previous != status {
+            self.emit(Event::SessionDir(status));
+        }
     }
 
     fn note(&self, reload: Reload) {
@@ -591,6 +622,9 @@ impl Serve {
                             () = token.cancelled() => return,
                             listed = self.sessions.list() => listed,
                         };
+                        if let Some(status) = listed.dir {
+                            self.note_session_dir(status);
+                        }
                         sessions::reply(listed)
                     } else {
                         json!({"error":"invalid"})

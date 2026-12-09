@@ -338,30 +338,40 @@ fn serve_without_agent_env(args: Vec<std::ffi::OsString>) -> Command {
 
 #[cfg(unix)]
 #[test]
-fn serve_needs_an_agent_directory_from_the_flag_or_the_environment() {
+fn serve_without_an_agent_directory_starts_and_says_the_session_list_is_unavailable() {
+    let (_dir, args) = serve_files(u64::MAX / 2);
+    let lines = first_lines(serve_without_agent_env(args), 2);
+    assert!(lines[0].starts_with("Serving paired phones for relay host "));
+    assert_eq!(
+        lines[1],
+        "Session list unavailable: agent directory not found; pass --agent-dir"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_prints_the_session_directory_it_reads_from_the_flag() {
+    let (dir, mut args) = serve_files(u64::MAX / 2);
+    args.extend(["--agent-dir".into(), dir.path().into()]);
+    let lines = first_lines(serve_without_agent_env(args), 2);
+    let socket_dir = gentle_remote_shell_client::session_socket_dir(dir.path());
+    assert_eq!(lines[1], format!("Session list: {}", socket_dir.display()));
+}
+
+/// Starts the command, reads its first `count` stdout lines and stops it.
+#[cfg(unix)]
+fn first_lines(mut command: Command, count: usize) -> Vec<String> {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    let (_dir, args) = serve_files(u64::MAX / 2);
-    let out = serve_without_agent_env(args.clone()).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap(),
-        "could not find the agent directory; pass --agent-dir\n"
-    );
-    let mut with_flag = args;
-    with_flag.extend(["--agent-dir".into(), _dir.path().into()]);
-    let mut child = serve_without_agent_env(with_flag)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut first = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut first)
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .take(count)
+        .collect::<Result<Vec<_>, _>>()
         .unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(first.starts_with("Serving paired phones for relay host "));
+    lines
 }
 
 #[cfg(unix)]

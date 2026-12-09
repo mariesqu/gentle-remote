@@ -26,6 +26,29 @@ test("socket path is per session, deterministic and below the sun_path limit for
 	assert.ok(Buffer.byteLength(sessionSocketPath("/a".repeat(45), "s", env)) < SUN_PATH_LIMIT, "boundary agent dir also fits");
 });
 
+// The same vectors, with the same expected paths, run against the host's `socket_dir` in
+// crates/shell-client/tests/discover.rs (`the_socket_directory_matches_the_bridge_vectors`).
+// Change both together: the host finds the bridge's sockets only if they agree.
+test("socketDir matches the vectors the Rust host checks, including the threshold and a trailing slash", () => {
+	const a72 = `/${"a".repeat(72)}`;
+	const a73 = `/${"a".repeat(73)}`;
+	const vectors: [string, { TMPDIR?: string; XDG_RUNTIME_DIR?: string }, string][] = [
+		["/home/u/.pi/agent", {}, "/home/u/.pi/agent/remote"],
+		["/home/u/.pi/agent/", {}, "/home/u/.pi/agent/remote"],
+		// 100 bytes with the socket name: still fits.
+		[a72, { TMPDIR: "/run/t" }, `${a72}/remote`],
+		[`${a72}/`, { TMPDIR: "/run/t" }, `${a72}/remote`],
+		// 101 bytes: the fallback, hashed from the agent dir as given (a trailing slash changes the hash).
+		[a73, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/63aa963111"],
+		[a73, { TMPDIR: "/run/t/" }, "/run/t/gentle-remote/63aa963111"],
+		[a73, { XDG_RUNTIME_DIR: "/run/x" }, "/run/x/gentle-remote/63aa963111"],
+		[a73, { TMPDIR: "/run/t", XDG_RUNTIME_DIR: "/run/x" }, "/run/t/gentle-remote/63aa963111"],
+		[a73, { TMPDIR: "rel", XDG_RUNTIME_DIR: "/run/x" }, "/run/x/gentle-remote/63aa963111"],
+		[`${a73}/`, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/25bf4be20d"],
+	];
+	for (const [agent, env, expected] of vectors) assert.equal(socketDir(agent, env), expected, `${agent.length} chars ${JSON.stringify(env)}`);
+});
+
 test("ensureSocketDir creates a 0700 owned dir, tightens a loose one and refuses a symlink", () => {
 	const root = scratchDir();
 	try {

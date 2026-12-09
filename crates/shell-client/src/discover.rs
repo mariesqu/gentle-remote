@@ -49,6 +49,38 @@ pub enum SessionState {
     Unknown,
 }
 
+impl SessionState {
+    /// Priority for lists and truncation: needing approval first, then working, idle, unknown.
+    pub fn rank(self) -> u8 {
+        match self {
+            SessionState::WaitingApproval => 0,
+            SessionState::Working => 1,
+            SessionState::Idle => 2,
+            SessionState::Unknown => 3,
+        }
+    }
+}
+
+/// What the scan found out about the socket directory itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirStatus {
+    /// A private directory of this user, scanned.
+    Ready,
+    /// Not there: the bridge never ran, or no session was ever started.
+    Missing,
+    /// Not a plain directory with mode 0700, or not readable; nothing was scanned.
+    NotPrivate,
+    /// Owned by another user; nothing was scanned.
+    ForeignOwner,
+}
+
+/// One scan: the sessions found and the state of the directory they came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    pub sessions: Vec<SessionSummary>,
+    pub dir: DirStatus,
+}
+
 /// The explicit, provisional per-session DTO of `session.list`. No transcript content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSummary {
@@ -122,19 +154,39 @@ fn hex_prefix(bytes: &[u8], len: usize) -> String {
     text
 }
 
-/// The live sessions of `agent_dir`, with the default bounds and this process's uid.
-pub async fn discover_sessions(agent_dir: &Path) -> Vec<SessionSummary> {
+/// The socket directory of `agent_dir` for this process's environment (`TMPDIR`, then
+/// `XDG_RUNTIME_DIR`).
+pub fn session_socket_dir(agent_dir: &Path) -> PathBuf {
     let bases: Vec<PathBuf> = ["TMPDIR", "XDG_RUNTIME_DIR"]
         .iter()
         .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
         .collect();
-    let dir = socket_dir(agent_dir, &bases);
-    discover_in(&dir, Limits::default(), crate::current_uid()).await
+    socket_dir(agent_dir, &bases)
+}
+
+/// Scans the sessions of `agent_dir`, with the default bounds and this process's uid.
+pub async fn scan_sessions(agent_dir: &Path) -> Scan {
+    scan_in(
+        &session_socket_dir(agent_dir),
+        Limits::default(),
+        crate::current_uid(),
+    )
+    .await
+}
+
+/// [`scan_in`], keeping only the sessions.
+pub async fn discover_in(dir: &Path, limits: Limits, uid: u32) -> Vec<SessionSummary> {
+    scan_in(dir, limits, uid).await.sessions
 }
 
 /// Scans one socket directory. Never fails: whatever cannot be read is left out.
-pub async fn discover_in(dir: &Path, limits: Limits, uid: u32) -> Vec<SessionSummary> {
-    let candidates = candidates(dir, limits.max_candidates, uid);
+pub async fn scan_in(dir: &Path, limits: Limits, uid: u32) -> Scan {
+    let dir_status = dir_status(dir, uid);
+    let candidates = if dir_status == DirStatus::Ready {
+        candidates(dir, limits.max_candidates)
+    } else {
+        Vec::new()
+    };
     let config = Config {
         expected_uid: uid,
         handshake_timeout: limits.per_session,
@@ -145,65 +197,81 @@ pub async fn discover_in(dir: &Path, limits: Limits, uid: u32) -> Vec<SessionSum
     // connects still in flight.
     let _ = timeout(
         limits.total,
-        probe_all(&candidates, &config, limits, &mut found),
+        probe_all(&candidates, &config, limits.per_session, &mut found),
     )
     .await;
     found.sort_by(|a, b| a.id.cmp(&b.id));
     found.dedup_by(|a, b| a.id == b.id);
+    // Truncate after ranking, so the sessions that need attention are the last ones dropped.
+    found.sort_by(|a, b| a.state.rank().cmp(&b.state.rank()).then(a.id.cmp(&b.id)));
     found.truncate(limits.max_sessions);
-    found
+    Scan {
+        sessions: found,
+        dir: dir_status,
+    }
 }
 
-/// The `s-*.sock` sockets of a private directory owned by `uid`; nothing for any other directory.
-/// A symlink or any other non-socket entry is not a candidate (the connect checks again).
-fn candidates(dir: &Path, max: usize, uid: u32) -> Vec<PathBuf> {
-    let private = std::fs::symlink_metadata(dir)
-        .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700);
+/// Whether `dir` is a plain directory of `uid` with mode 0700, the only kind that is scanned.
+fn dir_status(dir: &Path, uid: u32) -> DirStatus {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.is_dir() => DirStatus::NotPrivate,
+        Ok(meta) if meta.uid() != uid => DirStatus::ForeignOwner,
+        Ok(meta) if meta.mode() & 0o777 != 0o700 => DirStatus::NotPrivate,
+        Ok(_) => DirStatus::Ready,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirStatus::Missing,
+        Err(_) => DirStatus::NotPrivate,
+    }
+}
+
+/// Every `s-*.sock` socket in `dir`, newest first (the socket file's modification time, then the
+/// name), cut to `max`. A symlink or any other non-socket entry is not a candidate (the connect
+/// checks again). The order is by priority, so a cap drops the oldest sockets, deterministically.
+fn candidates(dir: &Path, max: usize) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir).map(Iterator::flatten) else {
         return Vec::new();
     };
-    if !private {
-        return Vec::new();
-    }
-    let mut paths: Vec<PathBuf> = entries
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
-        .filter(|entry| {
+    let mut found: Vec<((i64, i64), PathBuf)> = entries
+        .filter_map(|entry| {
+            // `DirEntry::metadata` does not follow a symlink.
+            let meta = entry.metadata().ok()?;
             let name = entry.file_name();
-            name.to_str()
-                .is_some_and(|n| n.starts_with("s-") && n.ends_with(".sock"))
+            let named = name
+                .to_str()
+                .is_some_and(|n| n.starts_with("s-") && n.ends_with(".sock"));
+            (named && meta.file_type().is_socket())
+                .then(|| ((meta.mtime(), meta.mtime_nsec()), entry.path()))
         })
-        .map(|entry| entry.path())
-        .take(max)
         .collect();
-    paths.sort();
-    paths
+    found.sort_by(|(a_time, a), (b_time, b)| b_time.cmp(a_time).then_with(|| a.cmp(b)));
+    found.truncate(max);
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Probes the candidates in bounded batches, adding each answer to `found`.
+/// Probes the candidates with at most [`CONCURRENCY`] in flight: each finished probe makes room
+/// for the next, so one slow socket holds back only its own slot. Answers go into `found`.
 async fn probe_all(
     candidates: &[PathBuf],
     config: &Config,
-    limits: Limits,
+    per_session: Duration,
     found: &mut Vec<SessionSummary>,
 ) {
-    for batch in candidates.chunks(CONCURRENCY) {
-        let mut tasks = JoinSet::new();
-        for path in batch {
+    let mut pending = candidates.iter();
+    let mut tasks = JoinSet::new();
+    loop {
+        while tasks.len() < CONCURRENCY {
+            let Some(path) = pending.next() else { break };
             let (path, config) = (path.clone(), config.clone());
             tasks.spawn(async move {
-                timeout(limits.per_session, probe(&path, config))
+                timeout(per_session, probe(&path, config))
                     .await
                     .ok()
                     .flatten()
             });
         }
-        while let Some(done) = tasks.join_next().await {
-            if let Ok(Some(summary)) = done {
-                found.push(summary);
-            }
-        }
-        if found.len() >= limits.max_sessions {
-            return;
+        match tasks.join_next().await {
+            Some(Ok(Some(summary))) => found.push(summary),
+            Some(_) => {}
+            None => return,
         }
     }
 }

@@ -3,24 +3,26 @@
 mod common;
 
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{TempDir, accept_on, bind_in, event};
 use gentle_remote_shell_client::{
-    Limits, SessionState, SessionSummary, current_uid, default_agent_dir, discover_in, socket_dir,
+    DirStatus, Limits, SessionState, SessionSummary, current_uid, default_agent_dir, discover_in,
+    scan_in, socket_dir,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 /// A live fake session: answers the handshake with this ID and these flags, then streams one
 /// event carrying a marker the discovery result must never contain.
-fn live(dir: &Path, name: &str, id: &'static str, working: bool, question: bool) -> JoinHandle<()> {
+fn live(dir: &Path, name: &str, id: &str, working: bool, question: bool) -> JoinHandle<()> {
     let (listener, sock, secret) = bind_in(dir, name);
+    let id = id.to_owned();
     tokio::spawn(async move {
         let mut conn = accept_on(&listener, &sock, secret).await;
         conn.handshake_with(1, 1, move |frame: &mut Value| {
-            frame["sessionId"] = json!(id);
+            frame["sessionId"] = json!(id.as_str());
             frame["working"] = json!(working);
             frame["question_open"] = json!(question);
         })
@@ -55,12 +57,136 @@ async fn two_live_sessions_are_mapped_from_their_hello() {
     let _c = live(dir.path(), "s-c.sock", "gamma", false, false);
     assert_eq!(
         scan(dir.path()).await,
+        // Priority order: needing approval, working, idle.
         [
-            summary("alpha", SessionState::Working, 0),
             summary("beta", SessionState::WaitingApproval, 1),
+            summary("alpha", SessionState::Working, 0),
             summary("gamma", SessionState::Idle, 0),
         ]
     );
+}
+
+/// Sets a socket file's modification time, to order candidates deterministically.
+fn touch(dir: &Path, name: &str, secs: i64) {
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+    let at = Timespec {
+        tv_sec: secs,
+        tv_nsec: 0,
+    };
+    let times = Timestamps {
+        last_access: at,
+        last_modification: at,
+    };
+    utimensat(CWD, dir.join(name), &times, AtFlags::empty()).unwrap();
+}
+
+fn ids(found: &[SessionSummary]) -> Vec<&str> {
+    found.iter().map(|s| s.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn more_sockets_than_the_cap_probe_the_newest_first() {
+    let dir = TempDir::new();
+    let _tasks: Vec<_> = [("a", 100), ("b", 400), ("c", 300), ("d", 200)]
+        .iter()
+        .map(|(id, secs)| {
+            let name = format!("s-{id}.sock");
+            let task = live(dir.path(), &name, id, false, false);
+            touch(dir.path(), &name, *secs);
+            task
+        })
+        .collect();
+    let limits = Limits {
+        max_candidates: 2,
+        ..Limits::default()
+    };
+    let found = discover_in(dir.path(), limits, current_uid()).await;
+    assert_eq!(ids(&found), ["b", "c"]);
+}
+
+#[tokio::test]
+async fn equal_modification_times_fall_back_to_the_name() {
+    let dir = TempDir::new();
+    let _tasks: Vec<_> = ["d", "b", "c", "a"]
+        .iter()
+        .map(|id| {
+            let name = format!("s-{id}.sock");
+            let task = live(dir.path(), &name, id, false, false);
+            touch(dir.path(), &name, 100);
+            task
+        })
+        .collect();
+    let limits = Limits {
+        max_candidates: 2,
+        ..Limits::default()
+    };
+    let found = discover_in(dir.path(), limits, current_uid()).await;
+    assert_eq!(ids(&found), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn one_silent_socket_does_not_hold_back_the_sessions_behind_it() {
+    let dir = TempDir::new();
+    // The silent socket is the newest, so it is probed first; 40 live sessions follow, more than
+    // one window of 32.
+    let _quiet = silent(dir.path(), "s-quiet.sock");
+    touch(dir.path(), "s-quiet.sock", 1_000_000);
+    let _tasks: Vec<_> = (0..40)
+        .map(|i| {
+            let name = format!("s-l{i:02}.sock");
+            let task = live(dir.path(), &name, &format!("id{i:02}"), false, false);
+            touch(dir.path(), &name, 1_000 + i);
+            task
+        })
+        .collect();
+    let limits = Limits {
+        per_session: Duration::from_secs(5),
+        total: Duration::from_millis(1_500),
+        ..Limits::default()
+    };
+    let found = discover_in(dir.path(), limits, current_uid()).await;
+    assert_eq!(found.len(), 40);
+}
+
+#[tokio::test]
+async fn truncation_keeps_the_sessions_that_need_approval() {
+    let dir = TempDir::new();
+    let _tasks = [
+        live(dir.path(), "s-1.sock", "a", false, false),
+        live(dir.path(), "s-2.sock", "b", false, false),
+        live(dir.path(), "s-3.sock", "c", true, false),
+        live(dir.path(), "s-4.sock", "z", false, true),
+    ];
+    let limits = Limits {
+        max_sessions: 2,
+        ..Limits::default()
+    };
+    let found = discover_in(dir.path(), limits, current_uid()).await;
+    assert_eq!(ids(&found), ["z", "c"]);
+}
+
+#[tokio::test]
+async fn the_directory_state_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    async fn scan(dir: &Path, uid: u32) -> gentle_remote_shell_client::Scan {
+        scan_in(dir, Limits::default(), uid).await
+    }
+    let dir = TempDir::new();
+    let uid = current_uid();
+    assert_eq!(scan(dir.path(), uid).await.dir, DirStatus::Ready);
+    assert_eq!(
+        scan(&dir.path().join("absent"), uid).await.dir,
+        DirStatus::Missing
+    );
+    assert_eq!(scan(dir.path(), uid + 1).await.dir, DirStatus::ForeignOwner);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let loose = scan(dir.path(), uid).await;
+    assert_eq!(loose.dir, DirStatus::NotPrivate);
+    assert_eq!(loose.sessions, []);
+    // A plain file is not a private directory either.
+    let file = dir.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    assert_eq!(scan(&file, uid).await.dir, DirStatus::NotPrivate);
 }
 
 #[tokio::test]
@@ -216,6 +342,87 @@ fn the_agent_directory_follows_the_bridge() {
         Some("/h/.pi/agent".into())
     );
     assert_eq!(default_agent_dir(env(&[])), None);
+}
+
+/// The same vectors, with the same expected paths, run against the bridge's own `socketDir`
+/// in `packages/gentle-remote-bridge/test/socket-path.test.ts`. Change both together.
+#[test]
+fn the_socket_directory_matches_the_bridge_vectors() {
+    let a72 = format!("/{}", "a".repeat(72));
+    let a73 = format!("/{}", "a".repeat(73));
+    // (agent dir, TMPDIR, XDG_RUNTIME_DIR, expected)
+    let vectors: Vec<(String, Option<&str>, Option<&str>, String)> = vec![
+        (
+            "/home/u/.pi/agent".into(),
+            None,
+            None,
+            "/home/u/.pi/agent/remote".into(),
+        ),
+        (
+            "/home/u/.pi/agent/".into(),
+            None,
+            None,
+            "/home/u/.pi/agent/remote".into(),
+        ),
+        // 72 characters: the socket path is exactly 100 bytes, which still fits.
+        (a72.clone(), Some("/run/t"), None, format!("{a72}/remote")),
+        // The same with a trailing slash: the path is normalized, the threshold is unchanged.
+        (
+            format!("{a72}/"),
+            Some("/run/t"),
+            None,
+            format!("{a72}/remote"),
+        ),
+        // 73 characters: 101 bytes, so the fallback, hashed from the agent dir as given.
+        (
+            a73.clone(),
+            Some("/run/t"),
+            None,
+            "/run/t/gentle-remote/63aa963111".into(),
+        ),
+        (
+            a73.clone(),
+            Some("/run/t/"),
+            None,
+            "/run/t/gentle-remote/63aa963111".into(),
+        ),
+        (
+            a73.clone(),
+            None,
+            Some("/run/x"),
+            "/run/x/gentle-remote/63aa963111".into(),
+        ),
+        (
+            a73.clone(),
+            Some("/run/t"),
+            Some("/run/x"),
+            "/run/t/gentle-remote/63aa963111".into(),
+        ),
+        (
+            a73.clone(),
+            Some("rel"),
+            Some("/run/x"),
+            "/run/x/gentle-remote/63aa963111".into(),
+        ),
+        (
+            format!("{a73}/"),
+            Some("/run/t"),
+            None,
+            "/run/t/gentle-remote/25bf4be20d".into(),
+        ),
+    ];
+    for (agent, tmp, xdg, expected) in vectors {
+        let bases: Vec<PathBuf> = [tmp, xdg]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(
+            socket_dir(Path::new(&agent), &bases),
+            Path::new(&expected),
+            "{agent} {tmp:?} {xdg:?}"
+        );
+    }
 }
 
 #[test]
