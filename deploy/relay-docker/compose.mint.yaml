@@ -1,0 +1,16 @@
+# Added by deploy.sh only when the settings file has ISSUER_MINT_ENABLED=true. Publishes exactly one
+# issuer route, the signed mint endpoint; the public key set stays on the private network.
+services:
+  issuer:
+    environment:
+      ISSUER_MINT_ENABLED: "true"
+    networks: [private, traefik]
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NETWORK:-coolify}"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.rule=Host(`${RELAY_HOST:?set RELAY_HOST}`) && Path(`/v1/issuer/mint`)"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.entrypoints=https"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.tls=true"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.service=${ROUTER_PREFIX:-gentle-relay}-mint"
+      - "traefik.http.services.${ROUTER_PREFIX:-gentle-relay}-mint.loadbalancer.server.port=18081"

@@ -11,9 +11,12 @@ no_ports() {
 }
 static_check() {
     local referenced documented
-    bash -n deploy.sh && sh -n issuer-entrypoint.sh && no_ports compose.yaml || fail 'Static checks failed'
+    bash -n deploy.sh && sh -n issuer-entrypoint.sh && no_ports compose.yaml && no_ports compose.mint.yaml || fail 'Static checks failed'
+    # The mint override publishes one route; it must never name the JWKS.
+    ! grep -qi jwks compose.mint.yaml || fail 'compose.mint.yaml must not route /jwks.json'
     grep -Fq '${RELAY_HOST:?set RELAY_HOST}' compose.yaml || fail 'Missing required hostname interpolation'
-    referenced=$(grep -Eo '\$\{[A-Za-z_][A-Za-z0-9_]*' compose.yaml | cut -c3- | LC_ALL=C sort -u) ||
+    # ISSUER_MINT_ENABLED is read from the settings file by this script, not interpolated by Compose.
+    referenced=$({ grep -Eo '\$\{[A-Za-z_][A-Za-z0-9_]*' compose.yaml compose.mint.yaml | cut -d: -f2- | cut -c3-; echo ISSUER_MINT_ENABLED; } | LC_ALL=C sort -u) ||
         fail 'Could not read Compose variables'
     documented=$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' relay-settings.example | cut -d= -f1 | LC_ALL=C sort) ||
         fail 'Could not read settings template variables'
@@ -50,6 +53,8 @@ for tool in docker jq dig ss flock sha256sum curl; do command -v "$tool" >/dev/n
 umask 077
 export BUILD_TAG=local
 compose=(docker compose --env-file "$settings_file" -f compose.yaml)
+# The settings file is not shell-sourceable, so read the one switch that selects an override.
+if grep -qx 'ISSUER_MINT_ENABLED=true' "$settings_file"; then compose+=(-f compose.mint.yaml); fi
 load_checkout() {
 config=$("${compose[@]}" config --format json)
 model() { printf '%s' "$config" | jq "$@"; }
@@ -208,7 +213,7 @@ trap 'if $switch_started; then echo "Switch started; if it did not pass, run rol
 # Stage once: hash the same Git-visible files the issuer can consume, never ignored crate files.
 (cd "$repo"; {
     git ls-files -z --cached --others --exclude-standard -- Cargo.toml Cargo.lock crates
-    printf '%s\0' deploy/relay-docker/{compose.yaml,deploy.sh,*Dockerfile,*Dockerfile.dockerignore,issuer-entrypoint.sh}
+    printf '%s\0' deploy/relay-docker/{compose.yaml,compose.mint.yaml,deploy.sh,*Dockerfile,*Dockerfile.dockerignore,issuer-entrypoint.sh}
 } | sort -zu | tar -cf - --no-recursion --null -T -) | tar -xf - -C "$context"
 digest=$(cd "$context";
     [[ -z $(find . ! -type d ! -type f -print -quit) ]] || fail 'Build inputs must be regular files'
