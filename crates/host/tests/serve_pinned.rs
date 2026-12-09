@@ -32,6 +32,7 @@ use gentle_remote_e2ee::{
 };
 use gentle_remote_host::{
     pair_transport,
+    relay_devices::{self, RelayDevices},
     serve::Serve,
     serve_run::{self, FileTokens, RelayLink},
 };
@@ -90,8 +91,8 @@ struct Stage {
 }
 
 /// Install a resume credential over the control socket through the same typed call `pair` uses
-/// at activation (T45). Returns the resume token the phone presents.
-async fn install_resume(fx: &Fixture) -> String {
+/// at activation (T45). Returns the resume token the phone presents and its relay device ID.
+async fn install_resume(fx: &Fixture) -> (String, String) {
     let cfg = control_config();
     let (mut session, _offer, device) = within(
         30,
@@ -110,7 +111,7 @@ async fn install_resume(fx: &Fixture) -> String {
     .await
     .unwrap();
     session.shutdown().await;
-    token
+    (token, device)
 }
 
 /// Dial the relay as a phone and present `credential`; no relay hello is read yet.
@@ -137,6 +138,12 @@ async fn dial(fx: &Fixture, credential: &str) -> PhoneSocket {
 
 impl Stage {
     async fn start(phone: &Phone) -> Option<Self> {
+        Self::start_with(phone, false).await
+    }
+
+    /// `removed`: the phone is already out of the registry when `serve` starts, but its relay
+    /// device is still recorded beside it (as after a `revoke` while `serve` was not running).
+    async fn start_with(phone: &Phone, removed: bool) -> Option<Self> {
         if let Some(why) = common::missing_prerequisite() {
             assert!(
                 common::skip_allowed(
@@ -168,7 +175,17 @@ impl Stage {
             .unwrap()
             .apply(Change::Pair(device))
             .unwrap();
-        let resume = install_resume(&fx).await;
+        let (resume, relay_device) = install_resume(&fx).await;
+        // `pair` records this at activation.
+        RelayDevices::new(relay_devices::beside(&registry))
+            .insert(&phone.approval.fingerprint().to_string(), &relay_device)
+            .unwrap();
+        if removed {
+            RegistryWriter::open(&registry, &signer)
+                .unwrap()
+                .apply(Change::Revoke(phone.approval.clone()))
+                .unwrap();
+        }
 
         let token_file = dir.path().join("token");
         let minted = fx.provider(600).token().await.unwrap();
@@ -416,6 +433,62 @@ async fn revoking_a_device_closes_its_live_connection() {
     stage
         .wait_event(&format!("Phone disconnected: {}", phone.prefix()))
         .await;
+    stage.stop().await;
+}
+
+const REVOKED: &str = "Relay credential revoked for a removed phone";
+
+/// The relay refuses `credential`: a refusal hello, or a close without one.
+async fn assert_refused(fx: &Fixture, credential: &str) {
+    let mut ws = dial(fx, credential).await;
+    loop {
+        match within(15, "refusal", ws.next()).await {
+            Some(Ok(Message::Text(text))) => {
+                let hello: Value = serde_json::from_str(text.as_str()).unwrap();
+                assert_eq!(hello["ok"], false, "{hello}");
+                return;
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            None | Some(Err(_) | Ok(Message::Close(_))) => return,
+            Some(Ok(other)) => panic!("unexpected frame {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn a_removed_phones_relay_credential_is_revoked_after_the_reload() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start(&phone).await else {
+        return;
+    };
+    let sidecar = RelayDevices::new(relay_devices::beside(&stage.registry));
+    assert_eq!(sidecar.load().unwrap().len(), 1);
+    // Still paired: no revoke is sent, and the credential reaches the host.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(Stage::count(&stage.status, REVOKED), 0);
+    drop(stage.connect().await);
+    RegistryWriter::open(&stage.registry, &stage.signer)
+        .unwrap()
+        .apply(Change::Revoke(phone.approval.clone()))
+        .unwrap();
+    stage.wait_status(REVOKED, 1).await;
+    assert_refused(&stage.fx, &stage.resume).await;
+    assert!(sidecar.load().unwrap().is_empty());
+    stage.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the pinned relay build"]
+async fn serve_revokes_the_credential_of_a_phone_removed_while_it_was_not_running() {
+    let phone = Phone::new(1);
+    let Some(stage) = Stage::start_with(&phone, true).await else {
+        return;
+    };
+    stage.wait_status(REVOKED, 1).await;
+    assert_refused(&stage.fx, &stage.resume).await;
+    let sidecar = RelayDevices::new(relay_devices::beside(&stage.registry));
+    assert!(sidecar.load().unwrap().is_empty());
     stage.stop().await;
 }
 

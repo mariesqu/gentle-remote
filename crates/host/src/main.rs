@@ -443,12 +443,12 @@ async fn run(
         #[cfg(unix)]
         restore_terminal.disconnected().await;
     }
-    let (counter, digest, replied, resumable) = activated?;
+    let (counter, digest, replied, reconnect) = activated?;
     if let Some(control) = slot.take() {
         let _ = timeout(Duration::from_secs(2), control.shutdown()).await;
     }
     timeout(Duration::from_secs(2), pair_transport::display(move || {
-        io::stdout().write_all(pairing_report(counter, &digest, replied, resumable).as_bytes())
+        io::stdout().write_all(pairing_report(counter, &digest, replied, reconnect).as_bytes())
     })).await.ok().and_then(Result::ok)
         .ok_or("pairing committed but could not print registry head; check the registry before re-running pair")?;
     if !replied {
@@ -613,14 +613,21 @@ fn check_platform(supported: bool) -> Result<(), String> {
 }
 
 // Writing the sealed reply proves only a local write, so never claim phone delivery.
-fn pairing_report(counter: u64, digest: &str, replied: bool, resumable: bool) -> String {
+fn pairing_report(
+    counter: u64,
+    digest: &str,
+    replied: bool,
+    reconnect: Result<(), &str>,
+) -> String {
     let head = format!("Committed registry head: {counter} {}\n", &digest[..12]);
     let sent =
         "Activation sent. Delivery is confirmed only when the phone shows its paired state.\n";
-    let unavailable = "activated; reconnect credential not installed (the phone cannot reconnect through the relay; pair it again after fixing the relay)\n";
+
     // The registry commit stands; only the phone's reconnect is affected.
-    let warning = if resumable { "" } else { unavailable };
-    head + warning + if replied { sent } else { "" }
+    let warning = reconnect.err().map_or(String::new(), |cause| {
+        format!("activated; reconnect credential not installed ({cause}); pair the phone again after fixing the relay\n")
+    });
+    head + &warning + if replied { sent } else { "" }
 }
 
 /// Hidden prompts need the Linux or macOS VEOL disable value (rustix lacks _POSIX_VDISABLE).
@@ -674,16 +681,21 @@ fn lines_the_queue_refused_are_counted_and_reported_once_it_drains() {
 fn pairing_reports_activation_as_sent_not_confirmed() {
     let digest = "ab".repeat(32);
     assert_eq!(
-        pairing_report(7, &digest, true, true),
+        pairing_report(7, &digest, true, Ok(())),
         "Committed registry head: 7 abababababab\nActivation sent. Delivery is confirmed only when the phone shows its paired state.\n"
     );
     assert_eq!(
-        pairing_report(7, &digest, false, true),
+        pairing_report(7, &digest, false, Ok(())),
         "Committed registry head: 7 abababababab\n"
     );
-    let without = pairing_report(7, &digest, true, false);
+    let without = pairing_report(
+        7,
+        &digest,
+        true,
+        Err("relay refused: invalid_direct_authorization"),
+    );
     assert!(without.starts_with(
-        "Committed registry head: 7 abababababab\nactivated; reconnect credential not installed"
+        "Committed registry head: 7 abababababab\nactivated; reconnect credential not installed (relay refused: invalid_direct_authorization); "
     ));
     assert!(without.ends_with(
         "Activation sent. Delivery is confirmed only when the phone shows its paired state.\n"

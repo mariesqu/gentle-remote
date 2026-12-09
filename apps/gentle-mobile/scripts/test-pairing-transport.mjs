@@ -286,6 +286,8 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
         assert.equal(hex, challenges[index].toString('hex'))
         if (mode === 'software') throw { code: 'ERR_SOFTWARE_ONLY' }
         generated.push(alias)
+        // A token left under an alias that is later deleted must go with it.
+        if (prefix === 'conn' && (mode === 'declined' || mode === 'retryCleanup')) secrets.set(`gentle-resume-${alias}`, TOKEN)
         const key = fixtureKey(index)
         aliases.set(alias, key)
         return key
@@ -458,7 +460,10 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
     } else if (mode in confirmFailures) {
       await assert.rejects(flow, { message: confirmFailures[mode] })
       assert.deepEqual(statuses, prelude)
-      if (mode === 'declined') assert.deepEqual(deleted.sort(), [...generated].sort())
+      if (mode === 'declined') {
+        assert.deepEqual(deleted.sort(), [...generated].sort())
+        assert.equal(secrets.size, 0, 'abandoning a pairing removes a token stored under its alias')
+      }
       if (mode === 'retryCleanup') {
         assert.deepEqual([...aliases.keys()], [generated[0]])
         assert.deepEqual([...journal.values()], [generated[0]])
@@ -485,6 +490,17 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
     assert.equal(journal.size, 0)
   })
 }
+
+test('removeResumeToken forgets a stored token and tolerates a missing one', async () => {
+  const { storeResumeToken, resumeTokenFor, removeResumeToken } = await import('../src/resume-credential.ts')
+  secrets.clear()
+  await storeResumeToken('gr-conn-a', TOKEN)
+  assert.equal(await resumeTokenFor('gr-conn-a'), TOKEN)
+  await removeResumeToken('gr-conn-a')
+  assert.equal(await resumeTokenFor('gr-conn-a'), null)
+  await removeResumeToken('gr-conn-a')
+  assert.equal(secrets.size, 0)
+})
 
 test('a wire error recorded before the unsolicited frame is still surfaced', async () => {
   const f = fixture()

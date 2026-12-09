@@ -4,6 +4,7 @@ mod pair_resume;
 pub mod pair_session;
 pub mod pair_transport;
 mod pair_wire;
+pub mod relay_devices;
 pub mod serve;
 pub mod serve_run;
 
