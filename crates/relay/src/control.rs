@@ -243,6 +243,19 @@ impl ControlHandle {
             json!({"type": "device-revoke", "reqId": req_id, "relayDeviceId": relay_device_id});
         self.0.send(frame).ok().map(|()| req_id)
     }
+
+    /// Queue `device-resume-confirm` for the resume connection `basis_conn_id`; returns its
+    /// request ID. The relay answers `device-resume-confirmed` (its `renewed` says whether the
+    /// 30-day credential was extended) or `control-error`, both with that ID. Send it only once
+    /// the phone behind the connection has proved itself. `None` when it could not be queued.
+    pub fn confirm_resume(&self, basis_conn_id: &str) -> Option<String> {
+        let req_id = random_id().ok()?;
+        let frame = json!({
+            "type": "device-resume-confirm", "v": 1, "reqId": req_id,
+            "basisConnId": basis_conn_id,
+        });
+        self.0.send(frame).ok().map(|()| req_id)
+    }
 }
 
 type FetchFuture =
@@ -1422,6 +1435,41 @@ mod tests {
         assert_eq!(
             frame.await.unwrap(),
             json!({"type":"device-revoke", "reqId":req, "relayDeviceId":"dev-1"})
+        );
+    }
+
+    #[test]
+    fn confirm_resume_queues_the_exact_frame_and_none_once_the_session_is_gone() {
+        let (handle, mut queue) = ControlHandle::channel();
+        let req = handle.confirm_resume("conn-1").unwrap();
+        assert_eq!(
+            queue.try_recv().unwrap(),
+            json!({"type":"device-resume-confirm", "v":1, "reqId":req, "basisConnId":"conn-1"})
+        );
+        // Each request has its own ID.
+        assert_ne!(handle.confirm_resume("conn-1").unwrap(), req);
+        // After shutdown the session's queue is gone: nothing is queued and the caller is told.
+        drop(queue);
+        assert_eq!(handle.confirm_resume("conn-1"), None);
+    }
+
+    #[tokio::test]
+    async fn a_handle_confirms_a_resume_connection_while_the_session_is_polled() {
+        let (mut s, frame) = relay_answering(vec![
+            json!({"type":"device-resume-confirmed", "reqId":"$req", "renewed":true}),
+        ])
+        .await;
+        let req = s.handle().confirm_resume("conn-1").unwrap();
+        let ControlEvent::Message(answer) = s.next_event().await else {
+            panic!("control closed");
+        };
+        assert_eq!(
+            answer,
+            json!({"type":"device-resume-confirmed", "reqId":req, "renewed":true})
+        );
+        assert_eq!(
+            frame.await.unwrap(),
+            json!({"type":"device-resume-confirm", "v":1, "reqId":req, "basisConnId":"conn-1"})
         );
     }
 }

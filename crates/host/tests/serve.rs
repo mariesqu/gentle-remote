@@ -152,6 +152,22 @@ async fn dial_via<S>(env: &Env, wrap: impl FnOnce(Ws) -> S) -> Conn
 where
     S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
 {
+    dial_full(env, wrap, || {}).await
+}
+
+/// `dial`, with `authenticated` run by the host once the phone is authenticated (T14a).
+async fn dial_hooked(env: &Env, authenticated: impl FnOnce() + Send + 'static) -> Conn {
+    dial_full(env, |ws| ws, authenticated).await
+}
+
+async fn dial_full<S>(
+    env: &Env,
+    wrap: impl FnOnce(Ws) -> S,
+    authenticated: impl FnOnce() + Send + 'static,
+) -> Conn
+where
+    S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
+{
     let (a, b) = tokio::io::duplex(1 << 20);
     let (mut phone, mut host_side) = (
         WebSocketStream::from_raw_socket(a, Role::Client, None).await,
@@ -172,7 +188,11 @@ where
     let first = host_side.next().await.unwrap().unwrap();
     let host_side = wrap(host_side);
     let serve = env.serve.clone();
-    let task = tokio::spawn(async move { serve.serve_connection(slot, first, host_side).await });
+    let task = tokio::spawn(async move {
+        serve
+            .serve_connection_with(slot, first, host_side, authenticated)
+            .await
+    });
     let ready = Ready::parse(&phone.next().await.unwrap().unwrap().into_data()).unwrap();
     let hello = Hello::parse(hello.as_bytes()).unwrap();
     ready.check_against(&hello, &host_pk).unwrap();
@@ -635,6 +655,77 @@ async fn bad_proof_unknown_pending_and_revoked_share_one_refusal() {
             "Phone refused: proof frame malformed"
         ]
     );
+}
+
+/// How often the host ran its post-authentication hook.
+fn bump(count: &Arc<AtomicUsize>) -> impl FnOnce() + Send + 'static {
+    let count = count.clone();
+    move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+async fn ran(count: &AtomicUsize, times: usize) {
+    timeout(Duration::from_secs(5), async {
+        while count.load(Ordering::SeqCst) < times {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the hook ran");
+}
+
+#[tokio::test]
+async fn the_post_authentication_hook_runs_once_and_only_after_the_proof_is_accepted() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut conn = dial_hooked(&env, bump(&count)).await;
+    // The handshake alone, with no proof yet, is not authentication.
+    conn.silent().await;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let reply = conn.prove(&phone.key, None).await;
+    assert_eq!(reply, json!({"result":{"status":"authenticated"}}));
+    ran(&count, 1).await;
+    // Serving requests never runs it again.
+    for _ in 0..3 {
+        conn.call(json!({"method":"host.info"})).await;
+    }
+    drop(conn.ws);
+    timeout(Duration::from_secs(5), conn.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_post_authentication_hook_never_runs_for_a_refused_connection() {
+    let env = Env::new();
+    let (paired, unknown) = (Phone::new(1), Phone::new(2));
+    paired.pair(&env);
+    let count = Arc::new(AtomicUsize::new(0));
+    // A wrong transcript, an unknown device and a malformed proof frame are refused alike.
+    let mut conn = dial_hooked(&env, bump(&count)).await;
+    assert_eq!(
+        conn.prove(&paired.key, Some([9; 32])).await.to_string(),
+        UNAUTHORIZED
+    );
+    conn.closed().await;
+    let mut conn = dial_hooked(&env, bump(&count)).await;
+    assert_eq!(
+        conn.prove(&unknown.key, None).await.to_string(),
+        UNAUTHORIZED
+    );
+    conn.closed().await;
+    let mut conn = dial_hooked(&env, bump(&count)).await;
+    assert_eq!(
+        conn.call(json!({"proof":"x"})).await.to_string(),
+        UNAUTHORIZED
+    );
+    conn.closed().await;
+    assert_eq!(count.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
