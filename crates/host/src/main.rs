@@ -16,6 +16,7 @@ use gentle_remote_host::{
     serve::Serve,
     serve_run::{self, FileTokens, RelayLink},
     sessions::{BridgeSessions, NoAgentDir, SessionSource, tilde},
+    subscribe::{BridgeFeeds, NoFeeds, SessionFeeds},
 };
 use gentle_remote_host_identity::HostIdentityStore;
 use gentle_remote_host_signer::{PassphraseSigner, Signer};
@@ -246,25 +247,32 @@ async fn run_serve(
     // Without an agent directory serve still runs: the phone's list is just unavailable.
     let agent_dir =
         agent_dir.or_else(|| default_agent_dir(|name| std::env::var_os(name).map(PathBuf::from)));
-    let (sessions, session_line): (Arc<dyn SessionSource>, String) = match agent_dir {
-        Some(agent_dir) => {
-            let source = BridgeSessions::new(agent_dir);
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let shown = tilde(&source.socket_dir(), home.as_deref());
-            (Arc::new(source), format!("Session list: {shown}"))
-        }
-        None => (
-            Arc::new(NoAgentDir),
-            "Session list unavailable: agent directory not found; pass --agent-dir".into(),
-        ),
-    };
+    let (sessions, feeds, session_line): (Arc<dyn SessionSource>, Arc<dyn SessionFeeds>, String) =
+        match agent_dir {
+            Some(agent_dir) => {
+                let feeds = BridgeFeeds::new(&agent_dir);
+                let source = BridgeSessions::new(agent_dir);
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                let shown = tilde(&source.socket_dir(), home.as_deref());
+                (
+                    Arc::new(source),
+                    Arc::new(feeds),
+                    format!("Session list: {shown}"),
+                )
+            }
+            None => (
+                Arc::new(NoAgentDir),
+                Arc::new(NoFeeds),
+                "Session list unavailable: agent directory not found; pass --agent-dir".into(),
+            ),
+        };
     let provider = Arc::new(FileTokens::open(&relay_token_file)?);
     let identity = HostIdentityStore::new(&identity_file)
         .load()
         .map_err(|_| "could not load host identity")?;
     let host = Arc::new(HostIdentity::from_keys(identity));
     let (lines, writer) = Lines::start();
-    let serve = Serve::open_with(registry_file, host.clone(), sessions, {
+    let serve = Serve::open_full(registry_file, host.clone(), sessions, feeds, {
         let lines = lines.clone();
         move |event| lines.print(event.line())
     })?;

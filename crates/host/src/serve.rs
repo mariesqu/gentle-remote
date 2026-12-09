@@ -56,10 +56,14 @@ use crate::{
     pair_session::{recv, send},
     pair_wire::Request,
     sessions::{self, NoSessions, SessionSource},
+    subscribe::{NoFeeds, SessionFeeds, Subscriptions},
 };
 
 /// The read-only session list method (T10). Provisional, like the rest of this wire.
 pub const METHOD_SESSION_LIST: &str = "session.list";
+/// The read-only session event stream (T11) and its end. Provisional.
+pub const METHOD_SESSION_SUBSCRIBE: &str = "session.subscribe";
+pub const METHOD_SESSION_UNSUBSCRIBE: &str = "session.unsubscribe";
 
 /// Concurrent phones, including those still in the handshake. A phone needs one connection;
 /// four leaves room for a reconnect overlapping its stale connection and bounds the work an
@@ -294,6 +298,7 @@ pub struct Serve {
     host: Arc<HostIdentity>,
     state: Mutex<State>,
     sessions: Arc<dyn SessionSource>,
+    feeds: Arc<dyn SessionFeeds>,
     /// The last session-directory state reported, so a state is reported once until it changes.
     dir_status: Mutex<DirStatus>,
     slots: Arc<Semaphore>,
@@ -335,6 +340,17 @@ impl Serve {
         sessions: Arc<dyn SessionSource>,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, &'static str> {
+        Self::open_full(registry, host, sessions, Arc::new(NoFeeds), events)
+    }
+
+    /// `open_with`, and `session.subscribe` follows the sessions `feeds` opens.
+    pub fn open_full(
+        registry: PathBuf,
+        host: Arc<HostIdentity>,
+        sessions: Arc<dyn SessionSource>,
+        feeds: Arc<dyn SessionFeeds>,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, &'static str> {
         const INVALID: &str = "could not verify approved device registry";
         let (seen, bytes) = read_stamped(&registry).map_err(|_| INVALID)?;
         let (loaded, head) = load_head(&bytes).map_err(|_| INVALID)?;
@@ -354,6 +370,7 @@ impl Serve {
                 generation: 0,
             }),
             sessions,
+            feeds,
             dir_status: Mutex::new(DirStatus::Ready),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             next_id: AtomicU64::new(1),
@@ -595,13 +612,32 @@ impl Serve {
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
     {
+        // Dropping it, on any way out of this function, closes every feed.
+        let mut subs = Subscriptions::default();
         loop {
-            let frame = tokio::select! {
+            // A phone that follows a session has nothing to say for long stretches; the write
+            // deadline in `reply` still ends one that stops reading.
+            let idle = subs.is_empty();
+            let request = tokio::select! {
                 biased;
                 () = token.cancelled() => return,
-                frame = timeout(IDLE_TIMEOUT, recv(data, open)) => frame,
+                frame = async {
+                    if idle {
+                        timeout(IDLE_TIMEOUT, recv(data, open)).await.ok()
+                    } else {
+                        Some(recv(data, open).await)
+                    }
+                } => match frame {
+                    Some(Ok(request)) => request,
+                    _ => return,
+                },
+                pushed = subs.next_push(), if !idle => {
+                    if !self.reply(data, seal, token, pushed).await {
+                        return;
+                    }
+                    continue;
+                }
             };
-            let Ok(Ok(request)) = frame else { return };
             // The head is set with the gate; it is missing only while everyone is denied, and
             // then this connection is already closed.
             let Some(head) = self.lock().head.clone() else {
@@ -629,6 +665,17 @@ impl Serve {
                     } else {
                         json!({"error":"invalid"})
                     }
+                }
+                Ok(Request { method, params }) if method == METHOD_SESSION_SUBSCRIBE => {
+                    // Read-only, and cut short when the device is removed meanwhile.
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => return,
+                        reply = subs.subscribe(&self.feeds, &params) => reply,
+                    }
+                }
+                Ok(Request { method, params }) if method == METHOD_SESSION_UNSUBSCRIBE => {
+                    subs.unsubscribe(&params)
                 }
                 _ => dispatch(&request, &head),
             };
@@ -726,7 +773,7 @@ fn dispatch(request: &[u8], head: &Head) -> Value {
     };
     let mut result = json!({
         "versions": ["serve-provisional-1"],
-        "features": [METHOD_SESSION_LIST],
+        "features": [METHOD_SESSION_LIST, METHOD_SESSION_SUBSCRIBE],
         "head": {"counter": head.counter, "digest": hex::encode(head.digest)},
     });
     if include_head {
