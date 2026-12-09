@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { connectionProof, keystore, keystoreErrorCode } from './keystore'
 import { connectPairing } from './pairing-transport'
 import { clearPendingAlias } from './pending-alias'
+import { removePin } from './pin-store'
 import { removeResumeToken, resumeTokenSchema, storeResumeToken } from './resume-credential'
 
 class RegistrationError extends Error {}
@@ -30,7 +31,8 @@ const pending = (slot: Slot) => ({
   // Every deletion of a pairing key (an abandoned attempt, launch recovery) also drops a token held
   // under that alias. Best effort: a secure-store failure must not keep the key from being deleted.
   deleteKey: async (alias: string) => {
-    const token = alias.startsWith('gr-conn-') ? removeResumeToken(alias).catch(() => {}) : undefined
+    const token = alias.startsWith('gr-conn-')
+      ? Promise.all([removeResumeToken(alias), removePin(alias)]).catch(() => {}) : undefined
     try { await keystore.delete(alias) } finally { await token }
   },
   publicKey: (alias: string) => keystore.publicKey(alias),
@@ -47,9 +49,8 @@ function parseSlot(raw: string | null): { alias: string; phase: Phase } | null {
   } catch { return { alias: raw, phase: 'pre' } }
 }
 
-// TODO(A3): reconcile `unconfirmed` records against host.info include_head: delete the keys absent
-// from the registry, promote the present ones to `activated`, then pin the head. Either side of a
-// record may be absent (an adopted one-sided attempt); both are protected from deletion.
+// Either side of a record may be absent (an adopted one-sided attempt); both are protected from
+// deletion. A reconnect promotes an `unconfirmed` record once the device proof passes (reconnect-session).
 // What a reconnect dials, kept from the offer at pairing: no secret (the resume token is in the secure
 // store). Absent on records written before reconnect existed; those phones must re-pair.
 // Exactly what the pinned Orca offer schema requires of a relay offer (PAIRING_RELAY_OFFER_FIELDS and
@@ -70,7 +71,7 @@ export function validHost(host: unknown): PairedRecord['host'] {
   return parsed.success ? parsed.data : undefined
 }
 const record = z.object({
-  conn: z.string().optional(), approve: z.string().optional(), state: z.enum(['activated', 'unconfirmed']),
+  conn: z.string().optional(), approve: z.string().optional(), state: z.enum(['activated', 'unconfirmed', 'revoked']),
   head: z.object({ counter: z.number(), digest: z.string() }).optional(),
   host: hostDial.optional(),
 })
@@ -88,8 +89,29 @@ export async function loadRecords(): Promise<PairedRecord[]> {
   await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: fresh }))
   return fresh
 }
+// Every read-modify-write of the marker runs here, one at a time, so two writers cannot lose each other's change.
+let writes: Promise<unknown> = Promise.resolve()
+function queued<T>(task: () => Promise<T>): Promise<T> {
+  const run = writes.then(task)
+  writes = run.then(() => {}, () => {})
+  return run
+}
 async function addRecord(entry: PairedRecord) {
-  await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: [...await loadRecords(), entry] }))
+  await queued(async () => {
+    await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: [...await loadRecords(), entry] }))
+  })
+}
+
+/** Change fields of the record that owns connection alias `conn`, leaving every other record as it was.
+ * Throws when no record has that alias. */
+export async function updateRecord(conn: string, patch: Partial<Omit<PairedRecord, 'conn' | 'approve'>>): Promise<void> {
+  await queued(async () => {
+    const records = await loadRecords()
+    if (!records.some(r => r.conn === conn)) throw new RegistrationError('No paired record for this connection')
+    await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({
+      v: 1, records: records.map(r => (r.conn === conn ? { ...r, ...patch } : r)),
+    }))
+  })
 }
 
 // Launch recovery keeps post-pending keys: the host may already have committed them.
@@ -187,7 +209,7 @@ const activated = z.strictObject({ result: z.strictObject({
 // Covers local consent plus the passphrase; not capped by the offer's validity (the invite is spent).
 const CONFIRM_TIMEOUT_MS = 5 * 60_000
 // Versioned list of records: aliases and head only, no key material. Never overwritten; launch
-// recovery never deletes an alias that appears in any record. TODO(A3): replace with the durable pin.
+// recovery never deletes an alias that appears in any record. The registry pin lives in pin-store.
 const PAIRED_KEY = 'gentle-pairing-paired'
 const QUARANTINE_KEY = `${PAIRED_KEY}.quarantine`
 

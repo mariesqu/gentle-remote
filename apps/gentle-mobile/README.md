@@ -49,6 +49,8 @@ For the optional locked-sign probe, start Metro with `EXPO_PUBLIC_GENTLE_LOCKED_
 
 Phones paired before the reconnect transport (`src/reconnect.ts`) store no host dial data in their paired record and must re-pair to reconnect.
 
+`reconnectSession` (`src/reconnect-session.ts`) reconnects, pins the Mac's registry head on first use (the head pairing reported) and then verifies every later head extends it, activates an `unconfirmed` record, and marks a record `revoked` (never dialled again until `clearRevoked`) when the host refuses the device proof; a record with no known head returns `needs_confirmation` for `confirmPin`.
+
 `pnpm test` exercises registration over real Orca v2 framing with a fake relay/host and mocked Keystore, including refusal and restart cleanup. It does not establish Android WebSocket interoperability or verify real attestation chains.
 
 ## Orca source and attribution

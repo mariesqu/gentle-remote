@@ -70,6 +70,14 @@ const hostInfo = z.object({
   head: z.object({ counter: z.number().int().nonnegative(), digest: z.string().regex(/^[0-9a-f]{64}$/) }),
   head_record: z.string().optional(),
 })
+// The registry-pin envelope of `host.info` (PROTOCOL: since_counter, include_pinned, include_head). The
+// records stay Base64 text here; registry-pin.ts decodes and checks them.
+const hostInfoPage = z.object({
+  head: z.object({ counter: z.number().int().nonnegative(), digest: z.string().regex(/^[0-9a-f]{64}$/) }),
+  records: z.array(z.string()).optional(),
+  pinned_record: z.string().nullable().optional(),
+  head_record: z.string().optional(),
+})
 const sessionList = z.object({
   sessions: z.array(z.object({
     id: z.string(), title_or_folder: z.string().nullable(), cwd_display: z.string().nullable(),
@@ -82,11 +90,16 @@ const subscribed = z.object({ subscribed: z.literal(true), epoch: z.string(), re
 const unsubscribed = z.object({ unsubscribed: z.literal(true) })
 
 export type HostInfo = z.infer<typeof hostInfo>
+export type HostInfoPage = z.infer<typeof hostInfoPage>
+export type HostInfoPageParams = { since_counter?: number; include_pinned?: true; include_head?: true }
 export type SessionList = z.infer<typeof sessionList>
 export type Subscribed = z.infer<typeof subscribed>
 
 export type Reconnected = {
   hostInfo(params?: { includeHead?: boolean }): Promise<HostInfo>
+  /** `host.info` with the registry-pin parameters sent exactly as given. An `invalid` answer rejects as
+   * `host_error` with detail `invalid`. */
+  hostInfoPage(params: HostInfoPageParams): Promise<HostInfoPage>
   sessionList(): Promise<SessionList>
   subscribe(sessionId: string, since?: { epoch: string; revision: number }): Promise<Subscribed>
   unsubscribe(sessionId: string): Promise<void>
@@ -255,6 +268,7 @@ export async function connect(
   return {
     hostInfo: ({ includeHead = false } = {}) =>
       request('host.info', includeHead ? { include_head: true } : undefined, hostInfo),
+    hostInfoPage: params => request('host.info', params, hostInfoPage),
     sessionList: () => request('session.list', undefined, sessionList),
     subscribe: (sessionId, since) =>
       request('session.subscribe', since ? { session_id: sessionId, since } : { session_id: sessionId }, subscribed),

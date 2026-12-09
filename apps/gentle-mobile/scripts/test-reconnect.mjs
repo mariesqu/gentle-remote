@@ -20,7 +20,7 @@ registerHooks({
     if (name === 'expo-modules-core') return next('data:text/javascript,export const requireNativeModule = () => globalThis.reconnectKeys', context)
     if (name === '@react-native-async-storage/async-storage') return next('data:text/javascript,export default globalThis.reconnectStorage', context)
     if (name === 'expo-secure-store') {
-      return next('data:text/javascript,export const setItemAsync=(k,v)=>globalThis.reconnectSecrets.set(k,v),getItemAsync=k=>globalThis.reconnectSecrets.get(k),deleteItemAsync=k=>globalThis.reconnectSecrets.delete(k)', context)
+      return next('data:text/javascript,export const setItemAsync=(k,v)=>globalThis.reconnectSecrets.set(k,v),getItemAsync=async k=>globalThis.reconnectSecrets.get(k)??null,deleteItemAsync=k=>globalThis.reconnectSecrets.delete(k)', context)
     }
     if (name === 'expo-crypto') return next('data:text/javascript,export { randomBytes as getRandomBytes } from "node:crypto"', context)
     if (!name.startsWith('.')) return next(name, context.parentURL?.startsWith(pin.href) ? { ...context, parentURL: import.meta.url } : context)
@@ -33,6 +33,7 @@ registerHooks({
 const { connect, ReconnectError } = await import('../src/reconnect.ts')
 const { P256_SPKI_PREFIX, deviceProofMessage, verifyConnectionProof } = await import('../src/connection-proof.ts')
 const { loadRecords, validHost } = await import('../src/pairing-registration.ts')
+const { reconnectSession } = await import('../src/reconnect-session.ts')
 const { MOBILE_PAIRED_E2EE_PRIMITIVES: crypto } = await import('@orca-mobile/src/transport/encryption/mobile-paired-e2ee-primitives')
 const { validateMobileE2EEV2Handshake, encodeMobileE2EEV2Transcript } = await import('@orca-shared/remote-runtime/e2ee/mobile-e2ee-v2-contract')
 const { openMobileE2EEV2Frame, sealMobileE2EEV2Frame } = await import('@orca-shared/remote-runtime/e2ee/mobile-e2ee-v2-framing')
@@ -229,6 +230,21 @@ test('hostInfo without includeHead sends no params', async () => {
   live.close()
 })
 
+test('hostInfoPage sends the pin parameters as given and keeps records, pinned_record and head_record; invalid is host_error', async () => {
+  arrange()
+  const page = { head: info.head, records: ['AAAA'], pinned_record: 'BBBB', head_record: 'CCCC' }
+  const f = fixture({ respond: (_, index) => (index === 0 ? [result(page)] : [{ error: 'invalid' }]) })
+  const live = await connect(paired, f.options())
+  assert.deepEqual(await live.hostInfoPage({ since_counter: 2, include_pinned: true }), page)
+  await assert.rejects(live.hostInfoPage({ since_counter: 9 }), error => error instanceof ReconnectError
+    && error.code === 'host_error' && error.detail === 'invalid')
+  assert.deepEqual(f.requests, [
+    { method: 'host.info', params: { since_counter: 2, include_pinned: true } },
+    { method: 'host.info', params: { since_counter: 9 } },
+  ])
+  live.close()
+})
+
 test('refuses a relay hello of the wrong credential kind', async () => {
   arrange()
   const f = fixture({ kind: 'invite' })
@@ -242,6 +258,44 @@ test('a relay that hangs up after relay-auth is a closed error', async () => {
   const f = fixture({ hello: 'hangup' })
   await rejectsWith(connect(paired, f.options()), 'closed')
   assert.equal(f.closes(), 1)
+})
+
+// The pin check through the real connect and hostInfoPage: a host that answers wrongly is refused for good,
+// a link that fails is retried.
+const sessionRecord = { conn: ALIAS, state: 'activated', host: dial, head: { counter: 3, digest: 'ab'.repeat(32) } }
+const sessionOutcome = async respond => {
+  arrange()
+  const f = fixture({ respond })
+  const outcome = await reconnectSession(sessionRecord, f.options())
+  assert.equal(f.closes(), 1)
+  return outcome
+}
+
+test('pin check, real connection: a host error other than invalid is MalformedReply, not a retry', async () => {
+  for (const error of ['unauthorized', 'busy', 'not_found']) {
+    assert.deepEqual(await sessionOutcome(() => [{ error }]), { kind: 'trust_list_changed', code: 'MalformedReply' })
+  }
+})
+
+test('pin check, real connection: a host.info reply that fails its schema is MalformedReply', async () => {
+  for (const reply of [{ records: [] }, { head: { counter: 3, digest: 'nothex' } }, 'garbage']) {
+    assert.deepEqual(await sessionOutcome(() => [result(reply)]), { kind: 'trust_list_changed', code: 'MalformedReply' })
+  }
+})
+
+test('pin check, real connection: a reply that never comes is a transient retry', async () => {
+  const outcome = await sessionOutcome(() => [])
+  assert.deepEqual([outcome.kind, outcome.why, outcome.error?.code], ['retry', 'transient', 'timeout'])
+})
+
+test('pin check, real connection: the link dropping mid-check is a transient retry', async () => {
+  arrange()
+  const f = fixture({ respond: () => [] })
+  const pending = reconnectSession(sessionRecord, f.options({ requestTimeoutMs: 1000 }))
+  await pause(60)
+  f.hangup(1006)
+  const outcome = await pending
+  assert.deepEqual([outcome.kind, outcome.why, outcome.error?.code], ['retry', 'transient', 'closed'])
 })
 
 test('a proof the host refuses is proof_refused and closes the socket', async () => {
