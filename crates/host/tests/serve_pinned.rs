@@ -38,9 +38,7 @@ use gentle_remote_host::{
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter};
-use gentle_remote_relay::{
-    BackoffConfig, ControlConfig, ControlEvent, ControlSession, TokenProvider, TransportPolicy,
-};
+use gentle_remote_relay::{BackoffConfig, ControlConfig, TokenProvider, TransportPolicy};
 use p256::ecdsa::SigningKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -91,70 +89,26 @@ struct Stage {
     task: std::thread::JoinHandle<()>,
 }
 
-async fn control_message(session: &mut ControlSession<impl TokenProvider>, kind: &str) -> Value {
-    loop {
-        match session.next_event().await {
-            ControlEvent::Message(v) if v["type"] == kind => return v,
-            ControlEvent::Message(_) => {}
-            ControlEvent::Closed(reason) => panic!("control closed waiting for {kind}: {reason:?}"),
-        }
-    }
-}
-
-/// Pair-style invite connection, then install a resume credential for it over the control
-/// socket, the way a host does after pairing. Returns the resume token the phone presents.
+/// Install a resume credential over the control socket through the same typed call `pair` uses
+/// at activation (T45). Returns the resume token the phone presents.
 async fn install_resume(fx: &Fixture) -> String {
     let cfg = control_config();
-    let (mut session, offer, device) = within(
+    let (mut session, _offer, device) = within(
         30,
-        "invite",
+        "control",
         pair_transport::begin(&fx.relay.origin, &fx.identity, fx.provider(600), &cfg),
     )
     .await
     .unwrap();
-    let mut phone = dial(fx, &offer.invite_token).await;
-    let open = within(15, "conn-open", control_message(&mut session, "conn-open")).await;
-    assert_eq!(open["kind"], "invite");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let attached = session.attach_data(
-        open["connId"].as_str().unwrap(),
-        open["connTicket"].as_str().unwrap(),
-        deadline,
-        Duration::from_secs(10),
-        None,
-    );
-    let (data, ()) = tokio::join!(attached, async {
-        let hello = within(15, "relay hello", phone.next())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["ok"],
-            true
-        );
-        phone
-            .send(Message::binary(b"first".to_vec()))
-            .await
-            .unwrap();
-    });
-    let _data = data.unwrap();
     let token = URL_SAFE_NO_PAD.encode([5u8; 32]);
-    session
-        .send(&json!({
-            "type":"device-credential-install", "v":1, "reqId":"install-1",
-            "relayDeviceId":device,
-            "newResumeTokenHash":URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())),
-            "authorization":{"mode":"relay-basis","basisConnId":open["connId"]},
-        }))
-        .await
-        .unwrap();
-    let installed = within(
+    let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()));
+    within(
         15,
         "install",
-        control_message(&mut session, "device-credential-installed"),
+        session.install_resume_credential(&device, &hash, Duration::from_secs(10)),
     )
-    .await;
-    assert_eq!(installed["reqId"], "install-1");
+    .await
+    .unwrap();
     session.shutdown().await;
     token
 }

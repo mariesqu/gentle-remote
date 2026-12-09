@@ -394,6 +394,7 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                 };
                 let signer = PassphraseSigner::open(&signer_path, Box::new(pass)).unwrap();
                 let installing = std::cell::Cell::new(false);
+                pairing.set_relay_device(&device);
                 let (result, phone) = within(10, "activate pairing", async {
                     tokio::join!(
                         pairing.activate(
@@ -441,8 +442,8 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                 let loaded = load(&registry).unwrap();
                 drop(data);
                 if answer == Answer::Yes {
-                    let (counter, digest, replied) = result.unwrap();
-                    assert!(replied && installing.get());
+                    let (counter, digest, replied, resumable) = result.unwrap();
+                    assert!(replied && resumable && installing.get());
                     assert_eq!(counter, initial.0 + 1);
                     assert_eq!(digest, hex::encode(loaded.head.digest()));
                     assert_eq!(loaded.devices.devices().len(), 1);
@@ -452,9 +453,72 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                         .unwrap()
                         .unwrap();
                     let bytes = opener.open(Kind::Binary, &frame.into_data()).unwrap();
+                    let mut reply = serde_json::from_slice::<Value>(&bytes).unwrap();
+                    let token = reply["result"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("resume_token")
+                        .expect("activation carries the resume token");
                     assert_eq!(
-                        serde_json::from_slice::<Value>(&bytes).unwrap(),
+                        reply,
                         json!({"result":{"status":"activated","head":{"counter":counter,"digest":digest}}})
+                    );
+                    // The relay accepts the token as a resume credential for this pairing.
+                    let mut again = within(
+                        15,
+                        "phone resume dial",
+                        connect_async(format!(
+                            "ws://127.0.0.1:{}/v1/connect/{}",
+                            fx.relay.port,
+                            host.relay_host_id()
+                        )),
+                    )
+                    .await
+                    .unwrap()
+                    .0;
+                    let auth =
+                        json!({"type":"relay-auth","v":1,"mode":"connect","credential":token});
+                    again.send(Message::text(auth.to_string())).await.unwrap();
+                    // The relay answers only once the host attaches the data leg it announced.
+                    let open = loop {
+                        match within(15, "resume conn-open", session.next_event()).await {
+                            gentle_remote_relay::ControlEvent::Message(v)
+                                if v["type"] == "conn-open" =>
+                            {
+                                break v;
+                            }
+                            gentle_remote_relay::ControlEvent::Closed(why) => {
+                                panic!("control closed: {why:?}")
+                            }
+                            gentle_remote_relay::ControlEvent::Message(_) => {}
+                        }
+                    };
+                    assert_eq!(open["kind"], "resume");
+                    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+                    let (attached, hello) = tokio::join!(
+                        session.attach_data(
+                            open["connId"].as_str().unwrap(),
+                            open["connTicket"].as_str().unwrap(),
+                            end,
+                            Duration::from_secs(10),
+                            None,
+                        ),
+                        async {
+                            let hello = within(15, "resume hello", again.next())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            again
+                                .send(Message::binary(b"first".to_vec()))
+                                .await
+                                .unwrap();
+                            serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()
+                        }
+                    );
+                    attached.unwrap();
+                    assert!(
+                        hello["ok"] == true && hello["credentialKind"] == "resume",
+                        "{hello}"
                     );
                 } else {
                     let expected = match answer {

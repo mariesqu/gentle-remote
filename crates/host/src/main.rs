@@ -396,6 +396,7 @@ async fn run(
     let host = HostIdentity::from_keys(identity);
     let (session, offer, device) =
         pair_transport::begin(&relay_origin, &host, provider, &ControlConfig::default()).await?;
+    pairing.set_relay_device(&device);
     let session = slot.insert(session);
     let (terminal, mut invites, deadline) = issue_offer(WallClock, offer, host.public_key())?;
     display_offer(deadline, move || {
@@ -442,12 +443,12 @@ async fn run(
         #[cfg(unix)]
         restore_terminal.disconnected().await;
     }
-    let (counter, digest, replied) = activated?;
+    let (counter, digest, replied, resumable) = activated?;
     if let Some(control) = slot.take() {
         let _ = timeout(Duration::from_secs(2), control.shutdown()).await;
     }
     timeout(Duration::from_secs(2), pair_transport::display(move || {
-        io::stdout().write_all(pairing_report(counter, &digest, replied).as_bytes())
+        io::stdout().write_all(pairing_report(counter, &digest, replied, resumable).as_bytes())
     })).await.ok().and_then(Result::ok)
         .ok_or("pairing committed but could not print registry head; check the registry before re-running pair")?;
     if !replied {
@@ -612,11 +613,14 @@ fn check_platform(supported: bool) -> Result<(), String> {
 }
 
 // Writing the sealed reply proves only a local write, so never claim phone delivery.
-fn pairing_report(counter: u64, digest: &str, replied: bool) -> String {
+fn pairing_report(counter: u64, digest: &str, replied: bool, resumable: bool) -> String {
     let head = format!("Committed registry head: {counter} {}\n", &digest[..12]);
     let sent =
         "Activation sent. Delivery is confirmed only when the phone shows its paired state.\n";
-    if replied { head + sent } else { head }
+    let unavailable = "activated; reconnect credential not installed (the phone cannot reconnect through the relay; pair it again after fixing the relay)\n";
+    // The registry commit stands; only the phone's reconnect is affected.
+    let warning = if resumable { "" } else { unavailable };
+    head + warning + if replied { sent } else { "" }
 }
 
 /// Hidden prompts need the Linux or macOS VEOL disable value (rustix lacks _POSIX_VDISABLE).
@@ -670,13 +674,20 @@ fn lines_the_queue_refused_are_counted_and_reported_once_it_drains() {
 fn pairing_reports_activation_as_sent_not_confirmed() {
     let digest = "ab".repeat(32);
     assert_eq!(
-        pairing_report(7, &digest, true),
+        pairing_report(7, &digest, true, true),
         "Committed registry head: 7 abababababab\nActivation sent. Delivery is confirmed only when the phone shows its paired state.\n"
     );
     assert_eq!(
-        pairing_report(7, &digest, false),
+        pairing_report(7, &digest, false, true),
         "Committed registry head: 7 abababababab\n"
     );
+    let without = pairing_report(7, &digest, true, false);
+    assert!(without.starts_with(
+        "Committed registry head: 7 abababababab\nactivated; reconnect credential not installed"
+    ));
+    assert!(without.ends_with(
+        "Activation sent. Delivery is confirmed only when the phone shows its paired state.\n"
+    ));
 }
 
 #[test]
