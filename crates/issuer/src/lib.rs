@@ -28,6 +28,8 @@
 //!
 //! All time inputs are explicit Unix seconds so behaviour is deterministic under test.
 
+mod enrol;
+pub mod mint_auth;
 mod server;
 mod store;
 
@@ -39,6 +41,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub use enrol::{EnrolCache, EnrolStatus, Enrolment, MAX_ENROL_FILE_BYTES};
 pub use server::{DRAIN_TIMEOUT, serve, serve_with_drain};
 pub use store::{KeyStore, Rotation};
 
@@ -56,6 +59,16 @@ pub const DEFAULT_ACTIVATE_DELAY_SECS: u64 = 900;
 /// the 10 minute JWKS cache.
 pub const RETIRE_GRACE_SECS: u64 = MAX_TTL_SECS + 60 + 600;
 
+/// "1 MiB" for a whole number of MiB, otherwise "N bytes".
+fn limit_text(n: &u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if *n > 0 && n.is_multiple_of(MIB) {
+        format!("{} MiB", n / MIB)
+    } else {
+        format!("{n} bytes")
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum IssuerError {
     #[error("key file {0} already exists; refusing to overwrite key material")]
@@ -66,6 +79,14 @@ pub enum IssuerError {
     WrongOwner(String),
     #[error("key file {0} is not a regular file")]
     NotRegularFile(String),
+    #[error(
+        "enrolment file {} is too large (over {}); remove revoked records with `prune`",
+        .0,
+        limit_text(.1)
+    )]
+    EnrolTooLarge(String, u64),
+    #[error("enrolment file would exceed {}; remove revoked records", limit_text(.0))]
+    EnrolFull(u64),
     #[error("key file is corrupt or unsupported: {0}")]
     Corrupt(&'static str),
     #[error(
