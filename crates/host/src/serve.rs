@@ -37,6 +37,7 @@ use gentle_remote_e2ee::{
     DeviceKey, Established, Kind, Opener, Sealer, Transport, host_channel, respond,
 };
 use gentle_remote_pairing::METHOD_HOST_INFO;
+use gentle_remote_registry::{RECORD_LEN, Record};
 use gentle_remote_registry_writer::{Loaded, WriterError, load_bytes, read_registry};
 use gentle_remote_relay::HostIdentity;
 use gentle_remote_revocation::{DeviceRef, RevocationGate, SessionId, SessionRegistry};
@@ -65,6 +66,10 @@ pub const METHOD_SESSION_LIST: &str = "session.list";
 /// The read-only session event stream (T11) and its end. Provisional.
 pub const METHOD_SESSION_SUBSCRIBE: &str = "session.subscribe";
 pub const METHOD_SESSION_UNSUBSCRIBE: &str = "session.unsubscribe";
+
+/// The most registry records one `host.info` answers (the current value; EPIC-5 may revise it).
+/// A longer gap is paged by the phone through `since_counter`.
+pub const MAX_HOST_INFO_RECORDS: usize = 256;
 
 /// Concurrent phones, including those still in the handshake. A phone needs one connection;
 /// four leaves room for a reconnect overlapping its stale connection and bounds the work an
@@ -243,7 +248,9 @@ impl SessionRegistry for Live {
 struct Head {
     counter: u64,
     digest: [u8; 32],
-    record: Vec<u8>,
+    /// The whole verified chain in order (record `n` at index `n - 1`), shared so the per-request
+    /// clone of a head stays cheap.
+    records: Arc<Vec<[u8; RECORD_LEN]>>,
     /// Approval-key fingerprints of the devices in this verified registry.
     devices: BTreeSet<String>,
 }
@@ -263,16 +270,13 @@ fn read_stamped(path: &Path) -> Result<(Stamp, Vec<u8>), WriterError> {
 /// A registry whose head cannot be derived is a failed load.
 fn load_head(bytes: &[u8]) -> Result<(Loaded, Head), WriterError> {
     let loaded = load_bytes(bytes)?;
-    let record = loaded
-        .records
-        .last()
-        .ok_or(WriterError::BadList("registry has no head record"))?
-        .encode()
-        .to_vec();
+    if loaded.records.is_empty() {
+        return Err(WriterError::BadList("registry has no head record"));
+    }
     let head = Head {
         counter: loaded.head.counter(),
         digest: *loaded.head.digest(),
-        record,
+        records: Arc::new(loaded.records.iter().map(Record::encode).collect()),
         devices: loaded
             .devices
             .devices()
@@ -800,21 +804,7 @@ fn dispatch(request: &[u8], head: &Head) -> Value {
     if method != METHOD_HOST_INFO {
         return json!({"error":"unauthorized"});
     }
-    // `since_counter` and `include_pinned` belong to the phone-pin check (T25).
-    let include_head = match &params {
-        Value::Null => Some(false),
-        Value::Object(map)
-            if !map.contains_key("since_counter") && !map.contains_key("include_pinned") =>
-        {
-            match map.get("include_head") {
-                None => Some(false),
-                Some(Value::Bool(flag)) => Some(*flag),
-                Some(_) => None,
-            }
-        }
-        _ => None,
-    };
-    let Some(include_head) = include_head else {
+    let Some(params) = InfoParams::parse(&params) else {
         return json!({"error":"invalid"});
     };
     let mut result = json!({
@@ -822,10 +812,66 @@ fn dispatch(request: &[u8], head: &Head) -> Value {
         "features": [METHOD_SESSION_LIST, METHOD_SESSION_SUBSCRIBE],
         "head": {"counter": head.counter, "digest": hex::encode(head.digest)},
     });
-    if include_head {
-        result["head_record"] = json!(STANDARD.encode(&head.record));
+    let encode = |record: &[u8; RECORD_LEN]| json!(STANDARD.encode(record));
+    if let Some(since) = params.since {
+        // Record `n` is at index `n - 1`; a cursor that names no record (including one that
+        // does not fit an index) fails the whole call.
+        let Some(index) = since.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
+            return json!({"error":"invalid"});
+        };
+        let Some(pinned) = head.records.get(index) else {
+            return json!({"error":"invalid"});
+        };
+        let after = &head.records[index + 1..];
+        let page = &after[..after.len().min(MAX_HOST_INFO_RECORDS)];
+        result["records"] = Value::Array(page.iter().map(encode).collect());
+        if params.include_pinned {
+            result["pinned_record"] = encode(pinned);
+        }
+    }
+    if params.include_head {
+        let last = head
+            .records
+            .last()
+            .expect("a verified registry has a head record");
+        result["head_record"] = encode(last);
     }
     json!({"result": result})
+}
+
+/// The optional `host.info` parameters. Anything of the wrong type refuses the whole call.
+#[derive(Default)]
+struct InfoParams {
+    include_head: bool,
+    include_pinned: bool,
+    since: Option<u64>,
+}
+
+/// The largest integer a JSON number carries exactly (2^53 - 1).
+const MAX_JSON_INT: u64 = (1 << 53) - 1;
+
+impl InfoParams {
+    fn parse(params: &Value) -> Option<Self> {
+        let map = match params {
+            Value::Null => return Some(Self::default()),
+            Value::Object(map) => map,
+            _ => return None,
+        };
+        let flag = |name: &str| match map.get(name) {
+            None => Some(false),
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => None,
+        };
+        let since = match map.get("since_counter") {
+            None => None,
+            Some(counter) => Some(counter.as_u64().filter(|n| *n <= MAX_JSON_INT)?),
+        };
+        Some(Self {
+            include_head: flag("include_head")?,
+            include_pinned: flag("include_pinned")?,
+            since,
+        })
+    }
 }
 
 #[cfg(test)]
