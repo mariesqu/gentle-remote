@@ -24,10 +24,12 @@ use gentle_remote_host::sessions::{BridgeSessions, Listing, NoSessions, SessionS
 use gentle_remote_host::subscribe::{MAX_EVENT_BYTES, NoFeeds, SessionFeeds, Since, Step};
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
+use gentle_remote_phone_pin::{Checked, Head as PinHead, Pin as PhonePin, Reply};
+use gentle_remote_registry::{Record, SigningDomain};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter, load};
 use gentle_remote_relay::HostIdentity;
 use gentle_remote_shell_client::{DirStatus, SessionState, SessionSummary};
-use p256::ecdsa::SigningKey;
+use p256::ecdsa::{SigningKey, VerifyingKey};
 use serde_json::{Value, json};
 use std::{
     pin::Pin,
@@ -282,11 +284,7 @@ async fn an_activated_device_gets_host_info_with_the_registry_head() {
     let record = STANDARD.encode(loaded.records.last().unwrap().encode());
     assert_eq!(info["result"]["head"], head);
     assert_eq!(info["result"]["head_record"], record);
-    for params in [
-        json!({"since_counter":1}),
-        json!({"include_pinned":true}),
-        json!({"include_head":"yes"}),
-    ] {
+    for params in [json!({"include_head":"yes"}), json!([])] {
         let reply = conn
             .call(json!({"method":"host.info","params":params}))
             .await;
@@ -802,6 +800,234 @@ async fn a_fifo_in_place_of_the_registry_fails_the_reload_without_blocking() {
     assert!(
         env.lines()
             .contains(&"Registry reload failed; all phones refused".to_owned())
+    );
+}
+
+/// The canonical base64 records of a `host.info` field, decoded.
+fn wire_records(field: &Value) -> Vec<Record> {
+    field
+        .as_array()
+        .expect("an array of records")
+        .iter()
+        .map(|r| Record::decode(&STANDARD.decode(r.as_str().unwrap()).unwrap()).unwrap())
+        .collect()
+}
+
+fn info(params: Value) -> Value {
+    json!({"method":"host.info","params":params})
+}
+
+/// Append `n` more signed records (allowlist changes of `phone`) through the writer.
+fn grow(env: &Env, phone: &Phone, n: usize) {
+    let mut writer = RegistryWriter::open(&env.path, &env.signer).unwrap();
+    for i in 0..n {
+        writer
+            .apply(Change::SetAllowlist {
+                key: phone.approval.clone(),
+                allowlist: vec![["a", "b"][i % 2].to_owned()],
+            })
+            .unwrap();
+    }
+}
+
+/// Rewrite the registry file as a chain of `total` records: the current chain, then more
+/// records ending in the current head's device list. The writer fsyncs every record, which is too slow for hundreds; the earlier
+/// records only chain and sign (their device digests are arbitrary), which is all `load` checks.
+fn long_chain(env: &Env, total: u64) {
+    let bytes = std::fs::read(&env.path).unwrap();
+    let old = load(&env.path).unwrap();
+    let tail = &bytes[9 + old.records.len() * 233..];
+    let key = VerifyingKey::from_sec1_bytes(&env.signer.public_key()).unwrap();
+    let last_devices = old.records.last().unwrap().devices;
+    let mut records = old.records.clone();
+    for counter in old.records.len() as u64 + 1..=total {
+        let mut record = Record {
+            counter,
+            prev: records.last().map_or([0; 32], Record::digest),
+            devices: if counter == total {
+                last_devices
+            } else {
+                [counter as u8; 32]
+            },
+            key,
+            signature: [0; 64],
+        };
+        let msg = SigningDomain::Production.signed_bytes(&record);
+        record.signature = env.signer.sign(&msg).unwrap();
+        records.push(record);
+    }
+    let mut file = bytes[..5].to_vec();
+    file.extend_from_slice(&u32::try_from(total).unwrap().to_be_bytes());
+    for r in &records {
+        file.extend_from_slice(&r.encode());
+    }
+    file.extend_from_slice(tail);
+    std::fs::write(&env.path, file).unwrap();
+}
+
+#[tokio::test]
+async fn host_info_returns_the_records_after_since_counter() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    grow(&env, &phone, 2);
+    env.serve.poll_registry();
+    let all = load(&env.path).unwrap().records;
+    assert_eq!(all.len(), 4);
+    let mut conn = admitted(&env, &phone).await;
+    let b64 = |r: &Record| json!(STANDARD.encode(r.encode()));
+    // Exclusive bound: the record at `since_counter` is never in `records`.
+    let reply = conn.call(info(json!({"since_counter":1}))).await;
+    assert_eq!(
+        reply["result"]["records"],
+        json!([b64(&all[1]), b64(&all[2]), b64(&all[3])])
+    );
+    assert!(reply["result"].get("pinned_record").is_none());
+    assert!(reply["result"].get("head_record").is_none());
+    assert_eq!(reply["result"]["head"]["counter"], 4);
+    // The pinned record is the one at `since_counter`, only when asked for.
+    let reply = conn
+        .call(info(json!({"since_counter":2,"include_pinned":true})))
+        .await;
+    assert_eq!(reply["result"]["pinned_record"], b64(&all[1]));
+    assert_eq!(
+        reply["result"]["records"],
+        json!([b64(&all[2]), b64(&all[3])])
+    );
+    let reply = conn
+        .call(info(json!({"since_counter":2,"include_pinned":false})))
+        .await;
+    assert!(reply["result"].get("pinned_record").is_none());
+    // `since_counter` at the head: nothing after it, and the pinned record is the head.
+    let reply = conn
+        .call(info(
+            json!({"since_counter":4,"include_pinned":true,"include_head":true}),
+        ))
+        .await;
+    assert_eq!(reply["result"]["records"], json!([]));
+    assert_eq!(reply["result"]["pinned_record"], b64(&all[3]));
+    assert_eq!(reply["result"]["head_record"], b64(&all[3]));
+    // Without `since_counter`, `include_pinned` is ignored: no records, no pinned record.
+    let reply = conn.call(info(json!({"include_pinned":true}))).await;
+    assert!(reply["result"].get("records").is_none());
+    assert!(reply["result"].get("pinned_record").is_none());
+    assert_eq!(reply["result"]["head"]["counter"], 4);
+}
+
+#[tokio::test]
+async fn host_info_refuses_a_bad_since_counter_and_keeps_the_connection() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let bad = [
+        // Names no record: zero, above the head.
+        json!({"since_counter":0}),
+        json!({"since_counter":3}),
+        json!({"since_counter":u64::MAX}),
+        // Not a counter the wire can carry.
+        json!({"since_counter":-1}),
+        json!({"since_counter":1.5}),
+        json!({"since_counter":9_007_199_254_740_992_u64}),
+        json!({"since_counter":"1"}),
+        json!({"since_counter":null}),
+        json!({"since_counter":true}),
+        // Wrong flag types.
+        json!({"since_counter":1,"include_pinned":"yes"}),
+        json!({"since_counter":1,"include_pinned":1}),
+        json!({"include_pinned":null}),
+        // An unknown cursor fails the whole call, even with `include_head`.
+        json!({"since_counter":3,"include_head":true,"include_pinned":true}),
+    ];
+    for params in bad {
+        let reply = conn.call(info(params.clone())).await;
+        assert_eq!(reply, json!({"error":"invalid"}), "{params}");
+    }
+    let reply = conn.call(info(json!({"since_counter":2}))).await;
+    assert_eq!(reply["result"]["records"], json!([]));
+}
+
+#[tokio::test]
+async fn a_phone_pages_a_long_gap_and_the_pin_check_accepts_the_head() {
+    let env = Env::new();
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    long_chain(&env, 301);
+    env.serve.poll_registry();
+    let all = load(&env.path).unwrap().records;
+    assert_eq!(all.len(), 301);
+    let mut conn = admitted(&env, &phone).await;
+    // At most 256 records per response, the first of them right after `since_counter`.
+    let reply = conn.call(info(json!({"since_counter":1}))).await;
+    let first = wire_records(&reply["result"]["records"]);
+    assert_eq!(first.len(), 256);
+    assert_eq!((first[0].counter, first[255].counter), (2, 257));
+    assert_eq!(reply["result"]["head"]["counter"], 301);
+    let reply = conn.call(info(json!({"since_counter":257}))).await;
+    let second = wire_records(&reply["result"]["records"]);
+    assert_eq!((second[0].counter, second.len()), (258, 44));
+    // The phone-pin reference check follows the pages to the head.
+    let genesis = &all[0];
+    let mut pin = PhonePin::from_pairing(&genesis.encode(), &genesis.digest()).unwrap();
+    let mut pages = 0;
+    let mut first_page = true;
+    let done = loop {
+        let params = json!({"since_counter":pin.counter,"include_pinned":first_page});
+        let result = conn.call(info(params)).await["result"].clone();
+        let head = PinHead {
+            counter: result["head"]["counter"].as_u64().unwrap(),
+            digest: hex::decode(result["head"]["digest"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        };
+        let records = wire_records(&result["records"]);
+        let reply = Reply::Page {
+            head,
+            records: &records,
+        };
+        let checked = if first_page {
+            let pinned = wire_records(&json!([result["pinned_record"]]));
+            pin.check_first_page(pinned.first(), reply)
+        } else {
+            assert!(result.get("pinned_record").is_none());
+            pin.check_next_page(reply)
+        };
+        pages += 1;
+        first_page = false;
+        match checked.unwrap() {
+            Checked::Done(p) => break p,
+            Checked::More(p) => pin = p,
+        }
+    };
+    assert_eq!(pages, 2);
+    assert_eq!(done.counter, 301);
+    assert_eq!(done.digest, all[300].digest());
+}
+
+#[tokio::test]
+async fn host_info_follows_the_registry_after_a_reload() {
+    let env = Env::new();
+    let (first, second) = (Phone::new(1), Phone::new(2));
+    first.pair(&env);
+    let mut conn = admitted(&env, &first).await;
+    let reply = conn.call(info(json!({"since_counter":1}))).await;
+    assert_eq!(reply["result"]["head"]["counter"], 2);
+    assert_eq!(wire_records(&reply["result"]["records"]).len(), 1);
+    // A change on disk is served only once the host has reloaded and verified it.
+    second.pair(&env);
+    let reply = conn.call(info(json!({"since_counter":1}))).await;
+    assert_eq!(reply["result"]["head"]["counter"], 2);
+    assert_eq!(wire_records(&reply["result"]["records"]).len(), 1);
+    env.serve.poll_registry();
+    let all = load(&env.path).unwrap().records;
+    let reply = conn.call(info(json!({"since_counter":1}))).await;
+    assert_eq!(reply["result"]["head"]["counter"], 3);
+    let records = wire_records(&reply["result"]["records"]);
+    assert_eq!(records, all[1..].to_vec());
+    assert_eq!(
+        reply["result"]["head"]["digest"],
+        hex::encode(all[2].digest())
     );
 }
 
