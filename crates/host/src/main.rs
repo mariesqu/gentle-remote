@@ -127,22 +127,26 @@ fn check_origin(origin: &str) -> Result<(), &'static str> {
 }
 
 /// Output lines go to a thread of their own, so a stalled terminal never blocks serving.
-/// A full queue drops the line; `None` ends the thread after the lines before it.
+/// A full queue drops the line; `None` ends the thread after the lines before it. The thread is
+/// never joined: exit waits for its `done` signal only briefly, because a thread stuck in a
+/// write to a stalled terminal must not keep the process (or the runtime) alive.
 #[derive(Clone)]
 struct Lines(std::sync::mpsc::SyncSender<Option<String>>);
 
 impl Lines {
-    fn start() -> (Self, std::thread::JoinHandle<()>) {
+    fn start() -> (Self, tokio::sync::oneshot::Receiver<()>) {
         let (tx, rx) = std::sync::mpsc::sync_channel(256);
-        let thread = std::thread::spawn(move || {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
             while let Ok(Some(line)) = rx.recv() {
                 let mut out = io::stdout().lock();
                 if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
                     break;
                 }
             }
+            let _ = done.send(());
         });
-        (Self(tx), thread)
+        (Self(tx), finished)
     }
 
     fn print(&self, line: impl Into<String>) {
@@ -198,11 +202,7 @@ async fn run_serve(
     )
     .await;
     let _ = lines.0.try_send(None);
-    let _ = timeout(
-        Duration::from_secs(2),
-        tokio::task::spawn_blocking(move || writer.join()),
-    )
-    .await;
+    let _ = timeout(Duration::from_secs(2), writer).await;
     Ok(())
 }
 

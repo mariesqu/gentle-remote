@@ -564,7 +564,45 @@ async fn data_phases<T, U>(
     }
 }
 
+/// What attaching a data leg needs from a control session, owned, so attaches can run on
+/// their own tasks while the session keeps being polled. Stops when the session is cancelled.
+#[derive(Clone)]
+pub struct DataAttacher {
+    cell_url: String,
+    cancel: CancellationToken,
+    generation: u64,
+    max_frame_bytes: usize,
+    handshake_timeout: Duration,
+}
+
 impl<P: TokenProvider> ControlSession<P> {
+    /// An attacher for this session as it is now (same cell, generation and cancellation).
+    pub fn data_attacher(&self) -> DataAttacher {
+        DataAttacher {
+            cell_url: self.cell_url.clone(),
+            cancel: self.cancel.clone(),
+            generation: self.generation(),
+            max_frame_bytes: self.cfg.max_frame_bytes,
+            handshake_timeout: self.cfg.handshake_timeout,
+        }
+    }
+
+    /// See [`DataAttacher::attach_data`].
+    pub async fn attach_data(
+        &self,
+        conn_id: &str,
+        ticket: &str,
+        deadline: Instant,
+        budget: Duration,
+        invite: Option<Duration>,
+    ) -> Result<Splice, RelayError> {
+        self.data_attacher()
+            .attach_data(conn_id, ticket, deadline, budget, invite)
+            .await
+    }
+}
+
+impl DataAttacher {
     /// The relay sends no host ACK. The phone initiates E2EE v2, so its first frame
     /// confirms the splice only; it is not evidence of a secure handshake.
     /// `invite` is the remaining invite lifetime when it limits `deadline`.
@@ -590,8 +628,8 @@ impl<P: TokenProvider> ControlSession<P> {
             other => other,
         })?;
         let cfg = WebSocketConfig::default()
-            .max_message_size(Some(self.cfg.max_frame_bytes))
-            .max_frame_size(Some(self.cfg.max_frame_bytes));
+            .max_message_size(Some(self.max_frame_bytes))
+            .max_frame_size(Some(self.max_frame_bytes));
         let upgrade = async {
             let (mut ws, _) = connect_async_tls_with_config(url, Some(cfg), true, Some(connector))
                 .await
@@ -603,7 +641,7 @@ impl<P: TokenProvider> ControlSession<P> {
                     )
                 })?;
             ws.send(text_frame(&json!({
-                "type": "host-data-auth", "v": 1, "connTicket": ticket, "generation": self.generation()
+                "type": "host-data-auth", "v": 1, "connTicket": ticket, "generation": self.generation
             })))
             .await
             .map_err(|_| RelayError::AttachInterrupted)?;
@@ -619,10 +657,12 @@ impl<P: TokenProvider> ControlSession<P> {
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(RelayError::Cancelled),
-            result = data_phases(deadline, budget, invite, self.cfg.handshake_timeout, upgrade, confirm) => result,
+            result = data_phases(deadline, budget, invite, self.handshake_timeout, upgrade, confirm) => result,
         }
     }
+}
 
+impl<P: TokenProvider> ControlSession<P> {
     pub fn active(&self) -> &ActiveInfo {
         &self.active
     }
@@ -849,6 +889,31 @@ mod tests {
         s.attach_data("c1", "ticket", end, Duration::from_secs(5), None)
             .await
             .expect_err("no relay answers, so this always fails")
+    }
+
+    /// An attacher owns what it needs: it is `'static`, runs on another task while the session
+    /// is polled, and stops when the session is cancelled.
+    #[tokio::test]
+    async fn a_data_attacher_runs_apart_from_its_session() {
+        let s = session("http://127.0.0.1:1".into()).await;
+        let attacher = s.data_attacher();
+        let end = Instant::now() + Duration::from_secs(5);
+        let failed = tokio::spawn({
+            let attacher = attacher.clone();
+            async move {
+                attacher
+                    .attach_data("c1", "ticket", end, Duration::from_secs(5), None)
+                    .await
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(failed, Err(RelayError::DataUpgrade)), "{failed:?}");
+        s.cancel.cancel();
+        let cancelled = attacher
+            .attach_data("c1", "ticket", end, Duration::from_secs(5), None)
+            .await;
+        assert!(matches!(cancelled, Err(RelayError::Cancelled)));
     }
 
     async fn control(cell_url: String) -> RelayError {

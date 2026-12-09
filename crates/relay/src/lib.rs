@@ -39,8 +39,8 @@ mod tls;
 pub use assign::{Assignment, assign, http_client};
 pub use backoff::BackoffConfig;
 pub use control::{
-    ActiveInfo, CloseReason, ControlConfig, ControlEvent, ControlSession, DataSocket, ResumeState,
-    connect,
+    ActiveInfo, CloseReason, ControlConfig, ControlEvent, ControlSession, DataAttacher, DataSocket,
+    ResumeState, connect,
 };
 pub use identity::{HostIdentity, TokenError, TokenIdentity, TokenProvider};
 pub use origin::TransportPolicy;
@@ -76,6 +76,11 @@ impl fmt::Debug for Secret {
 pub enum RelayError {
     #[error("assign rejected with HTTP {0}")]
     AssignStatus(u16),
+    /// `/v1/assign` was answered with 403 or 407 and an HTML page: most likely a proxy or
+    /// firewall, not the director. Never carries the body. A 403 stays as permanent as
+    /// [`Self::AssignStatus`] `(403)`.
+    #[error("assign answered HTTP {0} with an HTML page")]
+    AssignProxyBlock(u16),
     #[error("assign still rate limited after {0} attempts")]
     AssignExhausted(u32),
     #[error("invalid assign response: {0}")]
@@ -149,6 +154,7 @@ impl RelayError {
                 | Self::InsecureOrigin(_)
                 | Self::Cancelled
                 | Self::AssignStatus(_)
+                | Self::AssignProxyBlock(_)
                 | Self::AssignExhausted(_)
                 | Self::AssignResponse(_)
         )
@@ -162,7 +168,7 @@ impl RelayError {
             Self::HttpAnswer {
                 status: 403 | 407,
                 html: true
-            }
+            } | Self::AssignProxyBlock(_)
         )
     }
 
@@ -170,7 +176,9 @@ impl RelayError {
     /// claims another origin, the clock is off, the token is malformed, or the origin is insecure).
     pub fn permanent_kind(&self) -> Option<&'static str> {
         match self {
-            Self::AssignStatus(401 | 403) => Some("assign-unauthorized"),
+            Self::AssignStatus(401 | 403) | Self::AssignProxyBlock(403) => {
+                Some("assign-unauthorized")
+            }
             Self::Proof(ProofError::Transcript(f)) if f.iter().any(|n| n == "relayOrigin") => {
                 Some("origin-mismatch")
             }

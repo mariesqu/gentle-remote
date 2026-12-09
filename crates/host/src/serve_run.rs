@@ -1,15 +1,15 @@
 //! `gentle-remote serve` (T38b): the relay control loop around [`Serve`].
 //!
 //! `relay::run_host` owns the control session and cannot attach data legs, so this drives
-//! `assign`, `connect` and `next_event` itself. `attach_data` borrows the session, so the control
-//! socket is not pumped while a data leg attaches; the wait is bounded by [`ATTACH_BUDGET`], far
-//! below the relay's 15 s ping and the 75 s silence limit, but attaches are serial: a peer that
-//! holds a pending connection and stays silent delays the next one by up to that budget.
+//! `assign`, `connect` and `next_event` itself. Each routed connection attaches on its own task
+//! through a [`gentle_remote_relay::DataAttacher`], so the control socket keeps being read and a
+//! peer that stays silent holds only its own attach (at most [`ATTACH_BUDGET`]). At most
+//! [`MAX_PENDING`] attaches run at once, apart from the served-connection bound.
 //! Connections the relay announced while the control was down (`pendingConns`) are not attached;
 //! a phone whose attach was lost dials again.
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,7 +19,10 @@ use gentle_remote_relay::{
     http_client,
 };
 use serde_json::Value;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, MissedTickBehavior, interval, sleep},
+};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -31,6 +34,8 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub const ATTACH_BUDGET: Duration = Duration::from_secs(5);
 /// A control session must last this long before the reconnect delay starts over.
 const STABLE: Duration = Duration::from_secs(30);
+/// Data legs attaching at once, apart from the served-connection bound.
+const MAX_PENDING: usize = 4;
 
 const PRIVATE: &str = "relay token file must be private (0600 or stricter)";
 const INVALID: &str = "invalid relay token";
@@ -148,6 +153,35 @@ impl Retry {
     }
 }
 
+const HOST_FULL: &str = "Host full; connection refused before attach";
+const ATTACH_FAILED: &str = "Attach failed; connection dropped";
+
+/// Says a line once per streak: the same line again is quiet until `clear` or another line.
+struct Announcer {
+    status: Arc<dyn Fn(&str) + Send + Sync>,
+    last: Mutex<Option<&'static str>>,
+}
+
+impl Announcer {
+    fn new(status: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        Self {
+            status,
+            last: Mutex::new(None),
+        }
+    }
+
+    fn note(&self, line: &'static str) {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.replace(line) != Some(line) {
+            (self.status)(line);
+        }
+    }
+
+    fn clear(&self) {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 fn jitter() -> f64 {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).map_or(0.5, |()| {
@@ -172,9 +206,12 @@ pub async fn run<P: TokenProvider>(
     host: Arc<HostIdentity>,
     link: RelayLink,
     provider: Arc<P>,
-    status: impl Fn(&str),
+    status: impl Fn(&str) + Send + Sync + 'static,
     cancel: CancellationToken,
 ) {
+    let status: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(status);
+    let notes = Arc::new(Announcer::new(status.clone()));
+    let pending = Arc::new(Semaphore::new(MAX_PENDING));
     let RelayLink {
         director,
         control: cfg,
@@ -235,7 +272,7 @@ pub async fn run<P: TokenProvider>(
                 (connected_before, announced) = (true, None);
                 status("Relay connected");
                 let started = Instant::now();
-                drive(&mut session, &serve).await;
+                drive(&mut session, &serve, &pending, &notes).await;
                 resume = session.take_resume_state();
                 retry.session_ended(started.elapsed());
                 if cancel.is_cancelled() {
@@ -258,13 +295,20 @@ fn failure_message(error: &RelayError, assigning: bool) -> &'static str {
         RelayError::Token(_) => {
             "relay token file is unusable (it must be private, unexpired and for this host)"
         }
-        _ if assigning => "relay assignment failed",
+        _ if assigning && !error.likely_proxy_block() => "relay assignment failed",
         _ => control_failure(error),
     }
 }
 
-/// Pump one control session until it closes, attaching and serving each routed connection.
-async fn drive<P: TokenProvider>(session: &mut ControlSession<P>, serve: &Arc<Serve>) {
+/// Pump one control session until it closes. Each routed connection attaches and is served on
+/// its own task, so a peer that never speaks costs the control socket nothing. At either bound
+/// the relay's own attach deadline retires the connection.
+async fn drive<P: TokenProvider>(
+    session: &mut ControlSession<P>,
+    serve: &Arc<Serve>,
+    pending: &Arc<Semaphore>,
+    notes: &Arc<Announcer>,
+) {
     loop {
         let message = match session.next_event().await {
             ControlEvent::Message(message) => message,
@@ -273,18 +317,32 @@ async fn drive<P: TokenProvider>(session: &mut ControlSession<P>, serve: &Arc<Se
         let Some((conn_id, ticket)) = route(&message) else {
             continue;
         };
-        // At the bound the relay's own attach deadline retires the connection.
-        let Some(slot) = serve.try_slot() else {
+        let Ok(waiting) = pending.clone().try_acquire_owned() else {
+            notes.note(HOST_FULL);
             continue;
         };
-        let deadline = Instant::now() + ATTACH_BUDGET;
-        if let Ok((data, first)) = session
-            .attach_data(conn_id, ticket, deadline, ATTACH_BUDGET, None)
-            .await
-        {
-            let serve = serve.clone();
-            tokio::spawn(async move { serve.serve_connection(slot, first, data).await });
-        }
+        let Some(slot) = serve.try_slot() else {
+            notes.note(HOST_FULL);
+            continue;
+        };
+        let (conn_id, ticket) = (conn_id.to_owned(), ticket.to_owned());
+        let attacher = session.data_attacher();
+        let (serve, notes) = (serve.clone(), notes.clone());
+        tokio::spawn(async move {
+            let deadline = Instant::now() + ATTACH_BUDGET;
+            let attached = attacher
+                .attach_data(&conn_id, &ticket, deadline, ATTACH_BUDGET, None)
+                .await;
+            drop(waiting);
+            match attached {
+                Ok((data, first)) => {
+                    notes.clear();
+                    serve.serve_connection(slot, first, data).await;
+                }
+                Err(RelayError::Cancelled) => {}
+                Err(_) => notes.note(ATTACH_FAILED),
+            }
+        });
     }
 }
 
@@ -389,6 +447,33 @@ mod tests {
         let tokens = FileTokens::open(&path).unwrap();
         let shown = format!("{tokens:?}");
         assert!(!shown.contains(&token) && !shown.contains(token.split('.').nth(1).unwrap()));
+    }
+
+    #[test]
+    fn an_html_block_on_assign_gets_the_proxy_text() {
+        let blocked = failure_message(&RelayError::AssignProxyBlock(403), true);
+        assert!(blocked.contains("HTTP 403 and an HTML page"), "{blocked}");
+        let blocked = failure_message(&RelayError::AssignProxyBlock(407), true);
+        assert!(blocked.contains("HTTP 407 and an HTML page"), "{blocked}");
+        assert_eq!(
+            failure_message(&RelayError::AssignStatus(403), true),
+            "relay assignment failed"
+        );
+    }
+
+    #[test]
+    fn a_streak_of_the_same_line_is_announced_once() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let announcer = Announcer::new({
+            let lines = lines.clone();
+            Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_owned()))
+        });
+        for line in ["a", "a", "b", "a", "a"] {
+            announcer.note(line);
+        }
+        announcer.clear();
+        announcer.note("a");
+        assert_eq!(*lines.lock().unwrap(), ["a", "b", "a", "a"]);
     }
 
     #[test]

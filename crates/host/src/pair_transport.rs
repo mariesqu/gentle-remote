@@ -71,7 +71,7 @@ pub async fn begin<P: TokenProvider>(
 pub(crate) fn control_failure(error: &RelayError) -> &'static str {
     match error {
         _ if error.likely_proxy_block() => match error {
-            RelayError::HttpAnswer { status: 407, .. } => {
+            RelayError::HttpAnswer { status: 407, .. } | RelayError::AssignProxyBlock(407) => {
                 "relay control connection failed: the relay URL answered with HTTP 407 and an HTML page, which usually means a proxy or firewall blocked it (see Troubleshooting in docs/runbooks/pair.md)"
             }
             _ => {
