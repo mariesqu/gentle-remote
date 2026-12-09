@@ -9,7 +9,9 @@ use std::{
 use clap::{Parser, Subcommand};
 use gentle_remote_issuer::{
     DEFAULT_ACTIVATE_DELAY_SECS, DEFAULT_TTL_SECS, EnrolCache, EnrolStatus, IssuerError, KeyStore,
-    MintRequest, mint_auth::MintGate, serve, serve_with_mint,
+    MintRequest,
+    mint_auth::{MAX_IN_FLIGHT_MINTS, MintGate},
+    serve, serve_with_mint,
 };
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -169,7 +171,9 @@ async fn run(cli: Cli) -> Result<(), IssuerError> {
         Command::Serve { bind, mint_enabled } => {
             store.load()?; // fail at boot on a missing or insecure key file
             if mint_enabled {
-                store.enrolments(&EnrolCache::default())?; // and on the enrolment file
+                // `serve_with_mint` repeats this check for library callers; it runs here too only
+                // so the operator gets the plain `IssuerError` text, not an i/o error wrapper.
+                store.enrolments(&EnrolCache::default())?;
             }
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
@@ -197,7 +201,15 @@ async fn run(cli: Cli) -> Result<(), IssuerError> {
             };
             let path = store.path().to_path_buf();
             let served = if mint_enabled {
-                serve_with_mint(listener, path, stop, MintGate::new(), None).await
+                serve_with_mint(
+                    listener,
+                    path,
+                    stop,
+                    MintGate::new(),
+                    MAX_IN_FLIGHT_MINTS,
+                    None,
+                )
+                .await
             } else {
                 serve(listener, path, stop).await
             };

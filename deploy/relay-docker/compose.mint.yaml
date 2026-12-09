@@ -12,5 +12,12 @@ services:
       - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.entrypoints=https"
       - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.tls=true"
       - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      # Per source address, before the issuer sees anything: unauthenticated requests cost it a
+      # signature check, so cap them here as well as in the issuer. A client address behind a
+      # proxy is the proxy's unless Traefik trusts its forwarded headers.
+      - "traefik.http.middlewares.${ROUTER_PREFIX:-gentle-relay}-mint-inflight.inflightreq.amount=10"
+      - "traefik.http.middlewares.${ROUTER_PREFIX:-gentle-relay}-mint-rate.ratelimit.average=10"
+      - "traefik.http.middlewares.${ROUTER_PREFIX:-gentle-relay}-mint-rate.ratelimit.burst=20"
+      - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.middlewares=${ROUTER_PREFIX:-gentle-relay}-mint-inflight,${ROUTER_PREFIX:-gentle-relay}-mint-rate"
       - "traefik.http.routers.${ROUTER_PREFIX:-gentle-relay}-mint.service=${ROUTER_PREFIX:-gentle-relay}-mint"
       - "traefik.http.services.${ROUTER_PREFIX:-gentle-relay}-mint.loadbalancer.server.port=18081"
