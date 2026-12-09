@@ -423,6 +423,8 @@ for (const mode of ['activated', 'version', 'malformed', 'reused', 'refused', 'b
       // Earlier pairings are never overwritten.
       assert.deepEqual(JSON.parse(journal.get('gentle-pairing-paired')), { v: 1, records: [...(mode === 'late' ? [earlier] : mode === 'corrupt' ? [{ conn: 'gr-conn-' + 'c'.repeat(32), state: 'unconfirmed' }] : []), {
         conn: generated[0], approve: generated[1], state: 'activated', head: { counter: 43, digest: '08'.repeat(32) },
+        // What a reconnect dials, from the offer; no invite token or other secret.
+        host: { cellUrl: 'https://cell.example', directorUrl: 'https://director.example', relayHostId: 'abcdefghijklmnop', hostKeyB64: crypto.encodeBase64(key.publicKey) },
       }] })
       assert.equal(journal.size, mode === 'corrupt' ? 2 : 1)
       if (mode === 'corrupt') assert.ok(journal.get('gentle-pairing-paired.quarantine').includes(corrupt))

@@ -50,6 +50,8 @@ gentle-remote pair \
    After `timed out` or `relay control closed` the relay may still have stored the credential, so the device record is kept and `serve` will revoke it if you later remove the phone; after an explicit refusal the record is removed. If the host also prints `warning: relay device record written but not durable (directory sync failed)`, the record is written but a crash right now could lose it.
 4. If the host says the write may have committed or the reply was not delivered, **do not blindly retry**. Verify the registry chain and look for the expected phone entry and head first. An unchanged, verified registry allows a new attempt with a new offer; an existing entry is not undone by a missing reply. Do not overwrite or reinitialize trust to recover from an ambiguous outcome.
 
+A phone paired before the reconnect transport (it stores the host's dial data at pairing) must be paired again to reconnect through the relay.
+
 After pairing, keep the phone connected with [`gentle-remote serve`](serve.md). To remove a phone, or a duplicate pairing, use [`gentle-remote revoke`](revoke.md).
 
 The host flow is implemented. The first real-device pairing passed on 2026-12-08: a Galaxy A22 5G completed the live challenge and attestation chain, and the phone's activated head and digest prefix matched the host's (Wi-Fi, self-hosted relay; the cellular check is deferred).
