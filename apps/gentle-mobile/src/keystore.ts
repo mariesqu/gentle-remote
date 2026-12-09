@@ -37,6 +37,9 @@ interface KeystoreModule {
   /** Start the foreground service that holds the relay connection, or update its notification text.
    * Call while the app is visible (Android refuses a background start). Fixed text, never session content. */
   startConnectionService(title: string, text: string): void
+  /** Change the running notification's text on the same id; false when the service is not running. */
+  updateConnectionService(text: string): boolean
+  isConnectionServiceRunning(): boolean
   stopConnectionService(): void
   generate(profile: KeyProfile, alias: string): Promise<GeneratedKey>
   generateConnection(alias: string, challengeHex: string): Promise<AttestedKey>

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import './mobile-test-hooks.mjs' // resolves the extension-less imports between the sources
 
 const { createReconnectManager } = await import('../src/reconnect-manager.ts')
+const { wireReconnect, newGate, mountExclusive } = await import('../src/reconnect-core.ts')
+const { createConnectionService } = await import('../src/connection-service.ts')
+const { matchesDigestPrefix } = await import('../src/confirm-prefix.ts')
 
 const ONE = { conn: 'gr-conn-' + '1'.repeat(32), state: 'activated', host: { relayHostId: 'abcdef0123456789' } }
 const TWO = { conn: 'gr-conn-' + '2'.repeat(32), state: 'unconfirmed', host: { relayHostId: 'ffffff0123456789' } }
@@ -128,4 +132,194 @@ test('a failing record load leaves the controllers alone', async () => {
   await r.m.refresh()
   assert.deepEqual(r.m.rows().map(row => row.conn), [ONE.conn])
   assert.equal(r.made[0].stopped, 0)
+})
+
+// ---- wiring (reconnect-core): the AppState event, the evidence lines and the lifecycle ----
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+function fakeControllers() {
+  const f = { made: [] }
+  f.createController = (record, hooks) => {
+    const c = {
+      record, hooks, state: { kind: 'idle' }, followed: null, appStates: [], stopped: 0,
+      start() { c.set({ kind: 'connecting', attempt: 1 }) },
+      stop() { c.stopped++; c.set({ kind: 'idle' }) },
+      appState(v) { c.appStates.push(v) },
+      follow: async () => {},
+      set(state) { c.state = state; hooks.onState(state) },
+    }
+    f.made.push(c)
+    return c
+  }
+  return f
+}
+function appStateSource() {
+  const s = { handlers: [], removed: 0 }
+  s.addEventListener = (type, handler) => {
+    assert.equal(type, 'change')
+    s.handlers.push(handler)
+    return { remove() { s.removed++ } }
+  }
+  return s
+}
+
+test('AppState active reconciles the service first, then reaches every controller and reloads the records', async () => {
+  const f = fakeControllers()
+  const source = appStateSource()
+  const order = []
+  let loads = 0
+  const service = { update: async () => {}, dispose: async () => {}, reconcile: async () => { order.push('reconcile') } }
+  const wired = wireReconnect({
+    appState: source, service, loadRecords: async () => { loads++; return [ONE, TWO] },
+    createController: (record, hooks) => {
+      const c = f.createController(record, hooks)
+      const original = c.appState
+      c.appState = value => { order.push(`${record.conn.slice(-1)}:${value}`); original(value) }
+      return c
+    },
+  })
+  await wired.manager.refresh()
+  assert.equal(source.handlers.length, 1)
+  source.handlers[0]('background')
+  assert.deepEqual(order, ['1:background', '2:background'], 'background does not reconcile')
+  const before = loads
+  source.handlers[0]('active')
+  await wait(5)
+  assert.deepEqual(order.slice(2), ['reconcile', '1:active', '2:active'])
+  assert.ok(loads > before, 'the records are reloaded')
+  assert.deepEqual(f.made.map(c => c.appStates), [['background', 'active'], ['background', 'active']])
+})
+
+test('the reconnect evidence lines go to the console; the log carries every line with its Mac label', async () => {
+  const f = fakeControllers()
+  const lines = []
+  const wired = wireReconnect({
+    appState: appStateSource(), service: { update: async () => {}, dispose: async () => {}, reconcile: async () => {} },
+    loadRecords: async () => [ONE], createController: f.createController, console: line => lines.push(line),
+  })
+  await wired.manager.refresh()
+  const { hooks } = f.made[0]
+  hooks.onEvent({ type: 'log', message: 'reconnect: authenticated locked=true' })
+  hooks.onEvent({ type: 'log', message: 'followed session gone' })
+  hooks.onEvent({ type: 'push', gen: 1, frame: { event: 'keepalive' } })
+  hooks.onEvent({ type: 'push', gen: 1, frame: { event: 'session.resync', revision: 3, snapshot: { text: 'SECRET' } } })
+  assert.deepEqual(lines, ['reconnect: authenticated locked=true'])
+  const kept = wired.log.lines()
+  assert.equal(kept.length, 3)
+  assert.match(kept[0], / Mac abcdef reconnect: authenticated locked=true$/)
+  assert.match(kept[2], / Mac abcdef push session.resync rev=3$/)
+  assert.ok(!kept.join('\n').includes('SECRET'))
+})
+
+test('dispose removes the AppState listener, stops the controllers and stops the service', async () => {
+  const f = fakeControllers()
+  const source = appStateSource()
+  let disposed = 0
+  const wired = wireReconnect({
+    appState: source, service: { update: async () => {}, dispose: async () => { await wait(5); disposed++ }, reconcile: async () => {} },
+    loadRecords: async () => [ONE], createController: f.createController,
+  })
+  await wired.manager.refresh()
+  await wired.dispose()
+  assert.equal(source.removed, 1)
+  assert.equal(f.made[0].stopped, 1)
+  assert.equal(disposed, 1, 'dispose waits for the service')
+})
+
+function instance(events, name, slowStartMs = 0) {
+  return async () => {
+    events.push(`start ${name}`)
+    await wait(slowStartMs)
+    return { manager: null, log: null, dispose: async () => { await wait(10); events.push(`dispose ${name}`) } }
+  }
+}
+
+test('a StrictMode mount, unmount and mount starts one instance', async () => {
+  const events = []
+  const gate = newGate()
+  mountExclusive(gate, instance(events, 1), () => events.push('ready 1'))()
+  mountExclusive(gate, instance(events, 2), () => events.push('ready 2'))
+  await wait(40)
+  assert.deepEqual(events, ['start 2', 'ready 2'])
+})
+
+test('a new instance starts only after the previous one finished disposing', async () => {
+  const events = []
+  const gate = newGate()
+  const off1 = mountExclusive(gate, instance(events, 1), () => events.push('ready 1'))
+  await wait(5)
+  off1()
+  mountExclusive(gate, instance(events, 2), () => events.push('ready 2'))
+  await wait(60)
+  assert.deepEqual(events, ['start 1', 'ready 1', 'dispose 1', 'start 2', 'ready 2'])
+})
+
+test('an instance still starting when it is unmounted is disposed before the next one starts', async () => {
+  const events = []
+  const gate = newGate()
+  const off1 = mountExclusive(gate, instance(events, 1, 20), () => events.push('ready 1'))
+  await wait(5)
+  off1()
+  mountExclusive(gate, instance(events, 2), () => events.push('ready 2'))
+  await wait(80)
+  assert.deepEqual(events, ['start 1', 'dispose 1', 'start 2', 'ready 2'])
+})
+
+test('a failed start does not wedge the next mount', async () => {
+  const events = []
+  const gate = newGate()
+  const off1 = mountExclusive(gate, async () => { throw new Error('native load failed') }, () => events.push('ready 1'))
+  await wait(5)
+  off1()
+  mountExclusive(gate, instance(events, 2), () => events.push('ready 2'))
+  await wait(40)
+  assert.deepEqual(events, ['start 2', 'ready 2'])
+})
+
+test('two instances in turn over one shared service leave the native service running', async () => {
+  const native = { running: false }
+  const calls = []
+  const shared = createConnectionService({
+    start: () => { native.running = true; calls.push('start') },
+    update: () => native.running,
+    isRunning: () => native.running,
+    stop: () => { native.running = false; calls.push('stop') },
+  })
+  const gate = newGate()
+  const f1 = fakeControllers(), f2 = fakeControllers()
+  const wire = f => async () => wireReconnect({
+    appState: appStateSource(), service: shared, loadRecords: async () => [ONE], createController: f.createController,
+  })
+  const off1 = mountExclusive(gate, wire(f1), () => {})
+  await wait(10)
+  off1()
+  mountExclusive(gate, wire(f2), () => {})
+  await wait(40)
+  assert.deepEqual(calls, ['start', 'stop', 'start'])
+  assert.equal(native.running, true)
+  assert.equal(f2.made[0].state.kind, 'connecting')
+})
+
+// ---- the typed digest prefix ----
+
+const DIGEST = 'ab12cd34' + 'ef'.repeat(28)
+
+test('the typed prefix must be at least 8 hex characters of the host digest', () => {
+  assert.equal(matchesDigestPrefix('ab12cd34', DIGEST), true)
+  assert.equal(matchesDigestPrefix(' AB12 cd34 ', DIGEST), true, 'case and spaces are ignored')
+  assert.equal(matchesDigestPrefix('ab12cd34efef', DIGEST), true, 'the Mac prints 12')
+  assert.equal(matchesDigestPrefix(DIGEST, DIGEST), true)
+})
+
+test('a short, wrong, non-hex or overlong prefix does not match', () => {
+  for (const typed of ['', 'ab12cd3', 'ab12cd35', 'zz12cd34', 'ab12cd34x', DIGEST + 'ab', '00000000']) {
+    assert.equal(matchesDigestPrefix(typed, DIGEST), false, JSON.stringify(typed))
+  }
+})
+
+test('a digest that is not 64 lowercase hex never matches', () => {
+  assert.equal(matchesDigestPrefix('ab12cd34', 'ab12cd34'), false)
+  assert.equal(matchesDigestPrefix('ab12cd34', ''), false)
+  assert.equal(matchesDigestPrefix('ab12cd34', 'AB12CD34' + 'EF'.repeat(28)), false)
 })

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Button, ScrollView, Text, View } from 'react-native'
+import { Button, ScrollView, Text, TextInput, View } from 'react-native'
+import { matchesDigestPrefix } from './confirm-prefix'
 import type { ControllerState } from './reconnect-controller'
 import type { MacRow } from './reconnect-manager'
-import type { Reconnect } from './reconnect-wiring'
+import type { Reconnect } from './reconnect-core'
 
 function useRerender(subscribe: (listener: () => void) => () => void) {
   const [, setTick] = useState(0)
@@ -18,6 +19,26 @@ function describe(state: ControllerState): string {
     case 'ready': return `connected, ${state.sessions.length} session${state.sessions.length === 1 ? '' : 's'}${state.unavailable ? ' (list unavailable)' : ''}`
     case 'stopped': return `stopped: ${state.reason.kind}`
   }
+}
+
+// The phone does not show the digest it fetched: the owner types the start of the one the Mac printed, and
+// the confirmation goes through only when it matches.
+function ConfirmTrust({ controller, head }: { controller: MacRow['controller']; head: { counter: number; digest: string } }) {
+  const [typed, setTyped] = useState('')
+  const [mismatch, setMismatch] = useState(false)
+  return (
+    <>
+      <Text>Trust list: counter {head.counter}. Type the first 8 characters of the digest the Mac printed (the serve start line or the pair output), then confirm.</Text>
+      <TextInput accessibilityLabel="Digest prefix from the Mac" placeholder="First 8 hex characters of the Mac's digest"
+        value={typed} onChangeText={value => { setTyped(value); setMismatch(false) }}
+        autoCapitalize="none" autoComplete="off" autoCorrect={false} maxLength={64} />
+      {mismatch && <Text accessibilityLiveRegion="polite">Does not match the Mac; do not confirm.</Text>}
+      <Button title="Confirm trust list" disabled={typed.trim().length === 0} onPress={() => {
+        if (!matchesDigestPrefix(typed, head.digest)) return setMismatch(true)
+        void controller.confirm(head.digest)
+      }} />
+    </>
+  )
 }
 
 function MacView({ row, rerender }: { row: MacRow; rerender: () => void }) {
@@ -41,12 +62,7 @@ function MacView({ row, rerender }: { row: MacRow; rerender: () => void }) {
         </>
       )}
       {state.kind === 'stopped' && state.reason.kind === 'needs_confirmation' && (
-        <>
-          <Text>Trust list: counter {state.reason.head.counter}</Text>
-          <Text selectable>Digest: {state.reason.head.digest}</Text>
-          <Text>Compare this digest with the one the Mac shows, then confirm.</Text>
-          <Button title="Confirm trust list" onPress={() => void controller.confirm(state.reason.kind === 'needs_confirmation' ? state.reason.head.digest : '')} />
-        </>
+        <ConfirmTrust controller={controller} head={state.reason.head} />
       )}
       {state.kind === 'stopped' && state.reason.kind === 'trust_list_changed' && (
         <Text>Trust list changed ({state.reason.code}). This phone will not connect; pair it again.</Text>
