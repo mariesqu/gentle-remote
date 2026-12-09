@@ -1,0 +1,352 @@
+//! Session discovery: lists the live Gentle Shell sessions of this user (T10, ADR-0024).
+//!
+//! The bridge keeps one socket per session, `s-*.sock` in `<agentDir>/remote` (or the short
+//! per-user fallback directory the bridge computes for a long agent directory). Each candidate
+//! goes through [`Client::connect`], so it gets the same checks as any bridge connection: a plain
+//! socket (no symlink) owned by this user with mode 0600 in a 0700 directory, a private secret
+//! file, the peer uid and the ADR-0018 handshake. A socket that fails any of them, or that does
+//! not answer in time, is skipped silently.
+//!
+//! Only the bridge's `hello` is read: no event and no transcript content is ever requested, so
+//! [`SessionSummary`] cannot carry any. The hello holds the session ID and two flags, so the
+//! title, folder and last activity are `None` until the bridge reports them.
+
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use crate::{Client, Config};
+
+/// Sessions returned at most.
+pub const MAX_SESSIONS: usize = 64;
+/// Sockets tried at most; more than [`MAX_SESSIONS`] so stale sockets do not hide live sessions.
+pub const MAX_CANDIDATES: usize = 128;
+/// Connects in flight at once, to stay far below the file-descriptor limit.
+const CONCURRENCY: usize = 32;
+/// One session's connect, handshake and hello together.
+pub const SESSION_TIMEOUT: Duration = Duration::from_secs(1);
+/// The whole scan.
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest session ID accepted; a longer one is not a session of this bridge and is skipped.
+const MAX_ID_BYTES: usize = 128;
+/// The bridge's socket name length, `s-` + 12 hex + `.sock`, and the longest path it binds.
+const SOCKET_NAME_BYTES: usize = 19;
+const SAFE_PATH_BYTES: usize = 100;
+
+/// What a session is doing, from the two flags in the bridge's hello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Working,
+    WaitingApproval,
+    Idle,
+    /// Reserved for a state the bridge reports but this client does not know.
+    Unknown,
+}
+
+impl SessionState {
+    /// Priority for lists and truncation: needing approval first, then working, idle, unknown.
+    pub fn rank(self) -> u8 {
+        match self {
+            SessionState::WaitingApproval => 0,
+            SessionState::Working => 1,
+            SessionState::Idle => 2,
+            SessionState::Unknown => 3,
+        }
+    }
+}
+
+/// What the scan found out about the socket directory itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirStatus {
+    /// A private directory of this user, scanned.
+    Ready,
+    /// Not there: the bridge never ran, or no session was ever started.
+    Missing,
+    /// Not a plain directory with mode 0700, or not readable; nothing was scanned.
+    NotPrivate,
+    /// Owned by another user; nothing was scanned.
+    ForeignOwner,
+}
+
+/// One scan: the sessions found and the state of the directory they came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    pub sessions: Vec<SessionSummary>,
+    pub dir: DirStatus,
+}
+
+/// The explicit, provisional per-session DTO of `session.list`. No transcript content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionSummary {
+    pub id: String,
+    /// `None`: the bridge does not report a title or folder yet.
+    pub title_or_folder: Option<String>,
+    /// `None`: the bridge does not report a working directory yet.
+    pub cwd_display: Option<String>,
+    pub state: SessionState,
+    /// `None`: the bridge does not report activity times yet.
+    pub last_activity_ms: Option<u64>,
+    /// The bridge reports only whether a prompt is open, so this is 0 or 1.
+    pub pending_approvals: u32,
+}
+
+/// Bounds of one scan.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_sessions: usize,
+    pub max_candidates: usize,
+    pub per_session: Duration,
+    pub total: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_sessions: MAX_SESSIONS,
+            max_candidates: MAX_CANDIDATES,
+            per_session: SESSION_TIMEOUT,
+            total: TOTAL_TIMEOUT,
+        }
+    }
+}
+
+/// The agent directory the bridge uses: `GENTLE_PI_AGENT_HOME`, else `PI_CODING_AGENT_DIR`,
+/// else `<home>/.pi/agent`. `var` reads the environment; `None` when none of them is set.
+pub fn default_agent_dir(var: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    ["GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR"]
+        .iter()
+        .find_map(|name| var(name).filter(|p| !p.as_os_str().is_empty()))
+        .or_else(|| {
+            var("HOME")
+                .filter(|p| p.is_absolute())
+                .map(|home| home.join(".pi").join("agent"))
+        })
+}
+
+/// The directory holding the bridge's sockets for `agent_dir`, as the bridge computes it:
+/// `<agent_dir>/remote`, or `<base>/gentle-remote/<sha256(agent_dir)[..10]>` when that path is too
+/// long for a unix socket. `bases` are the per-user temp directories (`TMPDIR`, then
+/// `XDG_RUNTIME_DIR`); the first absolute one is used.
+pub fn socket_dir(agent_dir: &Path, bases: &[PathBuf]) -> PathBuf {
+    let primary = join_remote(agent_dir);
+    if primary.as_os_str().len() + 1 + SOCKET_NAME_BYTES <= SAFE_PATH_BYTES {
+        return primary;
+    }
+    // The bridge hashes the agent directory as given, not its normalized form.
+    let digest = hex_prefix(&Sha256::digest(agent_dir.as_os_str().as_bytes()), 10);
+    match bases.iter().find(|base| base.is_absolute()) {
+        Some(base) => base.join("gentle-remote").join(digest),
+        None => primary,
+    }
+}
+
+/// Node's `path.posix.join(agent_dir, "remote")`, which is what the bridge uses for its primary
+/// directory and its length check: repeated separators collapse, `.` segments drop, `..` resolves
+/// lexically (it goes nowhere at the root of an absolute path and stays at the start of a relative
+/// one), and a trailing separator is dropped. The file system is never consulted.
+fn join_remote(agent_dir: &Path) -> PathBuf {
+    let raw = agent_dir.as_os_str().as_bytes();
+    let absolute = raw.starts_with(b"/");
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in raw.split(|b| *b == b'/').chain([&b"remote"[..]]) {
+        match part {
+            b"" | b"." => {}
+            b".." => match parts.last() {
+                Some(last) if *last != b".." => {
+                    parts.pop();
+                }
+                _ if absolute => {}
+                _ => parts.push(part),
+            },
+            _ => parts.push(part),
+        }
+    }
+    let mut joined = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        if absolute || i > 0 {
+            joined.push(b'/');
+        }
+        joined.extend_from_slice(part);
+    }
+    PathBuf::from(OsString::from_vec(joined))
+}
+
+fn hex_prefix(bytes: &[u8], len: usize) -> String {
+    let mut text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    text.truncate(len);
+    text
+}
+
+/// The socket directory of `agent_dir` for this process's environment (`TMPDIR`, then
+/// `XDG_RUNTIME_DIR`).
+pub fn session_socket_dir(agent_dir: &Path) -> PathBuf {
+    let bases: Vec<PathBuf> = ["TMPDIR", "XDG_RUNTIME_DIR"]
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .collect();
+    checked_socket_dir(agent_dir, &bases, crate::current_uid())
+}
+
+/// [`socket_dir`] over the `candidates` (`TMPDIR`, then `XDG_RUNTIME_DIR`) that pass the
+/// bridge's check of a fallback base, `ensureOwnedBase` in `socket-path.ts`, which its startup
+/// applies to each in turn: the base must exist (a symlink is followed), be a directory, be owned
+/// by `uid` and not be writable by group or others (so a shared, sticky `/tmp` is skipped). If
+/// none passes the bridge refuses to start, so there is nothing to find and the primary
+/// directory is returned. Read-only: unlike the bridge, nothing is created or tightened.
+pub fn checked_socket_dir(agent_dir: &Path, candidates: &[PathBuf], uid: u32) -> PathBuf {
+    let usable: Vec<PathBuf> = candidates
+        .iter()
+        .filter(|base| {
+            base.is_absolute()
+                && std::fs::metadata(base).is_ok_and(|meta| {
+                    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0
+                })
+        })
+        .cloned()
+        .collect();
+    socket_dir(agent_dir, &usable)
+}
+
+/// Scans the sessions of `agent_dir`, with the default bounds and this process's uid.
+pub async fn scan_sessions(agent_dir: &Path) -> Scan {
+    scan_in(
+        &session_socket_dir(agent_dir),
+        Limits::default(),
+        crate::current_uid(),
+    )
+    .await
+}
+
+/// [`scan_in`], keeping only the sessions.
+pub async fn discover_in(dir: &Path, limits: Limits, uid: u32) -> Vec<SessionSummary> {
+    scan_in(dir, limits, uid).await.sessions
+}
+
+/// Scans one socket directory. Never fails: whatever cannot be read is left out.
+pub async fn scan_in(dir: &Path, limits: Limits, uid: u32) -> Scan {
+    let dir_status = dir_status(dir, uid);
+    let candidates = if dir_status == DirStatus::Ready {
+        candidates(dir, limits.max_candidates)
+    } else {
+        Vec::new()
+    };
+    let config = Config {
+        expected_uid: uid,
+        handshake_timeout: limits.per_session,
+        ..Config::default()
+    };
+    let mut found = Vec::new();
+    // On the total budget the scan stops and keeps what it has; dropping the futures aborts the
+    // connects still in flight.
+    let _ = timeout(
+        limits.total,
+        probe_all(&candidates, &config, limits.per_session, &mut found),
+    )
+    .await;
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found.dedup_by(|a, b| a.id == b.id);
+    // Truncate after ranking, so the sessions that need attention are the last ones dropped.
+    found.sort_by(|a, b| a.state.rank().cmp(&b.state.rank()).then(a.id.cmp(&b.id)));
+    found.truncate(limits.max_sessions);
+    Scan {
+        sessions: found,
+        dir: dir_status,
+    }
+}
+
+/// Whether `dir` is a plain directory of `uid` with mode 0700, the only kind that is scanned.
+fn dir_status(dir: &Path, uid: u32) -> DirStatus {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.is_dir() => DirStatus::NotPrivate,
+        Ok(meta) if meta.uid() != uid => DirStatus::ForeignOwner,
+        Ok(meta) if meta.mode() & 0o777 != 0o700 => DirStatus::NotPrivate,
+        Ok(_) => DirStatus::Ready,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirStatus::Missing,
+        Err(_) => DirStatus::NotPrivate,
+    }
+}
+
+/// Every `s-*.sock` socket in `dir`, newest first (the socket file's modification time, then the
+/// name), cut to `max`. A symlink or any other non-socket entry is not a candidate (the connect
+/// checks again). The order is by priority, so a cap drops the oldest sockets, deterministically.
+fn candidates(dir: &Path, max: usize) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir).map(Iterator::flatten) else {
+        return Vec::new();
+    };
+    let mut found: Vec<((i64, i64), PathBuf)> = entries
+        .filter_map(|entry| {
+            // `DirEntry::metadata` does not follow a symlink.
+            let meta = entry.metadata().ok()?;
+            let name = entry.file_name();
+            let named = name
+                .to_str()
+                .is_some_and(|n| n.starts_with("s-") && n.ends_with(".sock"));
+            (named && meta.file_type().is_socket())
+                .then(|| ((meta.mtime(), meta.mtime_nsec()), entry.path()))
+        })
+        .collect();
+    found.sort_by(|(a_time, a), (b_time, b)| b_time.cmp(a_time).then_with(|| a.cmp(b)));
+    found.truncate(max);
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Probes the candidates with at most [`CONCURRENCY`] in flight: each finished probe makes room
+/// for the next, so one slow socket holds back only its own slot. Answers go into `found`.
+async fn probe_all(
+    candidates: &[PathBuf],
+    config: &Config,
+    per_session: Duration,
+    found: &mut Vec<SessionSummary>,
+) {
+    let mut pending = candidates.iter();
+    let mut tasks = JoinSet::new();
+    loop {
+        while tasks.len() < CONCURRENCY {
+            let Some(path) = pending.next() else { break };
+            let (path, config) = (path.clone(), config.clone());
+            tasks.spawn(async move {
+                timeout(per_session, probe(&path, config))
+                    .await
+                    .ok()
+                    .flatten()
+            });
+        }
+        match tasks.join_next().await {
+            Some(Ok(Some(summary))) => found.push(summary),
+            Some(_) => {}
+            None => return,
+        }
+    }
+}
+
+/// One session's hello, mapped. `None` for anything that is not a healthy bridge.
+async fn probe(path: &Path, config: Config) -> Option<SessionSummary> {
+    let client = Client::connect(path, config).await.ok()?;
+    let hello = client.hello();
+    if hello.session_id.is_empty() || hello.session_id.len() > MAX_ID_BYTES {
+        return None;
+    }
+    let (state, pending_approvals) = if hello.question_open {
+        (SessionState::WaitingApproval, 1)
+    } else if hello.working {
+        (SessionState::Working, 0)
+    } else {
+        (SessionState::Idle, 0)
+    };
+    Some(SessionSummary {
+        id: hello.session_id.clone(),
+        title_or_folder: None,
+        cwd_display: None,
+        state,
+        last_activity_ms: None,
+        pending_approvals,
+    })
+}

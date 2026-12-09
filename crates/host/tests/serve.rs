@@ -15,15 +15,17 @@ use gentle_remote_e2ee::{
     derive_session_keys,
 };
 use gentle_remote_host::serve::{ADMISSION_TIMEOUT, IDLE_TIMEOUT, Serve, WRITE_TIMEOUT};
+use gentle_remote_host::sessions::{BridgeSessions, Listing, NoSessions, SessionSource};
 use gentle_remote_host_signer::{Signer, SoftwareSigner};
 use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter, load};
 use gentle_remote_relay::HostIdentity;
+use gentle_remote_shell_client::{DirStatus, SessionState, SessionSummary};
 use p256::ecdsa::SigningKey;
 use serde_json::{Value, json};
 use std::{
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 use tokio::sync::Notify;
@@ -79,6 +81,10 @@ impl Phone {
 
 impl Env {
     fn new() -> Self {
+        Self::with_sessions(Arc::new(NoSessions))
+    }
+
+    fn with_sessions(sessions: Arc<dyn SessionSource>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry");
         let signer = SoftwareSigner::generate();
@@ -86,7 +92,7 @@ impl Env {
         let host = Arc::new(HostIdentity::generate());
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();
-        let serve = Serve::open(path.clone(), host.clone(), move |event| {
+        let serve = Serve::open_with(path.clone(), host.clone(), sessions, move |event| {
             log.lock().unwrap().push(event.line());
         })
         .unwrap();
@@ -238,7 +244,7 @@ async fn an_activated_device_gets_host_info_with_the_registry_head() {
     let info = conn.call(json!({"method":"host.info"})).await;
     assert_eq!(
         info,
-        json!({"result":{"versions":["serve-provisional-1"],"features":[],"head":head}})
+        json!({"result":{"versions":["serve-provisional-1"],"features":["session.list"],"head":head}})
     );
     let info = conn
         .call(json!({"method":"host.info","params":{"include_head":true}}))
@@ -258,7 +264,7 @@ async fn an_activated_device_gets_host_info_with_the_registry_head() {
     }
     // Any other method is refused, and the connection stays usable.
     assert_eq!(
-        conn.call(json!({"method":"session.list"})).await,
+        conn.call(json!({"method":"session.subscribe"})).await,
         json!({"error":"unauthorized"})
     );
     assert_eq!(
@@ -278,6 +284,293 @@ async fn an_activated_device_gets_host_info_with_the_registry_head() {
         env.lines()[1],
         format!("Phone disconnected: {}", phone.prefix())
     );
+}
+
+/// A session source with fixed answers that counts its calls and can be held open.
+struct Fixed {
+    sessions: Vec<SessionSummary>,
+    dir: Mutex<Option<DirStatus>>,
+    calls: AtomicUsize,
+    entered: Notify,
+    release: Option<Arc<Notify>>,
+}
+
+impl Fixed {
+    fn new(sessions: Vec<SessionSummary>) -> Arc<Self> {
+        Arc::new(Self {
+            sessions,
+            dir: Mutex::new(Some(DirStatus::Ready)),
+            calls: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release: None,
+        })
+    }
+
+    fn set_dir(&self, dir: Option<DirStatus>) {
+        *self.dir.lock().unwrap() = dir;
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl SessionSource for Fixed {
+    fn list(&self) -> Pin<Box<dyn std::future::Future<Output = Listing> + Send + '_>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+            Listing {
+                sessions: self.sessions.clone(),
+                dir: *self.dir.lock().unwrap(),
+            }
+        })
+    }
+}
+
+fn session(id: &str, state: SessionState, last: Option<u64>, pending: u32) -> SessionSummary {
+    SessionSummary {
+        id: id.into(),
+        title_or_folder: None,
+        cwd_display: None,
+        state,
+        last_activity_ms: last,
+        pending_approvals: pending,
+    }
+}
+
+fn dto(id: &str, state: &str, last: Value, pending: u32) -> Value {
+    json!({"id":id,"title_or_folder":null,"cwd_display":null,"state":state,
+           "last_activity_ms":last,"pending_approvals":pending})
+}
+
+#[tokio::test]
+async fn an_activated_device_lists_every_session_sorted_and_without_transcript() {
+    let source = Fixed::new(vec![
+        session("idle-old", SessionState::Idle, Some(1), 0),
+        session("working", SessionState::Working, Some(5), 0),
+        session("idle-new", SessionState::Idle, Some(9), 0),
+        session("asks", SessionState::WaitingApproval, Some(2), 1),
+    ]);
+    let env = Env::with_sessions(source.clone());
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let listed = conn.call(json!({"method":"session.list"})).await;
+    assert_eq!(
+        listed,
+        json!({"result":{"sessions":[
+            dto("asks", "waiting_approval", json!(2), 1),
+            dto("working", "working", json!(5), 0),
+            dto("idle-new", "idle", json!(9), 0),
+            dto("idle-old", "idle", json!(1), 0),
+        ]}})
+    );
+    // Empty params are fine; anything else is invalid and does not touch the sessions.
+    let again = conn
+        .call(json!({"method":"session.list","params":{}}))
+        .await;
+    assert_eq!(again, listed);
+    assert_eq!(source.calls(), 2);
+    for params in [json!({"all":true}), json!([1]), json!("x")] {
+        let reply = conn
+            .call(json!({"method":"session.list","params":params}))
+            .await;
+        assert_eq!(reply, json!({"error":"invalid"}));
+    }
+    assert_eq!(source.calls(), 2);
+    // The reply names no transcript, command or path field.
+    let text = listed.to_string();
+    for field in ["transcript", "message", "prompt", "command", "output"] {
+        assert!(!text.contains(field), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn session_list_before_admission_is_refused_and_reads_nothing() {
+    let source = Fixed::new(vec![session("s", SessionState::Idle, None, 0)]);
+    let env = Env::with_sessions(source.clone());
+    let (paired, unknown) = (Phone::new(1), Phone::new(2));
+    paired.pair(&env);
+    // As the first frame it is not a proof.
+    let mut conn = dial(&env).await;
+    let reply = conn.call(json!({"method":"session.list"})).await;
+    assert_eq!(reply.to_string(), UNAUTHORIZED);
+    conn.closed().await;
+    // A device that is not in the registry never gets as far as a method.
+    let mut conn = dial(&env).await;
+    assert_eq!(
+        conn.prove(&unknown.key, None).await.to_string(),
+        UNAUTHORIZED
+    );
+    conn.closed().await;
+    assert_eq!(source.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_device_removed_while_the_list_is_read_gets_no_reply() {
+    let release = Arc::new(Notify::new());
+    let source = Arc::new(Fixed {
+        sessions: vec![session("s", SessionState::Idle, None, 0)],
+        dir: Mutex::new(Some(DirStatus::Ready)),
+        calls: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Some(release.clone()),
+    });
+    let env = Env::with_sessions(source.clone());
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    conn.send_request(json!({"method":"session.list"})).await;
+    timeout(Duration::from_secs(5), source.entered.notified())
+        .await
+        .expect("the list was requested");
+    env.apply(Change::Revoke(phone.approval.clone()));
+    env.serve.poll_registry();
+    release.notify_one();
+    // Nothing sealed may arrive before the close: the list read finished after the revocation.
+    while let Some(Ok(frame)) = timeout(Duration::from_secs(5), conn.ws.next())
+        .await
+        .expect("the connection ends")
+    {
+        assert!(
+            !frame.is_binary() && !frame.is_text(),
+            "a frame reached a removed device"
+        );
+    }
+    timeout(Duration::from_secs(5), &mut conn.task)
+        .await
+        .expect("connection task ends")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_session_directory_state_is_reported_once_until_it_changes() {
+    let source = Fixed::new(vec![]);
+    let env = Env::with_sessions(source.clone());
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let list = json!({"method":"session.list"});
+    let empty = json!({"result":{"sessions":[]}});
+    let unavailable = json!({"result":{"sessions":[],"unavailable":true}});
+    // A healthy directory says nothing.
+    source.set_dir(Some(DirStatus::Ready));
+    assert_eq!(conn.call(list.clone()).await, empty);
+    // Missing is an empty list, reported once however often the phone asks.
+    source.set_dir(Some(DirStatus::Missing));
+    for _ in 0..3 {
+        assert_eq!(conn.call(list.clone()).await, empty);
+    }
+    // Unusable directories say so to the phone, each state reported once.
+    for dir in [
+        DirStatus::NotPrivate,
+        DirStatus::NotPrivate,
+        DirStatus::ForeignOwner,
+    ] {
+        source.set_dir(Some(dir));
+        assert_eq!(conn.call(list.clone()).await, unavailable);
+    }
+    // No agent directory at all: unavailable, and nothing new to report.
+    source.set_dir(None);
+    assert_eq!(conn.call(list.clone()).await, unavailable);
+    source.set_dir(Some(DirStatus::Ready));
+    assert_eq!(conn.call(list.clone()).await, empty);
+    assert_eq!(
+        env.lines()[1..],
+        [
+            "Session list: session directory not found",
+            "Session list unavailable: session directory is not private",
+            "Session list unavailable: session directory is owned by another user",
+            "Session list available",
+        ]
+    );
+}
+
+/// A fake bridge for one session: the ADR-0018 exchange, then the hello, as the real bridge does.
+fn fake_bridge(agent: &std::path::Path, id: &str, working: bool) -> JoinHandle<()> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use gentle_remote_shell_client::compute_mac;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = agent.join("remote");
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let sock = dir.join("s-fake.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let secret = [7u8; 32];
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("s-fake.secret"))
+        .unwrap();
+    std::io::Write::write_all(&mut file, &secret).unwrap();
+    let id = id.to_owned();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let mut line = String::new();
+        read.read_line(&mut line).await.unwrap();
+        let init: Value = serde_json::from_str(&line).unwrap();
+        let host_nonce = B64.decode(init["nonce"].as_str().unwrap()).unwrap();
+        let bridge_nonce = [9u8; 32];
+        let mac = compute_mac(
+            &secret,
+            b"bridge",
+            &host_nonce,
+            &bridge_nonce,
+            "s-fake.sock",
+        );
+        let hello = |reply_to: Option<&str>| {
+            let mut frame = json!({"type":"hello","epoch":"00112233445566aa","rev":1,
+                "oldest_rev":1,"sessionId":id,"working":working,"question_open":false});
+            if let Some(reply_to) = reply_to {
+                frame["id"] = json!(reply_to);
+            }
+            format!("{frame}\n")
+        };
+        let proof = json!({"t":"auth.proof","v":1,"nonce":B64.encode(bridge_nonce),
+            "mac":B64.encode(mac)});
+        write
+            .write_all(format!("{proof}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        read.read_line(&mut line).await.unwrap(); // the host's proof
+        write.write_all(hello(None).as_bytes()).await.unwrap();
+        line.clear();
+        read.read_line(&mut line).await.unwrap();
+        let command: Value = serde_json::from_str(&line).unwrap();
+        let reply = hello(command["id"].as_str());
+        write.write_all(reply.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+}
+
+#[tokio::test]
+async fn a_bridge_socket_under_the_agent_directory_shows_up_through_the_real_source() {
+    // Short, so the socket path fits sun_path.
+    let agent = tempfile::Builder::new()
+        .prefix("gh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let bridge = fake_bridge(agent.path(), "live-1", true);
+    let source = Arc::new(BridgeSessions::new(agent.path().to_owned()));
+    let env = Env::with_sessions(source);
+    let phone = Phone::new(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let listed = conn.call(json!({"method":"session.list"})).await;
+    assert_eq!(
+        listed,
+        json!({"result":{"sessions":[dto("live-1", "working", Value::Null, 0)]}})
+    );
+    drop(bridge);
 }
 
 #[tokio::test]
