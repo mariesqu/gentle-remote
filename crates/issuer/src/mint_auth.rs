@@ -183,11 +183,22 @@ pub struct Stamp {
 /// one held entry never holds the newer ones behind it. Expiry is a full scan of the (at most
 /// [`NONCE_CACHE_CAP`]) entries, run at most once per distinct `(mono, wall)` second pair, which
 /// is about once a second under real clocks; between scans nothing is dropped early.
+///
+/// Forgetting a nonce must not make its request valid again if the wall clock later steps back,
+/// so discarding an entry raises its key's timestamp floor to that request's timestamp, and a
+/// request at or below the floor is `Unauthorized` (fail safe: a legitimate host whose clock also
+/// rolled back is refused until its timestamps pass the floor). The floor map holds one `u64` per
+/// key id that ever had a nonce stored. Only authenticated requests store nonces, so it is bounded
+/// by the number of enrolled keys (the enrolment file is capped at 1 MiB, about 2,600 records, so
+/// roughly 130 KB). A floor is never dropped: dropping one would reopen the replay window the
+/// next time the clock steps back. A restart clears the floors along with the nonces.
 pub struct NonceCache {
     seen: HashSet<(String, Vec<u8>)>,
-    /// `(id, monotonic expiry, last wall second its timestamp passes skew)`.
+    /// `(id, monotonic expiry, request timestamp)`; the timestamp passes skew until `+ SKEW_SECS`.
     entries: Vec<((String, Vec<u8>), u64, u64)>,
     per_key: HashMap<String, usize>,
+    /// Per key: no request at or below this timestamp is admitted again.
+    floors: HashMap<String, u64>,
     scanned: Option<(u64, u64)>,
     cap: usize,
     per_key_cap: usize,
@@ -206,6 +217,7 @@ impl NonceCache {
             seen: HashSet::new(),
             entries: Vec::new(),
             per_key: HashMap::new(),
+            floors: HashMap::new(),
             scanned: None,
             cap,
             per_key_cap,
@@ -218,21 +230,24 @@ impl NonceCache {
             return;
         }
         self.scanned = Some((at.mono, at.wall));
-        let (seen, per_key) = (&mut self.seen, &mut self.per_key);
-        self.entries
-            .retain(|((keyid, nonce), mono_exp, wall_until)| {
-                if *mono_exp > at.mono || *wall_until >= at.wall {
-                    return true;
+        let (seen, per_key, floors) = (&mut self.seen, &mut self.per_key, &mut self.floors);
+        self.entries.retain(|((keyid, nonce), mono_exp, ts)| {
+            if *mono_exp > at.mono || ts.saturating_add(SKEW_SECS) >= at.wall {
+                return true;
+            }
+            floors
+                .entry(keyid.clone())
+                .and_modify(|f| *f = (*f).max(*ts))
+                .or_insert(*ts);
+            if let Some(n) = per_key.get_mut(keyid) {
+                *n -= 1;
+                if *n == 0 {
+                    per_key.remove(keyid);
                 }
-                if let Some(n) = per_key.get_mut(keyid) {
-                    *n -= 1;
-                    if *n == 0 {
-                        per_key.remove(keyid);
-                    }
-                }
-                seen.remove(&(keyid.clone(), nonce.clone()));
-                false
-            });
+            }
+            seen.remove(&(keyid.clone(), nonce.clone()));
+            false
+        });
     }
 
     /// `Unauthorized` if `(keyid, nonce)` is still remembered; stores nothing.
@@ -242,6 +257,27 @@ impl NonceCache {
             return Err(MintError::Unauthorized);
         }
         Ok(())
+    }
+
+    /// [`Self::check_unseen`] plus the key's timestamp floor: `Unauthorized` for a request whose
+    /// `timestamp` is at or below it, because the nonces that would have caught it are gone.
+    pub fn check_fresh(
+        &mut self,
+        keyid: &str,
+        nonce: &[u8],
+        timestamp: u64,
+        at: Stamp,
+    ) -> Result<(), MintError> {
+        self.check_unseen(keyid, nonce, at)?;
+        if self.floors.get(keyid).is_some_and(|f| timestamp <= *f) {
+            return Err(MintError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    /// How many keys have a timestamp floor (at most one per key id that stored a nonce).
+    pub fn floors_tracked(&self) -> usize {
+        self.floors.len()
     }
 
     /// `CacheFull` if the cache, or `keyid`'s share of it, is full; stores nothing.
@@ -264,16 +300,13 @@ impl NonceCache {
         at: Stamp,
         timestamp: u64,
     ) -> Result<(), MintError> {
-        self.check_unseen(keyid, nonce, at)?;
+        self.check_fresh(keyid, nonce, timestamp, at)?;
         self.has_room(keyid, at)?;
         let k = (keyid.to_owned(), nonce.to_vec());
         *self.per_key.entry(keyid.to_owned()).or_insert(0) += 1;
         self.seen.insert(k.clone());
-        self.entries.push((
-            k,
-            at.mono.saturating_add(self.ttl),
-            timestamp.saturating_add(SKEW_SECS),
-        ));
+        self.entries
+            .push((k, at.mono.saturating_add(self.ttl), timestamp));
         Ok(())
     }
 }
@@ -452,7 +485,8 @@ impl<C: Clocks> MintGate<C> {
             wall: self.clocks.wall(),
         };
         let e = authenticate(h, body, enrolments, at.wall)?;
-        self.nonces.check_unseen(&h.keyid, &h.nonce, at)?;
+        self.nonces
+            .check_fresh(&h.keyid, &h.nonce, h.timestamp, at)?;
         self.nonces.has_room(&h.keyid, at)?;
         self.limits.check(&e.relay_host_id, at.mono)?;
         self.nonces.insert(&h.keyid, &h.nonce, at, h.timestamp)?;

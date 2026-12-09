@@ -611,3 +611,64 @@ fn a_full_cache_has_its_own_error_and_a_pinned_log_line() {
     assert_eq!(CACHE_FULL_LOG, "mint nonce cache full; refusing");
     assert_ne!(MintError::CacheFull, MintError::RateLimited);
 }
+
+#[test]
+fn a_captured_request_stays_refused_when_the_wall_clock_steps_back_after_its_nonce_expired() {
+    let (mut g, clock) = gate();
+    let store = active();
+    let captured = nreq(1, NOW, 1);
+    assert!(admit(&mut g, &captured, &store).is_ok()); // (mono 0, wall NOW)
+    clock.set(NOW + 151, 151);
+    // This scan discards the captured request's nonce (both its conditions are met).
+    assert!(admit(&mut g, &nreq(1, NOW + 151, 2), &store).is_ok());
+    // The wall clock steps back to the capture time; the timestamp passes the skew check again.
+    clock.set(NOW, 152);
+    assert_eq!(
+        admit(&mut g, &captured, &store),
+        UNAUTH,
+        "replay after expiry and rollback"
+    );
+    assert_eq!(admit(&mut g, &captured, &store), UNAUTH);
+}
+
+#[test]
+fn the_timestamp_floor_is_per_key_and_only_refuses_timestamps_at_or_below_it() {
+    let (mut g, clock) = gate();
+    let store = vec![
+        enrolment(1, EnrolStatus::Active),
+        enrolment(2, EnrolStatus::Active),
+    ];
+    admit(&mut g, &nreq(1, NOW, 1), &store).unwrap();
+    clock.set(NOW + 151, 151);
+    admit(&mut g, &nreq(1, NOW + 151, 2), &store).unwrap(); // discards key 1's first nonce
+    clock.set(NOW, 152);
+    // Key 1's floor is NOW: a fresh request at or below it is refused (a legitimate host whose
+    // clock also rolled back waits until its timestamps pass the floor) ...
+    assert_eq!(admit(&mut g, &nreq(1, NOW, 3), &store), UNAUTH);
+    // ... one above it is admitted, and another key is unaffected.
+    assert!(admit(&mut g, &nreq(1, NOW + 1, 4), &store).is_ok());
+    assert!(admit(&mut g, &nreq(2, NOW, 5), &store).is_ok());
+}
+
+#[test]
+fn the_floor_map_holds_one_entry_per_key_however_many_nonces_expire() {
+    let mut c = NonceCache::new(10_000, 10_000, NONCE_TTL_SECS);
+    let at = |t: u64| Stamp { mono: t, wall: t };
+    for round in 0..3u64 {
+        for key in ["a", "b", "c"] {
+            for i in 0..30u64 {
+                let t = 1000 + round * 1000 + i;
+                c.insert(key, &t.to_be_bytes(), at(t), t).unwrap();
+            }
+        }
+        // Everything inserted so far expires on the next scan.
+        let later = at(1000 + round * 1000 + 500);
+        assert_eq!(c.check_unseen("a", b"x", later), Ok(()));
+        assert_eq!(c.floors_tracked(), 3, "round {round}");
+    }
+    assert_eq!(
+        c.check_fresh("a", b"y", 1000, at(9000)),
+        Err(MintError::Unauthorized)
+    );
+    assert_eq!(c.check_fresh("a", b"y", 3500, at(9000)), Ok(()));
+}
