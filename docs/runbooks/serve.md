@@ -48,7 +48,8 @@ Start the loop first and let it write the file once before starting `serve`. The
 | `Phone refused: <reason>` | `device not authorized` (unknown, pending and revoked devices and bad proofs look the same on purpose), `secure handshake rejected`, `proof frame malformed`, `handshake timed out` (10 s), `host busy` or `replaced by a newer connection`. |
 | `Phone connection closed: write timed out` | A phone stopped reading for 10 s and was closed. |
 | `Relay credential revoked for a removed phone` | A phone that is no longer in the registry lost its relay resume credential (checked at start and after every reload, via the list `<registry>.relay-devices`). |
-| `Relay credential revoke failed; will retry` / `Relay device list unreadable; credentials not revoked` | The relay refused a revoke, or the list beside the registry is damaged. Printed once per streak; the revocation gate is not affected, and `serve` tries again at the next check. A damaged list needs restoring; until then removed phones keep a relay credential (they are still refused at the connection-key proof). |
+| `Relay credential revoke failed; will retry` / `Relay device list unreadable; credentials not revoked` | The relay refused a revoke, or the list beside the registry is damaged. Printed once per streak and again hourly while it lasts; the revocation gate is not affected. `serve` retries each entry after 2 s, then 4 s, doubling up to 5 minutes. A damaged list needs restoring; until then removed phones keep a relay credential (they are still refused at the connection-key proof). |
+| `Relay device list written but not durable (directory sync failed)` | The list beside the registry was updated, but the directory could not be synced; a crash right now could undo the change. |
 | `Registry reload failed; all phones refused` / `Registry reload recovered` | The registry could not be verified, so everyone is refused and every connection is closed until it verifies again. |
 
 ## Stop

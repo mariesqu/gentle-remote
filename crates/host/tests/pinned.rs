@@ -443,7 +443,7 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                 drop(data);
                 if answer == Answer::Yes {
                     let (counter, digest, replied, reconnect) = result.unwrap();
-                    assert!(replied && reconnect == Ok(()) && installing.get());
+                    assert!(replied && reconnect == Ok(true) && installing.get());
                     // The sidecar names the phone's relay device, keyed by its approval-key fingerprint.
                     let fingerprint = loaded.devices.devices()[0]
                         .device()

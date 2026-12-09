@@ -25,7 +25,11 @@ use crate::serve::Serve;
 
 const READ_ERROR: &str = "relay device list is unreadable";
 const WRITE_ERROR: &str = "relay device list could not be written";
+const BUSY: &str = "relay device list is busy";
 const MAX_BYTES: u64 = 64 * 1024;
+/// How long a writer waits for the other one before it gives up (`pair` reports it, `serve`
+/// retries at the next check).
+const LOCK_WAIT: Duration = Duration::from_secs(3);
 /// A revoke that gets no answer this long is sent again at the next sweep.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 
@@ -44,13 +48,18 @@ struct File {
 }
 
 /// Approval-key fingerprint to relay device ID.
+#[derive(Clone)]
 pub struct RelayDevices {
     path: PathBuf,
+    wait: Duration,
 }
 
 impl RelayDevices {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            wait: LOCK_WAIT,
+        }
     }
 
     /// A missing file is an empty list; an unreadable or malformed one is an error.
@@ -74,22 +83,86 @@ impl RelayDevices {
         Ok(parsed.devices)
     }
 
-    pub fn insert(&self, fingerprint: &str, device: &str) -> Result<(), &'static str> {
-        let mut devices = self.load()?;
-        devices.insert(fingerprint.to_owned(), device.to_owned());
-        self.store(devices)
+    /// Both writers (`pair`, `serve`) change the file only under the lock, so no change is lost.
+    pub fn insert(&self, fingerprint: &str, device: &str) -> Result<Written, &'static str> {
+        self.locked(|| {
+            let mut devices = self.load()?;
+            devices.insert(fingerprint.to_owned(), device.to_owned());
+            self.store(devices)
+        })?
     }
 
-    pub fn remove(&self, fingerprint: &str) -> Result<(), &'static str> {
-        let mut devices = self.load()?;
-        if devices.remove(fingerprint).is_none() {
-            return Ok(());
+    pub fn remove(&self, fingerprint: &str) -> Result<Written, &'static str> {
+        self.locked(|| {
+            let mut devices = self.load()?;
+            if devices.remove(fingerprint).is_none() {
+                return Ok(Written::Durable);
+            }
+            self.store(devices)
+        })?
+    }
+
+    pub fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    /// Run `run` holding an exclusive advisory lock on `<sidecar>.lock`. The lock file is
+    /// created once and never removed (as for the registry: removing it would let two writers
+    /// lock two different files). Waits `self.wait` at most, then fails statically. Without
+    /// Unix file locks there is no lock; `serve` and `pair` are Unix-only commands.
+    fn locked<T>(&self, run: impl FnOnce() -> T) -> Result<T, &'static str> {
+        #[cfg(unix)]
+        let _held = self.lock()?;
+        Ok(run())
+    }
+
+    #[cfg(unix)]
+    fn lock(&self) -> Result<std::fs::File, &'static str> {
+        use rustix::{
+            fs::{FlockOperation, OFlags, flock},
+            io::Errno,
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags =
+            i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()).map_err(|_| WRITE_ERROR)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(flags)
+            .open(lock_path(&self.path))
+            .map_err(|_| WRITE_ERROR)?;
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(WRITE_ERROR);
         }
-        self.store(devices)
+        let give_up = Instant::now() + self.wait;
+        loop {
+            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(file),
+                Err(Errno::WOULDBLOCK) if Instant::now() < give_up => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(Errno::WOULDBLOCK) => return Err(BUSY),
+                Err(_) => return Err(WRITE_ERROR),
+            }
+        }
     }
 
-    /// Write a private temporary file beside the target, flush it, then rename it into place.
-    fn store(&self, devices: BTreeMap<String, String>) -> Result<(), &'static str> {
+    fn store(&self, devices: BTreeMap<String, String>) -> Result<Written, &'static str> {
+        self.store_with(devices, &sync_dir)
+    }
+
+    /// Write a private temporary file beside the target, flush it, rename it into place, then
+    /// sync the directory. A failed directory sync leaves the change in place: `NotDurable`,
+    /// not an error (the registry writer's `DirSync` is the same distinction).
+    fn store_with(
+        &self,
+        devices: BTreeMap<String, String>,
+        sync: &dyn Fn(&Path) -> std::io::Result<()>,
+    ) -> Result<Written, &'static str> {
         let bytes = serde_json::to_vec(&File { v: 1, devices }).map_err(|_| WRITE_ERROR)?;
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).map_err(|_| WRITE_ERROR)?;
@@ -104,18 +177,46 @@ impl RelayDevices {
             let mut file = options.open(&temp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            std::fs::rename(&temp, &self.path)?;
-            #[cfg(unix)]
-            if let Some(dir) = self.path.parent() {
-                std::fs::File::open(dir)?.sync_all()?;
-            }
-            Ok::<(), std::io::Error>(())
+            std::fs::rename(&temp, &self.path)
         })();
         written.map_err(|_| {
             let _ = std::fs::remove_file(&temp);
             WRITE_ERROR
+        })?;
+        Ok(match sync(dir_of(&self.path)) {
+            Ok(()) => Written::Durable,
+            Err(_) => Written::NotDurable,
         })
     }
+}
+
+/// Whether a change is on disk, and also synced to its directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    Durable,
+    /// Written, but the directory sync failed: a crash could still lose it.
+    NotDurable,
+}
+
+/// The directory of a path; a bare file name is in the current directory.
+fn dir_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::fs::File::open(dir)?.sync_all();
+    #[cfg(not(unix))]
+    Ok(())
 }
 
 /// The entries whose phone is not in the registry. A registry that could not be verified
@@ -137,13 +238,21 @@ pub fn stale(
 const REVOKED: &str = "Relay credential revoked for a removed phone";
 const FAILED: &str = "Relay credential revoke failed; will retry";
 const UNREADABLE: &str = "Relay device list unreadable; credentials not revoked";
+const NOT_DURABLE: &str = "Relay device list written but not durable (directory sync failed)";
+/// After a refusal an entry is tried again after 2 s, then 4 s, doubling up to 5 minutes.
+const FIRST_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// A failure that persists is announced once, then reminded this often.
+const REMINDER: Duration = Duration::from_secs(3600);
 
 #[derive(Default)]
 struct Inner {
     handle: Option<ControlHandle>,
     /// Request ID to (fingerprint, when it was sent).
     sent: HashMap<String, (String, Instant)>,
-    last: Option<&'static str>,
+    /// Fingerprint to (the last wait, when the entry may be tried again).
+    retry: HashMap<String, (Duration, Instant)>,
+    last: Option<(&'static str, Instant)>,
 }
 
 /// Revokes the relay credentials of phones that left the registry. It never touches the gate:
@@ -167,10 +276,25 @@ impl Revoker {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn say(&self, inner: &mut Inner, line: &'static str) {
-        if inner.last.replace(line) != Some(line) {
+    /// A line is said once per streak, and again only after `REMINDER` of the same failure.
+    fn say(&self, inner: &mut Inner, line: &'static str, now: Instant) {
+        let fresh = inner
+            .last
+            .is_none_or(|(l, at)| l != line || now.duration_since(at) >= REMINDER);
+        if fresh {
+            inner.last = Some((line, now));
             (self.status)(line);
         }
+    }
+
+    fn back_off(inner: &mut Inner, fingerprint: &str, now: Instant) {
+        let wait = inner
+            .retry
+            .get(fingerprint)
+            .map_or(FIRST_BACKOFF, |(last, _)| (*last * 2).min(MAX_BACKOFF));
+        inner
+            .retry
+            .insert(fingerprint.to_owned(), (wait, now + wait));
     }
 
     /// A control session is up; revokes can be sent through it.
@@ -183,6 +307,7 @@ impl Revoker {
         let mut inner = self.lock();
         inner.handle = None;
         inner.sent.clear();
+        inner.retry.clear();
     }
 
     /// Read the sidecar, then bring the registry view up to date, then revoke. In that order
@@ -197,7 +322,7 @@ impl Revoker {
             Ok(entries) => self.revoke_missing(&entries, serve.registered().as_ref()),
             Err(_) => {
                 let mut inner = self.lock();
-                self.say(&mut inner, UNREADABLE);
+                self.say(&mut inner, UNREADABLE, Instant::now());
             }
         }
     }
@@ -207,42 +332,85 @@ impl Revoker {
         entries: &BTreeMap<String, String>,
         registered: Option<&BTreeSet<String>>,
     ) {
+        self.revoke_missing_at(entries, registered, Instant::now());
+    }
+
+    /// `revoke_missing` at an explicit time (the tests' clock). The relay's `device-revoke` is
+    /// idempotent: it answers `device-revoked` for a device it never knew too, so that answer
+    /// is the terminal state and there is no "unknown device" refusal to classify. Every
+    /// `control-error` (or silence) is a failure and backs the entry off.
+    fn revoke_missing_at(
+        &self,
+        entries: &BTreeMap<String, String>,
+        registered: Option<&BTreeSet<String>>,
+        now: Instant,
+    ) {
         let mut inner = self.lock();
         let Some(handle) = inner.handle.clone() else {
             return;
         };
-        inner.sent.retain(|_, (_, at)| at.elapsed() < ANSWER_WAIT);
+        let silent: Vec<_> = inner
+            .sent
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) >= ANSWER_WAIT)
+            .map(|(req, (fingerprint, _))| (req.clone(), fingerprint.clone()))
+            .collect();
+        for (req, fingerprint) in silent {
+            inner.sent.remove(&req);
+            Self::back_off(&mut inner, &fingerprint, now);
+            self.say(&mut inner, FAILED, now);
+        }
         for (fingerprint, device) in stale(entries, registered) {
-            if inner.sent.values().any(|(f, _)| *f == fingerprint) {
+            let waiting = inner
+                .retry
+                .get(&fingerprint)
+                .is_some_and(|(_, at)| *at > now);
+            if waiting || inner.sent.values().any(|(f, _)| *f == fingerprint) {
                 continue;
             }
             match handle.revoke_device(&device) {
                 Some(req) => {
-                    inner.sent.insert(req, (fingerprint, Instant::now()));
+                    inner.sent.insert(req, (fingerprint, now));
                 }
-                None => self.say(&mut inner, FAILED),
+                None => self.say(&mut inner, FAILED, now),
             }
         }
     }
 
     /// Feed every control frame here. Only answers to this revoker's own requests matter.
     pub fn observe(&self, frame: &Value) {
+        self.observe_at(frame, Instant::now());
+    }
+
+    fn observe_at(&self, frame: &Value, now: Instant) {
         let Some(req) = frame["reqId"].as_str() else {
             return;
         };
-        let mut inner = self.lock();
-        let Some((fingerprint, _)) = inner.sent.remove(req) else {
+        let Some((fingerprint, _)) = self.lock().sent.remove(req) else {
             return;
         };
-        match frame["type"].as_str() {
-            Some("device-revoked") => match self.devices.remove(&fingerprint) {
-                Ok(()) => {
-                    inner.last = None;
-                    (self.status)(REVOKED);
+        if frame["type"].as_str() != Some("device-revoked") {
+            let mut inner = self.lock();
+            Self::back_off(&mut inner, &fingerprint, now);
+            return self.say(&mut inner, FAILED, now);
+        }
+        // The file lock may wait; never hold the revoker's own mutex across it.
+        let removed = self.devices.remove(&fingerprint);
+        let mut inner = self.lock();
+        match removed {
+            Ok(written) => {
+                inner.retry.remove(&fingerprint);
+                inner.last = None;
+                (self.status)(REVOKED);
+                if written == Written::NotDurable {
+                    self.say(&mut inner, NOT_DURABLE, now);
                 }
-                Err(_) => self.say(&mut inner, UNREADABLE),
-            },
-            _ => self.say(&mut inner, FAILED),
+            }
+            // The relay did revoke; the entry stays and is revoked again (idempotent) later.
+            Err(_) => {
+                Self::back_off(&mut inner, &fingerprint, now);
+                self.say(&mut inner, FAILED, now);
+            }
         }
     }
 }
@@ -297,11 +465,16 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        let names: Vec<_> = std::fs::read_dir(dir.path())
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(names, ["registry.relay-devices"]);
+        // The list and its lock file, which stays for good; no temporary file.
+        names.sort();
+        assert_eq!(
+            names,
+            ["registry.relay-devices", "registry.relay-devices.lock"]
+        );
     }
 
     #[test]
@@ -379,19 +552,132 @@ mod tests {
         let (handle, mut sent) = ControlHandle::channel();
         revoker.attach(handle);
         let registered = BTreeSet::new();
-        for _ in 0..2 {
-            revoker.revoke_missing(&devices.load().unwrap(), Some(&registered));
+        let mut now = Instant::now();
+        for wait in [2, 4] {
+            revoker.revoke_missing_at(&devices.load().unwrap(), Some(&registered), now);
             let frame = sent.try_recv().unwrap();
-            revoker.observe(&json!({"type":"control-error","reqId":frame["reqId"],"code":"x"}));
+            let refusal = json!({"type":"control-error","reqId":frame["reqId"],"code":"x"});
+            revoker.observe_at(&refusal, now);
+            now += Duration::from_secs(wait);
         }
         assert_eq!(devices.load().unwrap().len(), 1);
         assert_eq!(*lines.lock().unwrap(), [FAILED]);
         // A lost control session forgets what was in flight and sends again.
-        revoker.revoke_missing(&devices.load().unwrap(), Some(&registered));
+        revoker.revoke_missing_at(&devices.load().unwrap(), Some(&registered), now);
         revoker.detach();
         let (handle, mut again) = ControlHandle::channel();
         revoker.attach(handle);
-        revoker.revoke_missing(&devices.load().unwrap(), Some(&registered));
+        revoker.revoke_missing_at(&devices.load().unwrap(), Some(&registered), now);
         assert_eq!(again.try_recv().unwrap()["relayDeviceId"], "dev-gone");
+    }
+
+    #[test]
+    fn concurrent_inserts_and_removes_from_two_writers_all_land() {
+        let (_dir, devices) = list();
+        for i in 0..4 {
+            devices.insert(&format!("old-{i}"), "d").unwrap();
+        }
+        let threads: Vec<_> = (0..12)
+            .map(|i| {
+                let mine = RelayDevices::new(devices.path.clone());
+                std::thread::spawn(move || {
+                    if i < 8 {
+                        mine.insert(&format!("new-{i}"), "d").unwrap();
+                    } else {
+                        mine.remove(&format!("old-{}", i - 8)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let want: BTreeSet<_> = (0..8).map(|i| format!("new-{i}")).collect();
+        assert_eq!(
+            devices.load().unwrap().into_keys().collect::<BTreeSet<_>>(),
+            want
+        );
+    }
+
+    #[test]
+    fn a_writer_waits_a_bounded_time_for_the_lock_then_fails_statically() {
+        let (_dir, devices) = list();
+        let held = RelayDevices::new(devices.path.clone());
+        let other = RelayDevices::new(devices.path.clone()).with_wait(Duration::from_millis(100));
+        let started = Instant::now();
+        let busy = held.locked(|| other.insert("fp", "dev")).unwrap();
+        assert_eq!(busy, Err(BUSY));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(devices.load().unwrap().is_empty());
+        // The lock file stays, and the next writer gets in.
+        assert!(lock_path(&devices.path).exists());
+        other.insert("fp", "dev").unwrap();
+    }
+
+    #[test]
+    fn a_bare_file_name_syncs_the_current_directory_and_a_failed_sync_is_not_durable() {
+        assert_eq!(dir_of(Path::new("registry.relay-devices")), Path::new("."));
+        assert_eq!(
+            dir_of(Path::new("/r/registry.relay-devices")),
+            Path::new("/r")
+        );
+        let (_dir, devices) = list();
+        let synced = Mutex::new(Vec::new());
+        let written = devices.store_with(BTreeMap::from([("a".into(), "1".into())]), &|dir| {
+            synced.lock().unwrap().push(dir.to_owned());
+            Err(std::io::Error::other("injected"))
+        });
+        assert_eq!(written, Ok(Written::NotDurable));
+        assert_eq!(*synced.lock().unwrap(), [devices.path.parent().unwrap()]);
+        // The change happened even though the directory could not be synced.
+        assert_eq!(devices.load().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_device_backs_off_from_two_seconds_to_a_five_minute_cap() {
+        let (_dir, devices) = list();
+        devices.insert("gone", "dev-gone").unwrap();
+        let (revoker, _lines) = revoker(RelayDevices::new(devices.path.clone()));
+        let (handle, mut sent) = ControlHandle::channel();
+        revoker.attach(handle);
+        let entries = devices.load().unwrap();
+        let none = BTreeSet::new();
+        let mut now = Instant::now();
+        for wait in [2u64, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
+            revoker.revoke_missing_at(&entries, Some(&none), now);
+            let frame = sent.try_recv().expect("sent when due");
+            revoker.observe_at(&json!({"type":"control-error","reqId":frame["reqId"]}), now);
+            let early = now + Duration::from_secs(wait - 1);
+            revoker.revoke_missing_at(&entries, Some(&none), early);
+            assert!(sent.try_recv().is_err(), "not before {wait} s");
+            now += Duration::from_secs(wait);
+        }
+        // A relay that finally answers clears the entry, and the backoff with it.
+        revoker.revoke_missing_at(&entries, Some(&none), now);
+        let frame = sent.try_recv().unwrap();
+        revoker.observe_at(
+            &json!({"type":"device-revoked","reqId":frame["reqId"]}),
+            now,
+        );
+        assert!(devices.load().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_persistent_failure_is_said_once_and_reminded_hourly() {
+        let (_dir, devices) = list();
+        devices.insert("gone", "dev-gone").unwrap();
+        let (revoker, lines) = revoker(RelayDevices::new(devices.path.clone()));
+        let (handle, mut sent) = ControlHandle::channel();
+        revoker.attach(handle);
+        let entries = devices.load().unwrap();
+        let none = BTreeSet::new();
+        let t0 = Instant::now();
+        for i in 0..7u32 {
+            let now = t0 + Duration::from_secs(600 * u64::from(i));
+            revoker.revoke_missing_at(&entries, Some(&none), now);
+            let frame = sent.try_recv().unwrap();
+            revoker.observe_at(&json!({"type":"control-error","reqId":frame["reqId"]}), now);
+        }
+        assert_eq!(*lines.lock().unwrap(), [FAILED, FAILED]);
     }
 }

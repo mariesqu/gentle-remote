@@ -617,16 +617,22 @@ fn pairing_report(
     counter: u64,
     digest: &str,
     replied: bool,
-    reconnect: Result<(), &str>,
+    reconnect: Result<bool, &str>,
 ) -> String {
     let head = format!("Committed registry head: {counter} {}\n", &digest[..12]);
     let sent =
         "Activation sent. Delivery is confirmed only when the phone shows its paired state.\n";
-
-    // The registry commit stands; only the phone's reconnect is affected.
-    let warning = reconnect.err().map_or(String::new(), |cause| {
-        format!("activated; reconnect credential not installed ({cause}); pair the phone again after fixing the relay\n")
-    });
+    // The registry commit stands; only the phone's reconnect is affected. `Ok(false)`: the
+    // relay device record is written but its directory sync failed.
+    let warning = match reconnect {
+        Ok(true) => String::new(),
+        Ok(false) => {
+            "warning: relay device record written but not durable (directory sync failed)\n".into()
+        }
+        Err(cause) => format!(
+            "activated; reconnect credential not installed ({cause}); pair the phone again after fixing the relay\n"
+        ),
+    };
     head + &warning + if replied { sent } else { "" }
 }
 
@@ -681,12 +687,16 @@ fn lines_the_queue_refused_are_counted_and_reported_once_it_drains() {
 fn pairing_reports_activation_as_sent_not_confirmed() {
     let digest = "ab".repeat(32);
     assert_eq!(
-        pairing_report(7, &digest, true, Ok(())),
+        pairing_report(7, &digest, true, Ok(true)),
         "Committed registry head: 7 abababababab\nActivation sent. Delivery is confirmed only when the phone shows its paired state.\n"
     );
     assert_eq!(
-        pairing_report(7, &digest, false, Ok(())),
+        pairing_report(7, &digest, false, Ok(true)),
         "Committed registry head: 7 abababababab\n"
+    );
+    assert!(
+        pairing_report(7, &digest, true, Ok(false))
+            .contains("warning: relay device record written but not durable")
     );
     let without = pairing_report(
         7,
