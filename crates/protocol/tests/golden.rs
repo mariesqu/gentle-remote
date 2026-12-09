@@ -71,6 +71,101 @@ fn frames_deserialize_to_the_expected_variants_and_fields() {
     );
 }
 
+fn hello_with(extra: Value) -> Value {
+    let mut hello = frame("hello_unsolicited");
+    for (key, value) in extra.as_object().unwrap() {
+        hello[key] = value.clone();
+    }
+    hello
+}
+
+#[test]
+fn a_hello_with_session_metadata_parses_and_round_trips() {
+    let value = hello_with(
+        json!({"cwd": "/work/app", "title": "Fix login", "lastActivityMs": 1_700_000_000_123u64}),
+    );
+    let Frame::Hello(h) = serde_json::from_value::<Frame>(value.clone()).unwrap() else {
+        panic!("not a hello");
+    };
+    assert_eq!(h.cwd.as_deref(), Some("/work/app"));
+    assert_eq!(h.title.as_deref(), Some("Fix login"));
+    assert_eq!(h.last_activity_ms, Some(1_700_000_000_123));
+    assert_eq!(serde_json::to_value(Frame::Hello(h)).unwrap(), value);
+}
+
+#[test]
+fn a_hello_without_session_metadata_has_none_and_serializes_without_the_keys() {
+    let Frame::Hello(h) = serde_json::from_value::<Frame>(frame("hello_unsolicited")).unwrap()
+    else {
+        panic!("not a hello");
+    };
+    assert_eq!(
+        (h.cwd.as_ref(), h.title.as_ref(), h.last_activity_ms),
+        (None, None, None)
+    );
+    let out = serde_json::to_value(Frame::Hello(h)).unwrap();
+    for key in ["cwd", "title", "lastActivityMs"] {
+        assert!(out.get(key).is_none(), "{key}");
+    }
+    assert_eq!(out, frame("hello_unsolicited"));
+}
+
+#[test]
+fn an_unknown_extra_hello_field_is_ignored() {
+    let value = hello_with(json!({"cwd": "/work/app", "futureField": {"x": 1}}));
+    let Frame::Hello(h) = serde_json::from_value::<Frame>(value).unwrap() else {
+        panic!("not a hello");
+    };
+    assert_eq!(h.cwd.as_deref(), Some("/work/app"));
+    assert_eq!(h.session_id, "session-1");
+}
+
+#[test]
+fn a_mistyped_metadata_field_becomes_none_and_the_hello_still_parses() {
+    let all = json!({"cwd": 7, "title": ["x"], "lastActivityMs": "soon"});
+    for extra in [
+        json!({"lastActivityMs": "soon"}),
+        json!({"lastActivityMs": -1}),
+        json!({"lastActivityMs": 1.5}),
+        json!({"cwd": 7}),
+        json!({"title": {"a": 1}}),
+        json!({"title": null}),
+        all,
+    ] {
+        let Frame::Hello(h) = serde_json::from_value::<Frame>(hello_with(extra.clone()))
+            .unwrap_or_else(|e| panic!("{extra}: {e}"))
+        else {
+            panic!("not a hello");
+        };
+        assert_eq!(h.session_id, "session-1", "{extra}");
+        let bad = extra.as_object().unwrap();
+        assert!(bad.get("cwd").is_none() || h.cwd.is_none(), "{extra}");
+        assert!(bad.get("title").is_none() || h.title.is_none(), "{extra}");
+        assert!(
+            bad.get("lastActivityMs").is_none() || h.last_activity_ms.is_none(),
+            "{extra}"
+        );
+        // None is not serialized: the frame is the golden one again.
+        assert_eq!(
+            serde_json::to_value(Frame::Hello(h)).unwrap(),
+            frame("hello_unsolicited")
+        );
+    }
+}
+
+#[test]
+fn a_mistyped_required_hello_field_is_still_rejected() {
+    for (key, value) in [
+        ("working", json!("yes")),
+        ("sessionId", json!(7)),
+        ("rev", json!("1")),
+    ] {
+        let mut hello = frame("hello_unsolicited");
+        hello[key] = value;
+        assert!(serde_json::from_value::<Frame>(hello).is_err(), "{key}");
+    }
+}
+
 #[test]
 fn commands_serialize_to_the_golden_json() {
     let hello = Command::Hello { id: "c1".into() };
