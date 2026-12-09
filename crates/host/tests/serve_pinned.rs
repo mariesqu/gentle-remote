@@ -382,8 +382,14 @@ async fn a_paired_phone_reconnects_through_the_relay_and_gets_host_info() {
     assert_eq!(head["counter"], 2, "{info}");
     assert_eq!(head["digest"].as_str().unwrap().len(), 64);
     assert!(info["result"]["head_record"].is_string());
+    assert_eq!(info["result"]["features"], json!(["session.list"]));
+    // The stage serves no sessions, so the list is empty (the sources are tested in-memory).
     assert_eq!(
         conn.call(json!({"method":"session.list"})).await,
+        json!({"result":{"sessions":[]}})
+    );
+    assert_eq!(
+        conn.call(json!({"method":"session.subscribe"})).await,
         json!({"error":"unauthorized"})
     );
     assert_eq!(

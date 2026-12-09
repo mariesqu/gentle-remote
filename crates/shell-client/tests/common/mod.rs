@@ -92,22 +92,7 @@ impl Fake {
     /// per-session secret file next to it (0600, 32 bytes, exclusive create).
     pub fn bind() -> Fake {
         let dir = TempDir::new();
-        let sock = dir.path().join("s-fake.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        set_permissions(&sock, Permissions::from_mode(0o600)).expect("chmod");
-        let mut secret = [0u8; 32];
-        getrandom::fill(&mut secret).expect("os rng");
-        let secret_path = gentle_remote_shell_client::secret_and_channel(&sock)
-            .expect("derive")
-            .0;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&secret_path)
-            .expect("create the secret");
-        file.write_all(&secret).expect("write the secret");
-        drop(file);
+        let (listener, sock, secret) = bind_in(dir.path(), "s-fake.sock");
         Fake {
             listener,
             sock,
@@ -115,14 +100,42 @@ impl Fake {
             dir,
         }
     }
+}
 
+/// One fake bridge socket named `name` in `dir` (0600, secret file beside it).
+pub fn bind_in(dir: &Path, name: &str) -> (UnixListener, PathBuf, [u8; 32]) {
+    let sock = dir.join(name);
+    let listener = UnixListener::bind(&sock).expect("bind");
+    set_permissions(&sock, Permissions::from_mode(0o600)).expect("chmod");
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret).expect("os rng");
+    let secret_path = gentle_remote_shell_client::secret_and_channel(&sock)
+        .expect("derive")
+        .0;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&secret_path)
+        .expect("create the secret");
+    file.write_all(&secret).expect("write the secret");
+    drop(file);
+    (listener, sock, secret)
+}
+
+impl Fake {
     pub async fn accept(&self) -> Conn {
-        let (stream, _) = self.listener.accept().await.expect("accept");
-        let channel = gentle_remote_shell_client::secret_and_channel(&self.sock)
-            .expect("derive")
-            .1;
-        Conn::new(stream, self.secret, channel)
+        accept_on(&self.listener, &self.sock, self.secret).await
     }
+}
+
+/// Accepts one connection on a fake bridge socket made by [`bind_in`].
+pub async fn accept_on(listener: &UnixListener, sock: &Path, secret: [u8; 32]) -> Conn {
+    let (stream, _) = listener.accept().await.expect("accept");
+    let channel = gentle_remote_shell_client::secret_and_channel(sock)
+        .expect("derive")
+        .1;
+    Conn::new(stream, secret, channel)
 }
 
 pub struct Conn {
@@ -187,12 +200,21 @@ impl Conn {
     /// Unsolicited hello, then answer the client's explicit hello command with `rev`.
     /// The ADR-0018 auth exchange runs first, exactly as the real bridge does.
     pub async fn handshake(&mut self, rev: u64, oldest_rev: u64) {
+        self.handshake_with(rev, oldest_rev, |_| {}).await;
+    }
+
+    /// `handshake`, with `tweak` applied to both hello frames (session ID, flags).
+    pub async fn handshake_with(&mut self, rev: u64, oldest_rev: u64, tweak: impl Fn(&mut Value)) {
         self.auth().await;
-        self.send(&hello(rev, oldest_rev, None)).await;
+        let mut greeting = hello(rev, oldest_rev, None);
+        tweak(&mut greeting);
+        self.send(&greeting).await;
         let command = self.recv().await;
         assert_eq!(command["cmd"], "hello");
         let id = command["id"].as_str().expect("hello has an id").to_string();
-        self.send(&hello(rev, oldest_rev, Some(&id))).await;
+        let mut answer = hello(rev, oldest_rev, Some(&id));
+        tweak(&mut answer);
+        self.send(&answer).await;
     }
 
     /// Reads the client's `auth.init`, asserting its shape, and returns it.

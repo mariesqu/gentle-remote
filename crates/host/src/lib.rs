@@ -8,6 +8,7 @@ pub mod relay_devices;
 pub mod revoke;
 pub mod serve;
 pub mod serve_run;
+pub mod sessions;
 
 use std::{
     sync::{Arc, OnceLock},

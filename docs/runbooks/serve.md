@@ -1,6 +1,8 @@
 # Serve paired phones
 
-`gentle-remote serve` is the host's foreground command for phones that are already paired. It connects out to the relay, lets only activated devices in, and answers `host.info` (the signed registry head). Every other request is refused as `unauthorized`. It opens no inbound port and never asks for the registry passphrase: it only reads the registry, so there is no signer file.
+`gentle-remote serve` is the host's foreground command for phones that are already paired. It connects out to the relay, lets only activated devices in, and answers `host.info` (the signed registry head) and the read-only `session.list`. Every other request is refused as `unauthorized`.
+
+A phone that is paired and activated sees **all** live Gentle Shell sessions on this Mac, with no allowlist ([ADR-0024](../adr/0024-all-sessions-for-a-paired-phone.md)); revoke a phone you no longer trust. `session.list` finds them in the session bridge's socket directory, `<agent-dir>/remote`. `serve` takes the agent directory from `--agent-dir`, else `$GENTLE_PI_AGENT_HOME`, else `$PI_CODING_AGENT_DIR`, else `$HOME/.pi/agent`, the same order the bridge uses; with none of them it refuses to start. The list carries session IDs and states only, never transcript content. It opens no inbound port and never asks for the registry passphrase: it only reads the registry, so there is no signer file.
 
 Run it after [`pair`](pair.md), in a terminal you keep open. To remove a phone while it runs, use [`revoke`](revoke.md): `serve` notices the change on its next check, closes the phone's connection and revokes its relay credential.
 
@@ -9,7 +11,8 @@ gentle-remote serve \
   --identity-file '<host-identity-file>' \
   --registry-file '<approved-device-registry>' \
   --relay-origin 'https://relay.example.com' \
-  --relay-token-file '<private-token-file>'
+  --relay-token-file '<private-token-file>' \
+  [--agent-dir '<gentle-shell-agent-dir>']
 ```
 
 The first line is `Serving paired phones for relay host <id> at registry head <counter> <digest-prefix>`. Check the head against what `pair` printed last. Startup stops with a non-zero exit and one static message if the origin is not a canonical HTTPS origin, the token file is not private (0600) or holds an expired token, the identity cannot be loaded, or the registry does not verify.

@@ -15,9 +15,11 @@ use gentle_remote_host::{
     pair_transport, revoke,
     serve::Serve,
     serve_run::{self, FileTokens, RelayLink},
+    sessions::BridgeSessions,
 };
 use gentle_remote_host_identity::HostIdentityStore;
 use gentle_remote_host_signer::{PassphraseSigner, Signer};
+use gentle_remote_shell_client::default_agent_dir;
 #[cfg(unix)]
 mod pair_terminal;
 use gentle_remote_host_trust::{StartCheck, StartError};
@@ -66,7 +68,8 @@ enum Command {
         app_cert_sha256: Vec<[u8; 32]>,
     },
     /// Serve paired phones in the foreground until Ctrl-C, SIGTERM or SIGHUP: reconnect to the
-    /// relay, admit only activated devices and answer `host.info`. There is no signer and no
+    /// relay, admit only activated devices and answer `host.info` and the read-only
+    /// `session.list` (every live Gentle Shell session on this Mac). There is no signer and no
     /// passphrase prompt; run `pair` first.
     Serve {
         /// Existing private host identity file.
@@ -82,6 +85,11 @@ enum Command {
         /// before every use, so replace it with a fresh token for the same host before it expires.
         #[arg(long)]
         relay_token_file: PathBuf,
+        /// Gentle Shell agent directory whose sessions `session.list` shows. Defaults to what the
+        /// session bridge uses: $GENTLE_PI_AGENT_HOME, else $PI_CODING_AGENT_DIR, else
+        /// $HOME/.pi/agent.
+        #[arg(long)]
+        agent_dir: Option<PathBuf>,
     },
     /// Remove a paired phone with one signed registry change, or list the paired phones with
     /// --list. Select a phone by fingerprint prefix (8 or more hex characters) or exact label.
@@ -231,19 +239,28 @@ async fn run_serve(
     registry_file: PathBuf,
     relay_origin: String,
     relay_token_file: PathBuf,
+    agent_dir: Option<PathBuf>,
     stop: &CancellationToken,
 ) -> Result<(), String> {
     check_origin(&relay_origin)?;
+    let agent_dir = agent_dir
+        .or_else(|| default_agent_dir(|name| std::env::var_os(name).map(PathBuf::from)))
+        .ok_or("could not find the agent directory; pass --agent-dir")?;
     let provider = Arc::new(FileTokens::open(&relay_token_file)?);
     let identity = HostIdentityStore::new(&identity_file)
         .load()
         .map_err(|_| "could not load host identity")?;
     let host = Arc::new(HostIdentity::from_keys(identity));
     let (lines, writer) = Lines::start();
-    let serve = Serve::open(registry_file, host.clone(), {
-        let lines = lines.clone();
-        move |event| lines.print(event.line())
-    })?;
+    let serve = Serve::open_with(
+        registry_file,
+        host.clone(),
+        Arc::new(BridgeSessions::new(agent_dir)),
+        {
+            let lines = lines.clone();
+            move |event| lines.print(event.line())
+        },
+    )?;
     let (counter, digest) = serve
         .head_summary()
         .ok_or("could not verify approved device registry")?;
@@ -348,6 +365,7 @@ async fn run(
             registry_file,
             relay_origin,
             relay_token_file,
+            agent_dir,
         } => {
             // A signal stops the loop and waits for it, then the command exits 0.
             past_commit_point.set(true);
@@ -356,6 +374,7 @@ async fn run(
                 registry_file,
                 relay_origin,
                 relay_token_file,
+                agent_dir,
                 stop,
             )
             .await;
