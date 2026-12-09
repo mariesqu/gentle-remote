@@ -15,6 +15,10 @@ npx expo prebuild --platform android
 
 Use `pnpm start --localhost` for the debug client's JS bundle. With an ARM64 emulator running and selected in adb, install `android/app/build/outputs/apk/debug/app-debug.apk`, run `adb reverse tcp:8081 tcp:8081`, and open the local Metro project from the dev launcher. Read the result with `adb logcat -d -s ReactNativeJS`. The debug client is not the offline distribution build. Generated `android/` is ignored because Expo prebuild regenerates it from the app config.
 
+While any paired Mac is connecting, reconnecting or connected, the app runs an Android foreground service (type `specialUse`) with an ongoing notification, `Connected to your Mac` or `Reconnecting to your Mac`, fixed text with no session content. It keeps the relay connection alive while the phone is locked and works in release builds; Android 13+ asks for the notification permission once, and without it the notice shows only in the Task Manager.
+
+The attended reconnect run on the Galaxy A22 (lock, cellular, Doze, revoke) is in [`docs/runbooks/reconnect.md`](../../docs/runbooks/reconnect.md).
+
 Behind a TLS-inspecting proxy, Gradle downloads can fail with PKIX errors. Build a truststore from your JDK `cacerts` plus the proxy's root or intermediate certificate, keep it inside the ignored `android/.gradle-user`, and point to it with `systemProp.javax.net.ssl.trustStore` (and `systemProp.javax.net.ssl.trustStorePassword`) in `android/.gradle-user/gradle.properties`, using `GRADLE_USER_HOME` set to that directory. If the generated `android/` is stale (for example after a config plugin change such as the minSdk), re-run `npx expo prebuild --platform android`.
 
 ## Android Keystore self-check (debug builds only)
