@@ -33,6 +33,13 @@ const LOCK_WAIT: Duration = Duration::from_secs(3);
 /// A revoke that gets no answer this long is sent again at the next sweep.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
 
+/// The sidecar key of a phone: its approval-key fingerprint as text. `pair` records the relay
+/// device under it, and `serve` looks it up (renewal) and compares it with the registry
+/// (revocation), so every user of the sidecar builds the key here.
+pub fn sidecar_key(fingerprint: &gentle_remote_pairing::Fingerprint) -> String {
+    fingerprint.to_string()
+}
+
 /// The sidecar path for a registry file.
 pub fn beside(registry: &Path) -> PathBuf {
     let mut name = registry.as_os_str().to_owned();
