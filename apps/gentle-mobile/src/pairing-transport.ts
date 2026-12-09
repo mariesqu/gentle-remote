@@ -40,21 +40,26 @@ export type PairingSession = {
 }
 
 // A bounded queue keeps back-to-back events ordered while the reader works. Pairing keeps one frame
-// of lookahead; a connection that may be sent bursts passes its worst case. Past `capacity` it closes.
-export function socketInbox(socket: PairingSocket, capacity = 1) {
+// of lookahead; a connection that may be sent bursts passes its worst case. Past `capacity` frames or
+// `maxBytes` queued bytes it closes.
+const sizeOf = (data: unknown) => typeof data === 'string' ? data.length
+  : data instanceof ArrayBuffer || ArrayBuffer.isView(data) ? data.byteLength : 0
+
+export function socketInbox(socket: PairingSocket, capacity = 1, maxBytes = Infinity) {
   const opened = Symbol('opened')
   let closed: PairingError | undefined
   let orderly = false
-  const queued: { data: unknown; arrivedAt: number }[] = []
+  const queued: { data: unknown; arrivedAt: number; size: number }[] = []
+  let queuedBytes = 0
   let waiter: { timer: ReturnType<typeof setTimeout> | undefined; deadline: number | undefined; timeout: string; resolve: (data: unknown) => void; reject: (error: Error) => void } | undefined
   function close(error = new PairingError('Pairing connection closed'), drain = false) {
     if (closed) {
-      if (orderly && !drain) { orderly = false; closed = error; queued.length = 0 }
+      if (orderly && !drain) { orderly = false; closed = error; queued.length = 0; queuedBytes = 0 }
       return
     }
     closed = error
     orderly = drain
-    if (!orderly) queued.length = 0
+    if (!orderly) { queued.length = 0; queuedBytes = 0 }
     if (waiter) {
       clearTimeout(waiter.timer)
       waiter.reject(error)
@@ -72,8 +77,11 @@ export function socketInbox(socket: PairingSocket, capacity = 1) {
       const { resolve } = waiter
       waiter = undefined
       resolve(data)
-    } else if (queued.length < capacity) queued.push({ data, arrivedAt })
-    else close(new PairingError('Unexpected pairing frame'))
+    } else if (queued.length < capacity && queuedBytes + sizeOf(data) <= maxBytes) {
+      const size = sizeOf(data)
+      queued.push({ data, arrivedAt, size })
+      queuedBytes += size
+    } else close(new PairingError('Unexpected pairing frame'))
   }
   socket.onopen = () => push(opened)
   socket.onmessage = event => push(event.data)
@@ -87,6 +95,7 @@ export function socketInbox(socket: PairingSocket, capacity = 1) {
     async next(deadline: number | undefined, timeout: string) {
       const first = queued.shift()
       if (first) {
+        queuedBytes -= first.size
         if (deadline !== undefined && first.arrivedAt > deadline) throw new PairingError(timeout)
         return first.data
       }
@@ -103,8 +112,8 @@ export function socketInbox(socket: PairingSocket, capacity = 1) {
   }
 }
 
-function parseJson(value: unknown, message: string): unknown {
-  if (typeof value === 'string' && value.length <= MAX_FRAME) {
+function parseJson(value: unknown, message: string, limit = MAX_FRAME): unknown {
+  if (typeof value === 'string' && value.length <= limit) {
     try { return JSON.parse(value) } catch { /* only report the stage */ }
   }
   throw new PairingError(message)
@@ -119,6 +128,10 @@ export type ChannelParams = {
   createSocket?: Options['createSocket']
   /** Frames the inbox may hold while the reader is busy (default 1). */
   capacity?: number
+  /** Total bytes the inbox may hold while the reader is busy (default unbounded: pairing holds one frame). */
+  maxQueuedBytes?: number
+  /** Largest sealed frame and plaintext accepted from the host (default `MAX_FRAME`, pairing's). */
+  maxFrame?: number
 }
 
 /** Dial the relay, authenticate with the credential and finish the Orca E2EE v2 initiator handshake
@@ -128,7 +141,8 @@ export async function openChannel(params: ChannelParams) {
   try {
     const url = relayConnectWebSocketUrl(params.cellUrl, params.relayHostId)
     const socket = params.createSocket ? params.createSocket(url) : new WebSocket(url)
-    const inbox = wire = socketInbox(socket, params.capacity)
+    const inbox = wire = socketInbox(socket, params.capacity, params.maxQueuedBytes)
+    const limit = params.maxFrame ?? MAX_FRAME
     socket.binaryType = 'arraybuffer'
     const next = () => inbox.next(params.deadline, params.timeout)
     const session = MobileE2EEV2ClientSession.create({
@@ -146,9 +160,9 @@ export async function openChannel(params: ChannelParams) {
         ? await websocketPayloadToUint8(raw) : null
       // A frame already handed to a waiting receive stays valid even if a non-1000 close follows it.
       if (!delivered) inbox.check(true)
-      const plaintext = bytes && bytes.length <= MAX_FRAME ? session.openBinary(bytes) : null
+      const plaintext = bytes && bytes.length <= limit ? session.openBinary(bytes) : null
       if (!plaintext) throw new PairingError('Invalid encrypted pairing frame')
-      return parseJson(new TextDecoder('utf-8', { fatal: true }).decode(plaintext), 'Invalid pairing JSON')
+      return parseJson(new TextDecoder('utf-8', { fatal: true }).decode(plaintext), 'Invalid pairing JSON', limit)
     }
 
     if (await next() !== inbox.opened) throw new PairingError('Expected pairing socket open')
