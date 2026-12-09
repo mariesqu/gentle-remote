@@ -1,4 +1,4 @@
-//! `gentle-remote-issuer`: keygen | rotate | serve | mint.
+//! `gentle-remote-issuer`: keygen | rotate | enrol | revoke | list | serve | mint.
 use std::{
     net::SocketAddr,
     path::PathBuf,
@@ -8,7 +8,8 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use gentle_remote_issuer::{
-    DEFAULT_ACTIVATE_DELAY_SECS, DEFAULT_TTL_SECS, IssuerError, KeyStore, MintRequest, serve,
+    DEFAULT_ACTIVATE_DELAY_SECS, DEFAULT_TTL_SECS, EnrolStatus, IssuerError, KeyStore, MintRequest,
+    serve,
 };
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -40,6 +41,36 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_ACTIVATE_DELAY_SECS)]
         activate_delay_secs: u64,
     },
+    /// Enrol a host credential key for exactly one identity (prints its keyid).
+    Enrol {
+        /// base64url SEC1 uncompressed P-256 public key.
+        #[arg(long)]
+        pubkey: String,
+        #[arg(long)]
+        sub: String,
+        #[arg(long)]
+        prof: String,
+        #[arg(long)]
+        org: Option<String>,
+        /// Write `--host-id=...` with the `=`: an id can start with `-`.
+        #[arg(long)]
+        host_id: String,
+    },
+    /// Drop revoked records (their key ids stay refused). Needs --older-than-days or --all.
+    #[command(group(clap::ArgGroup::new("age").required(true).args(["older_than_days", "all"])))]
+    Prune {
+        #[arg(long)]
+        older_than_days: Option<u64>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stop an enrolled key minting (idempotent).
+    Revoke {
+        #[arg(long)]
+        keyid: String,
+    },
+    /// List enrolled keys: keyid, status, sub, prof, org, host id, created (never the public key).
+    List,
     /// Serve /jwks.json (loopback by default).
     Serve {
         #[arg(long, default_value = "127.0.0.1:18081")]
@@ -77,6 +108,45 @@ async fn run(cli: Cli) -> Result<(), IssuerError> {
         } => {
             let r = store.rotate(now(), activate_delay_secs)?;
             println!("rotated kid={} active_from={}", r.kid, r.active_from);
+        }
+        Command::Enrol {
+            pubkey,
+            sub,
+            prof,
+            org,
+            host_id,
+        } => {
+            let who = MintRequest {
+                sub,
+                prof,
+                org,
+                relay_host_id: host_id,
+            };
+            println!("enrolled keyid={}", store.enrol(&pubkey, &who, now())?);
+        }
+        Command::Prune {
+            older_than_days,
+            all: _,
+        } => {
+            let age = older_than_days.map_or(0, |d| d.saturating_mul(86_400));
+            println!("pruned {}", store.prune(age, now())?);
+        }
+        Command::Revoke { keyid } => {
+            store.revoke(&keyid, now())?;
+            println!("revoked keyid={keyid}");
+        }
+        Command::List => {
+            for e in store.list()? {
+                let status = match e.status {
+                    EnrolStatus::Active => "active",
+                    EnrolStatus::Revoked => "revoked",
+                };
+                let org = e.org.as_deref().unwrap_or("-");
+                println!(
+                    "{}\t{status}\t{}\t{}\t{org}\t{}\t{}",
+                    e.keyid, e.sub, e.prof, e.relay_host_id, e.created
+                );
+            }
         }
         Command::Mint {
             sub,
