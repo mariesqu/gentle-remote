@@ -334,12 +334,13 @@ fn a_write_past_the_size_cap_is_refused_and_prune_recovers() {
         let seed = keyids.len() as u8 + 1;
         match ks.enrol(&pubkey(seed), &who("a"), 1) {
             Ok(k) => keyids.push(k),
-            Err(e) => break invalid(Err::<(), _>(e)),
+            Err(IssuerError::EnrolFull(limit)) => break IssuerError::EnrolFull(limit).to_string(),
+            Err(e) => panic!("{e:?}"),
         }
     };
     assert_eq!(
         msg,
-        "enrolment file would exceed 1 MiB; remove revoked records"
+        "enrolment file would exceed 2500 bytes; remove revoked records"
     );
     assert!(keyids.len() >= 2);
     let size = std::fs::metadata(enrol_path(&dir)).unwrap().len();
@@ -392,7 +393,7 @@ fn an_oversized_file_is_too_large_not_corrupt_and_is_never_served() {
         ks.enrolments(&EnrolCache::default()).map(drop),
     ] {
         let e = r.unwrap_err();
-        assert!(matches!(e, IssuerError::EnrolTooLarge(_)), "{e:?}");
+        assert!(matches!(e, IssuerError::EnrolTooLarge(..)), "{e:?}");
         assert!(e.to_string().contains("too large"), "{e}");
     }
     big.truncate(MAX_ENROL_FILE_BYTES as usize);
@@ -408,7 +409,7 @@ fn a_file_that_turns_corrupt_after_a_good_read_is_an_error_every_time_never_stal
     assert_eq!(ks.enrolments(&cache).unwrap().len(), 1);
     let path = enrol_path(&dir);
     let good = std::fs::read(&path).unwrap();
-    std::fs::write(&path, br#"{"version":2,"hosts":[]}"#).unwrap();
+    std::fs::write(&path, br#"{"version":3,"hosts":[]}"#).unwrap();
     for _ in 0..2 {
         assert!(matches!(
             ks.enrolments(&cache),
@@ -470,4 +471,52 @@ fn cli_prune_needs_exactly_one_selector_and_reports_the_count() {
     let all = run(&["prune", "--all"]);
     assert_eq!(String::from_utf8(all.stdout).unwrap().trim(), "pruned 1");
     assert!(String::from_utf8(run(&["list"]).stdout).unwrap().is_empty());
+}
+
+const V1_FILE: &str = r#"{"version":1,"hosts":[{"keyid":"K","pubkey":"P","sub":"a","prof":"p","relay_host_id":"GutExPD1wgwE4-X9","status":"revoked","created":5}]}"#;
+
+fn version_of(dir: &tempfile::TempDir) -> u64 {
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(enrol_path(dir)).unwrap()).unwrap();
+    v["version"].as_u64().unwrap()
+}
+
+fn write_private(path: &std::path::Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn a_version_1_file_reads_and_is_upgraded_to_version_2_on_the_next_change() {
+    let (dir, ks) = store();
+    write_private(&enrol_path(&dir), V1_FILE.as_bytes());
+    let all = ks.list().unwrap();
+    assert_eq!(
+        (all.len(), all[0].revoked_at, all[0].status),
+        (1, None, EnrolStatus::Revoked)
+    );
+    assert_eq!(ks.enrolments(&EnrolCache::default()).unwrap().len(), 1);
+    assert_eq!(version_of(&dir), 1, "reading changes nothing");
+    ks.enrol(&pubkey(1), &who("a"), 9).unwrap();
+    assert_eq!(version_of(&dir), 2);
+    assert_eq!(ks.list().unwrap().len(), 2);
+    // Pruning the upgraded file keeps tombstones in a version 2 file.
+    assert_eq!(ks.prune(0, 100).unwrap(), 1);
+    assert_eq!(version_of(&dir), 2);
+}
+
+#[test]
+fn a_version_3_file_is_refused_everywhere() {
+    let (dir, ks) = store();
+    write_private(&enrol_path(&dir), br#"{"version":3,"hosts":[]}"#);
+    assert!(matches!(ks.list(), Err(IssuerError::Corrupt(_))));
+    assert!(matches!(
+        ks.enrolments(&EnrolCache::default()),
+        Err(IssuerError::Corrupt(_))
+    ));
+    assert!(matches!(
+        ks.enrol(&pubkey(1), &who("a"), 1),
+        Err(IssuerError::Corrupt(_))
+    ));
+    assert!(matches!(ks.prune(0, 1), Err(IssuerError::Corrupt(_))));
 }

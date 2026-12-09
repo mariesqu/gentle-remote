@@ -3,13 +3,17 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_issuer::{
     EnrolStatus, Enrolment,
     mint_auth::{
-        GLOBAL_BURST, HOST_BURST, HOST_REFILL_SECS, MintError, MintGate, MonoClock,
-        NONCE_PER_KEY_CAP, NONCE_TTL_SECS, NonceCache, RateLimiter, SKEW_SECS, SignedHeaders,
+        Clocks, GLOBAL_BURST, HOST_BURST, HOST_REFILL_SECS, MintError, MintGate, NONCE_PER_KEY_CAP,
+        NONCE_TTL_SECS, NonceCache, RateLimiter, SKEW_SECS, SignedHeaders, Stamp, SystemClocks,
         authenticate, canonical_message, keyid_of,
     },
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use serde_json::Value;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::SeqCst},
+};
 
 const NOW: u64 = 1_700_000_000;
 const NONCE: [u8; 16] = [7; 16];
@@ -224,16 +228,61 @@ fn a_high_s_signature_is_refused_even_though_it_verifies_mathematically() {
     assert_eq!(bad.headers().err(), Some(MintError::Unauthorized));
 }
 
+fn st(n: u64) -> Stamp {
+    Stamp { mono: n, wall: n }
+}
+
 #[test]
 fn nonces_replay_expire_and_saturate_without_evicting_live_ones() {
     let mut c = NonceCache::new(2, 2, NONCE_TTL_SECS);
-    assert_eq!(c.insert("k", b"n1", 100), Ok(()));
-    assert_eq!(c.insert("k", b"n1", 101), Err(MintError::Unauthorized));
-    assert_eq!(c.insert("other", b"n1", 101), Ok(()), "scoped per key");
-    assert_eq!(c.insert("k", b"n2", 102), Err(MintError::RateLimited));
-    assert_eq!(c.insert("k", b"n1", 102), Err(MintError::Unauthorized));
-    assert_eq!(c.insert("k", b"n2", 100 + NONCE_TTL_SECS), Ok(()));
-    assert_eq!(c.insert("k", b"n1", 101 + NONCE_TTL_SECS), Ok(()));
+    assert_eq!(c.insert("k", b"n1", st(100), 100), Ok(()));
+    assert_eq!(
+        c.insert("k", b"n1", st(101), 101),
+        Err(MintError::Unauthorized)
+    );
+    assert_eq!(
+        c.insert("other", b"n1", st(101), 101),
+        Ok(()),
+        "scoped per key"
+    );
+    assert_eq!(
+        c.insert("k", b"n2", st(102), 102),
+        Err(MintError::RateLimited)
+    );
+    assert_eq!(
+        c.insert("k", b"n1", st(102), 102),
+        Err(MintError::Unauthorized)
+    );
+    assert_eq!(c.insert("k", b"n2", st(100 + NONCE_TTL_SECS), 250), Ok(()));
+    assert_eq!(c.insert("k", b"n1", st(101 + NONCE_TTL_SECS), 251), Ok(()));
+}
+
+#[test]
+fn a_nonce_outlives_its_monotonic_ttl_while_its_timestamp_could_still_pass_skew() {
+    // Per-key cap 2. Both nonces carry timestamp 1000, so they must be kept until wall > 1060.
+    let mut c = NonceCache::new(10, 2, NONCE_TTL_SECS);
+    let at = |mono, wall| Stamp { mono, wall };
+    c.insert("k", b"a", at(0, 1000), 1000).unwrap();
+    c.insert("k", b"b", at(0, 1000), 1000).unwrap();
+    // The wall clock stepped back: 10 000 monotonic seconds later it reads 900.
+    let later = at(10_000, 900);
+    assert_eq!(
+        c.check_unseen("k", b"a", later),
+        Err(MintError::Unauthorized)
+    );
+    // They still count toward the caps, and a full cache refuses instead of evicting.
+    assert_eq!(c.has_room("k", later), Err(MintError::RateLimited));
+    assert_eq!(c.insert("k", b"c", later, 900), Err(MintError::RateLimited));
+    assert_eq!(
+        c.check_unseen("k", b"a", later),
+        Err(MintError::Unauthorized),
+        "not evicted"
+    );
+    assert_eq!(c.has_room("other", later), Ok(()));
+    // Once the wall clock is past timestamp + skew they go.
+    let released = at(10_001, 1000 + SKEW_SECS + 1);
+    assert_eq!(c.check_unseen("k", b"a", released), Ok(()));
+    assert_eq!(c.has_room("k", released), Ok(()));
 }
 
 #[test]
@@ -276,75 +325,114 @@ fn the_global_cap_limits_all_hosts_and_a_denied_host_does_not_spend_it() {
     }
 }
 
-/// Admits `r` at wall time `NOW` and monotonic second `mono`.
-fn admit(
-    gate: &mut MintGate,
-    r: &Req,
-    store: &[Enrolment],
-    mono: u64,
-) -> Result<String, MintError> {
-    gate.admit(&r.headers()?, &r.body, store, NOW, mono)
+/// Clocks a test moves by hand.
+#[derive(Clone)]
+struct Fake(Arc<[AtomicU64; 2]>);
+
+impl Fake {
+    fn set(&self, wall: u64, mono: u64) {
+        self.0[0].store(wall, SeqCst);
+        self.0[1].store(mono, SeqCst);
+    }
+}
+
+impl Clocks for Fake {
+    fn wall(&self) -> u64 {
+        self.0[0].load(SeqCst)
+    }
+    fn mono(&self) -> u64 {
+        self.0[1].load(SeqCst)
+    }
+}
+
+fn gate() -> (MintGate<Fake>, Fake) {
+    let clock = Fake(Arc::new([AtomicU64::new(NOW), AtomicU64::new(0)]));
+    (MintGate::with_clocks(clock.clone()), clock)
+}
+
+fn admit(g: &mut MintGate<Fake>, r: &Req, store: &[Enrolment]) -> Result<String, MintError> {
+    g.admit(&r.headers()?, &r.body, store)
         .map(|e| e.keyid.clone())
+}
+
+fn nreq(seed: u8, ts: u64, n: u8) -> Req {
+    req(seed, ts, &[n; 16], b"")
 }
 
 #[test]
 fn the_gate_spends_nonces_and_limits_only_for_authenticated_requests() {
-    let mut gate = MintGate::new();
+    let (mut g, _) = gate();
     let store = active();
     let mut bad = req(1, NOW, &NONCE, b"");
     bad.sig = sign(&key(2), &bad.keyid, NOW, &NONCE, b"");
     for _ in 0..(HOST_BURST + 2) {
-        assert_eq!(admit(&mut gate, &bad, &store, 0), UNAUTH);
+        assert_eq!(admit(&mut g, &bad, &store), UNAUTH);
     }
     let good = req(1, NOW, &NONCE, b"");
-    assert!(admit(&mut gate, &good, &store, 0).is_ok());
-    assert_eq!(admit(&mut gate, &good, &store, 0), UNAUTH, "replay");
+    assert!(admit(&mut g, &good, &store).is_ok());
+    assert_eq!(admit(&mut g, &good, &store), UNAUTH, "replay");
     for i in 1..HOST_BURST {
-        assert!(admit(&mut gate, &req(1, NOW, &[i as u8; 16], b""), &store, 0).is_ok());
+        assert!(admit(&mut g, &nreq(1, NOW, i as u8), &store).is_ok());
     }
-    let r = req(1, NOW, &[99; 16], b"");
-    assert_eq!(admit(&mut gate, &r, &store, 0), Err(MintError::RateLimited));
+    let r = nreq(1, NOW, 99);
+    assert_eq!(admit(&mut g, &r, &store), Err(MintError::RateLimited));
     let revoked = vec![enrolment(1, EnrolStatus::Revoked)];
-    assert_eq!(admit(&mut gate, &r, &revoked, 0), UNAUTH);
+    assert_eq!(admit(&mut g, &r, &revoked), UNAUTH);
 }
 
 #[test]
 fn a_rate_limited_request_never_occupies_a_nonce_slot() {
-    let mut gate = MintGate::new();
+    let (mut g, clock) = gate();
     let store = active();
     for i in 0..HOST_BURST {
-        admit(&mut gate, &req(1, NOW, &[i as u8; 16], b""), &store, 0).unwrap();
+        admit(&mut g, &nreq(1, NOW, i as u8), &store).unwrap();
     }
-    let flooded = req(1, NOW, &[200; 16], b"");
+    let flooded = nreq(1, NOW, 200);
     for _ in 0..20 {
-        assert_eq!(
-            admit(&mut gate, &flooded, &store, 0),
-            Err(MintError::RateLimited)
-        );
+        assert_eq!(admit(&mut g, &flooded, &store), Err(MintError::RateLimited));
     }
-    // Had any attempt stored the nonce, this would now be a replay.
-    assert!(admit(&mut gate, &flooded, &store, HOST_REFILL_SECS).is_ok());
+    clock.set(NOW, HOST_REFILL_SECS);
+    assert!(admit(&mut g, &flooded, &store).is_ok(), "no slot was taken");
 }
 
 #[test]
 fn a_replay_spends_no_rate_limit_token() {
-    let mut gate = MintGate::new();
+    let (mut g, _) = gate();
     let store = active();
-    let first = req(1, NOW, &[1; 16], b"");
-    admit(&mut gate, &first, &store, 0).unwrap();
+    let first = nreq(1, NOW, 1);
+    admit(&mut g, &first, &store).unwrap();
     for _ in 0..30 {
-        assert_eq!(admit(&mut gate, &first, &store, 0), UNAUTH);
+        assert_eq!(admit(&mut g, &first, &store), UNAUTH);
     }
     for i in 2..=HOST_BURST {
-        assert!(
-            admit(&mut gate, &req(1, NOW, &[i as u8; 16], b""), &store, 0).is_ok(),
-            "{i}"
+        assert!(admit(&mut g, &nreq(1, NOW, i as u8), &store).is_ok(), "{i}");
+    }
+    assert_eq!(
+        admit(&mut g, &nreq(1, NOW, 99), &store),
+        Err(MintError::RateLimited)
+    );
+}
+
+#[test]
+fn a_saturated_nonce_cache_refuses_without_spending_a_token() {
+    let clock = Fake(Arc::new([AtomicU64::new(NOW), AtomicU64::new(0)]));
+    let mut g = MintGate::with_parts(clock.clone(), NonceCache::new(2, 2, NONCE_TTL_SECS));
+    let store = active();
+    admit(&mut g, &nreq(1, NOW, 1), &store).unwrap();
+    admit(&mut g, &nreq(1, NOW, 2), &store).unwrap();
+    let host = &store[0].relay_host_id;
+    let left = g.host_tokens(host).unwrap();
+    assert_eq!(left, HOST_BURST - 2);
+    for i in 3..30 {
+        assert_eq!(
+            admit(&mut g, &nreq(1, NOW, i), &store),
+            Err(MintError::RateLimited)
         );
     }
-    let over = req(1, NOW, &[99; 16], b"");
     assert_eq!(
-        admit(&mut gate, &over, &store, 0),
-        Err(MintError::RateLimited)
+        g.host_tokens(host),
+        Some(left),
+        "429 from the cache spent nothing"
     );
 }
 
@@ -352,21 +440,25 @@ fn a_replay_spends_no_rate_limit_token() {
 fn one_key_can_hold_only_its_share_of_the_nonce_cache() {
     let mut c = NonceCache::new(NONCE_PER_KEY_CAP * 2 + 1, NONCE_PER_KEY_CAP, NONCE_TTL_SECS);
     for i in 0..NONCE_PER_KEY_CAP {
-        assert_eq!(c.insert("flood", &i.to_be_bytes(), 0), Ok(()));
+        assert_eq!(c.insert("flood", &i.to_be_bytes(), st(0), 0), Ok(()));
     }
-    assert_eq!(c.insert("flood", b"more", 0), Err(MintError::RateLimited));
     assert_eq!(
-        c.insert("other", b"n", 0),
+        c.insert("flood", b"more", st(0), 0),
+        Err(MintError::RateLimited)
+    );
+    assert_eq!(
+        c.insert("other", b"n", st(0), 0),
         Ok(()),
         "another key still has room"
     );
     assert_eq!(
-        c.check_unseen("flood", &0usize.to_be_bytes(), 1),
+        c.check_unseen("flood", &0usize.to_be_bytes(), st(1)),
         Err(MintError::Unauthorized)
     );
-    assert_eq!(c.check_unseen("flood", b"fresh", 1), Ok(()));
+    assert_eq!(c.check_unseen("flood", b"fresh", st(1)), Ok(()));
+    let after = st(NONCE_TTL_SECS + SKEW_SECS + 1);
     assert_eq!(
-        c.insert("flood", b"more", NONCE_TTL_SECS),
+        c.insert("flood", b"more", after, after.wall),
         Ok(()),
         "room returns on expiry"
     );
@@ -374,71 +466,75 @@ fn one_key_can_hold_only_its_share_of_the_nonce_cache() {
 
 #[test]
 fn a_host_that_floods_leaves_other_hosts_able_to_mint() {
-    let mut gate = MintGate::new();
+    let (mut g, _) = gate();
     let store = vec![
         enrolment(1, EnrolStatus::Active),
         enrolment(2, EnrolStatus::Active),
     ];
     let mut ok = 0;
     for i in 0..200u8 {
-        match admit(&mut gate, &req(1, NOW, &[i; 16], b""), &store, 0) {
+        match admit(&mut g, &nreq(1, NOW, i), &store) {
             Ok(_) => ok += 1,
             Err(e) => assert_eq!(e, MintError::RateLimited),
         }
     }
     assert_eq!(ok, HOST_BURST);
-    assert!(admit(&mut gate, &req(2, NOW, &[1; 16], b""), &store, 0).is_ok());
+    assert!(admit(&mut g, &nreq(2, NOW, 1), &store).is_ok());
+}
+
+#[test]
+fn a_captured_request_stays_refused_after_a_backward_wall_step_and_a_long_wait() {
+    let (mut g, clock) = gate();
+    let store = active();
+    let captured = nreq(1, NOW, 7);
+    clock.set(NOW + SKEW_SECS, 0); // admitted at the very end of its window
+    assert!(admit(&mut g, &captured, &store).is_ok());
+    // The wall clock steps back 90 s (the timestamp is acceptable again) and 150+ s pass.
+    clock.set(NOW + SKEW_SECS - 90, NONCE_TTL_SECS + 1);
+    assert_eq!(admit(&mut g, &captured, &store), UNAUTH, "replay");
+    // Once the wall clock is past timestamp + skew it can no longer pass the skew check at all.
+    clock.set(NOW + SKEW_SECS + 1, NONCE_TTL_SECS + 2);
+    assert_eq!(admit(&mut g, &captured, &store), UNAUTH);
 }
 
 #[test]
 fn a_backward_wall_clock_step_locks_nothing_out() {
-    let mut gate = MintGate::new();
+    let (mut g, clock) = gate();
     let store = active();
     for i in 0..HOST_BURST {
-        let r = req(1, NOW, &[i as u8; 16], b"");
-        gate.admit(&r.headers().unwrap(), &r.body, &store, NOW, 0)
-            .unwrap();
+        admit(&mut g, &nreq(1, NOW, i as u8), &store).unwrap();
     }
     // The wall clock jumps back 1000 s while the monotonic clock moves on 10 s.
     let back = NOW - 1000;
-    let r = req(1, back, &[50; 16], b"");
-    let h = r.headers().unwrap();
-    assert!(
-        gate.admit(&h, &r.body, &store, back, HOST_REFILL_SECS)
-            .is_ok()
-    );
-    let again = req(1, back, &[51; 16], b"");
-    let h = again.headers().unwrap();
+    clock.set(back, HOST_REFILL_SECS);
+    assert!(admit(&mut g, &nreq(1, back, 50), &store).is_ok());
     assert_eq!(
-        gate.admit(&h, &again.body, &store, back, HOST_REFILL_SECS)
-            .err(),
-        Some(MintError::RateLimited)
+        admit(&mut g, &nreq(1, back, 51), &store),
+        Err(MintError::RateLimited)
     );
-    assert!(
-        gate.admit(&h, &again.body, &store, back, 2 * HOST_REFILL_SECS)
-            .is_ok()
-    );
-    // And nonces expire on the monotonic clock whatever the wall clock did.
-    let old = req(1, back, &[0; 16], b"");
-    assert!(admit_at(&mut gate, &old, &store, back, NONCE_TTL_SECS + 1).is_ok());
-}
-
-fn admit_at(
-    g: &mut MintGate,
-    r: &Req,
-    s: &[Enrolment],
-    wall: u64,
-    mono: u64,
-) -> Result<String, MintError> {
-    g.admit(&r.headers()?, &r.body, s, wall, mono)
-        .map(|e| e.keyid.clone())
+    clock.set(back, 2 * HOST_REFILL_SECS);
+    assert!(admit(&mut g, &nreq(1, back, 51), &store).is_ok());
 }
 
 #[test]
-fn the_monotonic_clock_starts_near_zero_and_never_goes_back() {
-    let c = MonoClock::new();
-    let (a, b) = (c.secs(), c.secs());
+fn the_default_gate_uses_the_system_clocks() {
+    let c = SystemClocks::default();
+    let (a, b) = (c.mono(), c.mono());
     assert!(a <= 1 && b >= a);
+    let sys = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(c.wall().abs_diff(sys) <= 2);
+    // A request stamped with the real time passes a gate nobody gave a clock.
+    let mut gate = MintGate::new();
+    let r = req(1, sys, &NONCE, b"");
+    let h = r.headers().unwrap();
+    assert!(gate.admit(&h, &r.body, &active()).is_ok());
+    assert_eq!(
+        gate.admit(&h, &r.body, &active()).err(),
+        Some(MintError::Unauthorized)
+    );
 }
 
 #[test]

@@ -3,13 +3,14 @@
 //! A request carries a key id, a Unix timestamp, a nonce and an ECDSA P-256 signature over
 //! [`canonical_message`]. [`MintGate::admit`] is the whole decision: authenticate, then spend the
 //! nonce, then rate limit, so only a request that proves a valid key can fill the nonce cache or
-//! use up a host's bucket. Rate limited requests never store their nonce, and a replay never spends
-//! a token. Buckets and nonce expiry run on a monotonic clock ([`MonoClock`], whole seconds) so a
-//! wall clock step cannot lock anyone out; the wall clock is used only for the skew check. Every failure is one of three opaque [`MintError`]s; the caller maps
+//! use up a host's bucket. Rate limited requests never store their nonce, and a replay or a full
+//! nonce cache never spends a token. Buckets run on a monotonic clock ([`MonoClock`]) so a wall
+//! clock step cannot lock anyone out; the wall clock judges timestamps, and also keeps a nonce
+//! alive while its timestamp could still pass the skew check (see [`NonceCache`]). Every failure is one of three opaque [`MintError`]s; the caller maps
 //! them to a static 401, 429 or 500 and never says why.
 use std::{
-    collections::{HashMap, VecDeque},
-    time::Instant,
+    collections::{HashMap, HashSet, VecDeque},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -156,11 +157,27 @@ pub fn authenticate<'a>(
     Ok(e)
 }
 
+/// Both clocks at one instant: `mono` (whole monotonic seconds) times nonce lifetimes and buckets,
+/// `wall` (Unix seconds) judges request timestamps.
+#[derive(Debug, Clone, Copy)]
+pub struct Stamp {
+    pub mono: u64,
+    pub wall: u64,
+}
+
 /// Remembers nonces for a bounded time and number. A live nonce is never evicted: a full cache
 /// refuses new ones instead, which would otherwise open a replay window.
+///
+/// A nonce is kept until BOTH its monotonic TTL has passed and the wall clock is beyond its
+/// request timestamp plus [`SKEW_SECS`], because a wall clock stepped back can make an old
+/// timestamp acceptable again. A nonce kept that long still counts toward the global and per-key
+/// caps, so a full cache refuses (429) until the wall clock catches up; memory stays bounded.
+/// Expiry only looks at the oldest entry, so one entry held by a wall clock step holds the ones
+/// behind it too (they stay counted, never dropped early).
 pub struct NonceCache {
-    seen: HashMap<(String, Vec<u8>), u64>,
-    order: VecDeque<((String, Vec<u8>), u64)>,
+    seen: HashSet<(String, Vec<u8>)>,
+    /// Oldest first: `(id, monotonic expiry, last wall second its timestamp passes skew)`.
+    order: VecDeque<((String, Vec<u8>), u64, u64)>,
     per_key: HashMap<String, usize>,
     cap: usize,
     per_key_cap: usize,
@@ -176,7 +193,7 @@ impl Default for NonceCache {
 impl NonceCache {
     pub fn new(cap: usize, per_key_cap: usize, ttl_secs: u64) -> Self {
         Self {
-            seen: HashMap::new(),
+            seen: HashSet::new(),
             order: VecDeque::new(),
             per_key: HashMap::new(),
             cap,
@@ -185,12 +202,12 @@ impl NonceCache {
         }
     }
 
-    fn expire(&mut self, now: u64) {
-        while let Some((_, expires)) = self.order.front() {
-            if *expires > now {
+    fn expire(&mut self, at: Stamp) {
+        while let Some((_, mono_exp, wall_until)) = self.order.front() {
+            if *mono_exp > at.mono || *wall_until >= at.wall {
                 break;
             }
-            if let Some(((keyid, nonce), _)) = self.order.pop_front() {
+            if let Some(((keyid, nonce), _, _)) = self.order.pop_front() {
                 if let Some(n) = self.per_key.get_mut(&keyid) {
                     *n -= 1;
                     if *n == 0 {
@@ -203,27 +220,44 @@ impl NonceCache {
     }
 
     /// `Unauthorized` if `(keyid, nonce)` is still remembered; stores nothing.
-    pub fn check_unseen(&mut self, keyid: &str, nonce: &[u8], now: u64) -> Result<(), MintError> {
-        self.expire(now);
-        if self.seen.contains_key(&(keyid.to_owned(), nonce.to_vec())) {
+    pub fn check_unseen(&mut self, keyid: &str, nonce: &[u8], at: Stamp) -> Result<(), MintError> {
+        self.expire(at);
+        if self.seen.contains(&(keyid.to_owned(), nonce.to_vec())) {
             return Err(MintError::Unauthorized);
         }
         Ok(())
     }
 
-    /// Records `(keyid, nonce)` at `now`. A repeat that is still remembered is `Unauthorized`; a
-    /// full cache, or a key already holding its share, is `RateLimited`.
-    pub fn insert(&mut self, keyid: &str, nonce: &[u8], now: u64) -> Result<(), MintError> {
-        self.check_unseen(keyid, nonce, now)?;
+    /// `RateLimited` if the cache, or `keyid`'s share of it, is full; stores nothing.
+    pub fn has_room(&mut self, keyid: &str, at: Stamp) -> Result<(), MintError> {
+        self.expire(at);
         let held = self.per_key.get(keyid).copied().unwrap_or(0);
         if self.seen.len() >= self.cap || held >= self.per_key_cap {
             return Err(MintError::RateLimited);
         }
+        Ok(())
+    }
+
+    /// Records `(keyid, nonce)` for a request stamped `timestamp`. A repeat that is still
+    /// remembered is `Unauthorized`; a full cache, or a key already holding its share, is
+    /// `RateLimited`.
+    pub fn insert(
+        &mut self,
+        keyid: &str,
+        nonce: &[u8],
+        at: Stamp,
+        timestamp: u64,
+    ) -> Result<(), MintError> {
+        self.check_unseen(keyid, nonce, at)?;
+        self.has_room(keyid, at)?;
         let k = (keyid.to_owned(), nonce.to_vec());
         *self.per_key.entry(keyid.to_owned()).or_insert(0) += 1;
-        let expires = now.saturating_add(self.ttl);
-        self.seen.insert(k.clone(), expires);
-        self.order.push_back((k, expires));
+        self.seen.insert(k.clone());
+        self.order.push_back((
+            k,
+            at.mono.saturating_add(self.ttl),
+            timestamp.saturating_add(SKEW_SECS),
+        ));
         Ok(())
     }
 }
@@ -280,6 +314,11 @@ impl RateLimiter {
         }
     }
 
+    /// Tokens `host` had after its last check; `None` if it never made one.
+    pub fn tokens(&self, host: &str) -> Option<u32> {
+        self.hosts.get(host).map(|b| b.tokens)
+    }
+
     /// Spends one token for `host` and one global token. A host that is over its own limit does not
     /// spend a global token.
     pub fn check(&mut self, host: &str, now: u64) -> Result<(), MintError> {
@@ -320,34 +359,87 @@ impl MonoClock {
     }
 }
 
-/// Authentication, replay protection and rate limiting in the one order that is safe.
+/// The two clocks a gate reads. A gate owns its source, so a caller cannot hand it the wrong clock.
+pub trait Clocks {
+    /// Unix seconds; may step either way.
+    fn wall(&self) -> u64;
+    /// Monotonic seconds; never decreases.
+    fn mono(&self) -> u64;
+}
+
+/// The real clocks: `SystemTime` and a [`MonoClock`] started at creation.
 #[derive(Default)]
-pub struct MintGate {
+pub struct SystemClocks(MonoClock);
+
+impl Clocks for SystemClocks {
+    fn wall(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    fn mono(&self) -> u64 {
+        self.0.secs()
+    }
+}
+
+/// Authentication, replay protection and rate limiting in the one order that is safe.
+pub struct MintGate<C: Clocks = SystemClocks> {
+    clocks: C,
     nonces: NonceCache,
     limits: RateLimiter,
 }
 
+impl Default for MintGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MintGate {
+    /// A gate on the system clocks.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_clocks(SystemClocks::default())
+    }
+}
+
+impl<C: Clocks> MintGate<C> {
+    pub fn with_clocks(clocks: C) -> Self {
+        Self::with_parts(clocks, NonceCache::default())
     }
 
-    /// Admits one request at wall time `now` (skew check only) and monotonic second `mono`
-    /// (nonces and buckets). Order: authenticate, nonce not already seen, host bucket, global
-    /// bucket, store the nonce. The caller holds the gate behind a lock and mints a token for the
-    /// returned record only.
+    pub fn with_parts(clocks: C, nonces: NonceCache) -> Self {
+        Self {
+            clocks,
+            nonces,
+            limits: RateLimiter::new(),
+        }
+    }
+
+    /// Tokens `host` has left as of its last request (no refill applied); `None` if never seen.
+    pub fn host_tokens(&self, host: &str) -> Option<u32> {
+        self.limits.tokens(host)
+    }
+
+    /// Admits one request, reading the gate's own clocks. Order: authenticate, nonce not already
+    /// seen, cache has room, host bucket, global bucket, store the nonce, so no refusal after the
+    /// signature check costs a token or a slot. The caller holds the gate behind a lock and mints
+    /// a token for the returned record only.
     pub fn admit<'a>(
         &mut self,
         h: &SignedHeaders,
         body: &[u8],
         enrolments: &'a [Enrolment],
-        now: u64,
-        mono: u64,
     ) -> Result<&'a Enrolment, MintError> {
-        let e = authenticate(h, body, enrolments, now)?;
-        self.nonces.check_unseen(&h.keyid, &h.nonce, mono)?;
-        self.limits.check(&e.relay_host_id, mono)?;
-        self.nonces.insert(&h.keyid, &h.nonce, mono)?;
+        let at = Stamp {
+            mono: self.clocks.mono(),
+            wall: self.clocks.wall(),
+        };
+        let e = authenticate(h, body, enrolments, at.wall)?;
+        self.nonces.check_unseen(&h.keyid, &h.nonce, at)?;
+        self.nonces.has_room(&h.keyid, at)?;
+        self.limits.check(&e.relay_host_id, at.mono)?;
+        self.nonces.insert(&h.keyid, &h.nonce, at, h.timestamp)?;
         Ok(e)
     }
 }

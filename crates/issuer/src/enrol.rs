@@ -21,7 +21,10 @@ use crate::{
     IssuerError, KeyStore, MintRequest, mint_auth::keyid_of, store::Fingerprint, store::io_err,
 };
 
-const FILE_VERSION: u32 = 1;
+/// Version 2 added `revoked_at` and `tombstones`; version 1 files are read and rewritten as 2. A
+/// binary that only knows version 1 refuses a version 2 file instead of dropping its tombstones.
+const FILE_VERSION: u32 = 2;
+const OLDEST_READABLE_VERSION: u32 = 1;
 /// Largest enrolment file `serve` and the CLI will read, and the most `enrol` will write.
 pub const MAX_ENROL_FILE_BYTES: u64 = 1024 * 1024;
 /// What a later `revoke` adds to one record (`,"revoked_at":<u64>` and a longer status).
@@ -86,11 +89,14 @@ fn parse(
         .read_to_end(&mut buf)
         .map_err(|e| io_err(path, e))?;
     if buf.len() as u64 > limit {
-        return Err(IssuerError::EnrolTooLarge(path.display().to_string()));
+        return Err(IssuerError::EnrolTooLarge(
+            path.display().to_string(),
+            limit,
+        ));
     }
     let file: EnrolFile = serde_json::from_slice(&buf)
         .map_err(|_| IssuerError::Corrupt("not valid enrolment file json"))?;
-    if file.version != FILE_VERSION {
+    if !(OLDEST_READABLE_VERSION..=FILE_VERSION).contains(&file.version) {
         return Err(IssuerError::Corrupt("unsupported enrolment file version"));
     }
     Ok(file)
@@ -134,7 +140,8 @@ impl KeyStore {
         }
     }
 
-    fn write_enrol(&self, file: &EnrolFile) -> Result<(), IssuerError> {
+    fn write_enrol(&self, file: &mut EnrolFile) -> Result<(), IssuerError> {
+        file.version = FILE_VERSION;
         self.write_to(&self.enrol_path(), file)
     }
 
@@ -179,11 +186,9 @@ impl KeyStore {
         let size = serde_json::to_vec(&file).map_or(usize::MAX, |v| v.len());
         let active = file.hosts.len();
         if size.saturating_add(active * REVOKE_HEADROOM) as u64 > self.enrol_limit() {
-            return Err(IssuerError::InvalidRequest(
-                "enrolment file would exceed 1 MiB; remove revoked records",
-            ));
+            return Err(IssuerError::EnrolFull(self.enrol_limit()));
         }
-        self.write_enrol(&file)?;
+        self.write_enrol(&mut file)?;
         Ok(keyid)
     }
 
@@ -201,7 +206,7 @@ impl KeyStore {
         }
         host.status = EnrolStatus::Revoked;
         host.revoked_at = Some(now);
-        self.write_enrol(&file)
+        self.write_enrol(&mut file)
     }
 
     /// Drops revoked records revoked at least `min_age_secs` ago (0 drops all of them), keeping
@@ -218,7 +223,7 @@ impl KeyStore {
             return Ok(0);
         }
         file.tombstones.extend(drop.iter().map(|h| h.keyid.clone()));
-        self.write_enrol(&file)?;
+        self.write_enrol(&mut file)?;
         Ok(drop.len())
     }
 
