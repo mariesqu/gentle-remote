@@ -9,7 +9,7 @@
 //! alive while its timestamp could still pass the skew check (see [`NonceCache`]). Every failure is one of three opaque [`MintError`]s; the caller maps
 //! them to a static 401, 429 or 500 and never says why.
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -28,9 +28,13 @@ pub const SKEW_SECS: u64 = 60;
 /// A nonce is remembered for the whole window in which its timestamp could still be accepted.
 pub const NONCE_TTL_SECS: u64 = 2 * SKEW_SECS + 30;
 pub const NONCE_CACHE_CAP: usize = 8192;
-/// Most nonces one key can hold: what its bucket can admit within [`NONCE_TTL_SECS`].
+/// What the caller logs, once per throttle window, on [`MintError::CacheFull`]. Static: no key ids
+/// or header values.
+pub const CACHE_FULL_LOG: &str = "mint nonce cache full; refusing";
+/// Most nonces one key can hold: twice what its bucket can admit within [`NONCE_TTL_SECS`], the
+/// second half being room for nonces a backward wall clock step keeps held.
 pub const NONCE_PER_KEY_CAP: usize =
-    HOST_BURST as usize + (NONCE_TTL_SECS / HOST_REFILL_SECS) as usize + 1;
+    2 * (HOST_BURST as usize + (NONCE_TTL_SECS / HOST_REFILL_SECS) as usize + 1);
 pub const NONCE_MIN_BYTES: usize = 16;
 pub const NONCE_MAX_BYTES: usize = 32;
 /// Requests with a larger body are refused (413) before any of this runs.
@@ -48,8 +52,11 @@ const MAX_KEYID_LEN: usize = 64;
 pub enum MintError {
     /// 401: malformed, unknown key, revoked, stale, replayed or wrongly signed.
     Unauthorized,
-    /// 429: a rate limit or the nonce cache is full.
+    /// 429: a rate limit was hit.
     RateLimited,
+    /// 429 as well, but the nonce cache (or one key's share) is full: the caller logs
+    /// [`CACHE_FULL_LOG`], throttled, because it means a flood or a stuck wall clock.
+    CacheFull,
     /// 500: stored data is unusable. The caller logs the cause itself.
     Internal,
 }
@@ -171,14 +178,17 @@ pub struct Stamp {
 /// A nonce is kept until BOTH its monotonic TTL has passed and the wall clock is beyond its
 /// request timestamp plus [`SKEW_SECS`], because a wall clock stepped back can make an old
 /// timestamp acceptable again. A nonce kept that long still counts toward the global and per-key
-/// caps, so a full cache refuses (429) until the wall clock catches up; memory stays bounded.
-/// Expiry only looks at the oldest entry, so one entry held by a wall clock step holds the ones
-/// behind it too (they stay counted, never dropped early).
+/// caps, so a full cache refuses ([`MintError::CacheFull`]) until the wall clock catches up;
+/// memory stays bounded. Each entry expires on its own two conditions, not in insertion order, so
+/// one held entry never holds the newer ones behind it. Expiry is a full scan of the (at most
+/// [`NONCE_CACHE_CAP`]) entries, run at most once per distinct `(mono, wall)` second pair, which
+/// is about once a second under real clocks; between scans nothing is dropped early.
 pub struct NonceCache {
     seen: HashSet<(String, Vec<u8>)>,
-    /// Oldest first: `(id, monotonic expiry, last wall second its timestamp passes skew)`.
-    order: VecDeque<((String, Vec<u8>), u64, u64)>,
+    /// `(id, monotonic expiry, last wall second its timestamp passes skew)`.
+    entries: Vec<((String, Vec<u8>), u64, u64)>,
     per_key: HashMap<String, usize>,
+    scanned: Option<(u64, u64)>,
     cap: usize,
     per_key_cap: usize,
     ttl: u64,
@@ -194,8 +204,9 @@ impl NonceCache {
     pub fn new(cap: usize, per_key_cap: usize, ttl_secs: u64) -> Self {
         Self {
             seen: HashSet::new(),
-            order: VecDeque::new(),
+            entries: Vec::new(),
             per_key: HashMap::new(),
+            scanned: None,
             cap,
             per_key_cap,
             ttl: ttl_secs,
@@ -203,19 +214,23 @@ impl NonceCache {
     }
 
     fn expire(&mut self, at: Stamp) {
-        while let Some((_, mono_exp, wall_until)) = self.order.front() {
+        if self.scanned == Some((at.mono, at.wall)) {
+            return;
+        }
+        self.scanned = Some((at.mono, at.wall));
+        for entry in std::mem::take(&mut self.entries) {
+            let ((keyid, nonce), mono_exp, wall_until) = &entry;
             if *mono_exp > at.mono || *wall_until >= at.wall {
-                break;
+                self.entries.push(entry);
+                continue;
             }
-            if let Some(((keyid, nonce), _, _)) = self.order.pop_front() {
-                if let Some(n) = self.per_key.get_mut(&keyid) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.per_key.remove(&keyid);
-                    }
+            if let Some(n) = self.per_key.get_mut(keyid) {
+                *n -= 1;
+                if *n == 0 {
+                    self.per_key.remove(keyid);
                 }
-                self.seen.remove(&(keyid, nonce));
             }
+            self.seen.remove(&(keyid.clone(), nonce.clone()));
         }
     }
 
@@ -228,19 +243,19 @@ impl NonceCache {
         Ok(())
     }
 
-    /// `RateLimited` if the cache, or `keyid`'s share of it, is full; stores nothing.
+    /// `CacheFull` if the cache, or `keyid`'s share of it, is full; stores nothing.
     pub fn has_room(&mut self, keyid: &str, at: Stamp) -> Result<(), MintError> {
         self.expire(at);
         let held = self.per_key.get(keyid).copied().unwrap_or(0);
         if self.seen.len() >= self.cap || held >= self.per_key_cap {
-            return Err(MintError::RateLimited);
+            return Err(MintError::CacheFull);
         }
         Ok(())
     }
 
     /// Records `(keyid, nonce)` for a request stamped `timestamp`. A repeat that is still
     /// remembered is `Unauthorized`; a full cache, or a key already holding its share, is
-    /// `RateLimited`.
+    /// `CacheFull`.
     pub fn insert(
         &mut self,
         keyid: &str,
@@ -253,7 +268,7 @@ impl NonceCache {
         let k = (keyid.to_owned(), nonce.to_vec());
         *self.per_key.entry(keyid.to_owned()).or_insert(0) += 1;
         self.seen.insert(k.clone());
-        self.order.push_back((
+        self.entries.push((
             k,
             at.mono.saturating_add(self.ttl),
             timestamp.saturating_add(SKEW_SECS),

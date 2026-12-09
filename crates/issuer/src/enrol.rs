@@ -7,6 +7,14 @@
 //! (read and write); tombstones are 46 bytes each, so the cap bounds them too (about 22,000
 //! pruned keys, far beyond a self-hosted relay) and `enrol` refuses before the file outgrows it. Several active keys may share one `relayHostId`
 //! (rotation: enrol the new key, then revoke the old one).
+//!
+//! # Versions and rollback
+//! The file is versioned (currently 2; version 1 files are still read and rewritten as 2). A
+//! binary that does not know a file's version refuses it (`Corrupt`, fail closed) instead of
+//! guessing, so a downgrade can never silently drop tombstones. There is no downgrade path by
+//! design: no earlier release has an enrolment file (the version 1 layouts only ever existed on
+//! the unmerged development branch), so rolling back to a release without minting just stops
+//! reading the file, and it stays in place for a later upgrade.
 use std::{
     io::Read,
     path::PathBuf,

@@ -394,7 +394,7 @@ fn an_oversized_file_is_too_large_not_corrupt_and_is_never_served() {
     ] {
         let e = r.unwrap_err();
         assert!(matches!(e, IssuerError::EnrolTooLarge(..)), "{e:?}");
-        assert!(e.to_string().contains("too large"), "{e}");
+        assert!(e.to_string().contains("too large (over 1 MiB)"), "{e}");
     }
     big.truncate(MAX_ENROL_FILE_BYTES as usize);
     std::fs::write(&path, &big).unwrap();
@@ -519,4 +519,102 @@ fn a_version_3_file_is_refused_everywhere() {
         Err(IssuerError::Corrupt(_))
     ));
     assert!(matches!(ks.prune(0, 1), Err(IssuerError::Corrupt(_))));
+}
+
+#[test]
+fn limit_messages_use_readable_units() {
+    let mib = MAX_ENROL_FILE_BYTES;
+    let full = |n: u64| IssuerError::EnrolFull(n).to_string();
+    assert_eq!(
+        full(mib),
+        "enrolment file would exceed 1 MiB; remove revoked records"
+    );
+    assert_eq!(
+        full(2 * mib),
+        "enrolment file would exceed 2 MiB; remove revoked records"
+    );
+    assert_eq!(
+        full(2500),
+        "enrolment file would exceed 2500 bytes; remove revoked records"
+    );
+    assert_eq!(
+        full(mib + 1),
+        "enrolment file would exceed 1048577 bytes; remove revoked records"
+    );
+    assert_eq!(
+        full(0),
+        "enrolment file would exceed 0 bytes; remove revoked records"
+    );
+    let big = |n: u64| IssuerError::EnrolTooLarge("/x/key.json.enrol".into(), n).to_string();
+    assert_eq!(
+        big(mib),
+        "enrolment file /x/key.json.enrol is too large (over 1 MiB); remove revoked records with `prune`"
+    );
+    assert_eq!(
+        big(2500),
+        "enrolment file /x/key.json.enrol is too large (over 2500 bytes); remove revoked records with `prune`"
+    );
+}
+
+fn filled_enrol_file(target: usize) -> Vec<u8> {
+    let mut body = String::from(r#"{"version":2,"hosts":["#);
+    let mut i = 0;
+    while body.len() < target {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!(
+            r#"{{"keyid":"k{i:06}","pubkey":"P","sub":"{}","prof":"p","relay_host_id":"GutExPD1wgwE4-X9","status":"active","created":1}}"#,
+            "s".repeat(200)
+        ));
+        i += 1;
+    }
+    body.push_str("]}");
+    body.into_bytes()
+}
+
+#[test]
+fn cli_enrol_on_a_full_file_exits_nonzero_with_the_message_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key.json.enrol");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_gentle-remote-issuer"))
+            .env_clear()
+            .arg("--key-file")
+            .arg(dir.path().join("key.json"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let full = filled_enrol_file(MAX_ENROL_FILE_BYTES as usize - 40_000);
+    write_private(&path, &full);
+    let out = run(&[
+        "enrol",
+        "--pubkey",
+        &pubkey(1),
+        "--sub",
+        "a",
+        "--prof",
+        "p",
+        "--host-id",
+        "BBBBBBBBBBBBBBBB",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "error: enrolment file would exceed 1 MiB; remove revoked records\n"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), full);
+    // Over the cap the file is not read at all: list fails the same way, never as "corrupt".
+    let mut over = filled_enrol_file(MAX_ENROL_FILE_BYTES as usize);
+    over.resize(MAX_ENROL_FILE_BYTES as usize + 1, b' ');
+    write_private(&path, &over);
+    let out = run(&["list"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("is too large (over 1 MiB)") && !err.contains("corrupt"),
+        "{err}"
+    );
 }
