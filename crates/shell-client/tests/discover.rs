@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use common::{TempDir, accept_on, bind_in, event};
 use gentle_remote_shell_client::{
-    DirStatus, Limits, SessionState, SessionSummary, current_uid, default_agent_dir, discover_in,
-    scan_in, socket_dir,
+    DirStatus, Limits, SessionState, SessionSummary, checked_socket_dir, current_uid,
+    default_agent_dir, discover_in, scan_in, socket_dir,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
@@ -346,6 +346,59 @@ fn the_agent_directory_follows_the_bridge() {
 
 /// The same vectors, with the same expected paths, run against the bridge's own `socketDir`
 /// in `packages/gentle-remote-bridge/test/socket-path.test.ts`. Change both together.
+/// The bridge's `ensureOwnedBase` (with `verify`), over real directories: a fallback base must
+/// exist (symlinks followed), be a directory, be ours and not be writable by group or others;
+/// the first of TMPDIR, XDG_RUNTIME_DIR that passes is used. The same layout runs in
+/// `packages/gentle-remote-bridge/test/socket-path.test.ts`; change both together.
+#[test]
+fn an_unsafe_fallback_base_is_skipped_like_the_bridge_does() {
+    use std::os::unix::fs::PermissionsExt;
+    let agent = PathBuf::from(format!("/{}", "a".repeat(73)));
+    let fallback = |base: &Path| base.join("gentle-remote").join("63aa963111");
+    let root = TempDir::new();
+    let make = |name: &str, mode: u32| {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        dir
+    };
+    let (private, shared, sticky, group, plain) = (
+        make("private", 0o700),
+        make("shared", 0o777),
+        make("sticky", 0o1777),
+        make("group", 0o770),
+        make("plain", 0o755),
+    );
+    let file = root.path().join("file");
+    std::fs::write(&file, "x").unwrap();
+    let link = root.path().join("link");
+    symlink(&private, &link).unwrap();
+    let absent = root.path().join("absent");
+    let uid = current_uid();
+    let pick =
+        |tmp: &Path, xdg: &Path| checked_socket_dir(&agent, &[tmp.to_owned(), xdg.to_owned()], uid);
+    // A world-writable or group-writable TMPDIR is skipped for a private XDG_RUNTIME_DIR.
+    for unsafe_base in [&shared, &sticky, &group, &file, &absent, Path::new("rel")] {
+        assert_eq!(
+            pick(unsafe_base, &private),
+            fallback(&private),
+            "{unsafe_base:?}"
+        );
+    }
+    // A directory nobody else can write into is used, whoever may read it; so is a symlink to one.
+    assert_eq!(pick(&plain, &private), fallback(&plain));
+    assert_eq!(pick(&link, &plain), fallback(&link));
+    assert_eq!(pick(&private, &shared), fallback(&private));
+    // Nothing usable: the bridge refuses to start, so there is nothing to find; the primary
+    // directory is returned and is simply not there.
+    assert_eq!(pick(&shared, &sticky), agent.join("remote"));
+    assert_eq!(
+        checked_socket_dir(&agent, std::slice::from_ref(&private), uid + 1),
+        agent.join("remote"),
+        "a base owned by someone else"
+    );
+}
+
 #[test]
 fn the_socket_directory_matches_the_bridge_vectors() {
     let a72 = format!("/{}", "a".repeat(72));
