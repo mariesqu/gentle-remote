@@ -12,13 +12,26 @@
 //! only the two flags, never a path or title (`session.list` already carries those). Nothing here
 //! logs or formats a payload, and errors are reduced to a step without their text. The wire
 //! shape is provisional (EPIC-5 owns the final schema): see `docs/PROTOCOL.md`.
-use std::{future::Future, path::PathBuf, pin::Pin};
+use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 use gentle_remote_protocol::Hello;
 use gentle_remote_shell_client::{
     Client, Error, Item, Limits, current_uid, open_session, session_socket_dir,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::{
+    sync::mpsc::{self, error::TrySendError},
+    task::{AbortHandle, JoinSet},
+};
+
+/// Subscriptions one phone may hold at once; one more is refused as `busy`.
+pub const MAX_SUBSCRIPTIONS: usize = 4;
+/// Frames queued between a phone's feeds and its socket. A phone that falls this far behind
+/// gets a resync from a fresh snapshot instead of an ever longer queue.
+pub const QUEUE_FRAMES: usize = 256;
+/// Longest session ID accepted from a phone, like the list's.
+const MAX_ID_BYTES: usize = 128;
 
 /// What a phone already holds: the epoch and the last revision it applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +203,209 @@ pub fn resync_frame(session_id: &str, epoch: &str, revision: u64, snapshot: &Val
 /// `{event:"session.ended", ...}`: the session's bridge went away.
 pub fn ended_frame(session_id: &str) -> Value {
     json!({"event": "session.ended", "session_id": session_id})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscribeParams {
+    session_id: String,
+    since: Option<SinceParam>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SinceParam {
+    epoch: String,
+    revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnsubscribeParams {
+    session_id: String,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID_BYTES
+}
+
+/// A frame for one subscription: the session, the subscription's serial (so a frame of a
+/// subscription that was since replaced or removed is dropped) and the frame.
+type Pushed = (String, u64, Value);
+
+/// One phone's subscriptions: a task per session reads its feed into one bounded queue, and the
+/// connection writes what comes out of it. Dropping this aborts every task, which closes every
+/// feed, so a connection that ends for any reason (disconnect, revocation, reload) leaves no
+/// bridge connection behind.
+pub struct Subscriptions {
+    active: BTreeMap<String, (u64, AbortHandle)>,
+    tasks: JoinSet<()>,
+    serial: u64,
+    tx: mpsc::Sender<Pushed>,
+    rx: mpsc::Receiver<Pushed>,
+}
+
+impl Default for Subscriptions {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+        Self {
+            active: BTreeMap::new(),
+            tasks: JoinSet::new(),
+            serial: 0,
+            tx,
+            rx,
+        }
+    }
+}
+
+impl Subscriptions {
+    /// Whether the phone follows nothing (and so the idle deadline applies).
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    /// `session.subscribe`: the reply to send. The first frames are pushed after it, never before.
+    pub async fn subscribe(&mut self, feeds: &Arc<dyn SessionFeeds>, params: &Value) -> Value {
+        while self.tasks.try_join_next().is_some() {}
+        let Ok(SubscribeParams { session_id, since }) =
+            serde_json::from_value::<SubscribeParams>(params.clone())
+        else {
+            return json!({"error": "invalid"});
+        };
+        if !valid_id(&session_id) {
+            return json!({"error": "invalid"});
+        }
+        if !self.active.contains_key(&session_id) && self.active.len() >= MAX_SUBSCRIPTIONS {
+            return json!({"error": "busy"});
+        }
+        let since = since.map(|s| Since {
+            epoch: s.epoch,
+            revision: s.revision,
+        });
+        let Ok(feed) = feeds.open(&session_id, since).await else {
+            return json!({"error": "not_found"});
+        };
+        let position = feed.position().clone();
+        self.stop(&session_id);
+        self.serial += 1;
+        let handle = self.tasks.spawn(follow(
+            feeds.clone(),
+            session_id.clone(),
+            self.serial,
+            feed,
+            self.tx.clone(),
+        ));
+        self.active.insert(session_id, (self.serial, handle));
+        json!({"result": {"subscribed": true, "epoch": position.epoch,
+                         "revision": position.revision}})
+    }
+
+    /// `session.unsubscribe`: the reply to send. Queued frames of the session are dropped.
+    pub fn unsubscribe(&mut self, params: &Value) -> Value {
+        let Ok(UnsubscribeParams { session_id }) =
+            serde_json::from_value::<UnsubscribeParams>(params.clone())
+        else {
+            return json!({"error": "invalid"});
+        };
+        if self.stop(&session_id) {
+            json!({"result": {"unsubscribed": true}})
+        } else {
+            json!({"error": "not_found"})
+        }
+    }
+
+    fn stop(&mut self, session_id: &str) -> bool {
+        let Some((_, handle)) = self.active.remove(session_id) else {
+            return false;
+        };
+        handle.abort();
+        true
+    }
+
+    /// The next frame of a current subscription. A `session.ended` also ends the subscription.
+    /// Cancel safe.
+    pub async fn next_push(&mut self) -> Value {
+        loop {
+            // The sender lives in `self`, so the queue never closes.
+            let Some((session_id, serial, frame)) = self.rx.recv().await else {
+                return std::future::pending().await;
+            };
+            if self.active.get(&session_id).map(|(s, _)| *s) != Some(serial) {
+                continue;
+            }
+            if frame["event"] == "session.ended" {
+                self.active.remove(&session_id);
+            }
+            return frame;
+        }
+    }
+}
+
+/// Reads one feed into the queue. A full queue, or a bridge that changed under the feed, drops
+/// the feed (closing the bridge connection), waits for room, and starts again from a fresh
+/// snapshot, sent as one `session.resync`: nothing is buffered beyond the queue.
+async fn follow(
+    feeds: Arc<dyn SessionFeeds>,
+    session_id: String,
+    serial: u64,
+    mut feed: Box<dyn Feed>,
+    tx: mpsc::Sender<Pushed>,
+) {
+    let first = feed.position().clone();
+    if let Some(snapshot) = &first.snapshot {
+        let frame = resync_frame(&session_id, &first.epoch, first.revision, snapshot);
+        if tx.send((session_id.clone(), serial, frame)).await.is_err() {
+            return;
+        }
+    }
+    loop {
+        let frame = match feed.next().await {
+            Step::Event {
+                epoch,
+                revision,
+                payload,
+            } => Some(event_frame(&session_id, &epoch, revision, &payload)),
+            Step::Resync {
+                epoch,
+                revision,
+                snapshot,
+            } => Some(resync_frame(&session_id, &epoch, revision, &snapshot)),
+            Step::Reopen => None,
+            Step::Ended => {
+                let _ = tx
+                    .send((session_id.clone(), serial, ended_frame(&session_id)))
+                    .await;
+                return;
+            }
+        };
+        let behind = match frame {
+            Some(frame) => match tx.try_send((session_id.clone(), serial, frame)) {
+                Ok(()) => false,
+                Err(TrySendError::Full(_)) => true,
+                Err(TrySendError::Closed(_)) => return,
+            },
+            None => true,
+        };
+        if behind {
+            drop(feed);
+            let Ok(permit) = tx.reserve().await else {
+                return;
+            };
+            match feeds.open(&session_id, None).await {
+                Ok(fresh) => {
+                    let at = fresh.position().clone();
+                    let snapshot = at.snapshot.unwrap_or(Value::Null);
+                    let frame = resync_frame(&session_id, &at.epoch, at.revision, &snapshot);
+                    permit.send((session_id.clone(), serial, frame));
+                    feed = fresh;
+                }
+                Err(_) => {
+                    permit.send((session_id.clone(), serial, ended_frame(&session_id)));
+                    return;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
