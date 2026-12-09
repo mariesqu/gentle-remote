@@ -28,6 +28,8 @@
 //!
 //! All time inputs are explicit Unix seconds so behaviour is deterministic under test.
 
+mod enrol;
+pub mod mint_auth;
 mod server;
 mod store;
 
@@ -39,6 +41,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub use enrol::{EnrolCache, EnrolStatus, Enrolment};
 pub use server::{DRAIN_TIMEOUT, serve, serve_with_drain};
 pub use store::{KeyStore, Rotation};
 
