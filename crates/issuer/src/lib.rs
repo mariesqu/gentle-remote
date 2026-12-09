@@ -69,8 +69,12 @@ pub enum IssuerError {
     WrongOwner(String),
     #[error("key file {0} is not a regular file")]
     NotRegularFile(String),
-    #[error("enrolment file {0} is too large (over 1 MiB); remove revoked records with `prune`")]
-    EnrolTooLarge(String),
+    #[error(
+        "enrolment file {0} is too large (over {1} bytes); remove revoked records with `prune`"
+    )]
+    EnrolTooLarge(String, u64),
+    #[error("enrolment file would exceed {0} bytes; remove revoked records")]
+    EnrolFull(u64),
     #[error("key file is corrupt or unsupported: {0}")]
     Corrupt(&'static str),
     #[error(
