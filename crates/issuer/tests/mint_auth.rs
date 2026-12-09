@@ -3,9 +3,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gentle_remote_issuer::{
     EnrolStatus, Enrolment,
     mint_auth::{
-        Clocks, GLOBAL_BURST, HOST_BURST, HOST_REFILL_SECS, MintError, MintGate, NONCE_PER_KEY_CAP,
-        NONCE_TTL_SECS, NonceCache, RateLimiter, SKEW_SECS, SignedHeaders, Stamp, SystemClocks,
-        authenticate, canonical_message, keyid_of,
+        CACHE_FULL_LOG, Clocks, GLOBAL_BURST, HOST_BURST, HOST_REFILL_SECS, MintError, MintGate,
+        NONCE_PER_KEY_CAP, NONCE_TTL_SECS, NonceCache, RateLimiter, SKEW_SECS, SignedHeaders,
+        Stamp, SystemClocks, authenticate, canonical_message, keyid_of,
     },
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
@@ -247,7 +247,7 @@ fn nonces_replay_expire_and_saturate_without_evicting_live_ones() {
     );
     assert_eq!(
         c.insert("k", b"n2", st(102), 102),
-        Err(MintError::RateLimited)
+        Err(MintError::CacheFull)
     );
     assert_eq!(
         c.insert("k", b"n1", st(102), 102),
@@ -271,8 +271,8 @@ fn a_nonce_outlives_its_monotonic_ttl_while_its_timestamp_could_still_pass_skew(
         Err(MintError::Unauthorized)
     );
     // They still count toward the caps, and a full cache refuses instead of evicting.
-    assert_eq!(c.has_room("k", later), Err(MintError::RateLimited));
-    assert_eq!(c.insert("k", b"c", later, 900), Err(MintError::RateLimited));
+    assert_eq!(c.has_room("k", later), Err(MintError::CacheFull));
+    assert_eq!(c.insert("k", b"c", later, 900), Err(MintError::CacheFull));
     assert_eq!(
         c.check_unseen("k", b"a", later),
         Err(MintError::Unauthorized),
@@ -426,7 +426,7 @@ fn a_saturated_nonce_cache_refuses_without_spending_a_token() {
     for i in 3..30 {
         assert_eq!(
             admit(&mut g, &nreq(1, NOW, i), &store),
-            Err(MintError::RateLimited)
+            Err(MintError::CacheFull)
         );
     }
     assert_eq!(
@@ -444,7 +444,7 @@ fn one_key_can_hold_only_its_share_of_the_nonce_cache() {
     }
     assert_eq!(
         c.insert("flood", b"more", st(0), 0),
-        Err(MintError::RateLimited)
+        Err(MintError::CacheFull)
     );
     assert_eq!(
         c.insert("other", b"n", st(0), 0),
@@ -547,4 +547,67 @@ fn an_undecodable_stored_pubkey_is_internal_not_unauthorized() {
         };
         assert_eq!(check(&r, &[e], NOW), Err(MintError::Internal));
     }
+}
+
+#[test]
+fn entries_inserted_after_a_backward_step_expire_on_their_own_schedule() {
+    let at = |mono, wall| Stamp { mono, wall };
+    let mut c = NonceCache::new(100, 2, NONCE_TTL_SECS);
+    c.insert("k", b"old", at(0, 1000), 1000).unwrap(); // held until the wall clock passes 1060
+    c.insert("k", b"new", at(200, 900), 900).unwrap(); // the wall clock stepped back 100 s
+    let later = at(400, 961); // "new" has met both conditions, "old" has not
+    assert_eq!(c.check_unseen("k", b"new", later), Ok(()));
+    assert_eq!(
+        c.check_unseen("k", b"old", later),
+        Err(MintError::Unauthorized)
+    );
+    // Per-key counts are exact: only "old" counts, so exactly one more fits.
+    assert_eq!(c.insert("k", b"x", later, 961), Ok(()));
+    assert_eq!(c.insert("k", b"y", later, 961), Err(MintError::CacheFull));
+    // The wall clock catches up: "old" goes, "x" is still inside its monotonic TTL.
+    let caught = at(500, 1061);
+    assert_eq!(c.check_unseen("k", b"old", caught), Ok(()));
+    assert_eq!(
+        c.check_unseen("k", b"x", caught),
+        Err(MintError::Unauthorized)
+    );
+    // Fully recovered: both slots are free again.
+    let clear = at(600, 1100);
+    assert_eq!(c.insert("k", b"p", clear, 1100), Ok(()));
+    assert_eq!(c.insert("k", b"q", clear, 1100), Ok(()));
+    assert_eq!(c.insert("k", b"r", clear, 1100), Err(MintError::CacheFull));
+}
+
+#[test]
+fn a_host_minting_at_its_steady_rate_keeps_minting_through_a_backward_wall_step() {
+    let (mut g, clock) = gate();
+    let store = active();
+    let mut n = 0u16;
+    let mut mint = |g: &mut MintGate<Fake>, wall: u64, mono: u64| {
+        clock.set(wall, mono);
+        n += 1;
+        let nonce: Vec<u8> = n.to_be_bytes().repeat(8);
+        let r = req(1, wall, &nonce, b"");
+        admit(g, &r, &store).unwrap_or_else(|e| panic!("mono {mono}: {e:?}"));
+    };
+    for _ in 0..HOST_BURST {
+        mint(&mut g, NOW, 0);
+    }
+    for mono in (10..=140).step_by(10) {
+        mint(&mut g, NOW + mono, mono);
+    }
+    // Back 1000 s: every earlier nonce stays held, newer ones expire on their own schedule.
+    for mono in (150..=700).step_by(10) {
+        mint(&mut g, NOW - 1000 + (mono - 150), mono);
+    }
+    // The wall clock is long past every held timestamp: the gate has fully recovered.
+    for _ in 0..HOST_BURST {
+        mint(&mut g, NOW + 200, 5000);
+    }
+}
+
+#[test]
+fn a_full_cache_has_its_own_error_and_a_pinned_log_line() {
+    assert_eq!(CACHE_FULL_LOG, "mint nonce cache full; refusing");
+    assert_ne!(MintError::CacheFull, MintError::RateLimited);
 }
