@@ -7,7 +7,7 @@ type Paired = Pick<PairedRecord, 'conn' | 'host' | 'head' | 'state'>
 export type ManagerDeps = {
   loadRecords: () => Promise<Paired[]>
   createController: (record: Paired, hooks: { onState: (state: ControllerState) => void; onEvent: (event: ControllerEvent) => void }) => ReconnectController
-  service: ConnectionService & { dispose(): Promise<void> }
+  service: Pick<ConnectionService, 'update' | 'dispose'>
   /** Every controller event with the label of its Mac. */
   onEvent?: (label: string, event: ControllerEvent) => void
 }

@@ -3,11 +3,23 @@ import { test } from 'node:test'
 
 const { createConnectionService, CONNECTED_TEXT, RECONNECTING_TEXT, SERVICE_TITLE } = await import('../src/connection-service.ts')
 
+/** A fake native service: `running` can be flipped by the test (the system stopped it), and `foreground`
+ * false makes a start fail the way Android refuses one from the background. */
 function rig(overrides = {}) {
-  const r = { calls: [], logs: [], asked: 0 }
+  const r = { calls: [], logs: [], asked: 0, native: { running: false, foreground: true } }
   r.deps = {
-    start: (title, text) => { r.calls.push(['start', title, text]) },
-    stop: () => { r.calls.push(['stop']) },
+    start: (title, text) => {
+      if (!r.native.foreground) throw new Error('not allowed from the background')
+      r.native.running = true
+      r.calls.push(['start', title, text])
+    },
+    update: text => {
+      if (!r.native.running) return false
+      r.calls.push(['update', text])
+      return true
+    },
+    isRunning: () => r.native.running,
+    stop: () => { r.native.running = false; r.calls.push(['stop']) },
     requestPermission: async () => { r.asked++ },
     log: message => r.logs.push(message),
     ...overrides,
@@ -15,6 +27,7 @@ function rig(overrides = {}) {
   r.s = createConnectionService(r.deps)
   return r
 }
+const flush = () => new Promise(resolve => setImmediate(resolve))
 
 test('the notification text is fixed and names no session', () => {
   assert.equal(SERVICE_TITLE, 'Gentle Mobile')
@@ -37,15 +50,16 @@ test('the first live controller asks for the notification permission once and st
   assert.equal(r.asked, 1)
 })
 
-test('ready changes the text, an unchanged state does not start again', async () => {
+test('a text change updates the running notification and never starts the service again', async () => {
   const r = rig()
   await r.s.update(['connecting'])
   await r.s.update(['ready'])
   await r.s.update(['ready'])
   await r.s.update(['backoff', 'ready'])
-  assert.deepEqual(r.calls, [['start', SERVICE_TITLE, RECONNECTING_TEXT], ['start', SERVICE_TITLE, CONNECTED_TEXT]])
+  assert.deepEqual(r.calls, [['start', SERVICE_TITLE, RECONNECTING_TEXT], ['update', CONNECTED_TEXT]])
   await r.s.update(['backoff'])
-  assert.deepEqual(r.calls.at(-1), ['start', SERVICE_TITLE, RECONNECTING_TEXT], 'back to reconnecting')
+  assert.deepEqual(r.calls.at(-1), ['update', RECONNECTING_TEXT], 'back to reconnecting')
+  assert.equal(r.calls.filter(c => c[0] === 'start').length, 1)
 })
 
 test('the service keeps running through a backoff and stops once, when none is live', async () => {
@@ -71,12 +85,12 @@ test('the permission is asked only once across restarts, and a refusal does not 
 })
 
 test('a failed start is logged without its message and retried on the next change', async () => {
-  let fail = true
-  const r = rig({ start: (title, text) => { if (fail) throw new Error('secret detail'); r.calls.push(['start', title, text]) } })
+  const r = rig()
+  r.native.foreground = false
   await r.s.update(['ready'])
   assert.deepEqual(r.calls, [])
   assert.deepEqual(r.logs, ['connection service: start failed'])
-  fail = false
+  r.native.foreground = true
   await r.s.update(['ready', 'ready'])
   assert.deepEqual(r.calls, [['start', SERVICE_TITLE, CONNECTED_TEXT]])
 })
@@ -85,7 +99,7 @@ test('a stop that arrives while the permission is pending wins: the service neve
   let release
   const r = rig({ requestPermission: () => new Promise(resolve => { release = resolve }) })
   const first = r.s.update(['connecting'])
-  await new Promise(resolve => setImmediate(resolve))
+  await flush()
   const second = r.s.update(['stopped'])
   release()
   await Promise.all([first, second])
@@ -94,7 +108,7 @@ test('a stop that arrives while the permission is pending wins: the service neve
 
 test('a stop failure is logged and the next change tries again', async () => {
   let fail = true
-  const r = rig({ stop: () => { if (fail) throw new Error('x'); r.calls.push(['stop']) } })
+  const r = rig({ stop: () => { if (fail) throw new Error('x'); r.native.running = false; r.calls.push(['stop']) } })
   await r.s.update(['ready'])
   await r.s.update(['idle'])
   assert.deepEqual(r.logs, ['connection service: stop failed'])
@@ -110,4 +124,77 @@ test('dispose stops a running service and forgets the controllers', async () => 
   assert.deepEqual(r.calls.filter(c => c[0] === 'stop'), [['stop']])
   await r.s.dispose()
   assert.equal(r.calls.filter(c => c[0] === 'stop').length, 1, 'only when running')
+})
+
+test('a service the system stopped is started again at the next update', async () => {
+  const r = rig()
+  await r.s.update(['ready'])
+  r.native.running = false
+  await r.s.update(['ready'])
+  assert.deepEqual(r.calls, [['start', SERVICE_TITLE, CONNECTED_TEXT], ['start', SERVICE_TITLE, CONNECTED_TEXT]])
+})
+
+test('reconcile starts a dead service that is still wanted, and does nothing when all is as wanted', async () => {
+  const r = rig()
+  await r.s.update(['backoff'])
+  await r.s.reconcile()
+  assert.equal(r.calls.length, 1, 'running: nothing to do')
+  r.native.running = false
+  r.native.foreground = false
+  await r.s.reconcile()
+  assert.deepEqual(r.logs, ['connection service: start failed'], 'from the background the start is refused and logged')
+  r.native.foreground = true
+  await r.s.reconcile()
+  assert.deepEqual(r.calls.at(-1), ['start', SERVICE_TITLE, RECONNECTING_TEXT])
+  assert.equal(r.native.running, true)
+})
+
+test('a failed update (the service is not there) falls back to a start', async () => {
+  const r = rig()
+  await r.s.update(['connecting'])
+  r.deps.isRunning = () => true // the flag still says running, but the update finds no service
+  r.native.running = false
+  await r.s.update(['ready'])
+  assert.deepEqual(r.calls.at(-1), ['start', SERVICE_TITLE, CONNECTED_TEXT])
+})
+
+test('reconcile stops a stray service that nothing wants; with nothing running it does nothing', async () => {
+  const r = rig()
+  await r.s.reconcile()
+  assert.deepEqual(r.calls, [])
+  r.native.running = true
+  await r.s.reconcile()
+  assert.deepEqual(r.calls, [['stop']])
+})
+
+test('an unreadable running flag is treated as unknown and does not wedge anything', async () => {
+  const r = rig({ isRunning: () => { throw new Error('native gone') } })
+  await r.s.update(['connecting'])
+  await r.s.update(['ready'])
+  assert.deepEqual(r.calls, [['start', SERVICE_TITLE, RECONNECTING_TEXT], ['update', CONNECTED_TEXT]])
+  await r.s.update(['idle'])
+  assert.deepEqual(r.calls.at(-1), ['stop'])
+})
+
+test('a throwing permission request or log sink never wedges later updates', async () => {
+  const a = rig({ requestPermission: () => { throw new Error('sync throw') } })
+  await a.s.update(['ready'])
+  assert.deepEqual(a.calls, [['start', SERVICE_TITLE, CONNECTED_TEXT]])
+
+  const b = rig({ log: () => { throw new Error('log sink') } })
+  b.native.foreground = false
+  await b.s.update(['ready'])
+  b.native.foreground = true
+  await b.s.update(['ready', 'ready'])
+  assert.deepEqual(b.calls, [['start', SERVICE_TITLE, CONNECTED_TEXT]])
+  await b.s.update(['idle'])
+  assert.deepEqual(b.calls.at(-1), ['stop'])
+})
+
+test('a throwing update call falls back to a start', async () => {
+  const r = rig({ update: () => { throw new Error('boom') } })
+  await r.s.update(['connecting'])
+  await r.s.update(['ready'])
+  assert.deepEqual(r.calls, [['start', SERVICE_TITLE, RECONNECTING_TEXT], ['start', SERVICE_TITLE, CONNECTED_TEXT]])
+  assert.deepEqual(r.logs, [])
 })

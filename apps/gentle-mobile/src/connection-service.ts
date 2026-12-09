@@ -6,8 +6,13 @@ export const CONNECTED_TEXT = 'Connected to your Mac'
 export const RECONNECTING_TEXT = 'Reconnecting to your Mac'
 
 export type ConnectionServiceDeps = {
-  /** Start the service, or update its notification when it already runs. */
+  /** Start the service (`startForegroundService`). Android refuses this from the background. */
   start(title: string, text: string): void
+  /** Change the text of the running notification without starting anything. False when the service
+   * is not running, so the caller falls back to `start`. */
+  update(text: string): boolean
+  /** Whether the native service is running now (it can end without JS: the system, a swipe-away). */
+  isRunning(): boolean
   stop(): void
   /** Ask for the notification permission (Android 13+). The result is ignored: the service runs without it. */
   requestPermission?(): Promise<unknown>
@@ -17,6 +22,9 @@ export type ConnectionServiceDeps = {
 export type ConnectionService = {
   /** The state kinds of every controller. The service runs while any is connecting, backing off or ready. */
   update(kinds: readonly string[]): Promise<void>
+  /** Bring the native service in line with what is wanted (call when the app becomes active): a service
+   * that ended is started again, a stray one is stopped. */
+  reconcile(): Promise<void>
   dispose(): Promise<void>
 }
 
@@ -28,25 +36,41 @@ export function createConnectionService(deps: ConnectionServiceDeps): Connection
   let asked = false
   let chain: Promise<void> = Promise.resolve()
 
+  // A failing sink must never break the queue.
+  const log = (message: string) => { try { deps.log?.(message) } catch { /* ignore */ } }
+  const running = (): boolean | null => { try { return deps.isRunning() } catch { return null } }
+
   // The service starts while any controller is live (not only when ready): Android refuses to start a
   // foreground service from the background, so it must already run when a later reconnect succeeds.
-  // The text says which one it is.
+  // After that only the notification text changes (`update`), never a second start. Every pass first
+  // compares JS's idea with the native flag, so a service that ended by itself is noticed.
   async function apply() {
-    if (desired === applied) return
     if (desired !== null && !asked) {
       asked = true
-      await Promise.resolve(deps.requestPermission?.()).catch(() => undefined)
+      try { await deps.requestPermission?.() } catch { /* the service runs without the permission */ }
     }
     // The wanted state may have changed while the permission was pending.
     const want = desired
-    if (want === applied) return
+    const isRunning = running()
+    if (isRunning === false) applied = null
     if (want === null) {
-      try { deps.stop(); applied = null } catch { deps.log?.('connection service: stop failed') }
+      if (applied === null && isRunning !== true) return
+      try { deps.stop(); applied = null } catch { log('connection service: stop failed') }
       return
     }
-    try { deps.start(SERVICE_TITLE, want); applied = want } catch { deps.log?.('connection service: start failed') }
+    if (want === applied) return
+    try {
+      if (applied !== null) {
+        let updated = false
+        try { updated = deps.update(want) } catch { /* fall back to a start */ }
+        if (updated) { applied = want; return }
+      }
+      deps.start(SERVICE_TITLE, want)
+      applied = want
+    } catch { log('connection service: start failed') }
   }
-  const queue = () => (chain = chain.then(apply))
+  // Each link catches, so one failure never leaves every later update rejected.
+  const queue = () => (chain = chain.then(apply).catch(() => undefined))
 
   return {
     update(kinds) {
@@ -54,6 +78,7 @@ export function createConnectionService(deps: ConnectionServiceDeps): Connection
       desired = live.length === 0 ? null : live.includes('ready') ? CONNECTED_TEXT : RECONNECTING_TEXT
       return queue()
     },
+    reconcile: queue,
     dispose() {
       desired = null
       return queue()

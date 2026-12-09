@@ -4,7 +4,11 @@ import { CameraView, useCameraPermissions } from 'expo-camera'
 import { linkGate, oneShot, pairingLinkFrom } from './pairing-link'
 import { runSelfCheck } from './self-check'
 import { ReconnectDebug } from './ReconnectDebug'
-import type { Reconnect } from './reconnect-wiring'
+import { mountExclusive, newGate, type Reconnect } from './reconnect-core'
+
+// Reconnect instances never overlap (a StrictMode remount included): the next one starts only after the
+// previous one has finished disposing, so the native service is never stopped under a live instance.
+const reconnectGate = newGate()
 
 function PairingDebug({ ready, onPaired }: { ready: boolean | null; onPaired: () => void }) {
   const [code, setCode] = useState('')
@@ -106,14 +110,15 @@ export function App() {
   // the pending pairing keys are settled. It is loaded lazily so a native load failure cannot stop the app.
   useEffect(() => {
     if (pairingReady !== true) return
-    let live = true
-    let started: Reconnect | null = null
-    void import('./reconnect-wiring').then(({ startReconnect }) => {
-      if (!live) return
-      started = startReconnect()
-      setReconnect(started)
-    }, () => console.log('reconnect: could not start'))
-    return () => { live = false; started?.dispose() }
+    const unmount = mountExclusive(
+      reconnectGate,
+      () => import('./reconnect-wiring').then(({ startReconnect }) => startReconnect(), () => {
+        console.log('reconnect: could not start')
+        return null
+      }),
+      setReconnect,
+    )
+    return () => { unmount(); setReconnect(null) }
   }, [pairingReady])
   useEffect(() => {
     void import('./pairing-registration')

@@ -193,8 +193,20 @@ class GentleKeystoreModule : Module() {
     Function("startConnectionService") { title: String, text: String ->
       if (title.isEmpty() || title.length > 64 || text.isEmpty() || text.length > 120) fail(Failure.ERR_INVALID_ARGUMENT)
       val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
-      try { ConnectionService.start(context, title, text) } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
+      // Already running: only the text changes. A second startForegroundService is never sent.
+      try {
+        if (!ConnectionService.update(context, text)) ConnectionService.start(context, title, text)
+      } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
     }
+
+    // True when the running service's notification was updated; false when no service runs.
+    Function("updateConnectionService") { text: String ->
+      if (text.isEmpty() || text.length > 120) fail(Failure.ERR_INVALID_ARGUMENT)
+      val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
+      try { ConnectionService.update(context, text) } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
+    }
+
+    Function("isConnectionServiceRunning") { ConnectionService.running }
 
     Function("stopConnectionService") {
       val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
