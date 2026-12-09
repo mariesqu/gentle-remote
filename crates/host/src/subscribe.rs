@@ -12,7 +12,16 @@
 //! only the two flags, never a path or title (`session.list` already carries those). Nothing here
 //! logs or formats a payload, and errors are reduced to a step without their text. The wire
 //! shape is provisional (EPIC-5 owns the final schema): see `docs/PROTOCOL.md`.
-use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use gentle_remote_protocol::Hello;
 use gentle_remote_shell_client::{
@@ -27,9 +36,18 @@ use tokio::{
 
 /// Subscriptions one phone may hold at once; one more is refused as `busy`.
 pub const MAX_SUBSCRIPTIONS: usize = 4;
-/// Frames queued between a phone's feeds and its socket. A phone that falls this far behind
-/// gets a resync from a fresh snapshot instead of an ever longer queue.
+/// Frames queued between a phone's feeds and its socket, and the summed serialized size of
+/// them. Each subscription may use an equal share of both (a quarter), so one chatty session
+/// cannot push another into a resync. A subscription that falls behind its share gets a resync
+/// from a fresh snapshot instead of an ever longer queue.
 pub const QUEUE_FRAMES: usize = 256;
+pub const QUEUE_BYTES: usize = 8 << 20;
+/// The largest event frame forwarded. A larger one is sent as `session.event` with
+/// `"payload":null,"truncated":true`: its revision still counts, so the sequence has no gap and
+/// no resync (which could not bring the content back anyway) is needed.
+pub const MAX_EVENT_BYTES: usize = 1 << 20;
+const SHARE_FRAMES: usize = QUEUE_FRAMES / MAX_SUBSCRIPTIONS;
+const SHARE_BYTES: usize = QUEUE_BYTES / MAX_SUBSCRIPTIONS;
 /// Longest session ID accepted from a phone, like the list's.
 const MAX_ID_BYTES: usize = 128;
 
@@ -229,9 +247,74 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_BYTES
 }
 
+/// What one subscription has queued: frames and serialized bytes.
+#[derive(Default)]
+struct Share {
+    frames: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
 /// A frame for one subscription: the session, the subscription's serial (so a frame of a
-/// subscription that was since replaced or removed is dropped) and the frame.
-type Pushed = (String, u64, Value);
+/// subscription that was since replaced or removed is dropped), the frame, and its share with
+/// the cost counted against it (`None` for the few control frames, which wait for room instead).
+struct Pushed {
+    session_id: String,
+    serial: u64,
+    frame: Value,
+    share: Arc<Share>,
+    cost: Option<usize>,
+}
+
+/// One subscription's way into the queue.
+struct Lane {
+    session_id: String,
+    serial: u64,
+    share: Arc<Share>,
+    tx: mpsc::Sender<Pushed>,
+}
+
+enum Queued {
+    Yes,
+    /// Over this subscription's share (or the queue is full of stale frames).
+    Behind,
+    Closed,
+}
+
+impl Lane {
+    fn pushed(&self, frame: Value, cost: Option<usize>) -> Pushed {
+        Pushed {
+            session_id: self.session_id.clone(),
+            serial: self.serial,
+            frame,
+            share: self.share.clone(),
+            cost,
+        }
+    }
+
+    /// Queues `frame` if it fits this subscription's share; never waits.
+    fn enqueue(&self, frame: Value) -> Queued {
+        let cost = frame.to_string().len();
+        let share = &self.share;
+        if share.frames.load(Ordering::SeqCst) >= SHARE_FRAMES
+            || share.bytes.load(Ordering::SeqCst) + cost > SHARE_BYTES
+        {
+            return Queued::Behind;
+        }
+        share.frames.fetch_add(1, Ordering::SeqCst);
+        share.bytes.fetch_add(cost, Ordering::SeqCst);
+        match self.tx.try_send(self.pushed(frame, Some(cost))) {
+            Ok(()) => Queued::Yes,
+            Err(error) => {
+                share.frames.fetch_sub(1, Ordering::SeqCst);
+                share.bytes.fetch_sub(cost, Ordering::SeqCst);
+                match error {
+                    TrySendError::Full(_) => Queued::Behind,
+                    TrySendError::Closed(_) => Queued::Closed,
+                }
+            }
+        }
+    }
+}
 
 /// One phone's subscriptions: a task per session reads its feed into one bounded queue, and the
 /// connection writes what comes out of it. Dropping this aborts every task, which closes every
@@ -288,13 +371,13 @@ impl Subscriptions {
         let position = feed.position().clone();
         self.stop(&session_id);
         self.serial += 1;
-        let handle = self.tasks.spawn(follow(
-            feeds.clone(),
-            session_id.clone(),
-            self.serial,
-            feed,
-            self.tx.clone(),
-        ));
+        let lane = Lane {
+            session_id: session_id.clone(),
+            serial: self.serial,
+            share: Arc::default(),
+            tx: self.tx.clone(),
+        };
+        let handle = self.tasks.spawn(follow(feeds.clone(), lane, feed));
         self.active.insert(session_id, (self.serial, handle));
         json!({"result": {"subscribed": true, "epoch": position.epoch,
                          "revision": position.revision}})
@@ -327,34 +410,41 @@ impl Subscriptions {
     pub async fn next_push(&mut self) -> Value {
         loop {
             // The sender lives in `self`, so the queue never closes.
-            let Some((session_id, serial, frame)) = self.rx.recv().await else {
+            let Some(pushed) = self.rx.recv().await else {
                 return std::future::pending().await;
             };
-            if self.active.get(&session_id).map(|(s, _)| *s) != Some(serial) {
+            if let Some(cost) = pushed.cost {
+                pushed.share.frames.fetch_sub(1, Ordering::SeqCst);
+                pushed.share.bytes.fetch_sub(cost, Ordering::SeqCst);
+            }
+            let current = self.active.get(&pushed.session_id).map(|(s, _)| *s);
+            if current != Some(pushed.serial) {
                 continue;
             }
-            if frame["event"] == "session.ended" {
-                self.active.remove(&session_id);
+            if pushed.frame["event"] == "session.ended" {
+                self.active.remove(&pushed.session_id);
             }
-            return frame;
+            return pushed.frame;
         }
     }
 }
 
-/// Reads one feed into the queue. A full queue, or a bridge that changed under the feed, drops
-/// the feed (closing the bridge connection), waits for room, and starts again from a fresh
-/// snapshot, sent as one `session.resync`: nothing is buffered beyond the queue.
-async fn follow(
-    feeds: Arc<dyn SessionFeeds>,
-    session_id: String,
-    serial: u64,
-    mut feed: Box<dyn Feed>,
-    tx: mpsc::Sender<Pushed>,
-) {
+/// `{event:"session.event", ..., payload:null, truncated:true}`: an event over [`MAX_EVENT_BYTES`].
+fn truncated_frame(session_id: &str, epoch: &str, revision: u64) -> Value {
+    json!({"event": "session.event", "session_id": session_id, "epoch": epoch,
+           "revision": revision, "payload": null, "truncated": true})
+}
+
+/// Reads one feed into the queue. A subscription over its share of the queue, or a bridge that
+/// changed under the feed, drops the feed (closing the bridge connection), waits for room, and
+/// starts again from a fresh snapshot, sent as one `session.resync`: nothing is buffered beyond
+/// the queue, and only this subscription is touched.
+async fn follow(feeds: Arc<dyn SessionFeeds>, lane: Lane, mut feed: Box<dyn Feed>) {
+    let session_id = lane.session_id.clone();
     let first = feed.position().clone();
     if let Some(snapshot) = &first.snapshot {
         let frame = resync_frame(&session_id, &first.epoch, first.revision, snapshot);
-        if tx.send((session_id.clone(), serial, frame)).await.is_err() {
+        if lane.tx.send(lane.pushed(frame, None)).await.is_err() {
             return;
         }
     }
@@ -364,7 +454,14 @@ async fn follow(
                 epoch,
                 revision,
                 payload,
-            } => Some(event_frame(&session_id, &epoch, revision, &payload)),
+            } => {
+                let frame = event_frame(&session_id, &epoch, revision, &payload);
+                Some(if frame.to_string().len() > MAX_EVENT_BYTES {
+                    truncated_frame(&session_id, &epoch, revision)
+                } else {
+                    frame
+                })
+            }
             Step::Resync {
                 epoch,
                 revision,
@@ -372,23 +469,21 @@ async fn follow(
             } => Some(resync_frame(&session_id, &epoch, revision, &snapshot)),
             Step::Reopen => None,
             Step::Ended => {
-                let _ = tx
-                    .send((session_id.clone(), serial, ended_frame(&session_id)))
+                let _ = lane
+                    .tx
+                    .send(lane.pushed(ended_frame(&session_id), None))
                     .await;
                 return;
             }
         };
-        let behind = match frame {
-            Some(frame) => match tx.try_send((session_id.clone(), serial, frame)) {
-                Ok(()) => false,
-                Err(TrySendError::Full(_)) => true,
-                Err(TrySendError::Closed(_)) => return,
-            },
-            None => true,
+        let behind = match frame.map(|frame| lane.enqueue(frame)) {
+            Some(Queued::Yes) => false,
+            Some(Queued::Closed) => return,
+            Some(Queued::Behind) | None => true,
         };
         if behind {
             drop(feed);
-            let Ok(permit) = tx.reserve().await else {
+            let Ok(permit) = lane.tx.reserve().await else {
                 return;
             };
             match feeds.open(&session_id, None).await {
@@ -396,11 +491,11 @@ async fn follow(
                     let at = fresh.position().clone();
                     let snapshot = at.snapshot.unwrap_or(Value::Null);
                     let frame = resync_frame(&session_id, &at.epoch, at.revision, &snapshot);
-                    permit.send((session_id.clone(), serial, frame));
+                    permit.send(lane.pushed(frame, None));
                     feed = fresh;
                 }
                 Err(_) => {
-                    permit.send((session_id.clone(), serial, ended_frame(&session_id)));
+                    permit.send(lane.pushed(ended_frame(&session_id), None));
                     return;
                 }
             }
@@ -429,6 +524,16 @@ mod tests {
         id: &str,
         rev: u64,
         live: Vec<u64>,
+        replay: bool,
+    ) -> (tempfile::TempDir, tokio::task::JoinHandle<()>) {
+        fake_bridge_frames(id, rev, live.into_iter().map(event).collect(), replay)
+    }
+
+    /// `fake_bridge`, sending exactly these frames after the hellos.
+    fn fake_bridge_frames(
+        id: &str,
+        rev: u64,
+        live: Vec<Value>,
         replay: bool,
     ) -> (tempfile::TempDir, tokio::task::JoinHandle<()>) {
         // Short, so the socket path fits sun_path.
@@ -484,9 +589,9 @@ mod tests {
                 .write_all(hello(command["id"].as_str()).as_bytes())
                 .await
                 .unwrap();
-            for r in live {
+            for frame in live {
                 write
-                    .write_all(format!("{}\n", event(r)).as_bytes())
+                    .write_all(format!("{frame}\n").as_bytes())
                     .await
                     .unwrap();
             }
@@ -551,6 +656,19 @@ mod tests {
         }
         assert_eq!(feed.next().await, Step::Ended);
         bridge.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bridge_that_changes_epoch_under_the_feed_reopens_it_and_a_foreign_error_ends_it() {
+        let mut foreign = event(4);
+        foreign["epoch"] = json!("ffffffffffffffff");
+        let (dir, bridge) = fake_bridge_frames("live-1", 3, vec![event(4), foreign], false);
+        let mut feed = open(&dir, "live-1", None).await.unwrap();
+        assert!(matches!(feed.next().await, Step::Event { revision: 4, .. }));
+        assert_eq!(feed.next().await, Step::Reopen);
+        bridge.await.unwrap();
+        // The client has failed: the feed does not go on.
+        assert_eq!(feed.next().await, Step::Ended);
     }
 
     #[tokio::test]
