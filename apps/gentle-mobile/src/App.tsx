@@ -3,8 +3,14 @@ import { Button, Linking, Text, TextInput, View } from 'react-native'
 import { CameraView, useCameraPermissions } from 'expo-camera'
 import { linkGate, oneShot, pairingLinkFrom } from './pairing-link'
 import { runSelfCheck } from './self-check'
+import { ReconnectDebug } from './ReconnectDebug'
+import { mountExclusive, newGate, type Reconnect } from './reconnect-core'
 
-function PairingDebug({ ready }: { ready: boolean | null }) {
+// Reconnect instances never overlap (a StrictMode remount included): the next one starts only after the
+// previous one has finished disposing, so the native service is never stopped under a live instance.
+const reconnectGate = newGate()
+
+function PairingDebug({ ready, onPaired }: { ready: boolean | null; onPaired: () => void }) {
   const [code, setCode] = useState('')
   const [label, setLabel] = useState('')
   const [status, setStatus] = useState('')
@@ -52,7 +58,11 @@ function PairingDebug({ ready }: { ready: boolean | null }) {
     const registration = await import('./pairing-registration').catch(() => null)
     try {
       if (!registration) setStatus('Could not load pairing registration')
-      else setPaired((await registration.pairWithHost(code, label.trim(), setStatus)).outcome === 'activated')
+      else {
+        const activated = (await registration.pairWithHost(code, label.trim(), setStatus)).outcome === 'activated'
+        setPaired(activated)
+        if (activated) onPaired()
+      }
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not complete pairing')
     } finally {
@@ -95,6 +105,21 @@ export function App() {
   const [status, setStatus] = useState('Checking…')
   const [keystoreStatus, setKeystoreStatus] = useState('Checking…')
   const [pairingReady, setPairingReady] = useState<boolean | null>(null)
+  const [reconnect, setReconnect] = useState<Reconnect | null>(null)
+  // Reconnect (and the foreground service that keeps it alive while locked) runs in every build, once
+  // the pending pairing keys are settled. It is loaded lazily so a native load failure cannot stop the app.
+  useEffect(() => {
+    if (pairingReady !== true) return
+    const unmount = mountExclusive(
+      reconnectGate,
+      () => import('./reconnect-wiring').then(({ startReconnect }) => startReconnect(), () => {
+        console.log('reconnect: could not start')
+        return null
+      }),
+      setReconnect,
+    )
+    return () => { unmount(); setReconnect(null) }
+  }, [pairingReady])
   useEffect(() => {
     void import('./pairing-registration')
       .then(({ recoverPairingAliases }) => recoverPairingAliases())
@@ -119,7 +144,8 @@ export function App() {
           <Text accessibilityLiveRegion="polite">{keystoreStatus}</Text>
         </View>
       )}
-      {__DEV__ && <PairingDebug ready={pairingReady} />}
+      {__DEV__ && <PairingDebug ready={pairingReady} onPaired={() => void reconnect?.manager.refresh()} />}
+      {__DEV__ && reconnect && <ReconnectDebug reconnect={reconnect} />}
     </View>
   )
 }

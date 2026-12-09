@@ -184,6 +184,37 @@ class GentleKeystoreModule : Module() {
 
     Function("isDebuggable") { isDebuggable() }
 
+    // Keyguard state at this instant; null when the service is unavailable.
+    Function("isDeviceLocked") {
+      (appContext.reactContext?.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isDeviceLocked
+    }
+
+    // The title and text are shown as the permanent notification: short, fixed strings, never session content.
+    Function("startConnectionService") { title: String, text: String ->
+      if (title.isEmpty() || title.length > 64 || text.isEmpty() || text.length > 120) fail(Failure.ERR_INVALID_ARGUMENT)
+      val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
+      // Already running: only the text changes. A second startForegroundService is never sent.
+      try {
+        // The keep-alive headless task starts on this React context once the service is promoted.
+        ConnectionService.attach(context)
+        if (!ConnectionService.update(context, text)) ConnectionService.start(context, title, text)
+      } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
+    }
+
+    // True when the running service's notification was updated; false when no service runs.
+    Function("updateConnectionService") { text: String ->
+      if (text.isEmpty() || text.length > 120) fail(Failure.ERR_INVALID_ARGUMENT)
+      val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
+      try { ConnectionService.update(context, text) } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
+    }
+
+    Function("isConnectionServiceRunning") { ConnectionService.running }
+
+    Function("stopConnectionService") {
+      val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
+      try { ConnectionService.stop(context) } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
+    }
+
     AsyncFunction("generate") { profile: String, alias: String ->
       requireOrdinaryAlias(alias)
       withStore(alias) { store -> generate(store, profileFor(profile), alias) }

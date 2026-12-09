@@ -1,0 +1,316 @@
+import type { PairedRecord } from './pairing-registration'
+import type { PushFrame, Reconnected, SessionList } from './reconnect'
+import type { SessionHead, SessionOptions, SessionResult } from './reconnect-session'
+
+// Pure state machine: no React Native, timers are the global `setTimeout`, and every side effect
+// (`reconnect`, `clearRevoked`, `confirmPin`, the lock check) is injected, so it runs under node:test.
+
+const BASE_MS = 1000
+const MAX_MS = 30_000
+/** A connection that stayed ready this long counts as healthy: the next loss starts the backoff over. */
+const UP_RESET_MS = 30_000
+/** Back from the background after this long, the socket may be half-open (frozen process): dial afresh. */
+const REDIAL_AFTER_AWAY_MS = 30_000
+/** An AppState trigger never starts a dial sooner than this after the previous dial. */
+const MIN_DIAL_GAP_MS = 2000
+/** `relay_refused` is retried this many times; the next refusal means the credential is gone. */
+const MAX_REFUSAL_RETRIES = 3
+const PAIR_AGAIN = 'This phone must be paired again with the Mac.'
+
+export type Session = SessionList['sessions'][number]
+export type StopReason =
+  | { kind: 'revoked'; message: string }
+  | { kind: 'trust_list_changed'; code: string }
+  | { kind: 'needs_confirmation'; head: SessionHead; result: Extract<SessionResult, { kind: 'needs_confirmation' }> }
+  | { kind: 'repair_needed'; message: string }
+export type ControllerState =
+  | { kind: 'idle' }
+  | { kind: 'connecting'; attempt: number }
+  | { kind: 'backoff'; attempt: number; delayMs: number; nextAt: number }
+  | { kind: 'ready'; sessions: Session[]; unavailable?: boolean }
+  | { kind: 'stopped'; reason: StopReason }
+/** `reset`: a new attempt begins; drop every view of the previous connection. `push`: a host frame of
+ * generation `gen` (frames of an older generation are never emitted). `log`: one line, never any
+ * frame content, key, token or error text. */
+export type ControllerEvent =
+  | { type: 'reset'; gen: number }
+  | { type: 'push'; gen: number; frame: PushFrame }
+  | { type: 'log'; message: string }
+
+export type ControllerDeps = {
+  record: Pick<PairedRecord, 'conn' | 'host' | 'head' | 'state'>
+  reconnect: (record: ControllerDeps['record'], options: SessionOptions) => Promise<SessionResult>
+  clearRevoked: (conn: string) => Promise<boolean>
+  confirmPin: (conn: string, result: Extract<SessionResult, { kind: 'needs_confirmation' }>, digest: string) => Promise<SessionHead>
+  /** Keyguard state at the moment the reconnect authenticated; null or a throw logs `unknown`. */
+  isLocked?: () => Promise<boolean | null> | boolean | null
+  random?: () => number
+  now?: () => number
+  onState?: (state: ControllerState) => void
+  onEvent?: (event: ControllerEvent) => void
+}
+
+export type ReconnectController = {
+  readonly state: ControllerState
+  readonly followed: string | null
+  /** Idle only: begin dialling. */
+  start(): void
+  /** Cancel timers, close the connection and go idle. A dial in flight is closed when it finishes. */
+  stop(): void
+  /** `AppState` value: 'active' or 'background' (anything else is ignored). */
+  appState(value: string): void
+  /** Follow one session (null: none). Applied now when ready, and again after every reconnect. */
+  follow(sessionId: string | null): Promise<void>
+  refreshSessions(): Promise<void>
+  /** Revoked: clear the mark and dial once. False when not revoked or the mark could not be cleared. */
+  tryAgain(): Promise<boolean>
+  /** Needs confirmation: pin the digest the owner compared, then dial. False when refused (still stopped). */
+  confirm(digest: string): Promise<boolean>
+}
+
+type Attempt = { gen: number; conn: Reconnected | null; upAt: number | null; done: boolean; dialing: boolean }
+
+// Only fixed words reach the log: an error's own text could carry anything.
+function codeOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code
+  return typeof code === 'string' && /^[A-Za-z_]{1,40}$/.test(code) ? code : 'unexpected'
+}
+function detailOf(error: unknown): string {
+  const detail = (error as { detail?: unknown } | null)?.detail
+  return typeof detail === 'string' && /^[a-z_]{1,32}$/.test(detail) ? detail : 'error'
+}
+
+export function createReconnectController(deps: ControllerDeps): ReconnectController {
+  const random = deps.random ?? Math.random
+  const now = deps.now ?? (() => Date.now())
+  let state: ControllerState = { kind: 'idle' }
+  let gen = 0
+  let live: Attempt | null = null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let failures = 0
+  let refusals = 0
+  let followed: string | null = null
+  let appStateNow = 'unknown'
+  let backgroundedAt: number | null = null
+  let lastDialAt = -Infinity
+
+  const setState = (next: ControllerState) => { state = next; deps.onState?.(next) }
+  const log = (message: string) => deps.onEvent?.({ type: 'log', message })
+  const active = (a: Attempt) => a.gen === gen && !a.done
+  const clearTimer = () => { if (timer !== undefined) clearTimeout(timer); timer = undefined }
+
+  function backoff() {
+    const base = Math.min(MAX_MS, BASE_MS * 2 ** Math.min(failures, 20))
+    const delayMs = Math.min(MAX_MS, Math.round(base * (0.8 + 0.4 * random())))
+    const attempt = failures + 1
+    failures++
+    clearTimer()
+    setState({ kind: 'backoff', attempt, delayMs, nextAt: now() + delayMs })
+    timer = setTimeout(() => { timer = undefined; dial() }, delayMs)
+  }
+
+  function halt(reason: StopReason) {
+    clearTimer()
+    setState({ kind: 'stopped', reason })
+  }
+
+  /** The connection ended or failed after it was handed out: release it and back off. */
+  function drop(a: Attempt, error: unknown) {
+    if (!active(a)) return
+    a.done = true
+    a.conn?.close()
+    if (a.upAt !== null && now() - a.upAt >= UP_RESET_MS) failures = 0
+    log(`reconnect: connection lost (${codeOf(error)})`)
+    backoff()
+  }
+
+  /** A request failed on a live connection: the host's own refusal is logged, anything else drops it. */
+  function requestFailed(a: Attempt, error: unknown, what: string) {
+    if (codeOf(error) === 'host_error') log(`reconnect: ${what} refused (${detailOf(error)})`)
+    else drop(a, error)
+  }
+
+  function dial() {
+    clearTimer()
+    const a: Attempt = { gen: ++gen, conn: null, upAt: null, done: false, dialing: true }
+    live = a
+    lastDialAt = now()
+    setState({ kind: 'connecting', attempt: failures + 1 })
+    deps.onEvent?.({ type: 'reset', gen: a.gen })
+    // Seen in logcat while the phone is locked, this line at the backoff delays shows the JS timers run.
+    log(`reconnect: dial attempt=${failures + 1}`)
+    void run(a)
+  }
+
+  async function run(a: Attempt) {
+    let result: SessionResult
+    try {
+      result = await deps.reconnect(deps.record, {
+        // A close while the dial is still running is that dial's own failure, not a second event.
+        onClose: reason => { if (active(a) && !a.dialing) drop(a, reason) },
+        onPush: frame => { if (active(a)) deps.onEvent?.({ type: 'push', gen: a.gen, frame }) },
+      })
+    } catch (error) {
+      a.dialing = false
+      if (active(a)) failed(a, error)
+      return
+    }
+    a.dialing = false
+    if (!active(a)) {
+      if (result.kind === 'ready') result.conn.close()
+      return
+    }
+    switch (result.kind) {
+      case 'ready': return ready(a, result.conn)
+      case 'retry':
+        a.done = true
+        log(`reconnect: retry (${result.why})`)
+        return backoff()
+      case 'revoked':
+        a.done = true
+        return halt({ kind: 'revoked', message: result.message })
+      case 'trust_list_changed':
+        a.done = true
+        return halt({ kind: 'trust_list_changed', code: String(result.code) })
+      case 'needs_confirmation':
+        a.done = true
+        return halt({ kind: 'needs_confirmation', head: result.head, result })
+    }
+  }
+
+  function failed(a: Attempt, error: unknown) {
+    a.done = true
+    const code = codeOf(error)
+    if (code === 'repair_needed') return halt({ kind: 'repair_needed', message: PAIR_AGAIN })
+    refusals = code === 'relay_refused' ? refusals + 1 : 0
+    if (refusals > MAX_REFUSAL_RETRIES) return halt({ kind: 'repair_needed', message: PAIR_AGAIN })
+    log(`reconnect: dial failed (${code})`)
+    backoff()
+  }
+
+  async function ready(a: Attempt, conn: Reconnected) {
+    a.conn = conn
+    a.upAt = now()
+    refusals = 0
+    let locked = 'unknown'
+    try {
+      const value = await deps.isLocked?.()
+      if (typeof value === 'boolean') locked = String(value)
+    } catch { /* unknown */ }
+    if (!active(a)) return
+    log(`reconnect: authenticated locked=${locked}`)
+    log(`reconnect: detail appState=${appStateNow} attempt=${failures + 1}`)
+    let list: SessionList
+    try { list = await conn.sessionList() } catch (error) { return drop(a, error) }
+    if (!active(a)) return
+    setState({ kind: 'ready', sessions: list.sessions, ...(list.unavailable && { unavailable: true }) })
+    await subscribeFollowed(a, list.sessions)
+  }
+
+  // No `since`: the host answers with a fresh `session.resync`, so nothing from before the reconnect is trusted.
+  async function subscribeFollowed(a: Attempt, sessions: Session[]) {
+    const id = followed
+    if (id === null || !a.conn) return
+    if (!sessions.some(s => s.id === id)) {
+      followed = null
+      log('reconnect: followed session gone')
+      return
+    }
+    try { await a.conn.subscribe(id) } catch (error) { requestFailed(a, error, 'subscribe') }
+  }
+
+  async function follow(id: string | null) {
+    const previous = followed
+    followed = id
+    const a = live
+    if (!a || !active(a) || !a.conn || state.kind !== 'ready') return
+    if (previous !== null && previous !== id) {
+      try {
+        await a.conn.unsubscribe(previous)
+      } catch (error) {
+        // The host drops a subscription when it sends session.ended, so not_found means already unsubscribed.
+        const gone = codeOf(error) === 'host_error' && detailOf(error) === 'not_found'
+        if (!gone) return requestFailed(a, error, 'unsubscribe')
+      }
+    }
+    if (id !== null && active(a) && state.kind === 'ready') await subscribeFollowed(a, state.sessions)
+  }
+
+  async function refreshSessions() {
+    const a = live
+    if (!a || !active(a) || !a.conn || state.kind !== 'ready') return
+    let list: SessionList
+    try { list = await a.conn.sessionList() } catch (error) { return requestFailed(a, error, 'session list') }
+    if (active(a)) setState({ kind: 'ready', sessions: list.sessions, ...(list.unavailable && { unavailable: true }) })
+  }
+
+  function appState(value: string) {
+    appStateNow = value
+    if (value === 'background') {
+      backgroundedAt ??= now()
+      log('reconnect: appState=background')
+      return
+    }
+    if (value !== 'active') return
+    const wasAway = backgroundedAt !== null
+    const away = backgroundedAt === null ? 0 : now() - backgroundedAt
+    backgroundedAt = null
+    log(`reconnect: appState=active away=${Math.round(away / 1000)}s`)
+    const a = live
+    if (state.kind === 'backoff') {
+      if (now() - lastDialAt >= MIN_DIAL_GAP_MS) dial()
+    } else if (wasAway && state.kind === 'ready' && a && active(a) && a.conn) {
+      if (away >= REDIAL_AFTER_AWAY_MS) {
+        a.done = true
+        a.conn.close()
+        failures = 0
+        dial()
+      } else {
+        a.conn.hostInfo().then(() => undefined, error => drop(a, error))
+      }
+    }
+  }
+
+  return {
+    get state() { return state },
+    get followed() { return followed },
+    start() {
+      if (state.kind !== 'idle') return
+      failures = 0
+      refusals = 0
+      dial()
+    },
+    stop() {
+      gen++
+      clearTimer()
+      if (live) { live.done = true; live.conn?.close(); live = null }
+      setState({ kind: 'idle' })
+    },
+    appState,
+    follow,
+    refreshSessions,
+    async tryAgain() {
+      const conn = deps.record.conn
+      if (!conn || state.kind !== 'stopped' || state.reason.kind !== 'revoked') return false
+      const cleared = await deps.clearRevoked(conn).catch(() => false)
+      if (!cleared || state.kind !== 'stopped') return false
+      failures = 0
+      refusals = 0
+      dial()
+      return true
+    },
+    async confirm(digest: string) {
+      const conn = deps.record.conn
+      if (!conn || state.kind !== 'stopped' || state.reason.kind !== 'needs_confirmation') return false
+      try { await deps.confirmPin(conn, state.reason.result, digest) } catch (error) {
+        log(`reconnect: confirmation refused (${codeOf(error)})`)
+        return false
+      }
+      if (state.kind !== 'stopped') return false
+      failures = 0
+      refusals = 0
+      dial()
+      return true
+    },
+  }
+}

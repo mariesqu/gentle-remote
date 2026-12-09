@@ -1,1 +1,20 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- The connection service (ConnectionService.kt): a foreground service of type specialUse that keeps
+       the relay connection alive while the phone is locked. FOREGROUND_SERVICE_SPECIAL_USE is a normal
+       permission, granted at install. POST_NOTIFICATIONS is asked at runtime on Android 13+; without it
+       the service still runs and its notice shows only in the Task Manager. -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+  <application>
+    <service
+      android:name="expo.modules.gentlekeystore.ConnectionService"
+      android:exported="false"
+      android:foregroundServiceType="specialUse">
+      <property
+        android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="Holds the app's outbound end-to-end encrypted connection to the user's own Mac through a relay while the phone is locked" />
+    </service>
+  </application>
+</manifest>
