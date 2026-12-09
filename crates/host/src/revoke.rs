@@ -19,9 +19,7 @@ pub struct Phone {
     /// 16 groups of four hex characters.
     fingerprint: String,
     level: &'static str,
-    /// Raw label, as the phone sent it; never printed.
-    raw_label: String,
-    /// Terminal-safe rendering of the label.
+    /// Terminal-safe rendering of the label: all the operator ever sees, so all that matches.
     label: String,
 }
 
@@ -32,10 +30,6 @@ impl Phone {
             "{}  {}  {} (unverified label)",
             self.fingerprint, self.level, self.label
         )
-    }
-
-    pub fn fingerprint(&self) -> &str {
-        &self.fingerprint
     }
 
     fn question(&self) -> String {
@@ -62,7 +56,6 @@ pub fn phones(registry: &Path) -> Result<(Vec<Phone>, Head), &'static str> {
                     ClaimedSecurityLevel::TrustedEnvironment => "TEE",
                     ClaimedSecurityLevel::StrongBox => "StrongBox",
                 },
-                raw_label: device.label.as_str().to_owned(),
                 label: device.label.display(),
             }
         })
@@ -91,9 +84,7 @@ pub fn select<'a>(phones: &'a [Phone], selector: &str) -> Result<&'a Phone, Stri
     let found: Vec<&Phone> = phones
         .iter()
         .filter(|p| {
-            (by_key && p.fingerprint.replace(' ', "").starts_with(&compact))
-                || p.raw_label == selector
-                || p.label == selector
+            (by_key && p.fingerprint.replace(' ', "").starts_with(&compact)) || p.label == selector
         })
         .collect();
     match found.as_slice() {
@@ -120,10 +111,15 @@ pub fn commit(
     let applied = writer
         .apply_if_head_equals(Change::Revoke(phone.key.clone()), head, permit)
         .map_err(commit_message)?;
+    verify_reload(registry, applied.head.digest())
+}
+
+/// After the commit: the registry must still verify and still be at the head just written.
+fn verify_reload(registry: &Path, applied: &[u8; 32]) -> Result<(u64, String), &'static str> {
     let reloaded = load(registry).map_err(
         |_| "revocation committed but reload failed; check the registry before re-running revoke",
     )?;
-    if reloaded.head.digest() != applied.head.digest() {
+    if reloaded.head.digest() != applied {
         return Err(
             "revocation committed but head changed; check the registry before re-running revoke",
         );
@@ -164,12 +160,13 @@ pub fn revoke(
         return Err("registry changed while it was being read; re-run revoke".into());
     }
     let phone = select(&phones, selector)?;
-    let warn = |out: &mut dyn Write, text: &str| {
+    // Success output stays on stdout; a write failure is reported, never ignored.
+    let say = |out: &mut dyn Write, text: &str| {
         out.write_all(text.as_bytes())
-            .map_err(|_| "could not print to the terminal".to_owned())
+            .map_err(|_| "could not print to the terminal")
     };
     if phones.len() == 1 {
-        warn(out, "No phones will be paired after this.\n")?;
+        say(out, "No phones will be paired after this.\n")?;
     }
     match confirm(&phone.question()) {
         Ok(true) => {}
@@ -182,7 +179,7 @@ pub fn revoke(
         _ => "could not unlock registry signer",
     })?;
     let (counter, digest) = commit(registry, &unlocked, phone, head, permit)?;
-    warn(
+    say(
         out,
         &format!(
             "Committed registry head: {counter} {}\nRevoked. A running serve closes its connection and the relay credential within a few seconds; otherwise the next serve start revokes the relay credential.\n",
@@ -204,7 +201,6 @@ mod tests {
             key: ApprovalKey::from_sec1(&key).unwrap(),
             fingerprint: fingerprint.into(),
             level: "TEE",
-            raw_label: label.into(),
             label: label.into(),
         }
     }
@@ -235,6 +231,65 @@ mod tests {
             assert!(error.starts_with("more than one phone matches"), "{error}");
             assert_eq!(error.lines().count(), 3, "{error}");
         }
+    }
+
+    #[test]
+    fn a_label_with_control_characters_matches_only_by_its_displayed_form() {
+        let raw = "bad\u{1b}[2Jname";
+        let label = gentle_remote_pairing::DeviceLabel::new(raw).unwrap();
+        let shown = label.display();
+        assert_ne!(shown, raw);
+        let mut p = phone("aabb ccdd 1122 3344", "x");
+        p.label = shown.clone();
+        let phones = vec![p];
+        assert!(select(&phones, &shown).is_ok());
+        assert!(select(&phones, raw).is_err());
+    }
+
+    #[test]
+    fn post_commit_failures_say_the_revocation_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry");
+        assert_eq!(
+            verify_reload(&path, &[0; 32]),
+            Err(
+                "revocation committed but reload failed; check the registry before re-running revoke"
+            )
+        );
+        let signer = gentle_remote_host_signer::SoftwareSigner::generate();
+        let (_, applied) = RegistryWriter::create(&path, &signer, Default::default()).unwrap();
+        assert_eq!(
+            verify_reload(&path, &[0; 32]),
+            Err(
+                "revocation committed but head changed; check the registry before re-running revoke"
+            )
+        );
+        let digest = applied.head.digest();
+        assert_eq!(verify_reload(&path, digest), Ok((1, hex::encode(digest))));
+    }
+
+    #[test]
+    fn writer_failures_map_to_the_runbook_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = gentle_remote_host_signer::SoftwareSigner::generate();
+        let (_, applied) =
+            RegistryWriter::create(&dir.path().join("r"), &signer, Default::default()).unwrap();
+        let sync = WriterError::DirSync {
+            source: std::io::Error::other("injected fsync failure"),
+            applied: Box::new(applied),
+        };
+        assert_eq!(
+            commit_message(sync),
+            "revocation possibly committed (directory sync failed); check the registry before re-running revoke"
+        );
+        assert_eq!(
+            commit_message(WriterError::Conflict),
+            "registry changed since the phones were listed; re-run revoke"
+        );
+        assert_eq!(
+            commit_message(WriterError::TooLarge),
+            "could not commit revocation registry change"
+        );
     }
 
     #[test]

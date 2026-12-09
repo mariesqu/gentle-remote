@@ -39,6 +39,22 @@ struct Env {
     keys: Vec<ApprovalKey>,
 }
 
+fn device(seed: u8, label: &str) -> (ApprovalKey, Device) {
+    let approval = ApprovalKey::from_sec1(&SoftwareSigner::generate().public_key()).unwrap();
+    let device = Device::new(
+        TrustedDevice {
+            device_key: connection_keys::public_key(&connection_keys::signing_key(seed)),
+            approval_key: approval.clone(),
+            claimed_level: ClaimedSecurityLevel::StrongBox,
+            label: DeviceLabel::new(label).unwrap(),
+            attestation_verified: true,
+        },
+        vec![],
+    )
+    .unwrap();
+    (approval, device)
+}
+
 fn env(labels: &[&str]) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let (registry, signer_file) = (dir.path().join("registry"), dir.path().join("signer"));
@@ -46,18 +62,7 @@ fn env(labels: &[&str]) -> Env {
     RegistryWriter::create(&registry, &signer, DeviceList::default()).unwrap();
     let mut keys = Vec::new();
     for (seed, label) in (1u8..).zip(labels) {
-        let approval = ApprovalKey::from_sec1(&SoftwareSigner::generate().public_key()).unwrap();
-        let device = Device::new(
-            TrustedDevice {
-                device_key: connection_keys::public_key(&connection_keys::signing_key(seed)),
-                approval_key: approval.clone(),
-                claimed_level: ClaimedSecurityLevel::StrongBox,
-                label: DeviceLabel::new(label).unwrap(),
-                attestation_verified: true,
-            },
-            vec![],
-        )
-        .unwrap();
+        let (approval, device) = self::device(seed, label);
         let mut writer = RegistryWriter::open(&registry, &signer).unwrap();
         writer.apply(Change::Pair(device)).unwrap();
         keys.push(approval);
@@ -231,4 +236,86 @@ fn removing_the_last_phone_warns_first() {
     assert_eq!(result, Ok(()));
     assert!(out.starts_with("No phones will be paired after this.\nCommitted registry head: 3 "));
     assert!(remaining(&env.registry).is_empty());
+}
+
+#[test]
+fn a_head_that_moves_before_the_commit_is_refused_and_not_overwritten() {
+    let env = env(&["alpha", "beta"]);
+    let mut out = Vec::new();
+    let result = revoke::revoke(
+        &env.registry,
+        &env.signer,
+        "alpha",
+        Phrase(PHRASE),
+        |_| {
+            // Another writer pairs a phone while the operator is answering.
+            let signer = PassphraseSigner::open(&env.signer, Box::new(Phrase(PHRASE))).unwrap();
+            let (_, third) = device(9, "gamma");
+            let mut writer = RegistryWriter::open(&env.registry, &signer).unwrap();
+            writer.apply(Change::Pair(third)).unwrap();
+            Ok(true)
+        },
+        || true,
+        &mut out,
+    );
+    assert_eq!(
+        result,
+        Err("registry changed since the phones were listed; re-run revoke".to_owned())
+    );
+    assert!(out.is_empty());
+    // The other writer's change stands and alpha is still paired.
+    assert_eq!(remaining(&env.registry).len(), 3);
+    assert!(remaining(&env.registry).contains(&env.keys[0]));
+}
+
+#[test]
+fn a_signer_that_is_not_the_registrys_is_refused() {
+    let env = env(&["alpha"]);
+    let other = env.signer.with_file_name("other-signer");
+    PassphraseSigner::create(&other, Box::new(Phrase(PHRASE))).unwrap();
+    let before = fs::read(&env.registry).unwrap();
+    let result = revoke::revoke(
+        &env.registry,
+        &other,
+        "alpha",
+        Phrase(PHRASE),
+        |_| Ok(true),
+        || true,
+        &mut Vec::new(),
+    );
+    assert_eq!(
+        result,
+        Err("approved device registry does not match signer".to_owned())
+    );
+    assert_eq!(fs::read(&env.registry).unwrap(), before);
+}
+
+/// A stdout that fails after the commit: the error says the revocation committed, so the
+/// command exits non-zero without leaving the operator thinking nothing happened.
+#[test]
+fn a_print_failure_after_the_commit_says_it_committed() {
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("closed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let env = env(&["alpha", "beta"]);
+    let result = revoke::revoke(
+        &env.registry,
+        &env.signer,
+        "alpha",
+        Phrase(PHRASE),
+        |_| Ok(true),
+        || true,
+        &mut Broken,
+    );
+    assert_eq!(
+        result,
+        Err("revocation committed but could not print registry head; check the registry before re-running revoke".to_owned())
+    );
+    assert_eq!(remaining(&env.registry), vec![env.keys[1].clone()]);
 }

@@ -300,6 +300,13 @@ async fn display_offer(
     }
 }
 
+/// The confirmation answer: `yes`, or `yes` followed by the CR that a terminal with ICRNL
+/// off (raw or odd line settings) leaves in front of the newline. Nothing else counts.
+#[cfg(unix)]
+fn is_yes(line: &str) -> bool {
+    matches!(line, "yes" | "yes\r")
+}
+
 struct LocalConsent(#[cfg(unix)] pair_terminal::PairTerminalPrompt);
 
 impl ConfirmPrompt for LocalConsent {
@@ -319,7 +326,7 @@ impl ConfirmPrompt for LocalConsent {
         };
         #[cfg(unix)]
         return self.0.read_terminal(Path::new("/dev/tty"), format_args!("Pair {label} (unverified label)? Approval key: {fingerprint} ({level}). Type yes to confirm:"), false)
-            .map(|line| matches!(line.as_str(), "yes" | "yes\r")).map_err(|_| PromptFailed);
+            .map(|line| is_yes(&line)).map_err(|_| PromptFailed);
         #[cfg(not(unix))]
         {
             let _ = (fingerprint, label, level);
@@ -331,7 +338,7 @@ impl ConfirmPrompt for LocalConsent {
 async fn run(
     command: Command,
     slot: &mut Option<ControlSession<FileToken>>,
-    installing: &Cell<bool>,
+    past_commit_point: &Cell<bool>,
     terminal_loss: &Cell<Option<&'static str>>,
     stop: &CancellationToken,
 ) -> Result<(), String> {
@@ -343,7 +350,7 @@ async fn run(
             relay_token_file,
         } => {
             // A signal stops the loop and waits for it, then the command exits 0.
-            installing.set(true);
+            past_commit_point.set(true);
             return run_serve(
                 identity_file,
                 registry_file,
@@ -359,7 +366,7 @@ async fn run(
             registry_file,
         } => {
             check_init_platform(cfg!(unix) && prompts_supported())?;
-            return run_init(identity_file, signer_file, registry_file, installing).await;
+            return run_init(identity_file, signer_file, registry_file, past_commit_point).await;
         }
         Command::Revoke {
             registry_file,
@@ -374,7 +381,7 @@ async fn run(
                 return Err("revoke needs --signer-file and a selector".into());
             };
             check_revoke_platform(cfg!(unix) && prompts_supported())?;
-            return run_revoke(registry_file, signer_file, selector, installing).await;
+            return run_revoke(registry_file, signer_file, selector, past_commit_point).await;
         }
         pair => pair,
     };
@@ -463,12 +470,12 @@ async fn run(
             registry_file,
             signer,
             consent,
-            installing,
+            past_commit_point,
         )
         .await;
     drop(data);
     if let Err(error) = activated.as_ref()
-        && !installing.get()
+        && !past_commit_point.get()
     {
         drop(slot.take());
         terminal_loss.set(Some(error));
@@ -494,12 +501,12 @@ async fn run_init(
     identity: PathBuf,
     signer: PathBuf,
     registry: PathBuf,
-    installing: &Cell<bool>,
+    past_commit_point: &Cell<bool>,
 ) -> Result<(), String> {
     use gentle_remote_host::init::{Control, init_with};
     // Once the worker runs, an interrupt waits for it: it must stop at a step boundary and
     // clean up before the process exits.
-    installing.set(true);
+    past_commit_point.set(true);
     let control = Control::default();
     let (prompt, restore) = pair_terminal::PairTerminalPrompt::new();
     let worker = tokio::task::spawn_blocking({
@@ -524,19 +531,19 @@ async fn run_revoke(
     registry: PathBuf,
     signer: PathBuf,
     selector: String,
-    installing: &Cell<bool>,
+    past_commit_point: &Cell<bool>,
 ) -> Result<(), String> {
     use tokio::sync::oneshot;
     let (prompt, _restore) = pair_terminal::PairTerminalPrompt::new();
     let (at_boundary, boundary) = oneshot::channel();
     let (permit, permitted) = oneshot::channel();
     let terminal = prompt.clone();
-    let mut worker = tokio::task::spawn_blocking(move || {
+    let worker = tokio::task::spawn_blocking(move || {
         let confirm = |question: &str| {
             let tty = Path::new("/dev/tty");
             terminal
                 .read_terminal(tty, format_args!("{question}"), false)
-                .map(|line| matches!(line.as_str(), "yes" | "yes\r"))
+                .map(|line| is_yes(&line))
                 .map_err(|_| PromptFailed)
         };
         let permit = move || at_boundary.send(()).is_ok() && permitted.blocking_recv().is_ok();
@@ -550,10 +557,23 @@ async fn run_revoke(
             &mut io::stdout(),
         )
     });
+    drive_revoke(worker, boundary, permit, past_commit_point).await
+}
+
+/// Grant the worker's permit when it reaches the commit boundary, then wait for it to finish.
+/// Dropping this future before the permit drops the sender, so the worker's permit is refused
+/// and nothing is written.
+#[cfg(unix)]
+async fn drive_revoke(
+    mut worker: tokio::task::JoinHandle<Result<(), String>>,
+    boundary: tokio::sync::oneshot::Receiver<()>,
+    permit: tokio::sync::oneshot::Sender<()>,
+    past_commit_point: &Cell<bool>,
+) -> Result<(), String> {
     let early = tokio::select! {
         ready = boundary => {
             if ready.is_ok() {
-                installing.set(true);
+                past_commit_point.set(true);
                 let _ = permit.send(());
             }
             None
@@ -565,6 +585,68 @@ async fn run_revoke(
         None => worker.await,
     };
     joined.map_err(|_| "revoke failed: internal error".to_owned())?
+}
+
+#[cfg(all(test, unix))]
+mod revoke_handoff {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    /// A worker that blocks on `gate`, then asks for the permit and writes `new` only if given.
+    fn worker(
+        path: PathBuf,
+        gate: std::sync::mpsc::Receiver<()>,
+        at_boundary: oneshot::Sender<()>,
+        permitted: oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<Result<(), String>> {
+        tokio::task::spawn_blocking(move || {
+            let _ = gate.recv();
+            if at_boundary.send(()).is_ok() && permitted.blocking_recv().is_ok() {
+                std::fs::write(&path, b"new").map_err(|e| e.to_string())
+            } else {
+                Err("not permitted".into())
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_future_dropped_before_the_permit_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry");
+        std::fs::write(&path, b"old").unwrap();
+        let (gate, held) = std::sync::mpsc::channel();
+        let (at_boundary, boundary) = oneshot::channel();
+        let (permit, permitted) = oneshot::channel();
+        let handle = worker(path.clone(), held, at_boundary, permitted);
+        let past = Cell::new(false);
+        {
+            let drive = drive_revoke(handle, boundary, permit, &past);
+            tokio::pin!(drive);
+            assert!(futures_util::poll!(&mut drive).is_pending());
+        }
+        gate.send(()).unwrap();
+        // The worker is a blocking task: wait for it through the runtime's own shutdown by
+        // yielding until the file would have changed, then check it did not.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!past.get());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn a_permitted_commit_is_awaited_to_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry");
+        std::fs::write(&path, b"old").unwrap();
+        let (gate, held) = std::sync::mpsc::channel();
+        let (at_boundary, boundary) = oneshot::channel();
+        let (permit, permitted) = oneshot::channel();
+        let handle = worker(path.clone(), held, at_boundary, permitted);
+        gate.send(()).unwrap();
+        let past = Cell::new(false);
+        assert_eq!(drive_revoke(handle, boundary, permit, &past).await, Ok(()));
+        assert!(past.get());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
 }
 
 #[cfg(not(unix))]
@@ -745,11 +827,11 @@ async fn report_error(message: String) -> ExitCode {
 }
 
 async fn interrupted(
-    installing: &Cell<bool>,
+    past_commit_point: &Cell<bool>,
     signal: io::Result<()>,
     work: impl Future<Output = Result<(), String>>,
 ) -> Option<Result<(), String>> {
-    if installing.get() {
+    if past_commit_point.get() {
         Some(work.await)
     } else {
         let unavailable = "could not listen for cancellation";
@@ -848,14 +930,14 @@ async fn interrupt_only_abandons_work_before_the_permit() {
     let path = dir.path().join("registry");
     for authorized in [false, true] {
         std::fs::write(&path, b"old").unwrap();
-        let installing = Cell::new(authorized);
+        let past_commit_point = Cell::new(authorized);
         let work = async {
             tokio::task::yield_now().await;
             std::fs::write(&path, b"new").map_err(|e| e.to_string())
         };
         tokio::pin!(work);
         assert!(futures_util::poll!(&mut work).is_pending());
-        let outcome = interrupted(&installing, Ok(()), work).await;
+        let outcome = interrupted(&past_commit_point, Ok(()), work).await;
         assert_eq!(outcome, authorized.then_some(Ok(())));
         let expected = if authorized { b"new" } else { b"old" };
         assert_eq!(std::fs::read(&path).unwrap(), expected);
@@ -883,7 +965,7 @@ async fn main() -> ExitCode {
     let mut session = None;
     let interrupt = cancellation();
     tokio::pin!(interrupt);
-    let installing = Cell::new(false);
+    let past_commit_point = Cell::new(false);
     let stop = CancellationToken::new();
     let terminal_loss = Cell::new(None);
     let mut interrupt_consumed = false;
@@ -902,7 +984,7 @@ async fn main() -> ExitCode {
             run(
                 Cli::parse().command,
                 &mut session,
-                &installing,
+                &past_commit_point,
                 &terminal_loss,
                 &stop,
             )
@@ -915,7 +997,7 @@ async fn main() -> ExitCode {
                 interrupt_consumed = true;
                 stop.cancel();
                 if let Some(error) = terminal_loss.get() { Some(Err(error.into())) }
-                else { interrupted(&installing, signal, work).await }
+                else { interrupted(&past_commit_point, signal, work).await }
             },
             result = &mut work => Some(result),
         }
@@ -927,7 +1009,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             drop(session);
-            if interrupt_consumed || installing.get() {
+            if interrupt_consumed || past_commit_point.get() {
                 return report_error(message).await;
             }
             tokio::select! {
