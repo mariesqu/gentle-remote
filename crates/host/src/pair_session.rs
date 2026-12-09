@@ -21,7 +21,7 @@ use gentle_remote_registration::{
     provisional::{RegistrationCall, RegistrationReply, Reject},
 };
 use gentle_remote_relay::{
-    ControlSession, HostIdentity, RelayError, TokenProvider, control::DataSocket,
+    ControlSession, HostIdentity, InstallError, TokenProvider, control::DataSocket,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -30,9 +30,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     pair_commit::Commit,
-    pair_resume::{self, ResumeToken},
+    pair_resume::{self, Cause, ResumeToken},
     pair_transport::with_live_control,
     pair_wire::{self, MAX_REQUEST, Request},
+    relay_devices::{self, RelayDevices},
 };
 
 pub struct PairSession {
@@ -42,6 +43,8 @@ pub struct PairSession {
     last_rejection: Option<&'static str>,
     attested: Option<([u8; 32], Sealer)>,
     relay_device: Option<String>,
+    /// Approval-key fingerprint of the pending registration: the key of its relay-device record.
+    fingerprint: Option<String>,
 }
 
 impl PairSession {
@@ -68,6 +71,7 @@ impl PairSession {
             last_rejection: None,
             attested: None,
             relay_device: None,
+            fingerprint: None,
             head: (counter, *digest),
         })
     }
@@ -148,7 +152,10 @@ impl PairSession {
                             .ok()
                             .map(|reply| {
                                 bound |= reply == RegistrationReply::ConnectionBound;
-                                done = matches!(reply, RegistrationReply::Pending { .. });
+                                if let RegistrationReply::Pending { fingerprint } = &reply {
+                                    self.fingerprint = Some(fingerprint.to_string());
+                                    done = true;
+                                }
                                 pair_wire::reply(reply)
                             })
                     }
@@ -172,10 +179,12 @@ impl PairSession {
 
     /// Activate only the attested transcript, and only after both local prompts and
     /// the install rendezvous. `installing` tells the CLI not to abandon the outcome.
-    /// After the commit it installs a relay resume credential for the pairing's relay device
-    /// (`set_relay_device`) and seals the token into the activation reply. The registry is already
-    /// committed, so a failed install is not rolled back: the activation is sent without a
-    /// token and the fourth result is `false`.
+    /// After the commit it records the phone's relay device beside the registry, installs a
+    /// relay resume credential for it (`set_relay_device`) and seals the token into the
+    /// activation reply. The registry is already committed, so a failed install is not rolled
+    /// back: the activation is sent without a token and the fourth result is the static cause.
+    /// The install adds at most `RESUME_INSTALL_TIMEOUT` after the commit; the phone keeps
+    /// waiting for the reply for up to five minutes from `pending`, so the reply is not at risk.
     pub async fn activate<P: TokenProvider>(
         &mut self,
         control: &mut ControlSession<P>,
@@ -184,8 +193,9 @@ impl PairSession {
         signer: PassphraseSigner,
         mut prompt: impl ConfirmPrompt + Send + 'static,
         installing: &Cell<bool>,
-    ) -> Result<(u64, String, bool, bool), &'static str> {
+    ) -> Result<(u64, String, bool, Result<(), &'static str>), &'static str> {
         let (hash, mut seal) = self.attested.take().ok_or("no attested pairing")?;
+        let sidecar = RelayDevices::new(relay_devices::beside(&registry));
         let pending = self.pending.clone();
         let head = self.head;
         let (at_boundary, boundary) = oneshot::channel();
@@ -238,18 +248,67 @@ impl PairSession {
                 |_| "registry outcome unknown; check the registry before re-running pair",
             )??,
         };
-        let device = self.relay_device.take();
-        let token = pair_resume::provision(|hash| async move {
-            let device = device.ok_or(RelayError::Protocol("no relay device"))?;
-            control
-                .install_resume_credential(&device, &hash, RESUME_INSTALL_TIMEOUT)
-                .await
-        })
-        .await;
+        let record = self.relay_device.take().zip(self.fingerprint.take());
+        let record = record
+            .as_ref()
+            .map(|(d, f)| (&sidecar, f.as_str(), d.as_str()));
         // The commit is durable regardless of whether the phone receives this reply.
-        let replied = deliver_activation(data, &mut seal, counter, &digest, token.as_ref()).await;
-        Ok((counter, digest, replied, token.is_some()))
+        let (replied, reconnect) = finish_activation(
+            control,
+            record,
+            data,
+            &mut seal,
+            (counter, &digest),
+            RESUME_INSTALL_TIMEOUT + Duration::from_secs(1),
+        )
+        .await;
+        Ok((counter, digest, replied, reconnect.map_err(Cause::text)))
     }
+}
+
+/// What `finish_activation` needs from the relay control session.
+pub(crate) trait CredentialInstaller {
+    fn install(
+        &mut self,
+        device: &str,
+        hash: &str,
+    ) -> impl Future<Output = Result<(), InstallError>>;
+}
+
+impl<P: TokenProvider> CredentialInstaller for ControlSession<P> {
+    async fn install(&mut self, device: &str, hash: &str) -> Result<(), InstallError> {
+        self.install_resume_credential(device, hash, RESUME_INSTALL_TIMEOUT)
+            .await
+    }
+}
+
+/// After the registry commit: record the relay device, install the credential, and send the
+/// activation reply (with the token only if the relay accepted its hash). Returns whether the
+/// reply was written and why no credential exists. A failed install removes the record again.
+async fn finish_activation(
+    installer: &mut impl CredentialInstaller,
+    record: Option<(&RelayDevices, &str, &str)>,
+    data: &mut (impl Sink<Message> + Unpin),
+    seal: &mut Sealer,
+    (counter, digest): (u64, &str),
+    wait: Duration,
+) -> (bool, Result<(), Cause>) {
+    let installed = pair_resume::provision(|hash| async move {
+        let (list, fingerprint, device) = record.ok_or(Cause::NoDevice)?;
+        list.insert(fingerprint, device)
+            .map_err(|_| Cause::NotRecorded)?;
+        let result = match tokio::time::timeout(wait, installer.install(device, &hash)).await {
+            Ok(result) => result.map_err(Cause::Install),
+            Err(_) => Err(Cause::Install(InstallError::Timeout)),
+        };
+        if result.is_err() {
+            let _ = list.remove(fingerprint);
+        }
+        result
+    })
+    .await;
+    let replied = deliver_activation(data, seal, counter, digest, installed.as_ref().ok()).await;
+    (replied, installed.map(|_| ()))
 }
 
 async fn watch_peer(data: &mut DataSocket) -> &'static str {
@@ -343,10 +402,10 @@ async fn deliver_activation(
     token: Option<&ResumeToken>,
 ) -> bool {
     tokio::time::timeout(Duration::from_secs(2), async {
-        send(
+        send_bytes(
             data,
             seal,
-            pair_resume::activation_frame(counter, digest, token),
+            &pair_resume::activation_bytes(counter, digest, token),
         )
         .await?;
         data.send(Message::Close(None))
@@ -362,9 +421,18 @@ pub(crate) async fn send(
     seal: &mut Sealer,
     reply: Value,
 ) -> Result<(), &'static str> {
-    let bytes = Zeroizing::new(reply.to_string());
+    send_bytes(data, seal, Zeroizing::new(reply.to_string()).as_bytes()).await
+}
+
+/// Seal and send one reply. The sealing API takes a plain slice and returns a plain `Vec`: the
+/// plaintext copy it makes is inside the e2ee crate and out of reach from here.
+async fn send_bytes(
+    data: &mut (impl Sink<Message> + Unpin),
+    seal: &mut Sealer,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
     let frame = seal
-        .seal(Kind::Binary, bytes.as_bytes())
+        .seal(Kind::Binary, bytes)
         .map_err(|_| "could not seal pairing reply")?;
     data.send(Message::binary(frame))
         .await
@@ -385,6 +453,135 @@ async fn failed_close_makes_activation_delivery_uncertain() {
     drop(data);
     assert!(frames[0].is_binary() && frames[1].is_close());
     assert!(!replied);
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+    use gentle_remote_e2ee::Direction;
+
+    /// A control session stand-in: answers an install as told and notes the hash it was given.
+    struct Fake {
+        answer: Option<Result<(), InstallError>>,
+        hash: Option<String>,
+    }
+
+    impl CredentialInstaller for Fake {
+        async fn install(&mut self, device: &str, hash: &str) -> Result<(), InstallError> {
+            assert_eq!(device, "dev-1");
+            self.hash = Some(hash.to_owned());
+            match self.answer {
+                Some(result) => result,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    struct Outcome {
+        replied: bool,
+        reconnect: Result<(), Cause>,
+        reply: Value,
+        hash: Option<String>,
+        list: Result<std::collections::BTreeMap<String, String>, &'static str>,
+    }
+
+    async fn run(
+        answer: Option<Result<(), InstallError>>,
+        record: bool,
+        bad_list: bool,
+    ) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let path = if bad_list {
+            dir.path().join("missing-dir/list")
+        } else {
+            dir.path().join("list")
+        };
+        let list = RelayDevices::new(path);
+        let mut fake = Fake { answer, hash: None };
+        let mut frames = Vec::new();
+        let mut data = Box::pin(futures_util::sink::unfold((), |(), frame: Message| {
+            frames.push(frame);
+            std::future::ready(Ok::<(), ()>(()))
+        }));
+        let mut seal = Sealer::new(&[1; 32], &[2; 32], Direction::DesktopToMobile);
+        let (replied, reconnect) = finish_activation(
+            &mut fake,
+            record.then_some((&list, "fp-1", "dev-1")),
+            &mut data,
+            &mut seal,
+            (7, &"ab".repeat(32)),
+            Duration::from_millis(100),
+        )
+        .await;
+        drop(data);
+        let mut open = Opener::new(&[1; 32], &[2; 32], Direction::DesktopToMobile);
+        let bytes = open
+            .open(Kind::Binary, &frames[0].clone().into_data())
+            .unwrap();
+        Outcome {
+            replied,
+            reconnect,
+            reply: serde_json::from_slice(&bytes).unwrap(),
+            hash: fake.hash,
+            list: list.load(),
+        }
+    }
+
+    fn without_token(o: &Outcome) {
+        assert!(o.replied);
+        assert_eq!(
+            o.reply,
+            json!({"result":{"status":"activated","head":{"counter":7,"digest":"ab".repeat(32)}}})
+        );
+        assert!(
+            o.list.as_ref().is_ok_and(|l| l.is_empty()),
+            "no record is left"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_install_seals_the_token_whose_hash_it_installed_and_keeps_the_record() {
+        let o = run(Some(Ok(())), true, false).await;
+        assert!(o.replied && o.reconnect.is_ok());
+        let token = o.reply["result"]["resume_token"].as_str().unwrap();
+        use base64::Engine as _;
+        let hash = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(<sha2::Sha256 as sha2::Digest>::digest(token.as_bytes()));
+        assert_eq!(o.hash.unwrap(), hash);
+        assert_eq!(
+            o.list.unwrap(),
+            [("fp-1".to_owned(), "dev-1".to_owned())].into()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_install_still_activates_without_a_token_and_names_why() {
+        let refused = InstallError::Refused(Some("invalid_direct_authorization"));
+        let o = run(Some(Err(refused)), true, false).await;
+        without_token(&o);
+        assert_eq!(o.reconnect, Err(Cause::Install(refused)));
+        assert_eq!(
+            o.reconnect.unwrap_err().text(),
+            "relay refused: invalid_direct_authorization"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_relay_times_out_and_the_phone_still_gets_its_activation() {
+        let o = run(None, true, false).await;
+        without_token(&o);
+        assert_eq!(o.reconnect, Err(Cause::Install(InstallError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn no_relay_device_or_an_unwritable_record_means_no_install_is_attempted() {
+        let o = run(Some(Ok(())), false, false).await;
+        without_token(&o);
+        assert_eq!((o.reconnect, o.hash), (Err(Cause::NoDevice), None));
+        let o = run(Some(Ok(())), true, true).await;
+        assert!(o.replied && o.reply["result"].get("resume_token").is_none());
+        assert_eq!((o.reconnect, o.hash), (Err(Cause::NotRecorded), None));
+    }
 }
 
 #[cfg(test)]

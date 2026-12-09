@@ -14,6 +14,11 @@ export async function storeResumeToken(connectionAlias: string, token: string): 
   await SecureStore.setItemAsync(keyFor(connectionAlias), resumeTokenSchema.parse(token))
 }
 
+/** Forget the token stored for a connection alias; a missing token is not an error. */
+export async function removeResumeToken(connectionAlias: string): Promise<void> {
+  await SecureStore.deleteItemAsync(keyFor(connectionAlias))
+}
+
 /** The relay resume token stored for a paired record's connection alias, or null when there is none. */
 export async function resumeTokenFor(connectionAlias: string): Promise<string | null> {
   const stored = await SecureStore.getItemAsync(keyFor(connectionAlias))

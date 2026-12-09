@@ -442,8 +442,21 @@ async fn splice(stale: bool, idle: bool, attestation: Option<Attest>) {
                 let loaded = load(&registry).unwrap();
                 drop(data);
                 if answer == Answer::Yes {
-                    let (counter, digest, replied, resumable) = result.unwrap();
-                    assert!(replied && resumable && installing.get());
+                    let (counter, digest, replied, reconnect) = result.unwrap();
+                    assert!(replied && reconnect == Ok(()) && installing.get());
+                    // The sidecar names the phone's relay device, keyed by its approval-key fingerprint.
+                    let fingerprint = loaded.devices.devices()[0]
+                        .device()
+                        .approval_key
+                        .fingerprint()
+                        .to_string();
+                    let recorded = gentle_remote_host::relay_devices::RelayDevices::new(
+                        gentle_remote_host::relay_devices::beside(&registry),
+                    );
+                    assert_eq!(
+                        recorded.load().unwrap(),
+                        [(fingerprint, device.clone())].into()
+                    );
                     assert_eq!(counter, initial.0 + 1);
                     assert_eq!(digest, hex::encode(loaded.head.digest()));
                     assert_eq!(loaded.devices.devices().len(), 1);

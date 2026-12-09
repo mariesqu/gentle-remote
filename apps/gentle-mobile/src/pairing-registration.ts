@@ -6,7 +6,7 @@ import { z } from 'zod'
 import { connectionProof, keystore, keystoreErrorCode } from './keystore'
 import { connectPairing } from './pairing-transport'
 import { clearPendingAlias } from './pending-alias'
-import { resumeTokenSchema, storeResumeToken } from './resume-credential'
+import { removeResumeToken, resumeTokenSchema, storeResumeToken } from './resume-credential'
 
 class RegistrationError extends Error {}
 // An explicit `unauthorized` frame: the only proof, after `register` is sent, that nothing was committed.
@@ -27,7 +27,12 @@ const storageKey = (slot: Slot) => `gentle-pairing-pending-${slot}`
 const pending = (slot: Slot) => ({
   getItem: () => AsyncStorage.getItem(storageKey(slot)),
   removeItem: () => AsyncStorage.removeItem(storageKey(slot)),
-  deleteKey: (alias: string) => keystore.delete(alias),
+  // Every deletion of a pairing key (an abandoned attempt, launch recovery) also drops a token held
+  // under that alias. Best effort: a secure-store failure must not keep the key from being deleted.
+  deleteKey: async (alias: string) => {
+    const token = alias.startsWith('gr-conn-') ? removeResumeToken(alias).catch(() => {}) : undefined
+    try { await keystore.delete(alias) } finally { await token }
+  },
   publicKey: (alias: string) => keystore.publicKey(alias),
 })
 let busy = false

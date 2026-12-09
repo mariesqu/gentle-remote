@@ -26,7 +26,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::{pair_transport::control_failure, serve::Serve};
+use crate::{
+    pair_transport::control_failure,
+    relay_devices::{self, RelayDevices, Revoker},
+    serve::Serve,
+};
 
 /// How often the registry file is checked for a change (and a failed read retried).
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -212,20 +216,28 @@ pub async fn run<P: TokenProvider>(
     let status: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(status);
     let notes = Arc::new(Announcer::new(status.clone()));
     let pending = Arc::new(Semaphore::new(MAX_PENDING));
+    // Revokes the relay credentials of phones that left the registry (start and every reload).
+    let revoker = Arc::new(Revoker::new(
+        RelayDevices::new(relay_devices::beside(serve.registry_path())),
+        status.clone(),
+    ));
     let RelayLink {
         director,
         control: cfg,
         backoff,
     } = link;
     let poller = tokio::spawn({
-        let (serve, cancel) = (serve.clone(), cancel.clone());
+        let (serve, cancel, revoker) = (serve.clone(), cancel.clone(), revoker.clone());
         async move {
             let mut tick = interval(POLL_INTERVAL);
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     () = cancel.cancelled() => return,
-                    _ = tick.tick() => serve.poll_registry(),
+                    _ = tick.tick() => {
+                        serve.poll_registry();
+                        revoker.sweep(&serve);
+                    }
                 }
             }
         }
@@ -272,7 +284,9 @@ pub async fn run<P: TokenProvider>(
                 (connected_before, announced) = (true, None);
                 status("Relay connected");
                 let started = Instant::now();
-                drive(&mut session, &serve, &pending, &notes).await;
+                revoker.attach(session.handle());
+                drive(&mut session, &serve, &pending, &notes, &revoker).await;
+                revoker.detach();
                 resume = session.take_resume_state();
                 retry.session_ended(started.elapsed());
                 if cancel.is_cancelled() {
@@ -345,12 +359,14 @@ async fn drive<C: Control>(
     serve: &Arc<Serve>,
     pending: &Arc<Semaphore>,
     notes: &Arc<Announcer>,
+    revoker: &Revoker,
 ) {
     loop {
         let message = match session.next_event().await {
             ControlEvent::Message(message) => message,
             ControlEvent::Closed(_) => return,
         };
+        revoker.observe(&message);
         let Some((conn_id, ticket)) = route(&message) else {
             continue;
         };
@@ -588,7 +604,11 @@ mod tests {
         async fn run(&mut self, scenario: impl Future<Output = ()>) {
             let pending = Arc::new(Semaphore::new(MAX_PENDING));
             let mut fake = self.fake.take().unwrap();
-            let driven = drive(&mut fake, &self.serve, &pending, &self.notes);
+            let revoker = Revoker::new(
+                RelayDevices::new(relay_devices::beside(self.serve.registry_path())),
+                Arc::new(|_: &str| {}),
+            );
+            let driven = drive(&mut fake, &self.serve, &pending, &self.notes, &revoker);
             let scenario = async {
                 scenario.await;
                 self.cancel.cancel();

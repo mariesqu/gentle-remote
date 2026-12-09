@@ -22,7 +22,7 @@
 //! that reconnects evicts its own older connection, so a stale connection never locks it out.
 //! The wire here is provisional (EPIC-5 owns the final schema): see `docs/PROTOCOL.md`.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -212,6 +212,8 @@ struct Head {
     counter: u64,
     digest: [u8; 32],
     record: Vec<u8>,
+    /// Approval-key fingerprints of the devices in this verified registry.
+    devices: BTreeSet<String>,
 }
 
 /// What identifies the registry's content: the SHA-256 of the exact bytes that are verified.
@@ -239,6 +241,12 @@ fn load_head(bytes: &[u8]) -> Result<(Loaded, Head), WriterError> {
         counter: loaded.head.counter(),
         digest: *loaded.head.digest(),
         record,
+        devices: loaded
+            .devices
+            .devices()
+            .iter()
+            .map(|d| d.device().approval_key.fingerprint().to_string())
+            .collect(),
     };
     Ok((loaded, head))
 }
@@ -326,6 +334,17 @@ impl Serve {
 
     fn emit(&self, event: Event) {
         (self.events)(event);
+    }
+
+    /// The registry file this serves.
+    pub fn registry_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The approval-key fingerprints in the applied, verified registry; `None` while the
+    /// registry cannot be verified (the gate then denies everyone, and nobody counts as removed).
+    pub fn registered(&self) -> Option<BTreeSet<String>> {
+        self.lock().head.as_ref().map(|h| h.devices.clone())
     }
 
     /// The registry head counter and digest to print at start.
