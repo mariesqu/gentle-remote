@@ -55,7 +55,7 @@ async fn register_and_active_with_our_issuer() {
         }
         other => panic!("{other:?}"),
     }
-    match fx.keystore() {
+    match fx.keystore().await {
         Some(store) => {
             let kid = store.load().unwrap().active_kid(unix_now()).unwrap();
             assert_eq!(provider.minted()[0], kid, "the relay accepted our key");
@@ -87,7 +87,7 @@ async fn heartbeat_pings_keep_the_session_alive() {
         assert!(
             !matches!(ev, HostEvent::Disconnected(_)),
             "session dropped while pinged: {ev:?}\n{}",
-            fx.log_tail(20)
+            fx.log_tail(20).await
         );
     }
     host.shutdown().await;
@@ -113,7 +113,7 @@ async fn auth_refresh_keeps_a_short_lived_token_session_past_its_expiry() {
         assert!(
             !matches!(ev, HostEvent::Disconnected(_)),
             "session dropped despite refresh: {ev:?}\n{}",
-            fx.log_tail(20)
+            fx.log_tail(20).await
         );
     }
     let minted = provider.minted().len();
@@ -223,7 +223,7 @@ async fn a_token_with_only_the_purpose_claim_wrong_is_refused() {
         return;
     }
     let fx = Fixture::start().await;
-    let store = fx.keystore().expect("key store");
+    let store = fx.keystore().await.expect("key store");
     let good = fx.provider(DEFAULT_TTL_SECS);
     let bad = KeyProvider::with_purpose(&store, &fx.identity, 300, "mobile-sync");
     let cancel = CancellationToken::new();
@@ -533,7 +533,7 @@ async fn issuer_key_rotation_needs_no_host_re_pairing() {
         assert!(
             !matches!(ev, HostEvent::Disconnected(_)),
             "refresh with the rotated key was refused: {ev:?}\n{}",
-            fx.log_tail(20)
+            fx.log_tail(20).await
         );
     }
     host.shutdown().await;
@@ -587,18 +587,23 @@ async fn clean_shutdown_closes_the_control_socket_and_returns_ok() {
         );
         return;
     }
-    // The relay itself saw a normal close, not a dropped connection.
+    // The relay itself saw a normal close of THIS host, not a dropped connection and not some
+    // other host's close: its log line is tagged with a digest of the relay host id.
+    let digest = common::host_log_digest(fx.identity.relay_host_id()).await;
+    let (poll, window) = if fx.relay.is_some() {
+        (Duration::from_millis(100), Duration::from_secs(5))
+    } else {
+        (Duration::from_secs(1), Duration::from_secs(20))
+    };
     let seen = async {
-        while !fx.log().contains("code=1000 reason=\"host shutdown\"") {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        while !common::shutdown_logged(&fx.log().await, &digest) {
+            tokio::time::sleep(poll).await;
         }
     };
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), seen)
-            .await
-            .is_ok(),
-        "relay log shows code=1000 host shutdown:\n{}",
-        fx.log_tail(12)
+        tokio::time::timeout(window, seen).await.is_ok(),
+        "relay log shows code=1000 host shutdown for host={digest}:\n{}",
+        fx.log_tail(12).await
     );
 }
 
@@ -774,6 +779,136 @@ fn an_external_target_must_be_explicit_and_complete() {
     ]))
     .unwrap_err();
     assert!(err.contains("RELAY_IT_PROXY"), "{err}");
+}
+
+#[tokio::test]
+async fn a_token_command_must_print_one_jwt_and_never_echoes_it() {
+    use common::run_token_cmd_within as run;
+    let limit = Duration::from_secs(5);
+    assert_eq!(
+        run("echo aa.bb.cc", "h", 1, limit).await.unwrap(),
+        "aa.bb.cc"
+    );
+    // the command sees the host id and ttl
+    assert_eq!(
+        run("echo $RELAY_IT_HOST_ID.$RELAY_IT_TTL.x", "-h1", 7, limit)
+            .await
+            .unwrap(),
+        "-h1.7.x"
+    );
+    for bad in ["echo not-a-jwt", "echo a.b", "echo 'a.b.c d'", "true"] {
+        let err = run(bad, "h", 1, limit).await.unwrap_err().0;
+        assert!(err.contains("exactly one JWT"), "{bad}: {err}");
+        assert!(
+            !err.contains("not-a-jwt") && !err.contains("a.b.c"),
+            "{err}"
+        );
+    }
+    // a failing command: status plus a truncated stderr excerpt; its stdout (the token) is not shown
+    let long = "x".repeat(2000);
+    let err = run(
+        &format!("echo sekret.tok.en; echo {long} >&2; exit 3"),
+        "h",
+        1,
+        limit,
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert!(
+        err.contains("token command failed") && err.contains('3'),
+        "{err}"
+    );
+    assert!(!err.contains("sekret"), "{err}");
+    assert!(
+        err.len() < 400,
+        "stderr excerpt is bounded: {} bytes",
+        err.len()
+    );
+}
+
+#[tokio::test]
+async fn a_hung_operator_command_times_out_and_is_named() {
+    let t0 = Instant::now();
+    let err =
+        common::run_token_cmd_within("echo a.b.c; sleep 30", "h", 1, Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .0;
+    assert!(
+        err.contains("token command") && err.contains("timed out"),
+        "{err}"
+    );
+    assert!(!err.contains("a.b.c"), "{err}");
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key.json");
+    let err = common::refresh_key_file("sleep 30", &path, Duration::from_millis(300))
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("RELAY_IT_KEY_CMD") && err.contains("timed out"),
+        "{err}"
+    );
+    assert!(!path.exists(), "a timed-out key command writes nothing");
+}
+
+#[tokio::test]
+async fn the_key_file_is_refreshed_privately_and_never_from_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key.json");
+    let limit = Duration::from_secs(5);
+    common::refresh_key_file("echo '{\"k\":1}'", &path, limit)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "{\"k\":1}");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // empty output and a failing command are refused and leave the previous copy alone
+    for cmd in ["true", "echo '  '", "echo boom >&2; exit 2"] {
+        let err = common::refresh_key_file(cmd, &path, limit)
+            .await
+            .unwrap_err();
+        assert!(err.contains("RELAY_IT_KEY_CMD"), "{cmd}: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "{\"k\":1}");
+    }
+    let err = common::refresh_key_file("true", &path, limit)
+        .await
+        .unwrap_err();
+    assert!(err.contains("empty key file"), "{err}");
+}
+
+#[tokio::test]
+async fn the_shutdown_log_line_is_matched_per_host() {
+    // sha256("abc") starts with ba7816bf8f01cfea
+    assert_eq!(common::host_log_digest("abc").await, "ba7816bf8f01");
+    let line = |d: &str, tail: &str| {
+        format!("[orca-relay] control closed host={d} gen=1 state=active ageMs=5 {tail}")
+    };
+    let ok = "code=1000 reason=\"host shutdown\"";
+    let mine = line("ba7816bf8f01", ok);
+    assert!(common::shutdown_logged(&mine, "ba7816bf8f01"));
+    assert!(common::shutdown_logged(
+        &format!("noise\n{mine}\n"),
+        "ba7816bf8f01"
+    ));
+    // another host's close, a different code, a different reason, a digest prefix: none count
+    assert!(!common::shutdown_logged(
+        &line("aaaaaaaaaaaa", ok),
+        "ba7816bf8f01"
+    ));
+    assert!(!common::shutdown_logged(
+        &line("ba7816bf8f01", "code=1006 reason=\"x\""),
+        "ba7816bf8f01"
+    ));
+    assert!(!common::shutdown_logged(
+        &line("ba7816bf8f01", "code=1000 reason=\"bye\""),
+        "ba7816bf8f01"
+    ));
+    assert!(!common::shutdown_logged(&mine, "ba7816bf8f0"));
 }
 
 #[test]
