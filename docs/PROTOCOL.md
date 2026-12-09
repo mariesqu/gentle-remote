@@ -138,6 +138,26 @@ Phone behaviour (wire fields and durable pin storage in EPIC-5; the method is `h
 
 The host-side fresh pin check rejects an ahead or non-extending phone pin. There is no local OS anchor; across restarts rollback detection depends on a trusted phone connecting. The running revocation gate retains its last verified head only in process. See [ADR-0020](adr/0020-device-authentication-and-revocation.md) for the connection-proof/reload contract and [ADR-0019](adr/0019-host-identity-key-storage-and-rotation.md) for the signed host-identity handover (wire integration not shipped).
 
+## Relay pass minting (T46, provisional)
+
+[ADR-0025](adr/0025-host-fetches-its-own-relay-passes.md). The host fetches its own relay routing token from the issuer with a signed request. The endpoint is mounted only when `ISSUER_MINT_ENABLED` is on; the route itself arrives with the issuer's HTTP slice, and this section fixes the bytes both sides sign and verify.
+
+```
+POST /v1/issuer/mint
+X-Gentle-Key:       <keyid>
+X-Gentle-Timestamp: <Unix seconds, ASCII decimal digits only>
+X-Gentle-Nonce:     <unpadded base64url, 16..=32 random bytes>
+X-Gentle-Signature: <unpadded base64url, 64 bytes>
+body: empty (hashed, never parsed; at most 1024 bytes, else 413)
+```
+
+- **Key:** a per-host P-256 key. Its `keyid` is `base64url(SHA-256(SEC1 uncompressed point))` (65-byte point, no padding), at most 64 characters. The owner enrols the base64url point with `gentle-remote-issuer enrol`; the enrolment binds `{sub, prof, org?, relayHostId}` and the request carries none of them.
+- **Signed message:** each field as a 4-byte big-endian length followed by its bytes, in this order: `gentle-remote/v1/mint`, `POST`, `/v1/issuer/mint`, the `keyid` (ASCII), the timestamp (ASCII decimal), the raw nonce bytes, `SHA-256(body)` (32 bytes). Length prefixes, not separators, so no field can shift into another.
+- **Signature:** ECDSA P-256 over SHA-256 of that message, compact 64-byte `r||s`. `s` must be in the low half of the group order: a signer calls `normalize_s()`, and the issuer refuses high-S.
+- **Issuer checks, in order:** headers well formed; `|now - timestamp| <= 60 s`; the key is enrolled and active; the signature verifies; the nonce is unseen for that key within 150 s; the per-host bucket (burst 6, one per 10 s) and the global bucket (burst 60, one per second) have a token. The nonce is stored and the buckets spent only for requests that passed the signature check. A full nonce cache answers 429; a live nonce is never evicted.
+- **Answers:** `200 {"token": "<jwt>", "exp": <Unix seconds>}` for exactly the enrolled tuple, `purpose` `host-control`, lifetime fixed at 300 s. Every authentication failure is the same static 401 (unknown, revoked, stale, replayed, bad signature or malformed header); limits are a static 429.
+- **Test vector:** `crates/issuer/tests/vectors/mint-request.json` holds a fixed key, timestamp, nonce and body with the exact canonical message (hex) and signature. A host signer must reproduce them byte for byte.
+
 ## Errors
 Typed error taxonomy (finalized in EPIC-5): `unauthorized` (including a missing or invalid signature), `revoked`, `not_found`, `conflict` (already resolved, stale revision, or reason `expired` for an expired request or nonce), `invalid` (schema/size, request digest mismatch, a `host.info` `since_counter` that names no record), `rate_limited`, `unavailable` (host shutting down or terminal closed), `version_unsupported`.
 

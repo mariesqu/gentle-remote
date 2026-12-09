@@ -46,11 +46,22 @@ pub struct Rotation {
 /// Identity of a key file version: a rewrite is a rename of a new file, so the inode changes;
 /// size and mtime also catch an in-place edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Fingerprint {
+pub(crate) struct Fingerprint {
     dev: u64,
     ino: u64,
     size: u64,
     mtime: (i64, i64),
+}
+
+impl Fingerprint {
+    pub(crate) fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+        }
+    }
 }
 
 /// Parsed public keys of the last key file version served; see [`KeyStore::public_keys`].
@@ -69,7 +80,7 @@ pub struct KeyStore {
     fail_dir_sync: bool,
 }
 
-fn io_err(path: &Path, source: std::io::Error) -> IssuerError {
+pub(crate) fn io_err(path: &Path, source: std::io::Error) -> IssuerError {
     IssuerError::Io {
         path: path.display().to_string(),
         source,
@@ -137,7 +148,7 @@ impl KeyStore {
         &self.path
     }
 
-    fn sibling(&self, suffix: &str) -> PathBuf {
+    pub(crate) fn sibling(&self, suffix: &str) -> PathBuf {
         let mut name = self.path.file_name().unwrap_or_default().to_os_string();
         name.push(suffix);
         self.path.with_file_name(name)
@@ -153,7 +164,7 @@ impl KeyStore {
     /// Takes the exclusive advisory lock; released when the returned file is dropped (or the
     /// process dies). The lock file is separate from the key file because the key file is replaced
     /// by rename, which would orphan a lock held on it.
-    fn lock(&self) -> Result<File, IssuerError> {
+    pub(crate) fn lock(&self) -> Result<File, IssuerError> {
         let lock_path = self.sibling(".lock");
         // NOFOLLOW: never through a symlink. NONBLOCK: opening a FIFO nobody reads must fail, not hang.
         let file = OpenOptions::new()
@@ -190,7 +201,7 @@ impl KeyStore {
     /// After the key file was published (rename or link) the command has succeeded: a failing
     /// directory fsync only weakens durability across a power loss, so it is reported on stderr
     /// and never turned into a failure that would hide the already published key.
-    fn sync_dir_after_publish(&self) {
+    pub(crate) fn sync_dir_after_publish(&self) {
         if let Err(e) = self.sync_dir() {
             eprintln!(
                 "gentle-remote-issuer: warning: the key file was written but fsync of its directory failed ({e}); it may not survive a power loss"
@@ -212,7 +223,7 @@ impl KeyStore {
 
     /// Writes `file` to a private temp file next to the key file and fsyncs it. The caller
     /// publishes it (rename or link) and removes the temp file.
-    fn write_temp(&self, file: &KeyFile) -> Result<PathBuf, IssuerError> {
+    fn write_temp<T: Serialize>(&self, file: &T) -> Result<PathBuf, IssuerError> {
         let mut nonce = [0u8; 6];
         getrandom::fill(&mut nonce).map_err(|_| IssuerError::Random)?;
         let tmp = self.sibling(&format!(".tmp-{}", URL_SAFE_NO_PAD.encode(nonce)));
@@ -293,12 +304,7 @@ impl KeyStore {
     /// changed since the last call, and only public material is kept in memory.
     pub(crate) fn public_keys(&self, cache: &PublicCache) -> Result<Arc<PublicKeys>, IssuerError> {
         let (mut f, meta) = self.open_checked()?;
-        let fingerprint = Fingerprint {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.size(),
-            mtime: (meta.mtime(), meta.mtime_nsec()),
-        };
+        let fingerprint = Fingerprint::of(&meta);
         let mut slot = cache.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((cached, keys)) = slot.as_ref()
             && *cached == fingerprint
@@ -374,13 +380,21 @@ impl KeyStore {
     /// Opens the key file and checks it on the descriptor (so the checks cannot be raced by
     /// swapping the path): a regular file, owner-only, ours, not reached through a symlink.
     fn open_checked(&self) -> Result<(File, fs::Metadata), IssuerError> {
-        let path = self.path.display().to_string();
+        self.open_checked_at(&self.path)
+    }
+
+    /// [`Self::open_checked`] for another file with the same rules (the enrolment file).
+    pub(crate) fn open_checked_at(
+        &self,
+        target: &Path,
+    ) -> Result<(File, fs::Metadata), IssuerError> {
+        let path = target.display().to_string();
         let f: File = OpenOptions::new()
             .read(true)
             .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&self.path)
-            .map_err(|e| io_err(&self.path, e))?;
-        let meta = f.metadata().map_err(|e| io_err(&self.path, e))?;
+            .open(target)
+            .map_err(|e| io_err(target, e))?;
+        let meta = f.metadata().map_err(|e| io_err(target, e))?;
         if !meta.is_file() {
             return Err(IssuerError::NotRegularFile(path));
         }
@@ -417,10 +431,19 @@ impl KeyStore {
     /// Atomic replace: write a private temp file next to the target, fsync, rename, fsync the
     /// directory so the new name is durable.
     fn write(&self, file: &KeyFile) -> Result<(), IssuerError> {
+        self.write_to(&self.path, file)
+    }
+
+    /// [`Self::write`] to another file in the same directory (the enrolment file).
+    pub(crate) fn write_to<T: Serialize>(
+        &self,
+        target: &Path,
+        file: &T,
+    ) -> Result<(), IssuerError> {
         let tmp = self.write_temp(file)?;
-        if let Err(e) = fs::rename(&tmp, &self.path) {
+        if let Err(e) = fs::rename(&tmp, target) {
             let _ = fs::remove_file(&tmp);
-            return Err(io_err(&self.path, e));
+            return Err(io_err(target, e));
         }
         self.sync_dir_after_publish();
         Ok(())
