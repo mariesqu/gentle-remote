@@ -353,6 +353,9 @@ fn serve_prints_its_head_and_exits_zero_on_sigterm() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     assert!(status.success(), "{status:?}");
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(stderr, "", "serve exits cleanly with nothing on stderr");
     let (head, rest) = first.split_once(" at registry head 1 ").unwrap();
     assert!(head.starts_with("Serving paired phones for relay host "));
     let digest = rest.trim_end();
@@ -363,7 +366,12 @@ fn serve_prints_its_head_and_exits_zero_on_sigterm() {
 #[test]
 fn serve_exits_zero_on_sigterm_even_when_stdout_is_stalled() {
     use std::{io::Write, process::Stdio};
-    let (_dir, args) = serve_files(u64::MAX / 2);
+    let (_dir, mut args) = serve_files(u64::MAX / 2);
+    // The relay origin is a local listener: its first connection shows that serve is past its
+    // signal handlers and its first output line, so SIGTERM can be sent deterministically.
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    relay.set_nonblocking(true).unwrap();
+    args[8] = format!("https://127.0.0.1:{}", relay.local_addr().unwrap().port()).into();
     let (_reader, mut writer) = std::io::pipe().unwrap();
     // Fill the pipe, which nobody reads, so the first line cannot be written.
     rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::NONBLOCK).unwrap();
@@ -372,10 +380,22 @@ fn serve_exits_zero_on_sigterm_even_when_stdout_is_stalled() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
         .args(args)
         .stdout(Stdio::from(writer))
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let ready = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let _relay_side = loop {
+        match relay.accept() {
+            Ok((socket, _)) => break socket,
+            Err(_) if std::time::Instant::now() < ready => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => {
+                child.kill().unwrap();
+                panic!("serve never reached the relay: {error}");
+            }
+        }
+    };
     let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -391,4 +411,7 @@ fn serve_exits_zero_on_sigterm_even_when_stdout_is_stalled() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     assert!(status.success(), "{status:?}");
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(stderr, "", "serve exits cleanly with nothing on stderr");
 }

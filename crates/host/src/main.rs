@@ -131,27 +131,82 @@ fn check_origin(origin: &str) -> Result<(), &'static str> {
 /// never joined: exit waits for its `done` signal only briefly, because a thread stuck in a
 /// write to a stalled terminal must not keep the process (or the runtime) alive.
 #[derive(Clone)]
-struct Lines(std::sync::mpsc::SyncSender<Option<String>>);
+struct Lines {
+    tx: std::sync::mpsc::SyncSender<Option<String>>,
+    /// Lines refused by a full queue since the writer last reported.
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+const QUEUE: usize = 256;
 
 impl Lines {
     fn start() -> (Self, tokio::sync::oneshot::Receiver<()>) {
-        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        let (lines, rx) = Self::with_capacity(QUEUE);
         let (done, finished) = tokio::sync::oneshot::channel();
+        let dropped = lines.dropped.clone();
         std::thread::spawn(move || {
-            while let Ok(Some(line)) = rx.recv() {
-                let mut out = io::stdout().lock();
-                if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
-                    break;
-                }
-            }
+            pump(&rx, &dropped, &mut io::stdout());
             let _ = done.send(());
         });
-        (Self(tx), finished)
+        (lines, finished)
+    }
+
+    fn with_capacity(capacity: usize) -> (Self, std::sync::mpsc::Receiver<Option<String>>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(capacity);
+        let lines = Self {
+            tx,
+            dropped: Arc::default(),
+        };
+        (lines, rx)
     }
 
     fn print(&self, line: impl Into<String>) {
-        let _ = self.0.try_send(Some(line.into()));
+        if self.tx.try_send(Some(line.into())).is_err() {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
+}
+
+/// Write queued lines until the `None` marker or a write error. Lines the full queue refused
+/// are reported once, when the queue has drained and again at the end, so they never vanish
+/// silently.
+fn pump(
+    rx: &std::sync::mpsc::Receiver<Option<String>>,
+    dropped: &std::sync::atomic::AtomicU64,
+    out: &mut impl Write,
+) {
+    let emit = |out: &mut dyn Write, line: &str| {
+        writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
+    };
+    let report = |out: &mut dyn Write| {
+        let count = dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
+        count == 0
+            || emit(
+                out,
+                &format!("Output dropped {count} lines (stdout was blocked)"),
+            )
+    };
+    loop {
+        let next = match rx.try_recv() {
+            Ok(next) => next,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if !report(out) {
+                    return;
+                }
+                match rx.recv() {
+                    Ok(next) => next,
+                    Err(_) => break,
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+        };
+        let Some(line) = next else { break };
+        if !emit(out, &line) {
+            return;
+        }
+    }
+    report(out);
 }
 
 async fn run_serve(
@@ -201,7 +256,7 @@ async fn run_serve(
         stop.clone(),
     )
     .await;
-    let _ = lines.0.try_send(None);
+    let _ = lines.tx.try_send(None);
     let _ = timeout(Duration::from_secs(2), writer).await;
     Ok(())
 }
@@ -586,6 +641,29 @@ async fn interrupted(
         let unavailable = "could not listen for cancellation";
         signal.err().map(|_| Err(unavailable.into()))
     }
+}
+
+#[test]
+fn lines_the_queue_refused_are_counted_and_reported_once_it_drains() {
+    let (lines, rx) = Lines::with_capacity(2);
+    for line in ["a", "b", "c", "d", "e"] {
+        lines.print(line);
+    }
+    assert_eq!(lines.dropped.load(std::sync::atomic::Ordering::Relaxed), 3);
+    let marker = lines.tx.clone();
+    let dropped = lines.dropped.clone();
+    let writer = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        pump(&rx, &dropped, &mut out);
+        (String::from_utf8(out).unwrap(), dropped)
+    });
+    marker.send(None).unwrap();
+    let (written, dropped) = writer.join().unwrap();
+    assert_eq!(
+        written,
+        "a\nb\nOutput dropped 3 lines (stdout was blocked)\n"
+    );
+    assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[test]
