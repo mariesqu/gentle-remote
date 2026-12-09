@@ -327,6 +327,54 @@ fn serve_refuses_a_bad_origin_an_expired_token_and_a_bad_registry_with_a_static_
 }
 
 #[cfg(unix)]
+fn serve_without_agent_env(args: Vec<std::ffi::OsString>) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gentle-remote"));
+    command.args(args);
+    for name in ["GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR", "HOME"] {
+        command.env_remove(name);
+    }
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_without_an_agent_directory_starts_and_says_the_session_list_is_unavailable() {
+    let (_dir, args) = serve_files(u64::MAX / 2);
+    let lines = first_lines(serve_without_agent_env(args), 2);
+    assert!(lines[0].starts_with("Serving paired phones for relay host "));
+    assert_eq!(
+        lines[1],
+        "Session list unavailable: agent directory not found; pass --agent-dir"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_prints_the_session_directory_it_reads_from_the_flag() {
+    let (dir, mut args) = serve_files(u64::MAX / 2);
+    args.extend(["--agent-dir".into(), dir.path().into()]);
+    let lines = first_lines(serve_without_agent_env(args), 2);
+    let socket_dir = gentle_remote_shell_client::session_socket_dir(dir.path());
+    assert_eq!(lines[1], format!("Session list: {}", socket_dir.display()));
+}
+
+/// Starts the command, reads its first `count` stdout lines and stops it.
+#[cfg(unix)]
+fn first_lines(mut command: Command, count: usize) -> Vec<String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .take(count)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    lines
+}
+
+#[cfg(unix)]
 #[test]
 fn serve_prints_its_head_and_exits_zero_on_sigterm() {
     use std::io::{BufRead, BufReader};

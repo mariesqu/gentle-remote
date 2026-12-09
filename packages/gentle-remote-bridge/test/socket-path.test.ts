@@ -26,6 +26,75 @@ test("socket path is per session, deterministic and below the sun_path limit for
 	assert.ok(Buffer.byteLength(sessionSocketPath("/a".repeat(45), "s", env)) < SUN_PATH_LIMIT, "boundary agent dir also fits");
 });
 
+// The same vectors, with the same expected paths, run against the host's `socket_dir` in
+// crates/shell-client/tests/discover.rs (`the_socket_directory_matches_the_bridge_vectors`).
+// Change both together: the host finds the bridge's sockets only if they agree.
+test("socketDir matches the vectors the Rust host checks, including the threshold and a trailing slash", () => {
+	const a72 = `/${"a".repeat(72)}`;
+	const a73 = `/${"a".repeat(73)}`;
+	const vectors: [string, { TMPDIR?: string; XDG_RUNTIME_DIR?: string }, string][] = [
+		["/home/u/.pi/agent", {}, "/home/u/.pi/agent/remote"],
+		["/home/u/.pi/agent/", {}, "/home/u/.pi/agent/remote"],
+		// 100 bytes with the socket name: still fits.
+		[a72, { TMPDIR: "/run/t" }, `${a72}/remote`],
+		[`${a72}/`, { TMPDIR: "/run/t" }, `${a72}/remote`],
+		// 101 bytes: the fallback, hashed from the agent dir as given (a trailing slash changes the hash).
+		[a73, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/63aa963111"],
+		[a73, { TMPDIR: "/run/t/" }, "/run/t/gentle-remote/63aa963111"],
+		[a73, { XDG_RUNTIME_DIR: "/run/x" }, "/run/x/gentle-remote/63aa963111"],
+		[a73, { TMPDIR: "/run/t", XDG_RUNTIME_DIR: "/run/x" }, "/run/t/gentle-remote/63aa963111"],
+		[a73, { TMPDIR: "rel", XDG_RUNTIME_DIR: "/run/x" }, "/run/x/gentle-remote/63aa963111"],
+		[`${a73}/`, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/25bf4be20d"],
+		// path.join normalizes the primary path before the length check: `..` brings a long path under the threshold,
+		[`${a73}/../agent`, { TMPDIR: "/run/t" }, "/agent/remote"],
+		// repeated separators and `./` segments collapse,
+		["/home//u///.pi/agent", {}, "/home/u/.pi/agent/remote"],
+		[`/${"/".repeat(80)}agent`, { TMPDIR: "/run/t" }, "/agent/remote"],
+		["/home/./u/./agent", {}, "/home/u/agent/remote"],
+		[`/agent${"/.".repeat(50)}`, { TMPDIR: "/run/t" }, "/agent/remote"],
+		// `..` at the root goes nowhere, a relative path keeps a leading `..`, trailing slashes drop,
+		["/../x", {}, "/x/remote"],
+		["/../../x/..", {}, "/remote"],
+		["rel/../x", {}, "x/remote"],
+		["../x", {}, "../x/remote"],
+		["/home/u/agent//", {}, "/home/u/agent/remote"],
+		// and the fallback hashes the agent directory string exactly as given, not the normalized path.
+		[`/${"a".repeat(80)}`, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/585db4ff6d"],
+		[`/${"a".repeat(80)}//./`, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/f33786e1d7"],
+		[`/${"a".repeat(80)}/../${"a".repeat(80)}`, { TMPDIR: "/run/t" }, "/run/t/gentle-remote/c125dc7901"],
+	];
+	for (const [agent, env, expected] of vectors) assert.equal(socketDir(agent, env), expected, `${agent.length} chars ${JSON.stringify(env)}`);
+});
+
+// The same layout runs against the host's `checked_socket_dir` in crates/shell-client/tests/discover.rs
+// (`an_unsafe_fallback_base_is_skipped_like_the_bridge_does`). Change both together.
+test("socketDir with verify skips an unsafe TMPDIR for a safe XDG_RUNTIME_DIR, as the host assumes", () => {
+	const root = scratchDir();
+	try {
+		const agent = `/${"a".repeat(73)}`;
+		const make = (name: string, mode: number): string => {
+			const dir = join(root, name);
+			mkdirSync(dir);
+			chmodSync(dir, mode);
+			return dir;
+		};
+		const [priv, shared, sticky, group, plain] = [make("private", 0o700), make("shared", 0o777), make("sticky", 0o1777), make("group", 0o770), make("plain", 0o755)];
+		const file = join(root, "file");
+		writeFileSync(file, "x");
+		const link = join(root, "link");
+		symlinkSync(priv, link);
+		const fallback = (base: string): string => join(base, "gentle-remote", "63aa963111");
+		const pick = (tmp: string, xdg: string): string => socketDir(agent, { TMPDIR: tmp, XDG_RUNTIME_DIR: xdg }, true);
+		for (const unsafe of [shared, sticky, group, file, join(root, "absent"), "rel"]) assert.equal(pick(unsafe, priv), fallback(priv), unsafe);
+		assert.equal(pick(plain, priv), fallback(plain));
+		assert.equal(pick(link, plain), fallback(link));
+		assert.equal(pick(priv, shared), fallback(priv));
+		assert.throws(() => pick(shared, sticky), startError("unsafe_dir"), "no safe base: the bridge refuses to start");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("ensureSocketDir creates a 0700 owned dir, tightens a loose one and refuses a symlink", () => {
 	const root = scratchDir();
 	try {
