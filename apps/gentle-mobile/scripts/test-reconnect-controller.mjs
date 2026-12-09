@@ -230,6 +230,16 @@ test('needs_confirmation stops with the head; confirm pins the shown digest and 
   assert.equal(r.c.state.kind, 'ready')
 })
 
+test('every dial logs its attempt number, which is how a locked run shows the timers firing', async () => {
+  const r = rig()
+  r.script.push(retry(), retry(), ready(makeConn()))
+  r.c.start()
+  await settle()
+  await advance(1000); await advance(2000)
+  const dials = r.logs().filter(m => m.startsWith('reconnect: dial attempt='))
+  assert.deepEqual(dials, ['reconnect: dial attempt=1', 'reconnect: dial attempt=2', 'reconnect: dial attempt=3'])
+})
+
 test('a refused confirmation stays stopped, dials nothing and says why', async () => {
   const r = rig()
   r.script.push({ kind: 'needs_confirmation', head: HEAD, headRecord: new Uint8Array(3) })

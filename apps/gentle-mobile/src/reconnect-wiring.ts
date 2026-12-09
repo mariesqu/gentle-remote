@@ -1,5 +1,6 @@
 import { AppState, PermissionsAndroid } from 'react-native'
 import { createConnectionService } from './connection-service'
+import { keepAlive } from './keep-alive'
 import { keystore } from './keystore'
 import { loadRecords } from './pairing-registration'
 import { createReconnectController } from './reconnect-controller'
@@ -14,7 +15,7 @@ const service = createConnectionService({
   start: (title, text) => keystore.startConnectionService(title, text),
   update: text => keystore.updateConnectionService(text),
   isRunning: () => keystore.isConnectionServiceRunning(),
-  stop: () => keystore.stopConnectionService(),
+  stop: () => { keystore.stopConnectionService(); keepAlive.release() },
   requestPermission: () => PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS),
   log: message => console.log(message),
 })

@@ -137,6 +137,8 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     lastDialAt = now()
     setState({ kind: 'connecting', attempt: failures + 1 })
     deps.onEvent?.({ type: 'reset', gen: a.gen })
+    // Seen in logcat while the phone is locked, this line at the backoff delays shows the JS timers run.
+    log(`reconnect: dial attempt=${failures + 1}`)
     void run(a)
   }
 

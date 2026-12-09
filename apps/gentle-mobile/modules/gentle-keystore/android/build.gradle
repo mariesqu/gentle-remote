@@ -12,3 +12,9 @@ android {
     minSdk 31
   }
 }
+
+dependencies {
+  // HeadlessJsTaskContext and ReactContext, for the keep-alive task in ConnectionService.kt. The app supplies
+  // the library at runtime; the version comes from the React Native Gradle plugin, as for expo-modules-core.
+  compileOnly 'com.facebook.react:react-android'
+}
