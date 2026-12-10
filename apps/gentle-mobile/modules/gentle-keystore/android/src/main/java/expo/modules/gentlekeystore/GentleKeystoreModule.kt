@@ -4,6 +4,8 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
@@ -270,6 +272,38 @@ private fun approvalRefusesWithoutAuth(store: KeyStore, alias: String, debug: Bo
   }
 }
 
+// Gives up on a prompt that never reports back (androidx.biometric 1.1.0 returns silently from authenticate()
+// when the FragmentManager state is saved, and a finishing activity can drop the runnable).
+private const val APPROVAL_PROMPT_TIMEOUT_MS = 120_000L
+
+// One call's outcome: the first of resolve/reject wins, releases the process-wide prompt flag (when this call
+// holds it) before the promise settles, and stops the watchdog. Every path of signApproval ends here.
+private class ApprovalSettle(private val promise: Promise) {
+  private val settled = AtomicBoolean(false)
+  private val handler = Handler(Looper.getMainLooper())
+  // Called on timeout, on the main thread, after settling: dismisses a prompt that is still showing.
+  @Volatile var onTimeout: (() -> Unit)? = null
+  @Volatile var holdsFlag = false
+
+  // A timeout settles with ERR_UNAVAILABLE (not cancelled: the user did not cancel), then dismisses the prompt.
+  fun armWatchdog() {
+    handler.postDelayed({
+      reject(Failure.ERR_UNAVAILABLE)
+      runCatching { onTimeout?.invoke() }
+    }, APPROVAL_PROMPT_TIMEOUT_MS)
+  }
+
+  private fun finish(): Boolean {
+    if (!settled.compareAndSet(false, true)) return false
+    handler.removeCallbacksAndMessages(null)
+    if (holdsFlag) approvalPromptActive.set(false)
+    return true
+  }
+
+  fun resolve(value: String) { if (finish()) promise.resolve(value) }
+  fun reject(failure: Failure) { if (finish()) promise.reject(KeystoreFailure(failure)) }
+}
+
 private fun mapAuthError(code: Int): Failure = when (code) {
   BiometricPrompt.ERROR_USER_CANCELED, BiometricPrompt.ERROR_NEGATIVE_BUTTON,
   BiometricPrompt.ERROR_CANCELED -> Failure.ERR_CANCELLED
@@ -279,7 +313,7 @@ private fun mapAuthError(code: Int): Failure = when (code) {
   BiometricPrompt.ERROR_HW_NOT_PRESENT, BiometricPrompt.ERROR_HW_UNAVAILABLE,
   BiometricPrompt.ERROR_NO_BIOMETRICS, BiometricPrompt.ERROR_NO_SPACE,
   BiometricPrompt.ERROR_UNABLE_TO_PROCESS, BiometricPrompt.ERROR_VENDOR -> Failure.ERR_UNAVAILABLE
-  else -> Failure.ERR_AUTH_FAILED
+  else -> Failure.ERR_UNAVAILABLE // An unlisted code is not a failed authentication.
 }
 
 class GentleKeystoreModule : Module() {
@@ -365,6 +399,7 @@ class GentleKeystoreModule : Module() {
     // the DER signature hex (JS normalizes to low-S). Rejects: ERR_CANCELLED, ERR_AUTH_FAILED,
     // ERR_KEY_INVALIDATED, ERR_NO_SECURE_LOCK, ERR_UNAVAILABLE.
     AsyncFunction("signApproval") { alias: String, messageHex: String, title: String, subtitle: String, promise: Promise ->
+      val outcome = ApprovalSettle(promise)
       try {
         requireOrdinaryAlias(alias)
         if (messageHex.isEmpty() || messageHex.length > 8192) fail(Failure.ERR_INVALID_ARGUMENT)
@@ -389,45 +424,47 @@ class GentleKeystoreModule : Module() {
           }
         }
         if (!approvalPromptActive.compareAndSet(false, true)) fail(Failure.ERR_UNAVAILABLE)
+        outcome.holdsFlag = true
         val info = BiometricPrompt.PromptInfo.Builder()
           .setTitle(title)
           .setSubtitle(subtitle)
           .setAllowedAuthenticators(APPROVAL_AUTHENTICATORS)
           .setConfirmationRequired(true)
           .build()
+        // Posted before the UI runnable: if that runnable is dropped, the timeout still settles the call.
+        outcome.armWatchdog()
         activity.runOnUiThread {
           try {
+            val current = appContext.currentActivity as? FragmentActivity
+            if (current == null || current !== activity || current.isFinishing || current.isDestroyed ||
+              current.supportFragmentManager.isStateSaved) fail(Failure.ERR_UNAVAILABLE)
             val prompt = BiometricPrompt(activity, ContextCompat.getMainExecutor(activity),
               object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                   try {
                     val signed = result.cryptoObject?.signature ?: throw KeystoreFailure(Failure.ERR_AUTH_FAILED)
                     signed.update(message)
-                    promise.resolve(signed.sign().joinToString("") { "%02x".format(it) })
+                    outcome.resolve(signed.sign().joinToString("") { "%02x".format(it) })
                   } catch (error: Exception) {
-                    val failure = if (causeChainHas(error, KeyPermanentlyInvalidatedException::class.java)) {
+                    outcome.reject(if (causeChainHas(error, KeyPermanentlyInvalidatedException::class.java)) {
                       Failure.ERR_KEY_INVALIDATED
-                    } else if (error is KeystoreFailure) error.failure else Failure.ERR_AUTH_FAILED
-                    promise.reject(KeystoreFailure(failure))
-                  } finally {
-                    approvalPromptActive.set(false)
+                    } else if (error is KeystoreFailure) error.failure else Failure.ERR_AUTH_FAILED)
                   }
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                  approvalPromptActive.set(false)
-                  promise.reject(KeystoreFailure(mapAuthError(errorCode)))
+                  outcome.reject(mapAuthError(errorCode))
                 }
                 // onAuthenticationFailed (one bad attempt): the prompt stays up and retries by itself.
               })
+            outcome.onTimeout = { prompt.cancelAuthentication() }
             prompt.authenticate(info, BiometricPrompt.CryptoObject(signature))
           } catch (error: Exception) {
-            approvalPromptActive.set(false)
-            promise.reject(KeystoreFailure(Failure.ERR_UNAVAILABLE))
+            outcome.reject(Failure.ERR_UNAVAILABLE)
           }
         }
       } catch (error: Exception) {
-        promise.reject(KeystoreFailure(errorFor(error)))
+        outcome.reject(errorFor(error))
       }
     }
 
