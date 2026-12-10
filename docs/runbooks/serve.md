@@ -15,6 +15,10 @@ gentle-remote serve \
   [--agent-dir '<gentle-shell-agent-dir>']
 ```
 
+To see sessions, pass `--agent-dir ~/.gentle-shell/agent` (or set `GENTLE_PI_AGENT_HOME=~/.gentle-shell/agent`), and start each session with the bridge loaded: `GENTLE_PI_AGENT_HOME=~/.gentle-shell/agent gentle-shell -e <repo>/packages/gentle-remote-bridge/src/extension.ts`.
+
+**Do not run `pair` and `serve` at the same time.** They share one relay host control connection, so the second kicks the first (`relay control connection closed`). Stop one before starting the other. While `serve` restarts, a phone logs `reconnect: dial failed (host_offline 4404)` and retries by itself.
+
 The first line is `Serving paired phones for relay host <id> at registry head <counter> <digest-prefix>`. Check the head against what `pair` printed last. Startup stops with a non-zero exit and one static message if the origin is not a canonical HTTPS origin, the token file is not private (0600) or holds an expired token, the identity cannot be loaded, or the registry does not verify.
 
 ## Keep the token fresh
