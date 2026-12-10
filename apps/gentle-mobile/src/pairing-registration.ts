@@ -114,12 +114,21 @@ export async function updateRecord(conn: string, patch: Partial<Omit<PairedRecor
   })
 }
 
-/** Drop the record that owns connection alias `conn` from the marker, leaving every other record as it was.
+/** Drop the record that owns connection alias `conn` from the marker, leaving every other record as it was,
+ * after clearing any pending pairing slot that still names its connection or approval alias.
  * Returns the removed record, or undefined when there was none (not an error: forgetting is idempotent). */
 export async function removeRecord(conn: string): Promise<PairedRecord | undefined> {
   return queued(async () => {
     const records = await loadRecords()
     const gone = records.find(r => r.conn === conn)
+    // A pairing whose `keep` wrote the record but could not clear its slots leaves them naming these aliases;
+    // `adoptPostPending` would record them again as an unconfirmed Mac with deleted keys. A failure here
+    // leaves the record in place, so the caller can retry.
+    const named = [conn, gone?.approve]
+    await Promise.all(slots.map(async slot => {
+      const found = parseSlot(await AsyncStorage.getItem(storageKey(slot)))
+      if (found && named.includes(found.alias)) await AsyncStorage.removeItem(storageKey(slot))
+    }))
     if (!gone) return undefined
     await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: records.filter(r => r !== gone) }))
     return gone

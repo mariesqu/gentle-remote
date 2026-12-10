@@ -7,6 +7,7 @@ const { forgetPairing } = await import('../src/forget-pairing.ts')
 const { createReconnectManager } = await import('../src/reconnect-manager.ts')
 const { loadRecords } = await import('../src/pairing-registration.ts')
 const { KEY_PREFIX } = await import('../src/ui/last-known.ts')
+const { pairWithHost } = await import('../src/pairing-registration.ts')
 const { createReconnectController } = await import('../src/reconnect-controller.ts')
 const { reconnectSession } = await import('../src/reconnect-session.ts')
 const { loadPin } = await import('../src/pin-store.ts')
@@ -144,6 +145,51 @@ test('a dial in flight cannot write the pin again after Forget', async () => {
   assert.equal(secrets.has(`gentle-pin-${A.conn}`), false)
   assert.deepEqual(await loadRecords(), [])
   assert.deepEqual(m.rows(), [])
+})
+
+const SLOT_CONN = 'gentle-pairing-pending-conn'
+const SLOT_APPROVE = 'gentle-pairing-pending-approve'
+// What `keep` leaves when the record was written but clearing the slots failed (`slotsFail`).
+const seedSlots = (record, other = {}) => {
+  journal.set(SLOT_CONN, JSON.stringify({ alias: record.conn, phase: 'post-pending' }))
+  journal.set(SLOT_APPROVE, JSON.stringify({ alias: record.approve, phase: 'post-pending' }))
+  Object.entries(other).forEach(([key, value]) => journal.set(key, value))
+}
+
+test('pending slots that still name the Mac are cleared, so a later pairing does not adopt it again', async () => {
+  seed([A, B])
+  seedSlots(A)
+  const { m } = manager()
+  await m.refresh()
+  await forgetPairing(A.conn, m, storage)
+  assert.equal(journal.has(SLOT_CONN), false)
+  assert.equal(journal.has(SLOT_APPROVE), false)
+  // pairWithHost adopts post-pending slots first, then fails at the (invalid) pairing code.
+  await pairWithHost('not a pairing code', 'test').catch(() => {})
+  assert.deepEqual((await loadRecords()).map(r => r.conn), [B.conn], 'no record was recreated for the forgotten Mac')
+})
+
+test('a slot that names another pairing is left alone', async () => {
+  seed([A, B])
+  seedSlots(B)
+  const { m } = manager()
+  await m.refresh()
+  await forgetPairing(A.conn, m, storage)
+  assert.ok(journal.has(SLOT_CONN) && journal.has(SLOT_APPROVE))
+})
+
+test('a slot that cannot be cleared keeps the record and rejects', async () => {
+  seed([A])
+  seedSlots(A)
+  const { m } = manager()
+  await m.refresh()
+  const original = storage.removeItem
+  storage.removeItem = async key => { if (key === SLOT_CONN) throw new Error('slot busy'); return original(key) }
+  try { await assert.rejects(forgetPairing(A.conn, m, storage), /slot busy/) } finally { storage.removeItem = original }
+  assert.deepEqual((await loadRecords()).map(r => r.conn), [A.conn])
+  await forgetPairing(A.conn, m, storage)
+  assert.deepEqual(await loadRecords(), [])
+  assert.equal(journal.has(SLOT_CONN), false)
 })
 
 test('a last-known list that cannot be deleted keeps the record so Forget can be tried again', async () => {
