@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
-import { AppState, BackHandler, ScrollView, StatusBar, useColorScheme } from 'react-native'
+import { AppState, BackHandler, ScrollView, StatusBar, useColorScheme, View } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { createResponder } from '../approval-respond'
 import { createSender } from '../prompt-send'
@@ -10,13 +10,16 @@ import { resyncSession, type Reconnect } from '../reconnect-core'
 import { backStack } from './back'
 import { createFeedStore, type FeedStore } from './feed-store'
 import { emptyFeed } from './feed'
-import { HomeScreen } from './HomeScreen'
+import { BotsScreen } from './BotsScreen'
+import { HomeScreen, liveSessions } from './HomeScreen'
+import { needsYouCount } from './inbox'
+import { TabBar } from './TabBar'
 import { createHomeRefresh, isForeground } from './home-refresh'
 import { useNow, useRerender, useTheme } from './hooks'
 import { planKnown, type KnownStatus } from './known-sync'
 import { createLastKnown, type KnownList } from './last-known'
 import { Header, Screen } from './parts'
-import { canGoBack, current, dropMissing, initial, reduce } from './router'
+import { canGoBack, current, dropMissing, initial, isTabRoute, reduce } from './router'
 import { SessionScreen } from './SessionScreen'
 
 /** The main UI: the Mac and session list, the live view, the pairing view, and (dev only) the debug screen. */
@@ -52,8 +55,9 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
     const subscription = AppState.addEventListener('change', state => refresh.setForeground(isForeground(state)))
     return () => { subscription.remove(); refresh.dispose(); refresher.current = null }
   }, [reconnect])
-  const onHome = current(stack).name === 'home'
-  useEffect(() => refresher.current?.setVisible(onHome), [onHome, reconnect])
+  // Inbox and Bots both show the Inbox badge, so both keep the list fresh.
+  const onTab = isTabRoute(current(stack))
+  useEffect(() => refresher.current?.setVisible(onTab), [onTab, reconnect])
 
   // The feeds live in memory only, for as long as this UI is mounted. A gap the phone detects is recovered
   // by following the session again (the host resyncs only on its own overflow).
@@ -142,6 +146,8 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
 
   const back = () => dispatch({ type: 'pop' })
   const route = current(stack)
+  // The tab bar belongs to the two top-level screens; sessions, pairing and debug cover it.
+  const showTabs = isTabRoute(route)
   const mac = route.name === 'session' ? macs.find(m => m.conn === route.conn) : undefined
   let screen: ReactNode
   if (route.name === 'session' && mac) {
@@ -165,6 +171,8 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
         <ScrollView contentContainerStyle={{ flexGrow: 1 }} keyboardShouldPersistTaps="handled">{pair}</ScrollView>
       </Screen>
     )
+  } else if (route.name === 'bots') {
+    screen = <BotsScreen p={p} />
   } else {
     screen = (
       <HomeScreen p={p} macs={macs} known={known} now={now}
@@ -176,7 +184,11 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
   return (
     <>
       <StatusBar barStyle={scheme === 'dark' ? 'light-content' : 'dark-content'} />
-      {screen}
+      <View style={{ flex: 1 }}>
+        <View style={{ flex: 1 }}>{screen}</View>
+        {showTabs && <TabBar p={p} active={route.name === 'bots' ? 'bots' : 'home'} needsYou={needsYouCount(liveSessions(macs))}
+          onSelect={tab => dispatch({ type: 'tab', tab })} />}
+      </View>
     </>
   )
 }
