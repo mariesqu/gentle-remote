@@ -621,26 +621,17 @@ fn allow_phone_input_with_an_agent_directory_says_so_once_after_the_session_line
 #[cfg(unix)]
 #[test]
 fn without_the_flag_no_phone_input_line_is_printed() {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
     let (dir, mut args) = serve_files(u64::MAX / 2);
     args.extend(["--agent-dir".into(), dir.path().join("agent").into()]);
-    let mut command = serve_without_agent_env(args);
-    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    for _ in 0..2 {
-        line.clear();
-        out.read_line(&mut line).unwrap();
-        assert!(!line.contains("Phone input"), "{line}");
-    }
-    assert!(line.starts_with("Session list: "), "{line}");
-    // The lines are printed in order; give a third a moment to (not) appear.
-    child.kill().unwrap();
-    let mut rest = String::new();
-    std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
-    child.wait().unwrap();
-    assert!(!rest.contains("Phone input"), "{rest}");
+    // Lines come in order: head, session list, then (with the flag) the phone input line. The
+    // first relay status line (the dead origin refuses) is a later stable point, so the third line is observed, not awaited.
+    let lines = first_lines(serve_without_agent_env(args), 3);
+    assert!(lines[1].starts_with("Session list: "), "{lines:?}");
+    assert_eq!(lines[2], "relay assignment failed; retrying");
+    assert!(
+        lines.iter().all(|line| !line.contains("Phone input")),
+        "{lines:?}"
+    );
 }
 
 #[test]

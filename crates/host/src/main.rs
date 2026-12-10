@@ -290,6 +290,30 @@ fn phone_input(allow: bool, agent_dir: Option<&Path>) -> Result<Option<PhoneInpu
     )))
 }
 
+/// Opens the serve core: with signed phone input both the prompt and the approval source are
+/// wired, without it the core takes neither.
+fn open_serve(
+    registry_file: PathBuf,
+    host: Arc<HostIdentity>,
+    sessions: Arc<dyn SessionSource>,
+    feeds: Arc<dyn SessionFeeds>,
+    phone_input: Option<PhoneInput>,
+    events: impl Fn(gentle_remote_host::serve::Event) + Send + Sync + 'static,
+) -> Result<Arc<Serve>, &'static str> {
+    match phone_input {
+        Some((prompts, approvals)) => Serve::open_signed(
+            registry_file,
+            host,
+            sessions,
+            feeds,
+            prompts,
+            Some(approvals),
+            events,
+        ),
+        None => Serve::open_full(registry_file, host, sessions, feeds, events),
+    }
+}
+
 async fn run_serve(
     identity_file: PathBuf,
     registry_file: PathBuf,
@@ -334,18 +358,14 @@ async fn run_serve(
         move |event: gentle_remote_host::serve::Event| lines.print(event.line())
     };
     let allowed = phone_input.is_some();
-    let serve = match phone_input {
-        Some((prompts, approvals)) => Serve::open_signed(
-            registry_file,
-            host.clone(),
-            sessions,
-            feeds,
-            prompts,
-            Some(approvals),
-            events,
-        )?,
-        None => Serve::open_full(registry_file, host.clone(), sessions, feeds, events)?,
-    };
+    let serve = open_serve(
+        registry_file,
+        host.clone(),
+        sessions,
+        feeds,
+        phone_input,
+        events,
+    )?;
     let (counter, digest) = serve
         .head_summary()
         .ok_or("could not verify approved device registry")?;
@@ -1163,5 +1183,148 @@ async fn main() -> ExitCode {
                 code = report_error(message) => code,
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "../../e2ee/tests/support/connection_keys.rs"]
+mod connection_keys;
+
+/// The wiring of `--allow-phone-input`, read the way a phone reads it: `host.info` features
+/// through a real E2EE handshake on an in-memory channel.
+#[cfg(all(test, unix))]
+mod phone_input_wiring {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use futures_util::{SinkExt, StreamExt};
+    use gentle_remote_e2ee::{
+        Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, derive_session_keys,
+    };
+    use gentle_remote_host_signer::{Signer, SoftwareSigner};
+    use gentle_remote_pairing::{ApprovalKey, ClaimedSecurityLevel, DeviceLabel, TrustedDevice};
+    use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter};
+    use serde_json::{Value, json};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{Message, protocol::Role},
+    };
+
+    #[test]
+    fn the_sources_exist_only_with_the_flag_and_an_agent_directory() {
+        let dir = Path::new("/agent");
+        assert!(phone_input(false, Some(dir)).unwrap().is_none());
+        assert!(phone_input(false, None).unwrap().is_none());
+        assert!(phone_input(true, Some(dir)).unwrap().is_some());
+        assert_eq!(
+            phone_input(true, None).err().as_deref(),
+            Some("--allow-phone-input needs an agent directory; pass --agent-dir")
+        );
+    }
+
+    async fn features(allow: bool) -> Value {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("registry");
+        let signer = SoftwareSigner::generate();
+        RegistryWriter::create(&registry, &signer, DeviceList::default()).unwrap();
+        let key = connection_keys::signing_key(1);
+        let device = Device::new(
+            TrustedDevice {
+                device_key: connection_keys::public_key(&key),
+                approval_key: ApprovalKey::from_sec1(&SoftwareSigner::generate().public_key())
+                    .unwrap(),
+                claimed_level: ClaimedSecurityLevel::StrongBox,
+                label: DeviceLabel::new("phone").unwrap(),
+                attestation_verified: true,
+            },
+            vec![],
+        )
+        .unwrap();
+        RegistryWriter::open(&registry, &signer)
+            .unwrap()
+            .apply(Change::Pair(device))
+            .unwrap();
+        let host = Arc::new(HostIdentity::generate());
+        let wired = phone_input(allow, Some(dir.path())).unwrap();
+        let serve = open_serve(
+            registry,
+            host.clone(),
+            Arc::new(NoAgentDir),
+            Arc::new(NoFeeds),
+            wired,
+            |_| {},
+        )
+        .unwrap();
+
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (mut phone, mut host_side) = (
+            WebSocketStream::from_raw_socket(a, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(b, Role::Server, None).await,
+        );
+        let mobile = StaticHostKey::from_secret(zeroize::Zeroizing::new([11; 32]));
+        let host_pk = *host.public_key();
+        let hello = json!({
+            "type":"e2ee_hello", "v":2, "clientPublicKeyB64":STANDARD.encode(mobile.public_key()),
+            "clientNonceB64":STANDARD.encode([22; 32]),
+            "capabilities":{"framing":[2],"payloadKinds":["text","binary"]},
+            "context":{"protocol":"orca-mobile-e2ee","initiator":"mobile","responder":"desktop",
+                       "transport":"relay","relayHostId":host.relay_host_id()}
+        })
+        .to_string();
+        phone.send(Message::text(hello.clone())).await.unwrap();
+        let first = host_side.next().await.unwrap().unwrap();
+        let slot = serve.try_slot().unwrap();
+        let task = tokio::spawn({
+            let serve = serve.clone();
+            async move { serve.serve_connection(slot, first, host_side).await }
+        });
+        let ready = Ready::parse(&phone.next().await.unwrap().unwrap().into_data()).unwrap();
+        let hello = Hello::parse(hello.as_bytes()).unwrap();
+        ready.check_against(&hello, &host_pk).unwrap();
+        let (keys, hash) =
+            derive_session_keys(&mobile.shared_key(&host_pk).unwrap(), &hello, &ready);
+        let mut seal = Sealer::new(
+            keys.mobile_to_desktop(),
+            keys.session_id(),
+            Direction::MobileToDesktop,
+        );
+        let mut open = Opener::new(
+            keys.desktop_to_mobile(),
+            keys.session_id(),
+            Direction::DesktopToMobile,
+        );
+        let proof = connection_keys::proof(&key, &hash);
+        let spki = connection_keys::public_key(&key);
+        let mut call = async |request: Value| {
+            let frame = seal
+                .seal(Kind::Binary, request.to_string().as_bytes())
+                .unwrap();
+            phone.send(Message::binary(frame)).await.unwrap();
+            let frame = phone.next().await.unwrap().unwrap().into_data();
+            serde_json::from_slice::<Value>(&open.open(Kind::Binary, &frame).unwrap()).unwrap()
+        };
+        let reply = call(json!({"proof":{
+            "spki_der": STANDARD.encode(spki.as_bytes()), "proof_der": STANDARD.encode(proof)}}))
+        .await;
+        assert_eq!(reply, json!({"result":{"status":"authenticated"}}));
+        let info = call(json!({"method":"host.info"})).await;
+        task.abort();
+        info["result"]["features"].clone()
+    }
+
+    #[tokio::test]
+    async fn host_info_lists_prompts_and_approvals_only_with_the_flag() {
+        assert_eq!(
+            features(true).await,
+            json!([
+                "session.list",
+                "session.subscribe",
+                "session.prompt",
+                "permission.respond"
+            ])
+        );
+        assert_eq!(
+            features(false).await,
+            json!(["session.list", "session.subscribe"])
+        );
     }
 }
