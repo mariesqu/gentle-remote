@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
 import { AppState, BackHandler, ScrollView, StatusBar, useColorScheme } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
+import { createResponder } from '../approval-respond'
+import { signApproval } from '../keystore'
+import { setTimer } from '../native-timers'
 import { resyncSession, type Reconnect } from '../reconnect-core'
+import { backStack } from './back'
 import { createFeedStore, type FeedStore } from './feed-store'
 import { emptyFeed } from './feed'
 import { HomeScreen } from './HomeScreen'
@@ -61,6 +65,18 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
 
   // The last-known list: saved while a Mac is live, shown while it is being reached again, and forgotten
   // when the Mac is gone from the records or its trust is broken.
+  // The approval answers live here, not in a sheet: a signed request and any answer in flight survive the
+  // sheet unmounting on a reconnect, and an outcome reaches whichever sheet is mounted.
+  const responder = useMemo(() => createResponder({
+    sign: (alias, message, prompt) => signApproval(alias, message, prompt),
+    send: (params, ctx) => {
+      const target = reconnect.manager.rows().find(row => row.conn === ctx.conn)
+      if (!target) return Promise.reject(Object.assign(new Error('No such Mac'), { code: 'closed' }))
+      return target.controller.respond(params)
+    },
+    sleep: ms => new Promise<void>(resolve => { setTimer(resolve, ms) }),
+  }), [reconnect])
+
   const lastKnown = useMemo(() => createLastKnown(AsyncStorage), [])
   const [known, setKnown] = useState<Record<string, KnownList | null | undefined>>({})
   const status = useRef(new Map<string, KnownStatus>())
@@ -99,7 +115,9 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
   })
 
   useEffect(() => {
+    // The one back listener of the app: an open sheet (or anything else on top) is asked first.
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (backStack.handle()) return true
       if (!canGoBack(stackRef.current)) return false
       dispatch({ type: 'pop' })
       return true
@@ -113,9 +131,10 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
   let screen: ReactNode
   if (route.name === 'session' && mac) {
     screen = (
-      <SessionScreen key={route.conn + route.sessionId} p={p} mac={mac} sessionId={route.sessionId} now={now}
+      <SessionScreen key={route.conn + route.sessionId} p={p} mac={mac} sessionId={route.sessionId} now={now} responder={responder}
         feed={feeds?.get(mac.conn, route.sessionId) ?? emptyFeed} onBack={back}
-        onClose={() => feeds?.drop(mac.conn, route.sessionId)} />
+        onClose={() => feeds?.drop(mac.conn, route.sessionId)}
+        onDebugApproval={__DEV__ ? kind => { feeds?.debugApproval(mac.conn, route.sessionId, kind) } : undefined} />
     )
   } else if (route.name === 'debug' && debug) {
     screen = (
