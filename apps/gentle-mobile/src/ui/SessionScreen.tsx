@@ -5,8 +5,8 @@ import { followOnLines, followOnScroll, unseen, type FeedState, type Follow, typ
 import { macStatus, rowsFrom } from './session-rows'
 import { radius, space, type Palette, type Tone } from './theme'
 import type { Responder } from '../approval-respond'
-import type { Sender } from '../prompt-send'
 import { Composer } from './Composer'
+import type { DraftStore } from './draft-store'
 import { ApprovalSheet } from './ApprovalSheet'
 import { noteFor, visibleNote, type ApprovalNote } from './approvals'
 import { useBottomInset } from './hooks'
@@ -42,8 +42,8 @@ function LineView({ p, line }: { p: Palette; line: Line }) {
   }
 }
 
-export function SessionScreen({ p, mac, sessionId, feed, now, responder, sender, onBack, onClose, onDebugApproval }: {
-  p: Palette; mac: MacRow; sessionId: string; feed: FeedState; now: number; responder: Responder; sender: Sender; onBack: () => void; onClose: () => void
+export function SessionScreen({ p, mac, sessionId, feed, now, responder, drafts, onBack, onClose, onDebugApproval }: {
+  p: Palette; mac: MacRow; sessionId: string; feed: FeedState; now: number; responder: Responder; drafts: DraftStore; onBack: () => void; onClose: () => void
   /** Development builds only: put a fake approval into this feed. Absent in release. */
   onDebugApproval?: (kind: 'tool' | 'ask_user') => void
 }) {
@@ -131,7 +131,7 @@ export function SessionScreen({ p, mac, sessionId, feed, now, responder, sender,
         </View>
       )}
       {state.kind === 'ready' && !gone && feed.status !== 'ended'
-        ? <Composer p={p} mac={mac} sessionId={sessionId} feed={feed} sender={sender} />
+        ? <Composer p={p} mac={mac} sessionId={sessionId} feed={feed} drafts={drafts} />
         : <Text style={{ color: p.muted, fontSize: 12.5, textAlign: 'center', paddingTop: space.sm, paddingBottom: bottom }}>
           Replies need a live session on a connected Mac.
         </Text>}
