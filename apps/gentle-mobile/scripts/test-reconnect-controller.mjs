@@ -82,12 +82,19 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-beforeEach(() => mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 }))
+// native-timers compares due times on `performance.now()`; here it follows the mocked Date, so ticking the
+// mock clock moves it.
+const realPerformance = Object.getOwnPropertyDescriptor(globalThis, 'performance')
+beforeEach(() => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  Object.defineProperty(globalThis, 'performance', { value: { now: () => Date.now() }, configurable: true, writable: true })
+})
 // Stop every controller first: its pending timers live in the shared native-timers registry, and a native
 // tick in a later test would otherwise fire them and clear unrelated mock timers by id.
 afterEach(() => {
   for (const r of rigs.splice(0)) r.c.stop()
   mock.timers.reset()
+  Object.defineProperty(globalThis, 'performance', realPerformance)
 })
 const rigs = []
 
@@ -382,7 +389,8 @@ test('only one dial is in flight; triggers while connecting are ignored', async 
   r.c.start()
   r.c.start()
   await settle()
-  r.c.appState('background'); await advance(30_000); r.c.appState('active')
+  // Away longer than REDIAL_AFTER_AWAY_MS (30 s) but still inside the 45 s dial deadline.
+  r.c.appState('background'); await advance(35_000); r.c.appState('active')
   await settle()
   assert.equal(r.calls.length, 1)
   assert.equal(r.c.state.kind, 'connecting')
@@ -729,6 +737,51 @@ test('a connection that arrives after the dial deadline is closed and ignored', 
   assert.equal(conn.closes, 1)
   assert.equal(conn.lists, 0)
   assert.equal(r.c.state.kind, 'backoff')
+})
+
+test('the dial deadline aborts the in-flight attempt through the signal it was given', async () => {
+  const r = rig()
+  let signal
+  r.script.push(opts => { signal = opts.signal; return new Promise(() => {}) })
+  r.c.start()
+  await settle()
+  assert.ok(signal instanceof AbortSignal, 'the dial receives an abort signal')
+  await advance(DIAL_DEADLINE_MS - 1)
+  assert.equal(signal.aborted, false)
+  await advance(1)
+  assert.equal(signal.aborted, true)
+})
+
+test('a dial that finishes in time is never aborted', async () => {
+  const r = rig()
+  let signal
+  r.script.push(opts => { signal = opts.signal; return ready(makeConn()) })
+  r.c.start()
+  await settle()
+  await advance(DIAL_DEADLINE_MS * 2)
+  assert.equal(signal.aborted, false)
+})
+
+test('a hung dial that rejects after its deadline is not counted twice and does not restart the backoff', async () => {
+  const r = rig()
+  const hung = deferred()
+  r.script.push(() => hung.promise, ready(makeConn()))
+  r.c.start()
+  await settle()
+  await advance(DIAL_DEADLINE_MS)
+  assert.equal(r.c.state.kind, 'backoff')
+  const before = { states: r.states.length, failed: r.logs().filter(m => m.startsWith('reconnect: dial failed')).length }
+  assert.deepEqual(r.delays(), [1000])
+  hung.reject(new FakeError('relay_refused')) // a late refusal must not count towards the refusal limit either
+  await settle()
+  assert.equal(r.states.length, before.states, 'no new state')
+  assert.equal(r.logs().filter(m => m.startsWith('reconnect: dial failed')).length, before.failed, 'logged once')
+  await advance(999)
+  assert.equal(r.calls.length, 1, 'the original backoff timer was not restarted')
+  await advance(1)
+  assert.equal(r.calls.length, 2)
+  assert.deepEqual(r.delays(), [1000])
+  assert.equal(r.c.state.kind, 'ready')
 })
 
 test('a dial that finishes in time clears its deadline', async () => {

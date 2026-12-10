@@ -24,6 +24,8 @@ export class ReconnectError extends Error {
 
 export type PushFrame = { event: string; [key: string]: unknown }
 export type ReconnectOptions = Pick<Options, 'createSocket' | 'handshakeTimeoutMs'> & {
+  /** Aborting ends the dial (or the live connection) by closing its socket; the dial then rejects as `closed`. */
+  signal?: AbortSignal
   /** Deadline for each request's reply. */
   requestTimeoutMs?: number
   /** With no frame received for this long (default 25 s) and no request pending, probe with `host.info`. */
@@ -137,7 +139,7 @@ export async function connect(
     channel = await openChannel({
       cellUrl: host.cellUrl, relayHostId: host.relayHostId, hostKeyB64: host.hostKeyB64,
       credential: token, credentialKind: 'resume', refusal: REFUSED, timeout: HANDSHAKE_TIMEOUT, deadline,
-      createSocket: options.createSocket, capacity: INBOX_CAPACITY,
+      createSocket: options.createSocket, signal: options.signal, capacity: INBOX_CAPACITY,
       maxQueuedBytes: INBOX_BYTES, maxFrame: MAX_FRAME_BYTES,
     })
   } catch (error) { throw classify(error) }

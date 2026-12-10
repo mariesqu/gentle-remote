@@ -77,6 +77,8 @@ type Attempt = {
   gen: number; conn: Reconnected | null; upAt: number | null; done: boolean; dialing: boolean
   /** Cancels the overall dial deadline. */
   cancelDeadline?: () => void
+  /** Aborted when the dial deadline passes, so the transport closes the socket instead of leaving it running. */
+  abort: AbortController
 }
 
 // Only fixed words reach the log: an error's own text could carry anything.
@@ -141,7 +143,7 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
 
   function dial() {
     clearTimer()
-    const a: Attempt = { gen: ++gen, conn: null, upAt: null, done: false, dialing: true }
+    const a: Attempt = { gen: ++gen, conn: null, upAt: null, done: false, dialing: true, abort: new AbortController() }
     live = a
     lastDialAt = now()
     setState({ kind: 'connecting', attempt: failures + 1 })
@@ -149,8 +151,11 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     // Seen in logcat while the phone is locked, this line at the backoff delays shows the JS timers run.
     log(`reconnect: dial attempt=${failures + 1}`)
     // A dial can never hang: past the deadline it fails as a timeout and a late result is dropped.
+    // The abort closes its socket (and frees the per-record dial queue the hung dial would block).
     a.cancelDeadline = setTimer(() => {
-      if (active(a) && a.dialing) failed(a, { code: 'timeout' })
+      if (!active(a) || !a.dialing) return
+      failed(a, { code: 'timeout' })
+      a.abort.abort()
     }, DIAL_DEADLINE_MS)
     void run(a)
   }
@@ -159,6 +164,7 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     let result: SessionResult
     try {
       result = await deps.reconnect(deps.record, {
+        signal: a.abort.signal,
         // A close while the dial is still running is that dial's own failure, not a second event.
         onClose: reason => { if (active(a) && !a.dialing) drop(a, reason) },
         onPush: frame => { if (active(a)) deps.onEvent?.({ type: 'push', gen: a.gen, frame }) },

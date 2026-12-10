@@ -598,6 +598,26 @@ test('a request queued behind a hung probe rejects at its own deadline and leave
   live.close()
 })
 
+test('an abort signal ends a dial that is still in its handshake and closes its socket', { timeout: 3000 }, async () => {
+  arrange()
+  const f = fixture({ hello: 'silent' })
+  const abort = new AbortController()
+  const dialling = connect(paired, f.options({ handshakeTimeoutMs: 2500, signal: abort.signal }))
+  await pause(30)
+  abort.abort()
+  await rejectsWith(dialling, 'closed')
+  assert.equal(f.closes(), 1)
+})
+
+test('a signal that is already aborted ends the dial without leaving a socket open', { timeout: 3000 }, async () => {
+  arrange()
+  const f = fixture({ hello: 'silent' })
+  const abort = new AbortController()
+  abort.abort()
+  await rejectsWith(connect(paired, f.options({ handshakeTimeoutMs: 2500, signal: abort.signal })), 'closed')
+  assert.ok(f.closes() <= 1)
+})
+
 test('locked: with the JS timers frozen, native ticks alone probe a silent link and end it with timeout', { timeout: 3000 }, async () => {
   arrange()
   const f = fixture({ respond: () => [] })
