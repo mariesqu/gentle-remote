@@ -300,6 +300,27 @@ test('relay_refused is retried 3 times and the 4th refusal stops as repair_neede
   assert.equal(r.calls.length, 4)
 })
 
+test('host_offline never counts toward the refusal limit: it backs off and logs the relay code', async () => {
+  const r = rig()
+  for (let i = 0; i < 6; i++) r.script.push(thrown('host_offline', '4404'))
+  r.script.push(ready(makeConn()))
+  r.c.start()
+  await settle()
+  for (const d of [1000, 2000, 4000, 8000, 16_000, 30_000]) { assert.equal(r.c.state.kind, 'backoff'); await advance(d) }
+  assert.equal(r.calls.length, 7)
+  assert.equal(r.c.state.kind, 'ready')
+  assert.ok(r.logs().includes('reconnect: dial failed (host_offline 4404)'))
+})
+
+test('host_offline does not reset an earlier relay_refused streak into a stop', async () => {
+  const r = rig()
+  r.script.push(thrown('relay_refused', '4401'), thrown('relay_refused', '4401'), thrown('relay_refused', '4401'), thrown('host_offline', '4404'), ready(makeConn()))
+  r.c.start()
+  await settle()
+  for (const d of [1000, 2000, 4000, 8000]) await advance(d)
+  assert.equal(r.c.state.kind, 'ready')
+})
+
 test('a ready connection clears the relay_refused streak', async () => {
   const r = rig()
   r.script.push(thrown('relay_refused'), thrown('relay_refused'), thrown('relay_refused'), ready(makeConn()),
@@ -475,6 +496,60 @@ test('AppState: 30 s or more in the background closes and redials at once', asyn
   r.calls[0].opts.onClose(new FakeError('closed'))
   await advance(60_000)
   assert.equal(r.calls.length, 2, 'the old connection cannot trigger a backoff')
+})
+
+test('AppState: 30 s away with the connection service running probes instead of redialling', async () => {
+  const r = rig({ isServiceRunning: () => true })
+  const first = makeConn()
+  r.script.push(ready(first), ready(makeConn()))
+  r.c.start()
+  await settle()
+  r.c.appState('background')
+  await advance(60_000)
+  r.c.appState('active')
+  await settle()
+  assert.equal(first.infos, 1)
+  assert.equal(first.closes, 0)
+  assert.equal(r.calls.length, 1)
+  assert.equal(r.c.state.kind, 'ready')
+})
+
+test('AppState: a failed probe after a long away drops into the backoff', async () => {
+  const r = rig({ isServiceRunning: async () => true })
+  const first = makeConn({ infoError: new FakeError('timeout') })
+  r.script.push(ready(first), ready(makeConn()))
+  r.c.start()
+  await settle()
+  r.c.appState('background')
+  await advance(60_000)
+  r.c.appState('active')
+  await settle()
+  assert.equal(first.closes, 1)
+  assert.equal(r.c.state.kind, 'backoff')
+})
+
+test('AppState: 30 s away with the connection service not running still redials', async () => {
+  const r = rig({ isServiceRunning: () => false })
+  const first = makeConn()
+  r.script.push(ready(first), ready(makeConn()))
+  r.c.start()
+  await settle()
+  r.c.appState('background')
+  await advance(60_000)
+  r.c.appState('active')
+  await settle()
+  assert.equal(first.infos, 0)
+  assert.equal(first.closes, 1)
+  assert.equal(r.calls.length, 2)
+})
+
+test('the detail line uses the initial app state, never unknown', async () => {
+  const r = rig({ initialAppState: 'active' })
+  r.script.push(ready(makeConn()))
+  r.c.start()
+  await settle()
+  assert.ok(r.logs().includes('reconnect: detail appState=active attempt=1'))
+  assert.ok(!r.logs().some(m => m.includes('appState=unknown')))
 })
 
 test('AppState does nothing while stopped', async () => {
