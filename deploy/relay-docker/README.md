@@ -48,9 +48,23 @@ Both checks are offline. The first compares the template and Compose variable na
 
 Use exactly `https://<relay-host>` for the phone and host, both Orca URLs, and the JWT issuer. Orca combined mode stores `orca-relay.sqlite` and its WAL in a named volume. The non-root issuer generates its `0600` file on first start in a separate named volume. Both files survive replacement. Docker publishes no ports; the issuer is on the private bridge only. Traefik only forwards the relay paths allowed by the dedicated-host deployment; do not attach unrelated apps to the private network.
 
-**JWKS stays internal.** Orca verifies ES256 routing JWTs by fetching `http://issuer:18081/jwks.json`. The phone takes relay endpoint/routing credentials through pairing and validates its peer through the E2EE handshake, not the issuer's signing key. No public JWKS or mint endpoint is needed. The deploy check recomputes RFC 7638 thumbprints from the keys seen by the relay, compares them with the active IDs returned by a one-shot issuer container on the key volume, and prints no keys.
+**JWKS stays internal.** Orca verifies ES256 routing JWTs by fetching `http://issuer:18081/jwks.json`. The phone takes relay endpoint/routing credentials through pairing and validates its peer through the E2EE handshake, not the issuer's signing key. No public JWKS is needed, and the mint endpoint is off unless you [enable it](#enable-minting). The deploy check recomputes RFC 7638 thumbprints from the keys seen by the relay, compares them with the active IDs returned by a one-shot issuer container on the key volume, and prints no keys.
 
 **WebSockets and Cloudflare.** Use end-to-end TLS to Traefik (Cloudflare Full (strict), never Flexible), enable WebSockets, bypass cache for this hostname, and confirm the ACME challenge works with your proxy settings. On first activation behind the Cloudflare proxy, expect transient 526 responses until Traefik obtains the origin certificate; the deploy readiness deadline covers this. Orca's host-control protocol sends an application ping every 15 seconds and treats a pong older than 75 seconds as stale. That is not a heartbeat guarantee for idle phone/data sockets. Avoid aggressive proxy idle timeouts; verify idle sessions and reconnect/resync across proxy restarts or network switches. DNS in proxied mode returns edge addresses; the script warns rather than treating them as VPS addresses.
+
+## Enable minting
+
+Optional ([ADR-0025](../../docs/adr/0025-host-fetches-its-own-relay-passes.md)): lets a Gentle Shell host fetch its own relay passes with a signed request instead of an SSH mint loop.
+
+1. Set `ISSUER_MINT_ENABLED=true` in the private settings file and run the same `deploy` command. `deploy.sh` then adds [`compose.mint.yaml`](compose.mint.yaml): the issuer joins the Traefik network and one router sends `POST https://<relay-host>/v1/issuer/mint` (that exact path, on port 18081) to it. `/jwks.json` is never routed. The route carries a per-source-address Traefik rate limit and in-flight cap in front of the issuer's own limits. The setting must be exactly `true` or `false` (quotes, a CR and a trailing `# comment` are ignored; absent means `false`); anything else, such as `True` or `yes`, fails the deploy.
+2. Enrol each host once over SSH, following the [issuer mint runbook](../../docs/runbooks/issuer-mint.md). Until a key is enrolled every request is a 401.
+3. Set it back to `false` and deploy again to close the route; enrolments stay in the key volume.
+
+The issuer refuses to start if the enrolment file exists but is unreadable or not `0600`; a missing file is an empty one. A `revoke` applies to the next request without a restart.
+
+### Upgrade note
+
+`deploy.sh` now reads `ISSUER_MINT_ENABLED` strictly. A settings file whose `ISSUER_MINT_ENABLED` is anything other than `true` or `false` (for example `True`, `yes`, an empty value, or `true#x` with no space before the `#`) now fails the deploy, including `--check` and `rollback`, before any Docker call. Fix the value (or remove the line) and run again.
 
 ## Outside checks and recovery
 
