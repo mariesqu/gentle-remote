@@ -75,13 +75,14 @@ export function ApprovalSheet({ p, mac, sessionId, approvals, responder, onNote 
   }
 
   const left = Math.max(0, current.expires - Math.floor(now / 1000))
-  const box = { maxHeight: Math.max(160, height * 0.4), flexGrow: 0, backgroundColor: p.surf2, borderRadius: 12 } as const
+  const box = { maxHeight: Math.max(160, height * 0.4), flexGrow: 0, backgroundColor: p.bg, borderRadius: 14, borderWidth: 1, borderColor: p.line } as const
   return (
     <View style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, justifyContent: 'flex-end', backgroundColor: p.scrim }}>
       <View accessibilityViewIsModal style={{
         backgroundColor: p.surf, borderTopLeftRadius: radius.sheet, borderTopRightRadius: radius.sheet,
         padding: space.lg, paddingBottom: bottom, gap: space.md, maxHeight: height * 0.9,
       }}>
+        <View style={{ alignSelf: 'center', width: 40, height: 4, borderRadius: 2, backgroundColor: p.line }} />
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm }}>
           <Chip p={p} tone="warn" text={current.kind === 'tool' ? 'Permission' : 'Question'} />
           {open.length > 1 && <Chip p={p} tone="idle" text={`1 of ${open.length}`} />}
