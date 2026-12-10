@@ -11,9 +11,15 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
 import android.util.Log
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.security.InvalidKeyException
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
@@ -25,6 +31,9 @@ import java.security.PublicKey
 import java.security.Signature
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
+import java.util.concurrent.atomic.AtomicBoolean
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.UserNotAuthenticatedException
 
 private const val STORE = "AndroidKeyStore"
 private const val SELF_CHECK_ALIAS_PREFIX = "gentle-selfcheck-"
@@ -37,16 +46,25 @@ private const val EC = KeyProperties.KEY_ALGORITHM_EC
 private val aliasLock = Any()
 // Serialize probe lifetimes so stale-key cleanup cannot delete an active probe's key.
 private val lockedProbeLock = Any()
+// Only one approval prompt at a time.
+private val approvalPromptActive = AtomicBoolean(false)
+private const val APPROVAL_AUTHENTICATORS =
+  BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
 
 private enum class Failure {
   ERR_ALIAS_EXISTS, ERR_ALIAS_RESERVED, ERR_SOFTWARE_ONLY, ERR_NO_SECURE_LOCK, ERR_UNSUPPORTED,
-  ERR_INVALID_ARGUMENT, ERR_WRONG_PROFILE, ERR_LOCK_TIMEOUT, ERR_FAILED
+  ERR_INVALID_ARGUMENT, ERR_WRONG_PROFILE, ERR_LOCK_TIMEOUT, ERR_FAILED,
+  // Approval signing (BiometricPrompt) outcomes.
+  ERR_CANCELLED, ERR_AUTH_FAILED, ERR_KEY_INVALIDATED, ERR_UNAVAILABLE
 }
 
 private class KeystoreFailure(val failure: Failure) :
   CodedException(failure.name, failure.name, null)
 
 private fun fail(failure: Failure): Nothing = throw KeystoreFailure(failure)
+
+// The failure's name is the JS-visible code; no provider message or cause crosses the bridge.
+private fun Promise.reject(error: KeystoreFailure) = reject(error.failure.name, error.failure.name, null)
 
 private fun errorFor(error: Exception): Failure = when (error) {
   is KeystoreFailure -> error.failure
@@ -178,6 +196,92 @@ private fun signConnectionKey(store: KeyStore, alias: String, transcriptHashHex:
   }
 }
 
+private fun causeChainHas(error: Throwable?, type: Class<out Throwable>): Boolean {
+  var current = error
+  var depth = 0
+  while (current != null && depth++ < 8) {
+    if (type.isInstance(current)) return true
+    current = current.cause
+  }
+  return false
+}
+
+// The approval key must be a hardware, per-use, sign-only P-256 key that needs user authentication.
+private fun approvalKey(store: KeyStore, alias: String): PrivateKey {
+  val key = store.getKey(alias, null) as? PrivateKey ?: fail(Failure.ERR_FAILED)
+  if (key.algorithm != EC) fail(Failure.ERR_WRONG_PROFILE)
+  val info = keyInfo(key)
+  val validity = info.userAuthenticationValidityDurationSeconds
+  if (!info.isUserAuthenticationRequired || (validity != 0 && validity != -1) ||
+    info.keySize != 256 || info.purposes != KeyProperties.PURPOSE_SIGN ||
+    KeyProperties.DIGEST_SHA256 !in info.digests) fail(Failure.ERR_WRONG_PROFILE)
+  hardwareLevel(info.securityLevel)
+  return key
+}
+
+// A per-use-auth key (timeout 0) lets initSign succeed; the operation then fails at update()/sign() with an
+// android.security.KeyStoreException (not UserNotAuthenticatedException, which is for time-bound keys).
+// API 33+ reports the reason as a numeric code; before that only the message names it.
+private fun isAuthRequiredRefusal(error: Throwable?): Boolean {
+  var current = error
+  var depth = 0
+  while (current != null && depth++ < 8) {
+    if (current is UserNotAuthenticatedException) return true
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      if (current is android.security.KeyStoreException &&
+        current.numericErrorCode == android.security.KeyStoreException.ERROR_USER_AUTHENTICATION_REQUIRED) return true
+    } else if (current.javaClass.name == "android.security.KeyStoreException" &&
+      current.message?.contains("user not authenticated", ignoreCase = true) == true) {
+      return true
+    }
+    current = current.cause
+  }
+  return false
+}
+
+// Class names only (no messages, no key material), outermost first.
+private fun causeChainNames(error: Throwable?): String {
+  val names = mutableListOf<String>()
+  var current = error
+  while (current != null && names.size < 8) {
+    names.add(current.javaClass.name)
+    current = current.cause
+  }
+  return names.joinToString(" <- ")
+}
+
+// Non-interactive: true when the key refuses to sign without a BiometricPrompt authentication. False only when
+// sign() actually returned bytes (no per-use authentication: a policy failure). Any other exception is ERR_FAILED.
+private fun approvalRefusesWithoutAuth(store: KeyStore, alias: String, debug: Boolean): Boolean {
+  val key = approvalKey(store, alias)
+  try {
+    val signed = Signature.getInstance("SHA256withECDSA").run {
+      initSign(key)
+      update(byteArrayOf(0))
+      sign()
+    }
+    if (signed.isEmpty()) fail(Failure.ERR_FAILED)
+    return false
+  } catch (error: Exception) {
+    if (error is KeystoreFailure) throw error
+    if (isAuthRequiredRefusal(error)) return true
+    if (debug) Log.i("GentleKeystore", "approval-no-auth: unexpected ${causeChainNames(error)}")
+    fail(Failure.ERR_FAILED)
+  }
+}
+
+private fun mapAuthError(code: Int): Failure = when (code) {
+  BiometricPrompt.ERROR_USER_CANCELED, BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+  BiometricPrompt.ERROR_CANCELED -> Failure.ERR_CANCELLED
+  BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL -> Failure.ERR_NO_SECURE_LOCK
+  BiometricPrompt.ERROR_LOCKOUT, BiometricPrompt.ERROR_LOCKOUT_PERMANENT,
+  BiometricPrompt.ERROR_TIMEOUT -> Failure.ERR_AUTH_FAILED
+  BiometricPrompt.ERROR_HW_NOT_PRESENT, BiometricPrompt.ERROR_HW_UNAVAILABLE,
+  BiometricPrompt.ERROR_NO_BIOMETRICS, BiometricPrompt.ERROR_NO_SPACE,
+  BiometricPrompt.ERROR_UNABLE_TO_PROCESS, BiometricPrompt.ERROR_VENDOR -> Failure.ERR_UNAVAILABLE
+  else -> Failure.ERR_AUTH_FAILED
+}
+
 class GentleKeystoreModule : Module() {
   // Idempotent: points the service's ticks at this module instance's event emitter.
   private fun attachTicks() {
@@ -254,6 +358,84 @@ class GentleKeystoreModule : Module() {
     AsyncFunction("signConnection") { alias: String, transcriptHashHex: String ->
       if (alias == CONNECTION_CHECK_ALIAS) requireDebuggable() else requireOrdinaryAlias(alias)
       withStore(alias) { store -> signConnectionKey(store, alias, transcriptHashHex) }
+    }
+
+    // Shows a BiometricPrompt (fingerprint, or the device PIN/pattern as the fallback) bound to this one
+    // signature. The title and subtitle are a short fixed summary from the caller, never secrets. Resolves with
+    // the DER signature hex (JS normalizes to low-S). Rejects: ERR_CANCELLED, ERR_AUTH_FAILED,
+    // ERR_KEY_INVALIDATED, ERR_NO_SECURE_LOCK, ERR_UNAVAILABLE.
+    AsyncFunction("signApproval") { alias: String, messageHex: String, title: String, subtitle: String, promise: Promise ->
+      try {
+        requireOrdinaryAlias(alias)
+        if (messageHex.isEmpty() || messageHex.length > 8192) fail(Failure.ERR_INVALID_ARGUMENT)
+        if (title.isBlank() || title.length > 64 || subtitle.isBlank() || subtitle.length > 160) {
+          fail(Failure.ERR_INVALID_ARGUMENT)
+        }
+        val message = decodeHex(messageHex)
+        val context = appContext.reactContext ?: fail(Failure.ERR_UNAVAILABLE)
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+          ?: fail(Failure.ERR_UNAVAILABLE)
+        if (!keyguard.isDeviceSecure) fail(Failure.ERR_NO_SECURE_LOCK)
+        val activity = appContext.currentActivity as? FragmentActivity ?: fail(Failure.ERR_UNAVAILABLE)
+        val signature = withStore(alias) { store ->
+          if (!store.containsAlias(alias)) fail(Failure.ERR_FAILED)
+          val key = approvalKey(store, alias)
+          try {
+            Signature.getInstance("SHA256withECDSA").apply { initSign(key) }
+          } catch (error: KeyPermanentlyInvalidatedException) {
+            fail(Failure.ERR_KEY_INVALIDATED)
+          } catch (error: InvalidKeyException) {
+            fail(if (causeChainHas(error, KeyPermanentlyInvalidatedException::class.java)) Failure.ERR_KEY_INVALIDATED else Failure.ERR_FAILED)
+          }
+        }
+        if (!approvalPromptActive.compareAndSet(false, true)) fail(Failure.ERR_UNAVAILABLE)
+        val info = BiometricPrompt.PromptInfo.Builder()
+          .setTitle(title)
+          .setSubtitle(subtitle)
+          .setAllowedAuthenticators(APPROVAL_AUTHENTICATORS)
+          .setConfirmationRequired(true)
+          .build()
+        activity.runOnUiThread {
+          try {
+            val prompt = BiometricPrompt(activity, ContextCompat.getMainExecutor(activity),
+              object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                  try {
+                    val signed = result.cryptoObject?.signature ?: throw KeystoreFailure(Failure.ERR_AUTH_FAILED)
+                    signed.update(message)
+                    promise.resolve(signed.sign().joinToString("") { "%02x".format(it) })
+                  } catch (error: Exception) {
+                    val failure = if (causeChainHas(error, KeyPermanentlyInvalidatedException::class.java)) {
+                      Failure.ERR_KEY_INVALIDATED
+                    } else if (error is KeystoreFailure) error.failure else Failure.ERR_AUTH_FAILED
+                    promise.reject(KeystoreFailure(failure))
+                  } finally {
+                    approvalPromptActive.set(false)
+                  }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                  approvalPromptActive.set(false)
+                  promise.reject(KeystoreFailure(mapAuthError(errorCode)))
+                }
+                // onAuthenticationFailed (one bad attempt): the prompt stays up and retries by itself.
+              })
+            prompt.authenticate(info, BiometricPrompt.CryptoObject(signature))
+          } catch (error: Exception) {
+            approvalPromptActive.set(false)
+            promise.reject(KeystoreFailure(Failure.ERR_UNAVAILABLE))
+          }
+        }
+      } catch (error: Exception) {
+        promise.reject(KeystoreFailure(errorFor(error)))
+      }
+    }
+
+    // Non-interactive self-check: true when the approval key refuses to sign without authentication.
+    AsyncFunction("approvalRefusesWithoutAuth") { alias: String ->
+      if (alias.startsWith(SELF_CHECK_ALIAS_PREFIX)) requireDebuggable() else requireOrdinaryAlias(alias)
+      val debug = isDebuggable()
+      withStore(alias) { store -> approvalRefusesWithoutAuth(store, alias, debug) }
     }
 
     AsyncFunction("publicKey") { alias: String ->
