@@ -34,8 +34,10 @@ gentle-remote-relay = { path = "../relay" }
 gentle-remote-revocation = { path = "../revocation" }
 gentle-remote-shell-client = { path = "../shell-client" }
 getrandom = "0.4.3"
+p256.workspace = true
 qrcode = { version = "=0.14.1", default-features = false }
 hex = "0.4.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"
@@ -57,7 +59,6 @@ gentle-remote-e2ee = { path = "../e2ee", features = ["test-support"] }
 gentle-remote-host-signer = { path = "../host-signer", features = ["test-support"] }
 gentle-remote-issuer = { path = "../issuer", features = ["test-helpers"] }
 gentle-remote-phone-pin = { path = "../phone-pin" }
-p256.workspace = true
 rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring"] }
 tempfile = { version = "3.27.0", default-features = false }
 tokio = { version = "1.54.1", features = ["process", "io-util", "net", "test-util"] }

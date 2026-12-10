@@ -983,6 +983,7 @@ dependencies = [
  "p256",
  "qrcode",
  "rcgen",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
@@ -1105,6 +1106,17 @@ name = "gentle-remote-phone-pin"
 version = "0.1.0"
 dependencies = [
  "gentle-remote-registry",
+ "hex",
+ "p256",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+]
+
+[[package]]
+name = "gentle-remote-phone-request"
+version = "0.1.0"
+dependencies = [
  "hex",
  "p256",
  "serde_json",

@@ -47,11 +47,106 @@ Reconnects prove possession of the stored key without repeating attestation. The
 
 ## Signed requests and permission responses
 
-The signed fields of `permission.respond` are the single source of truth for the approval signature context (SECURITY.md and ADR-0010 refer here). They are: host identity key fingerprint, session ID, session epoch, request ID, host-issued nonce, request digest, decision, expiry timestamp and idempotency key. The signature is made by the device approval key (user-authentication-bound, registered at pairing): **ECDSA P-256 over SHA-256, DER-encoded signature, SPKI public key** (EPIC-0B spike 5). The signed bytes start with a domain-separation tag naming the method (the spike used `gentle-remote/v1/permission.respond|...`; the canonical encoding is fixed in EPIC-5). Request IDs are unique per (session, epoch).
+The signed fields of `permission.respond` and `session.prompt` are defined once, in [Signed phone requests](#signed-phone-requests-t39-t41), which is the single source of truth for the approval signature context (SECURITY.md and ADR-0010 refer here). The signature is made by the device approval key (user-authentication-bound, registered at pairing): **ECDSA P-256 over SHA-256, DER-encoded signature, SPKI public key** (EPIC-0B spike 5). The signed bytes start with a domain-separation tag naming the method (the spike used `gentle-remote/v1/permission.respond|...`; the canonical encoding for `session.prompt` and `permission.respond` is fixed in [Signed phone requests](#signed-phone-requests-t39-t41); `session.steer` and `session.abort` follow the same encoding with their own domain tags when they are built). Request IDs are unique per (session, epoch).
 
-`session.prompt`, `session.steer` and `session.abort` are signed by the same device key with the same user authentication, so a stolen unlocked phone or a modified client cannot drive the agent. Their signed fields are the `permission.respond` fields minus the decision and the request digest, plus a digest of the command payload.
+`session.prompt` is signed by the same device key with the same user authentication, so a stolen unlocked phone or a modified client cannot drive the agent. `session.steer` and `session.abort` are out of scope for v1 and the walking skeleton (T39, T41): no signed message is defined for them yet, and a host must never accept them unsigned. When they are built, their signed fields will be added to [Signed phone requests](#signed-phone-requests-t39-t41) with the same encoding and their own domain tags.
 
 The bridge extension is authoritative for permission responses: it verifies the signature against the paired devices' approval public keys, the request digest, the expiry and nonce, and performs atomic one-time resolution, returning a conflict if the request was already resolved (in the terminal or by another device). It trusts no local peer. EPIC-1 M2 owns per-load verification of the full signed registry and device list in the bridge. ADR-0017 removes the Keychain anchor; the separate host checks are startup integrity and per-connection verification against a trusted phone pin. The host daemon only pre-filters (signature, digest, expiry) to reject obviously bad requests early; its check never replaces the extension's. Remote responses cannot create persistent rules.
+
+## Signed phone requests (T39, T41)
+
+This section fixes the bytes and rules for the two signed requests of the walking skeleton: `session.prompt` (T39) and `permission.respond` (T41). The shared test vectors are [`docs/vectors/phone-requests.json`](vectors/phone-requests.json); the Rust reference is `crates/phone-request`, and the TypeScript bridge and the phone test against the same file. Owner decisions (2026-12-09): the approval key keeps biometric-or-device-credential authentication with per-use auth; the bridge verifies the signed registry itself; the phone answers Normal-mode tool permission prompts (allow once or deny) and `ask_user` questions.
+
+**Signing.** Sign with the device approval key: ECDSA P-256 over SHA-256 of the message below, signature DER-encoded exactly as the Android Keystore produces it (`SHA256withECDSA`). The verifier accepts only the one minimal strict DER form (no trailing bytes) and refuses high-S (`s` above half the group order); the phone normalizes to low-S with a vetted library before sending. The public key is the registered SPKI (91-byte canonical DER).
+
+**Message encoding.** Each field is a 4-byte big-endian length followed by its bytes, domain tag first, in the listed order; there are no separators, so no field can shift into another. Text is UTF-8 exactly as sent, and every length is the number of UTF-8 bytes, not characters (the vectors include accents and an emoji). A number (`revision`, `expires`) is 8 bytes big-endian. The *host key fingerprint* is the 32 raw bytes of the SHA-256 fingerprint of the host identity public key the phone pinned at pairing. `digest` and `host_nonce` are 32 raw bytes in the message and lowercase hex on the wire; `sig` is canonical Base64 of the DER signature on the wire. `expires` is Unix seconds.
+
+### `session.prompt`
+
+Request: `{session_id, epoch, revision, text, idem, expires, sig}`. `revision` is the session revision the user saw when writing the prompt. Signed fields, in order:
+
+1. domain `gentle-remote/v1/session.prompt`
+2. host key fingerprint
+3. `session_id`
+4. `epoch`
+5. `revision`
+6. SHA-256(`text`) (32 bytes; the text itself is not in the message)
+7. `expires`
+8. `idem`
+
+Replies:
+
+| Reply | Kind | Meaning |
+|---|---|---|
+| `accepted` | result | The prompt was written to the session; no other effect. |
+| `replayed` | result | This `idem` was already used by this (device, session); nothing was written. |
+| `conflict` | error | A question or prompt is open, or the session moved on in a way that makes the prompt stale (see [open questions](#open-questions-owner-or-t40-to-settle)). Nothing was written. |
+| `expired` | error (`conflict`, reason `expired`) | `expires` is outside the window. |
+| `invalid` | error | Schema or size, unknown session or epoch, `revision` above the current revision, or a malformed field. |
+| `unauthorized` | error | Not paired, not activated, revoked, or the signature does not verify. |
+
+### The pending-request event
+
+The bridge pushes a pending request to subscribers as `session.event` of kind `approval`:
+
+```json
+{"request_id":"…","type":"tool","tool":"bash","title":"…","message":"…","options":["…"],"digest":"<hex>","host_nonce":"<hex>","expires":1800000120}
+```
+
+`type` is `tool` (a Normal-mode tool permission prompt) or `ask_user`. `tool` is present and non-empty only for `tool`; `options` is present and non-empty only for `ask_user`. `host_nonce` is 32 fresh random bytes, single use, bound to this request. `expires` is the pending request's own deadline (emission time plus 120 s). The event's revision is the revision a `permission.respond` must sign.
+
+`digest` is SHA-256 of these length-prefixed fields: domain `gentle-remote/v1/approval-content`, `request_id`, `type`, `tool` (empty when absent), `title`, `message`, and one field holding the options (each option as its own 4-byte length and bytes, concatenated; empty when there are none). The inner lengths mean `["a","bc"]` and `["ab","c"]` differ. **The phone recomputes the digest from the fields it displays and refuses (shows nothing to approve, signs nothing) on a mismatch.** The digest replaces the JSON-array digest of the spike hook (`permissionDigest`); T40 aligns the hook.
+
+Free-text `ask_user` answers are **out of scope for v1**: a phone answers by choosing one of `options`, so what the user saw is what the digest covers and the signed `decision` names an index. A question without options is not offered for remote answer (the Mac answers it). If free text is added later it needs a new decision form that signs `SHA-256(answer text)`; v1 verifiers refuse any decision not listed below.
+
+### `permission.respond`
+
+Request: `{session_id, epoch, revision, request_id, host_nonce, digest, decision, expires, idem, sig}`. `revision` is the revision of the `approval` event the user saw. `decision` is `allow_once` or `deny` for `tool`, and `answer:<index>` for `ask_user`, where `<index>` is the zero-based canonical decimal (no sign, no leading zeros) of a displayed option. Remote responses never create persistent rules. Signed fields, in order:
+
+1. domain `gentle-remote/v1/permission.respond`
+2. host key fingerprint
+3. `session_id`
+4. `epoch`
+5. `revision`
+6. `request_id`
+7. `host_nonce` (32 bytes)
+8. `digest` (32 bytes)
+9. `decision` (the ASCII wire string)
+10. `expires`
+11. `idem`
+
+Replies:
+
+| Reply | Kind | Meaning |
+|---|---|---|
+| `resolved` | result | This call resolved the request and the hook was answered. |
+| `already_resolved` | result | The same device already resolved this request with this `idem`; a retry with no effect. |
+| `conflict` | error | Another resolver won first (the Mac terminal or another device), or the same device resolved it under a different `idem`. Nothing changed. |
+| `expired` | error (`conflict`, reason `expired`) | The pending request or the signed `expires` is past its window. |
+| `invalid` | error | Schema or size; unknown `request_id`; `host_nonce`, `digest` or `revision` differ from the pending request; or a `decision` that does not fit the request. |
+| `unauthorized` | error | Not paired, not activated, revoked, or the signature does not verify. |
+
+### Replay and freshness rules
+
+- **Single-use `host_nonce`.** One per pending request, from a CSPRNG, accepted for that request only. It is spent by the first valid resolution, and discarded with the request when it expires or the Mac answers.
+- **Expiry window.** `expires` must satisfy `now - 30 s <= expires <= now + window + 30 s` on the verifier's clock: window 120 s for `permission.respond`, 60 s for `session.prompt`; 30 s is the allowed clock skew. A far-future `expires` is refused so a signer cannot choose its own validity. The pending request also has its own deadline (the event's `expires`, checked on the bridge's clock with no skew).
+- **Idempotency.** `idem` is a unique string of 16 to 64 printable ASCII characters. Keys are remembered per (device, session), at most 256 keys, each until its `expires` plus the skew has passed; a full table refuses new requests with `conflict` rather than forgetting a live key. A key is stored only after the signature verifies.
+- **First resolver wins, atomically.** The check of the pending request, the spending of the nonce and the answer to the hook are one step under one lock. Whatever answers first (a phone, the terminal dialog) decides; every later answer gets `conflict` or `already_resolved` and changes nothing.
+- **Order of checks** (no check reveals a later one to an unauthenticated caller): schema and size, then paired, activated and not revoked, then the `expires` window, then the signature, then `idem`, then the session, epoch, revision, nonce and digest, then the atomic resolution.
+- **Request IDs** are unique per (session, epoch); a stale `epoch` is `conflict`.
+
+### Who verifies what
+
+- **`serve`** authenticates the device on the connection, then verifies the signature against that device's approval key from its own registry, plus the window and schema. It is a pre-filter: it rejects obviously bad requests early and never forwards one that fails.
+- **The bridge extension** verifies again, independently, and never trusts a "verified" flag from the host. It loads the signed registry itself (chain, signatures and anchor as in ADR-0017), finds the device's approval key and revocation state there, and checks the signature, the host key fingerprint against its own host identity, the window, `idem`, and the pending request (nonce, digest, revision, decision). It performs the atomic resolution. A request that passed the host and fails the bridge is refused.
+- **The phone** recomputes the content digest before showing an approval, and shows exactly the displayed fields the digest covers.
+- This document names only the hook API (`onPermissionPending`, `awaitPermissionDecision`, `permissionDigest`); it says nothing about Gentle Shell internals beyond that.
+
+### Open questions (owner or T40 to settle)
+
+- Staleness of a `session.prompt` `revision` (when `conflict` rather than `accepted`): proposed rule is that `revision` must not exceed the current revision and must be at or after the revision at which the session last became idle.
+- How the hook reports an `ask_user` question and its options: the hook API names for it do not exist yet in the spike patch.
+- Whether the host identity fingerprint in the message is the identity-key fingerprint of ADR-0019 verbatim (assumed here).
 
 ## Local host–bridge channel
 The local host–bridge channel uses the implemented, mandatory [ADR-0018 shared-secret handshake](adr/0018-local-channel-handshake.md) on native macOS, Linux and Windows: both ends prove knowledge of a fresh per-session secret before the bridge hello. macOS and Linux use per-session Unix sockets with directory/socket ownership and mode checks (0700/0600) and retain the OS peer-UID check. The Windows named-pipe transport (W4/W5) is planned and not yet built. Once built, it will stay off by default until the W8 run on real Windows hardware passes, verifying remote-client rejection and user-only secret-file access. The planned transport has no OS peer-identity check: any local user could attempt to connect to the pipe, and a same-user process could read the secret and impersonate a local peer. The handshake grants no application authorization.
@@ -158,7 +253,8 @@ body: empty (hashed, never parsed; at most 1024 bytes, else 413)
 - **Issuer checks, in order:** headers well formed; `|now - timestamp| <= 60 s`; the key is enrolled and active; the signature verifies; the nonce is unseen for that key within 150 s (a replay is a 401 and spends nothing); the per-host bucket (burst 6, one per 10 s) and the global bucket (burst 60, one per second) have a token; then the nonce is stored. Only requests that passed the signature check spend tokens or store nonces, and a rate-limited request stores no nonce. Buckets use a monotonic clock; a nonce is kept until 150 monotonic seconds have passed and the wall clock is beyond its timestamp plus 60 s, so a backward wall clock step cannot make a captured request valid again. When a nonce is forgotten its key's timestamp floor rises to that request's timestamp, and a request at or below the floor is refused with the same static 401, so a rollback after expiry cannot revive it either. This fails safe: a legitimate host whose own clock also rolled back is refused until its timestamps pass the floor. There is one floor per enrolled key and none is ever dropped, so the map is bounded by the number of enrolments; a restart clears floors and nonces together. A full cache (or a key's full share) answers 429 before any token is spent; the wall clock otherwise only checks the timestamp. Each nonce expires on its own two conditions, so one held nonce never holds newer ones. One key holds at most 44 nonces (twice what its bucket can admit in the window, leaving room for nonces a clock step keeps held), and a full cache (or a key's full share) answers 429 before any token is spent, logged as one static, throttled line; a live nonce is never evicted. The host id enrolled is the relay's 16-character base64url `relayHostId`.
 - **Answers:** `200 {"token": "<jwt>", "exp": <Unix seconds>}` for exactly the enrolled tuple, `purpose` `host-control`, lifetime fixed at 300 s. Every authentication failure is the same static 401 (unknown, revoked, stale, replayed, bad signature or malformed header); limits are a static 429 with `Retry-After`. HTTP mapping: `Unauthorized` is a static empty 401; `RateLimited` (host bucket), `GlobalLimited` (global bucket) and `CacheFull` are 429 with `Retry-After` of 10, 1 and 30 seconds (each bucket's refill time; a full cache drains only after the 150 s nonce lifetime, but the wait is capped at 30 s to stay inside a host's refresh margin); more than 32 mints running at once is a 429 with `Retry-After: 1` before any parsing, so unauthenticated floods cannot queue in the blocking pool (logged as the static, throttled `mint busy; refusing`); `Internal` (unusable stored data, or a signing failure) is a static empty 500 with a log line that names no key; a body over 1024 bytes is 413; a missing or non-text header is a 401. `CacheFull` logs `mint nonce cache full; refusing` at most once per 30 s. A 200 carries `Cache-Control: no-store`. Nothing logs key ids, headers or tokens.
 - **Enrolment file:** `<key file>.enrol` is versioned (currently 2; version 1 is read and rewritten as 2). A binary that does not know the version refuses the file (fail closed). There is no downgrade path by design: no earlier release has an enrolment file, and the older layouts only existed on the development branch.
-- **Test vector:** `crates/issuer/tests/vectors/mint-request.json` holds a fixed key, timestamp, nonce and body with the exact canonical message (hex) and signature. A host signer must reproduce them byte for byte.
+- **Test vector:** `crates/issuer/tests/vectors/mint-request.json` holds a fixed key, timestamp, nonce and body with the exact canonical message (hex) and signature. A host signer must reproduce them byte for byte. The host's (`crates/host/src/mint_client.rs`) does: its tests check the canonical message and the signature against the vector, and that the issuer's own `MintGate` admits its requests.
+- **Host client:** the request carries `content-length: 0` and no body. The host reuses a pass until fewer than 150 s remain (the relay refreshes a control session 60 to 120 s before expiry and needs a new token then), retries a 429 after `Retry-After` (capped at 30 s, default 5 s) and a 5xx or network failure after 1 s then 2 s, at most 3 requests per call, and never retries a 401 (static text: not enrolled, revoked, or clock more than a minute off). See [the runbook](runbooks/mint-key.md).
 
 ## Errors
 Typed error taxonomy (finalized in EPIC-5): `unauthorized` (including a missing or invalid signature), `revoked`, `not_found`, `conflict` (already resolved, stale revision, or reason `expired` for an expired request or nonce), `invalid` (schema/size, request digest mismatch, a `host.info` `since_counter` that names no record), `rate_limited`, `unavailable` (host shutting down or terminal closed), `version_unsupported`.
