@@ -200,6 +200,7 @@ fn frame_name(frame: &Frame) -> &'static str {
         Frame::Replay(_) => "replay",
         Frame::Gap(_) => "gap",
         Frame::Error(_) => "error",
+        Frame::PermissionResult(_) => "permission_result",
     }
 }
 
