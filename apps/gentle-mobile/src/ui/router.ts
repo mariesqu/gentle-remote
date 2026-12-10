@@ -16,6 +16,8 @@ const same = (a: Route, b: Route) =>
   a.name === b.name && (a.name !== 'session' || (b.name === 'session' && a.conn === b.conn && a.sessionId === b.sessionId))
 
 export const current = (stack: Route[]): Route => stack[stack.length - 1]
+/** The top-level tab screens (Inbox, Bots): they show the tab bar and keep the session list fresh. */
+export const isTabRoute = (route: Route): boolean => route.name === 'home' || route.name === 'bots'
 export const canGoBack = (stack: Route[]) => stack.length > 1
 
 export function reduce(stack: Route[], action: Action): Route[] {
