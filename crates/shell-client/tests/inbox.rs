@@ -106,6 +106,69 @@ fn a_temp_file_that_another_writer_made_is_never_removed() {
     );
 }
 
+/// The checks the feed's `readActionFile` makes on a file it reads: a regular file with exactly
+/// one link, owned by the user, within its size limit; and its inbox scan only looks at
+/// `*.json` names that do not start with a dot.
+fn feed_would_read(inbox: &Path, name: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(inbox.join(name)) else {
+        return false;
+    };
+    name.ends_with(".json")
+        && !name.starts_with('.')
+        && meta.is_file()
+        && meta.nlink() == 1
+        && meta.uid() == current_uid()
+        && meta.mode() & 0o077 == 0
+        && meta.len() <= 16 * 1024
+}
+
+#[test]
+fn the_written_file_passes_the_feeds_own_checks() {
+    let (dir, inbox) = agent("sess-1");
+    send_prompt(dir.path(), "sess-1", ID, "hi", 1).unwrap();
+    assert!(feed_would_read(&inbox, &format!("{ID}.json")));
+    // The temporary name is one the feed's scan never lists, in any state.
+    for tmp in [format!(".{ID}.1.2.tmp"), format!(".{ID}.3.4.json.tmp")] {
+        assert!(!feed_would_read(&inbox, &tmp));
+    }
+}
+
+#[test]
+fn the_published_file_never_has_two_links_not_even_for_an_instant() {
+    let (dir, inbox) = agent("sess-1");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let worst = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok(entries) = fs::read_dir(&inbox) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if name.ends_with(".json")
+                            && !name.starts_with('.')
+                            && let Ok(meta) = fs::symlink_metadata(entry.path())
+                        {
+                            worst.fetch_max(meta.nlink(), std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+        for n in 0..400 {
+            let id = format!("{n:032x}");
+            send_prompt(dir.path(), "sess-1", &id, "hi", 1).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert_eq!(worst.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(entries(&inbox).len(), 400);
+    assert!(entries(&inbox).iter().all(|n| feed_would_read(&inbox, n)));
+}
+
 #[test]
 fn writers_racing_for_one_id_leave_one_action_and_no_temp_file() {
     let (dir, inbox) = agent("sess-1");
