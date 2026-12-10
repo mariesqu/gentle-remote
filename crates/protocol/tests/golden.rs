@@ -1,7 +1,9 @@
 //! The golden frames in `fixtures/frames.json` are shared with the TypeScript bridge tests
 //! (`packages/gentle-remote-bridge/test/protocol.test.ts`): both sides must keep matching them.
 
-use gentle_remote_protocol::{Command, Frame};
+use gentle_remote_protocol::{
+    Command, Frame, PermissionRespondRequest, PermissionResult, PermissionStatus,
+};
 use serde_json::{Value, json};
 
 fn fixture() -> Value {
@@ -23,6 +25,9 @@ fn every_server_frame_round_trips_to_the_identical_json() {
         "gap",
         "error",
         "error_without_id",
+        "event_approval",
+        "event_approval_close",
+        "permission_result",
     ] {
         let value = frame(name);
         let parsed: Frame =
@@ -69,6 +74,135 @@ fn frames_deserialize_to_the_expected_variants_and_fields() {
     assert!(
         matches!(serde_json::from_value::<Frame>(frame("error")).unwrap(), Frame::Error(e) if e.code == "read_only" && e.id.as_deref() == Some("c4"))
     );
+}
+
+#[test]
+fn approval_events_are_ordinary_events_with_their_own_kinds() {
+    match serde_json::from_value::<Frame>(frame("event_approval")).unwrap() {
+        Frame::Event(e) => {
+            assert_eq!((e.rev, e.kind.as_str()), (12, "approval"));
+            assert_eq!(e.data["request_id"], "req-tool-1");
+            assert_eq!(e.data["expires"], 1_800_000_120u64);
+        }
+        other => panic!("{other:?}"),
+    }
+    match serde_json::from_value::<Frame>(frame("event_approval_close")).unwrap() {
+        Frame::Event(e) => {
+            assert_eq!(e.kind, "approval_close");
+            assert_eq!(e.data["reason"], "resolved_remotely");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_permission_result_frame_carries_the_id_and_the_status() {
+    let Frame::PermissionResult(r) =
+        serde_json::from_value::<Frame>(frame("permission_result")).unwrap()
+    else {
+        panic!("not a permission_result");
+    };
+    assert_eq!(r.id, "c5");
+    assert_eq!(r.status, PermissionStatus::Resolved);
+}
+
+#[test]
+fn every_permission_status_has_its_snake_case_wire_name() {
+    for (status, name) in [
+        (PermissionStatus::Resolved, "resolved"),
+        (PermissionStatus::AlreadyResolved, "already_resolved"),
+        (PermissionStatus::Conflict, "conflict"),
+        (PermissionStatus::Expired, "expired"),
+        (PermissionStatus::Invalid, "invalid"),
+        (PermissionStatus::Unauthorized, "unauthorized"),
+    ] {
+        let value = json!({"type": "permission_result", "id": "c5", "status": name});
+        let frame = Frame::PermissionResult(PermissionResult {
+            id: "c5".into(),
+            status,
+        });
+        assert_eq!(serde_json::to_value(&frame).unwrap(), value, "{name}");
+        assert_eq!(
+            serde_json::from_value::<Frame>(value).unwrap(),
+            frame,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_status_from_a_newer_bridge_is_unknown_not_an_unreadable_frame() {
+    let value = json!({"type": "permission_result", "id": "c5", "status": "quarantined"});
+    let Frame::PermissionResult(r) = serde_json::from_value::<Frame>(value).unwrap() else {
+        panic!("not a permission_result");
+    };
+    assert_eq!(r.status, PermissionStatus::Unknown);
+}
+
+#[test]
+fn a_permission_result_without_an_id_or_status_is_rejected() {
+    for bad in [
+        json!({"type": "permission_result", "status": "resolved"}),
+        json!({"type": "permission_result", "id": "c5"}),
+        json!({"type": "permission_result", "id": 5, "status": "resolved"}),
+    ] {
+        assert!(
+            serde_json::from_value::<Frame>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+fn respond_command() -> Command {
+    Command::PermissionRespond {
+        id: "c5".into(),
+        device_fingerprint: "1".repeat(64),
+        request: PermissionRespondRequest {
+            session_id: "session-1".into(),
+            epoch: "00112233445566aa".into(),
+            revision: 12,
+            request_id: "req-tool-1".into(),
+            host_nonce: "5c".repeat(32),
+            digest: "fe95a0cc26830d58e95d85c4acd7fae9f2be7c497277e3ef512663c66356b105".into(),
+            decision: "allow_once".into(),
+            expires: 1_800_000_120,
+            idem: "idem-respond-00001".into(),
+            sig: "MAYCAQECAQE=".into(),
+        },
+    }
+}
+
+#[test]
+fn the_permission_respond_command_serializes_to_the_golden_json_and_back() {
+    let command = respond_command();
+    let golden = frame("command_permission_respond");
+    assert_eq!(serde_json::to_value(&command).unwrap(), golden);
+    assert_eq!(serde_json::from_value::<Command>(golden).unwrap(), command);
+}
+
+#[test]
+fn a_permission_respond_command_missing_a_field_is_rejected() {
+    for key in ["id", "device_fingerprint", "request"] {
+        let mut value = frame("command_permission_respond");
+        value.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<Command>(value).is_err(), "{key}");
+    }
+    for key in [
+        "session_id",
+        "epoch",
+        "revision",
+        "request_id",
+        "host_nonce",
+        "digest",
+        "decision",
+        "expires",
+        "idem",
+        "sig",
+    ] {
+        let mut value = frame("command_permission_respond");
+        value["request"].as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<Command>(value).is_err(), "{key}");
+    }
 }
 
 fn hello_with(extra: Value) -> Value {
