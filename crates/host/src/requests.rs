@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -242,14 +242,7 @@ impl Prompts for BridgePrompts {
         let (agent_dir, session_id) = (self.agent_dir.clone(), session_id.to_owned());
         let (action_id, text) = (action_id.to_owned(), text.to_owned());
         let result_deadline = self.result_deadline;
-        let now_ms = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis()),
-        )
-        .unwrap_or(0);
-        // When this write is published: only a feed answer finished after it is its answer.
-        let published_ms = now_ms;
+        let now_ms = wall_ms();
         // The action is dated by the request's own signed time (its expiry minus the window),
         // never later than now. The feed refuses an action more than 60 s old, so a replay of
         // this request after a restart (an empty idem table) is stale once its signed time is,
@@ -262,21 +255,41 @@ impl Prompts for BridgePrompts {
         );
         // Spawned here, not on first poll: from this call on the write cannot be cancelled.
         let write = tokio::task::spawn_blocking(move || {
+            let began = Instant::now();
             match inbox::send_prompt(&agent_dir, &session_id, &action_id, &text, now_ms) {
                 // The feed answers every action it reads in its outbox; a refusal there is a
                 // prompt that did not happen, whatever the inbox write said.
-                Ok(()) => match outbox::wait_result(
-                    &agent_dir,
-                    &session_id,
-                    &action_id,
-                    result_deadline,
-                    outbox::DEFAULT_POLL,
-                    published_ms,
-                ) {
-                    outbox::Answer::Done => Sent::Written,
-                    outbox::Answer::Refused(refusal) => Sent::Declined(refusal),
-                    outbox::Answer::Silent => Sent::Silent,
-                },
+                Ok(()) => {
+                    // Only a feed answer finished after this moment is this write's answer.
+                    let published_ms = wall_ms();
+                    // A feed that made no outbox folder (an older Gentle Shell) writes no
+                    // answers: nothing to wait for.
+                    if std::fs::symlink_metadata(outbox::outbox_dir(&agent_dir, &session_id))
+                        .is_err()
+                    {
+                        return Sent::Silent;
+                    }
+                    // The wait is cut so that the write and the wait together end before
+                    // `WRITE_DEADLINE` (less a margin), whatever the write took: a settled
+                    // write is never reported `pending` for the wait's sake.
+                    let wait = result_deadline.min(
+                        WRITE_DEADLINE
+                            .saturating_sub(RESULT_MARGIN)
+                            .saturating_sub(began.elapsed()),
+                    );
+                    match outbox::wait_result(
+                        &agent_dir,
+                        &session_id,
+                        &action_id,
+                        wait,
+                        outbox::DEFAULT_POLL,
+                        published_ms,
+                    ) {
+                        outbox::Answer::Done => Sent::Written,
+                        outbox::Answer::Refused(refusal) => Sent::Declined(refusal),
+                        outbox::Answer::Silent => Sent::Silent,
+                    }
+                }
                 Err(inbox::InboxError::Exists) => Sent::Exists,
                 Err(inbox::InboxError::NotLive) => Sent::Refused(Failure::NotLive),
                 Err(inbox::InboxError::Unsafe) => Sent::Refused(Failure::Unsafe),
@@ -285,6 +298,20 @@ impl Prompts for BridgePrompts {
         });
         Box::pin(async move { write.await.unwrap_or(Sent::Refused(Failure::TaskFailed)) })
     }
+}
+
+/// What is left of [`WRITE_DEADLINE`] for the phone's answer once the feed's result has been
+/// waited for.
+const RESULT_MARGIN: Duration = Duration::from_secs(1);
+
+/// Unix milliseconds now.
+fn wall_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(0)
 }
 
 /// The reply for a prompt the feed refused.
