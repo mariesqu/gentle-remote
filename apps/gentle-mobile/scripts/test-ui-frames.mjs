@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import './mobile-test-hooks.mjs'
 
 const { wireReconnect, resyncSession } = await import('../src/reconnect-core.ts')
+const { createReconnectController } = await import('../src/reconnect-controller.ts')
+const settle = () => new Promise(resolve => setImmediate(resolve))
 
 const ONE = { conn: 'gr-conn-' + '1'.repeat(32), state: 'activated', host: { relayHostId: 'abcdef0123456789' } }
 // Same first six characters of the relay host id, so the same display label as ONE.
@@ -70,13 +72,13 @@ test('the existing Reconnect members are unchanged', async () => {
   assert.deepEqual(Object.keys(r.reconnect).sort(), ['dispose', 'frames', 'log', 'manager'])
 })
 
-test('resyncSession unfollows and follows again, so the host sends a fresh snapshot', async () => {
+test('resyncSession follows the session again in one step, so the host sends a fresh snapshot', async () => {
   const r = await rig()
   const c = r.controllers.get(ONE.conn)
   c.state = { kind: 'ready', sessions: [] }
   c.followed = 's1'
   assert.equal(await resyncSession(r.reconnect.manager, ONE.conn, 's1'), true)
-  assert.deepEqual(c.follows, [null, 's1'])
+  assert.deepEqual(c.follows, ['s1'])
   assert.equal(c.followed, 's1')
 })
 
@@ -89,4 +91,61 @@ test('resyncSession does nothing when the Mac is unknown, not ready, or the sess
   assert.equal(await resyncSession(r.reconnect.manager, ONE.conn, 'other'), false)
   assert.equal(await resyncSession(r.reconnect.manager, 'gr-conn-none', 's1'), false)
   assert.deepEqual(c.follows, [])
+})
+
+// The real controller, with unsubscribe replies the test releases by hand.
+async function realRig() {
+  const r = { ops: [], held: [] }
+  const sessions = ['A', 'B'].map(id => ({ id, title_or_folder: id, cwd_display: null, state: 'idle', last_activity_ms: null, pending_approvals: 0 }))
+  const conn = {
+    close() {}, async hostInfo() { return {} }, async sessionList() { return { sessions } },
+    async subscribe(id) { r.ops.push('subscribe ' + id); return { subscribed: true, epoch: 'e', revision: 1 } },
+    unsubscribe(id) { r.ops.push('unsubscribe ' + id); return new Promise(resolve => r.held.push(resolve)) },
+  }
+  r.controller = createReconnectController({
+    record: { conn: ONE.conn, state: 'activated' },
+    reconnect: async () => ({ kind: 'ready', conn, head: { counter: 1, digest: 'ab'.repeat(32) }, pinned: 'kept', promoted: false }),
+    clearRevoked: async () => true, confirmPin: async () => ({ counter: 1, digest: 'ab'.repeat(32) }),
+    isLocked: async () => false, random: () => 0.5,
+  })
+  r.manager = { rows: () => [{ conn: ONE.conn, label: 'Mac', controller: r.controller }] }
+  await r.controller.follow('A')
+  r.controller.start()
+  await settle()
+  assert.equal(r.controller.state.kind, 'ready')
+  r.ops.length = 0
+  r.release = async () => { await settle(); r.held.splice(0).forEach(resolve => resolve()); await settle() }
+  return r
+}
+const afterUnsub = (ops, id) => ops.slice(ops.indexOf('unsubscribe ' + id) + 1)
+
+test('a resync of the followed session subscribes it again and keeps it followed', { timeout: 5000 }, async () => {
+  const r = await realRig()
+  const resync = resyncSession(r.manager, ONE.conn, 'A')
+  await r.release()
+  assert.equal(await resync, true)
+  assert.deepEqual(r.ops.filter(op => op === 'subscribe A'), ['subscribe A'])
+  assert.equal(r.controller.followed, 'A')
+})
+
+test('switching to another session while a resync is under way leaves the new session followed', { timeout: 5000 }, async () => {
+  const r = await realRig()
+  const resync = resyncSession(r.manager, ONE.conn, 'A')
+  const switched = r.controller.follow('B')
+  await r.release()
+  await Promise.all([resync, switched])
+  await settle()
+  assert.equal(r.controller.followed, 'B')
+  assert.deepEqual(afterUnsub(r.ops, 'A'), ['subscribe B'])
+})
+
+test('leaving the session while a resync is under way does not subscribe it again', { timeout: 5000 }, async () => {
+  const r = await realRig()
+  const resync = resyncSession(r.manager, ONE.conn, 'A')
+  const left = r.controller.follow(null)
+  await r.release()
+  await Promise.all([resync, left])
+  await settle()
+  assert.equal(r.controller.followed, null)
+  assert.deepEqual(afterUnsub(r.ops, 'A'), [])
 })

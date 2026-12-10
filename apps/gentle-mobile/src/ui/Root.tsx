@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
-import { BackHandler, ScrollView, StatusBar, useColorScheme } from 'react-native'
+import { AppState, BackHandler, ScrollView, StatusBar, useColorScheme } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { resyncSession, type Reconnect } from '../reconnect-core'
 import { createFeedStore, type FeedStore } from './feed-store'
 import { emptyFeed } from './feed'
 import { HomeScreen } from './HomeScreen'
+import { createHomeRefresh, isForeground } from './home-refresh'
 import { useNow, useRerender, useTheme } from './hooks'
 import { planKnown, type KnownStatus } from './known-sync'
 import { createLastKnown, type KnownList } from './last-known'
@@ -13,7 +14,11 @@ import { canGoBack, current, dropMissing, initial, reduce } from './router'
 import { SessionScreen } from './SessionScreen'
 
 /** The main UI: the Mac and session list, the live view, the pairing view, and (dev only) the debug screen. */
-export function MainUi({ reconnect, debug, pair }: { reconnect: Reconnect; debug: ReactNode | null; pair: ReactNode }) {
+export function MainUi({ reconnect, debug, pair, linkSeq }: {
+  reconnect: Reconnect; debug: ReactNode | null; pair: ReactNode
+  /** Changes when a pairing link arrives: the pairing screen opens (it takes the link itself). */
+  linkSeq: number | null
+}) {
   const p = useTheme()
   const scheme = useColorScheme()
   const now = useNow()
@@ -23,6 +28,26 @@ export function MainUi({ reconnect, debug, pair }: { reconnect: Reconnect; debug
   const stack = dropMissing(rawStack, new Set(macs.map(mac => mac.conn)))
   const stackRef = useRef(stack)
   stackRef.current = stack
+
+  // A pairing link opens the pairing screen, from home or from a session.
+  useEffect(() => { if (linkSeq !== null) dispatch({ type: 'push', route: { name: 'pair' } }) }, [linkSeq])
+
+  // The home list is fetched again every 10 s while home is on screen and the app is in the foreground:
+  // nothing pushes a session starting, ending or changing state.
+  const refresher = useRef<ReturnType<typeof createHomeRefresh> | null>(null)
+  useEffect(() => {
+    const refresh = createHomeRefresh({
+      targets: () => reconnect.manager.rows().map(mac => ({
+        conn: mac.conn, ready: () => mac.controller.state.kind === 'ready', refresh: () => mac.controller.refreshSessions(),
+      })),
+    })
+    refresher.current = refresh
+    refresh.setForeground(isForeground(AppState.currentState ?? 'active'))
+    const subscription = AppState.addEventListener('change', state => refresh.setForeground(isForeground(state)))
+    return () => { subscription.remove(); refresh.dispose(); refresher.current = null }
+  }, [reconnect])
+  const onHome = current(stack).name === 'home'
+  useEffect(() => refresher.current?.setVisible(onHome), [onHome, reconnect])
 
   // The feeds live in memory only, for as long as this UI is mounted. A gap the phone detects is recovered
   // by following the session again (the host resyncs only on its own overflow).
