@@ -53,8 +53,9 @@ pub enum Verdict {
     /// The command was not written to the bridge (no bridge, no connection in time, or a bridge
     /// that failed): nothing can have been resolved, so the phone may retry.
     Failed(Problem),
-    /// The command was written and no answer came before the deadline. The bridge may have
-    /// resolved the request, so the phone retries the same `idem`.
+    /// The command was written and then no answer came: the deadline passed, the socket closed,
+    /// or reading failed. The bridge may have resolved the request, so the phone retries the same
+    /// `idem`.
     Unanswered,
 }
 
@@ -173,8 +174,9 @@ impl Approvals for BridgeApprovals {
                 Err(ShellError::Server { code, .. }) if code == "unknown_command" => {
                     Verdict::TooOld
                 }
-                // Written, and the bridge may have resolved the request.
-                Err(ShellError::Timeout("permission_result")) => Verdict::Unanswered,
+                // Any failure once the command was written (no answer in time, the socket
+                // closed, an I/O or protocol error): the bridge may have resolved the request.
+                Err(ShellError::AfterSend(_)) => Verdict::Unanswered,
                 Err(ShellError::Timeout(_)) => Verdict::Failed(Problem::BridgeUnavailable),
                 Err(_) => Verdict::Failed(Problem::BridgeError),
             }

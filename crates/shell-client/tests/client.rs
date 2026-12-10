@@ -713,7 +713,10 @@ async fn permission_respond_reads_an_error_frame_a_wrong_id_and_a_silent_bridge_
         .permission_respond(&"ab".repeat(32), respond_request())
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+    assert!(
+        matches!(&error, Error::AfterSend(inner) if matches!(**inner, Error::Protocol(_))),
+        "{error:?}"
+    );
     drop(server.await.unwrap());
 
     // No answer inside the request timeout.
@@ -734,8 +737,59 @@ async fn permission_respond_reads_an_error_frame_a_wrong_id_and_a_silent_bridge_
         .unwrap_err();
     // The command was written, so the bridge may have acted on it.
     assert!(
-        matches!(error, Error::Timeout("permission_result")),
+        matches!(&error, Error::AfterSend(inner) if matches!(**inner, Error::Timeout(_))),
         "{error:?}"
     );
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn every_failure_after_the_command_was_written_says_so_and_an_answer_does_not() {
+    // The bridge reads the command and hangs up.
+    let fake = Fake::bind();
+    let sock = fake.sock.clone();
+    let server = tokio::spawn(async move {
+        let mut c = fake.accept().await;
+        c.handshake(5, 1).await;
+        c.recv().await;
+        drop(c);
+        fake
+    });
+    let mut client = Client::connect(&sock, Config::default())
+        .await
+        .expect("connect");
+    let error = client
+        .permission_respond(&"ab".repeat(32), respond_request())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::AfterSend(inner) if matches!(**inner, Error::Closed(_))),
+        "{error:?}"
+    );
+    drop(server.await.unwrap());
+
+    // A frame that is not a frame, in place of the result.
+    let (client, server) = start(Config::default(), |mut c| async move {
+        c.handshake(5, 1).await;
+        c.recv().await;
+        c.send_raw(b"not json\n").await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    let error = client
+        .permission_respond(&"ab".repeat(32), respond_request())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::AfterSend(inner) if matches!(**inner, Error::Protocol(_))),
+        "{error:?}"
+    );
+    // The client has failed, and nothing was sent by this call.
+    let again = client
+        .permission_respond(&"ab".repeat(32), respond_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(again, Error::Failed), "{again:?}");
     drop(server.await.unwrap());
 }

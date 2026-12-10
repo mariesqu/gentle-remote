@@ -96,7 +96,7 @@ const sessionList = z.object({
 })
 const subscribed = z.object({ subscribed: z.literal(true), epoch: z.string(), revision: z.number().int().nonnegative() })
 const unsubscribed = z.object({ unsubscribed: z.literal(true) })
-// `permission.respond` result: `resolved` or `already_resolved`; the refusals are host errors.
+// `permission.respond` result: `resolved` or `already_resolved`; the refusals are host errors (`pending`: no result yet, retry the same request).
 const responded = z.object({ status: z.string().max(32) })
 
 export type HostInfo = z.infer<typeof hostInfo>

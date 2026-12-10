@@ -391,8 +391,9 @@ impl Client {
     /// `read_only` from a bridge without a trust configuration) is [`Error::Server`]. Meant for a
     /// connection used for this one exchange: events that arrive meanwhile are epoch-checked and
     /// dropped. Any failure ends the client. The `request_timeout` is [`Error::Timeout`] naming
-    /// `permission_result` once the command was written (the bridge may have acted on it) and
-    /// `permission_send` before.
+    /// `permission_send` before the command was written. Any failure after it was written,
+    /// except an error frame (the bridge's own answer), is [`Error::AfterSend`]: the bridge may
+    /// have acted on the command.
     pub async fn permission_respond(
         &mut self,
         device_fingerprint: &str,
@@ -444,6 +445,15 @@ impl Client {
                 } else {
                     "permission_send"
                 }))
+            })
+            .map_err(|e| {
+                // An error frame is the bridge's answer: it refused the command. Any other
+                // failure after the write leaves open what the bridge did with it.
+                if written.load(Ordering::Relaxed) && !matches!(e, Error::Server { .. }) {
+                    Error::AfterSend(Box::new(e))
+                } else {
+                    e
+                }
             });
         if result.is_err() {
             self.failed = true;
