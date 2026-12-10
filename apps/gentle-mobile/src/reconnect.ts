@@ -98,6 +98,8 @@ const subscribed = z.object({ subscribed: z.literal(true), epoch: z.string(), re
 const unsubscribed = z.object({ unsubscribed: z.literal(true) })
 // `permission.respond` result: `resolved` or `already_resolved`; the refusals are host errors (`pending`: no result yet, retry the same request).
 const responded = z.object({ status: z.string().max(32) })
+// `session.prompt` result: `accepted` or `replayed`; refusals are host errors (`pending`: retry the same idem).
+const prompted = z.object({ status: z.string().max(32) })
 
 export type HostInfo = z.infer<typeof hostInfo>
 export type HostInfoPage = z.infer<typeof hostInfoPage>
@@ -115,6 +117,8 @@ export type Reconnected = {
   unsubscribe(sessionId: string): Promise<void>
   /** The signed `permission.respond` (docs/PROTOCOL.md); a refusal rejects as `host_error` with the code in `detail`. */
   respond(params: object): Promise<{ status: string }>
+  /** The signed `session.prompt` (docs/PROTOCOL.md); a refusal rejects as `host_error` with the code in `detail`. */
+  prompt(params: object): Promise<{ status: string }>
   /** Local close: rejects a request in flight and does not call `onClose`. */
   close(): void
 }
@@ -292,6 +296,7 @@ export async function connect(
       request('session.subscribe', since ? { session_id: sessionId, since } : { session_id: sessionId }, subscribed),
     unsubscribe: async sessionId => { await request('session.unsubscribe', { session_id: sessionId }, unsubscribed) },
     respond: params => request('permission.respond', params, responded),
+    prompt: params => request('session.prompt', params, prompted),
     close: () => end(new ReconnectError('closed', 'Reconnect connection closed'), false),
   }
 }

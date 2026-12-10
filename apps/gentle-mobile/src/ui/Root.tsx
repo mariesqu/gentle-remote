@@ -2,6 +2,7 @@ import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from
 import { AppState, BackHandler, ScrollView, StatusBar, useColorScheme } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { createResponder } from '../approval-respond'
+import { createSender } from '../prompt-send'
 import { signApproval } from '../keystore'
 import { setTimer } from '../native-timers'
 import { resyncSession, type Reconnect } from '../reconnect-core'
@@ -77,6 +78,16 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
     sleep: ms => new Promise<void>(resolve => { setTimer(resolve, ms) }),
   }), [reconnect])
 
+  const sender = useMemo(() => createSender({
+    sign: (alias, message, prompt) => signApproval(alias, message, prompt),
+    send: (params, ctx) => {
+      const target = reconnect.manager.rows().find(row => row.conn === ctx.conn)
+      if (!target) return Promise.reject(Object.assign(new Error('No such Mac'), { code: 'closed' }))
+      return target.controller.prompt(params)
+    },
+    sleep: ms => new Promise<void>(resolve => { setTimer(resolve, ms) }),
+  }), [reconnect])
+
   const lastKnown = useMemo(() => createLastKnown(AsyncStorage), [])
   const [known, setKnown] = useState<Record<string, KnownList | null | undefined>>({})
   const status = useRef(new Map<string, KnownStatus>())
@@ -131,7 +142,7 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
   let screen: ReactNode
   if (route.name === 'session' && mac) {
     screen = (
-      <SessionScreen key={route.conn + route.sessionId} p={p} mac={mac} sessionId={route.sessionId} now={now} responder={responder}
+      <SessionScreen key={route.conn + route.sessionId} p={p} mac={mac} sessionId={route.sessionId} now={now} responder={responder} sender={sender}
         feed={feeds?.get(mac.conn, route.sessionId) ?? emptyFeed} onBack={back}
         onClose={() => feeds?.drop(mac.conn, route.sessionId)}
         onDebugApproval={__DEV__ ? kind => { feeds?.debugApproval(mac.conn, route.sessionId, kind) } : undefined} />
