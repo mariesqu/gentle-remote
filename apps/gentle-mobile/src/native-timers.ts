@@ -2,8 +2,16 @@
 // frame callback, and the display sends no frames while the phone is locked, so a plain timer set before
 // the lock does not fire until unlock (the A22 run: 13 minutes of silence). The native `ConnectionService`
 // sends a tick about once a second from a plain Handler thread, which needs no display. A timer here is
-// due at an absolute `Date.now()` time and is fired by whichever comes first: the normal JS timeout, or a
+// due at an absolute time on a monotonic clock (`performance.now()`, which a wall-clock change from the
+// network or the user does not move) and is fired by whichever comes first: the normal JS timeout, or a
 // tick that finds it due. It fires once.
+
+/** A monotonic millisecond clock: `performance.now()` (React Native's Hermes provides it), else the wall
+ * clock. Read from the global at call time. */
+export function monotonicNow(): number {
+  const clock = (globalThis as { performance?: { now?: () => number } }).performance
+  return typeof clock?.now === 'function' ? clock.now() : Date.now()
+}
 
 export type TimerHost = {
   now(): number
@@ -72,10 +80,40 @@ export function emitNativeTick(): void {
 
 // The globals are read at call time, so a test (or a polyfill) that replaces them is honoured.
 const defaults = createTimers({
-  now: () => Date.now(),
+  now: monotonicNow,
   setTimeout: (fn, ms) => setTimeout(fn, ms),
   clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
   onTick: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
 })
 
 export const setTimer = defaults.setTimer
+
+export type TickWatchDeps = {
+  now(): number
+  /** Whether the native service is reported running. */
+  isRunning(): boolean
+  log(message: string): void
+  /** No tick for longer than this while running is reported (default 5 s). */
+  staleMs?: number
+}
+
+/** Notices a service that runs but whose ticks do not arrive (the module lost its tick sink, an event the
+ * JS side did not get): `check()` on a JS timer logs once, `tick()` re-arms. It never throws. */
+export function createTickWatch(deps: TickWatchDeps): { tick(): void; check(): void } {
+  const staleMs = deps.staleMs ?? 5000
+  let last = deps.now()
+  let warned = false
+  return {
+    tick() { last = deps.now(); warned = false },
+    check() {
+      try {
+        const now = deps.now()
+        // A service that is not running has no ticks to miss: the window starts when it does.
+        if (!deps.isRunning()) { last = now; return }
+        if (warned || now - last <= staleMs) return
+        warned = true
+        deps.log(`connection service: no tick for ${Math.round((now - last) / 1000)} s while running`)
+      } catch { /* a failing probe or sink must not break the caller */ }
+    },
+  }
+}

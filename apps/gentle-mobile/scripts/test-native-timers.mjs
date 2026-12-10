@@ -1,7 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-const { createTimers, setTimer, emitNativeTick } = await import('../src/native-timers.ts')
+const { createTimers, setTimer, emitNativeTick, monotonicNow, createTickWatch } = await import('../src/native-timers.ts')
+
+/** Replace `performance` (a monotonic clock) and the wall clock for one body; both are restored after. */
+async function withClocks(body) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'performance')
+  const wallNow = Date.now
+  const clocks = { mono: 5000, wall: 1_700_000_000_000 }
+  Object.defineProperty(globalThis, 'performance', { value: { now: () => clocks.mono }, configurable: true, writable: true })
+  Date.now = () => clocks.wall
+  try { await body(clocks) } finally {
+    Date.now = wallNow
+    if (original) Object.defineProperty(globalThis, 'performance', original)
+    else delete globalThis.performance
+  }
+}
 
 /** A host with a fake clock, a JS timer queue that only fires when told to, and a tick source. */
 function host() {
@@ -146,4 +160,76 @@ test('the default timers run on the global setTimeout and on emitNativeTick', as
     emitNativeTick()
     assert.equal(viaTick, 1)
   } finally { globalThis.setTimeout = real }
+})
+
+test('the default timers compare due times on the monotonic clock: a wall-clock step changes nothing', async () => {
+  const real = globalThis.setTimeout
+  globalThis.setTimeout = () => 0 // the JS path is frozen: only ticks fire
+  try {
+    await withClocks(clocks => {
+      let fired = 0
+      setTimer(() => fired++, 500)
+      clocks.wall += 3_600_000; clocks.mono += 100 // the wall clock jumps forward an hour
+      emitNativeTick()
+      assert.equal(fired, 0, 'a forward wall-clock step must not fire it early')
+      clocks.wall -= 7_200_000; clocks.mono += 399 // and back two hours
+      emitNativeTick()
+      assert.equal(fired, 0, 'a backward step must not delay or fire it')
+      clocks.mono += 1
+      emitNativeTick()
+      assert.equal(fired, 1, 'it fires when the monotonic clock reaches the due time')
+    })
+  } finally { globalThis.setTimeout = real }
+})
+
+test('monotonicNow is performance.now when there is one and the wall clock when there is not', async () => {
+  await withClocks(clocks => {
+    assert.equal(monotonicNow(), 5000)
+    clocks.mono = 9000
+    assert.equal(monotonicNow(), 9000)
+    Object.defineProperty(globalThis, 'performance', { value: undefined, configurable: true, writable: true })
+    assert.equal(monotonicNow(), clocks.wall)
+  })
+})
+
+test('tick watch: silent while ticks arrive; logs once when they stop with the service running', () => {
+  let t = 0
+  const logs = []
+  let running = true
+  const watch = createTickWatch({ now: () => t, isRunning: () => running, log: m => logs.push(m) })
+  for (let i = 0; i < 10; i++) { t += 1000; watch.tick(); watch.check() }
+  assert.deepEqual(logs, [])
+  t += 5000; watch.check()
+  assert.deepEqual(logs, [], 'exactly 5 s is not yet more than 5 s')
+  t += 1; watch.check()
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /^connection service: no tick for \d+ s while running$/)
+  t += 60_000; watch.check(); watch.check()
+  assert.equal(logs.length, 1, 'logged once')
+  watch.tick()
+  t += 6000; watch.check()
+  assert.equal(logs.length, 2, 'a tick re-arms the warning')
+})
+
+test('tick watch: a service that is not running never warns, and its window starts when it starts', () => {
+  let t = 0
+  const logs = []
+  let running = false
+  const watch = createTickWatch({ now: () => t, isRunning: () => running, log: m => logs.push(m) })
+  t += 60_000; watch.check()
+  running = true
+  t += 1000; watch.check()
+  assert.deepEqual(logs, [], 'the first running check starts the window')
+  t += 6000; watch.check()
+  assert.equal(logs.length, 1)
+})
+
+test('tick watch: a failing isRunning or log never throws', () => {
+  let t = 0
+  const watch = createTickWatch({ now: () => t, isRunning: () => { throw new Error('x') }, log: () => { throw new Error('y') } })
+  t += 60_000
+  assert.doesNotThrow(() => watch.check())
+  const loud = createTickWatch({ now: () => t, isRunning: () => true, log: () => { throw new Error('y') } })
+  t += 60_000
+  assert.doesNotThrow(() => loud.check())
 })

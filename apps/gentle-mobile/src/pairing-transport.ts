@@ -133,6 +133,8 @@ export type ChannelParams = {
   maxQueuedBytes?: number
   /** Largest sealed frame and plaintext accepted from the host (default `MAX_FRAME`, pairing's). */
   maxFrame?: number
+  /** Aborting closes the socket and fails whatever is waiting on it, during the handshake or after. */
+  signal?: AbortSignal
 }
 
 /** Dial the relay, authenticate with the credential and finish the Orca E2EE v2 initiator handshake
@@ -140,9 +142,11 @@ export type ChannelParams = {
 export async function openChannel(params: ChannelParams) {
   let wire: ReturnType<typeof socketInbox> | undefined
   try {
+    if (params.signal?.aborted) throw new PairingError('Pairing connection closed')
     const url = relayConnectWebSocketUrl(params.cellUrl, params.relayHostId)
     const socket = params.createSocket ? params.createSocket(url) : new WebSocket(url)
     const inbox = wire = socketInbox(socket, params.capacity, params.maxQueuedBytes)
+    params.signal?.addEventListener('abort', () => inbox.close(new PairingError('Pairing connection closed')), { once: true })
     const limit = params.maxFrame ?? MAX_FRAME
     socket.binaryType = 'arraybuffer'
     const next = () => inbox.next(params.deadline, params.timeout)

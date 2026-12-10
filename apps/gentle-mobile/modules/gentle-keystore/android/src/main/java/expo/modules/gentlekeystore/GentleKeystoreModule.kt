@@ -179,6 +179,11 @@ private fun signConnectionKey(store: KeyStore, alias: String, transcriptHashHex:
 }
 
 class GentleKeystoreModule : Module() {
+  // Idempotent: points the service's ticks at this module instance's event emitter.
+  private fun attachTicks() {
+    ConnectionService.attach(this) { sendEvent("onConnectionTick", mapOf("at" to System.currentTimeMillis())) }
+  }
+
   override fun definition() = ModuleDefinition {
     Name("GentleKeystore")
 
@@ -186,7 +191,10 @@ class GentleKeystoreModule : Module() {
     // off, so JS can fire timers that React Native's frame-driven timers cannot.
     Events("onConnectionTick")
 
-    OnDestroy { ConnectionService.detach() }
+    // A module recreated by a JS reload while the service keeps running takes the tick sink over.
+    OnCreate { if (ConnectionService.running) attachTicks() }
+
+    OnDestroy { ConnectionService.detach(this@GentleKeystoreModule) }
 
     Function("isDebuggable") { isDebuggable() }
 
@@ -202,7 +210,7 @@ class GentleKeystoreModule : Module() {
       // Already running: only the text changes. A second startForegroundService is never sent.
       try {
         // Ticks are sent from the service's own thread to this module's event emitter.
-        ConnectionService.attach { sendEvent("onConnectionTick", mapOf("at" to System.currentTimeMillis())) }
+        attachTicks()
         if (!ConnectionService.update(context, text)) ConnectionService.start(context, title, text)
       } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
     }
@@ -211,10 +219,15 @@ class GentleKeystoreModule : Module() {
     Function("updateConnectionService") { text: String ->
       if (text.isEmpty() || text.length > 120) fail(Failure.ERR_INVALID_ARGUMENT)
       val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
-      try { ConnectionService.update(context, text) } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
+      try {
+        // Also on a plain update: after a reload the service still runs and this is the first call JS makes.
+        if (ConnectionService.running) attachTicks()
+        ConnectionService.update(context, text)
+      } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
     }
 
-    Function("isConnectionServiceRunning") { ConnectionService.running }
+    // JS asks this regularly (the tick watch), so a service that outlived its module gets its sink back.
+    Function("isConnectionServiceRunning") { ConnectionService.running.also { if (it) attachTicks() } }
 
     Function("stopConnectionService") {
       val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)

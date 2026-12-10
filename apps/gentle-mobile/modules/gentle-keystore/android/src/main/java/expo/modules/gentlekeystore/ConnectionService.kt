@@ -198,13 +198,18 @@ class ConnectionService : Service() {
     // Where each tick goes: the module sends `onConnectionTick` to JS (set by the module before a start).
     @Volatile
     private var tickSink: (() -> Unit)? = null
+    // The module instance that owns the sink: a module recreated after a JS reload takes over, and the old
+    // instance's late `detach` must not remove the new one's sink.
+    private var tickOwner: Any? = null
 
-    fun attach(sink: () -> Unit) {
-      tickSink = sink
+    fun attach(owner: Any, sink: () -> Unit) {
+      synchronized(lock) { tickOwner = owner; tickSink = sink }
     }
 
-    fun detach() {
-      tickSink = null
+    fun detach(owner: Any) {
+      synchronized(lock) {
+        if (tickOwner === owner) { tickOwner = null; tickSink = null }
+      }
     }
 
     /** The one `startForegroundService` call. Call it while the app is visible. */
