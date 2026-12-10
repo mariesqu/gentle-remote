@@ -732,6 +732,10 @@ async fn permission_respond_reads_an_error_frame_a_wrong_id_and_a_silent_bridge_
         .permission_respond(&"ab".repeat(32), respond_request())
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Timeout(_)), "{error:?}");
+    // The command was written, so the bridge may have acted on it.
+    assert!(
+        matches!(error, Error::Timeout("permission_result")),
+        "{error:?}"
+    );
     drop(server.await.unwrap());
 }

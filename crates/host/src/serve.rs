@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -54,7 +54,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::{
-    approvals::{Approvals, METHOD_PERMISSION_RESPOND, Responder},
+    approvals::{Approvals, METHOD_PERMISSION_RESPOND, Problem, Responder},
     pair_session::{recv, send},
     pair_wire::Request,
     relay_devices,
@@ -144,9 +144,9 @@ pub enum Event {
     /// A signed prompt could not be written to its session's inbox; the class only. Reported
     /// once per class until a prompt is written again.
     Inbox(Failure),
-    /// A signed approval reached a bridge that has no trust configuration. Reported once until a
+    /// A signed approval could not be delivered; the class only. Reported once per class until a
     /// bridge answers an approval again.
-    NoTrustConfig,
+    Approval(Problem),
 }
 
 impl Event {
@@ -162,7 +162,7 @@ impl Event {
             Self::ReloadFailed => "Registry reload failed; all phones refused".into(),
             Self::ReloadRecovered => "Registry reload recovered".into(),
             Self::Inbox(class) => format!("Prompt not delivered: {}", class.name()),
-            Self::NoTrustConfig => "Approval not delivered: bridge_has_no_trust_config".into(),
+            Self::Approval(class) => format!("Approval not delivered: {}", class.name()),
             Self::SessionDir(status) => match status {
                 DirStatus::Ready => "Session list available",
                 DirStatus::Missing => "Session list: session directory not found",
@@ -426,15 +426,19 @@ impl Serve {
                 }
             }
         }));
-        // The missing trust configuration is said once; any answer from a bridge ends the streak.
+        // Each class is said once; any answer from a bridge ends the streak.
         let responder = approvals.map(|approvals| {
-            let said = AtomicBool::new(false);
+            let said = Mutex::new(BTreeSet::new());
             let events = events.clone();
-            Responder::new(fingerprint, approvals).with_notice(Arc::new(move |no_trust| {
-                if !no_trust {
-                    said.store(false, Ordering::SeqCst);
-                } else if !said.swap(true, Ordering::SeqCst) {
-                    events(Event::NoTrustConfig);
+            Responder::new(fingerprint, approvals).with_notice(Arc::new(move |problem| {
+                let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+                match problem {
+                    None => said.clear(),
+                    Some(class) => {
+                        if said.insert(class) {
+                            events(Event::Approval(class));
+                        }
+                    }
                 }
             }))
         });

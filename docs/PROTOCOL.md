@@ -82,7 +82,7 @@ Replies:
 | `replayed` | result | This `idem` was already used by this (device, session); nothing was written. |
 | `conflict` | error | The session is working or a question or prompt is open; the `epoch` is not the live session's; the session's inbox refused the write; the session's bridge did not answer within 5 s; or the idempotency table is full. Nothing was written, and the `idem` is free to use again. |
 | `pending` | error | A write of this `idem` is under way (another request of the same device and session sent it, or this one's write had not ended after 5 s). It may still land. **Retry the same `idem` later, never a new one**: the retry gets `replayed` once the prompt is written, or `accepted` if the write failed and nothing was delivered. |
-| `expired` | error (`conflict`, reason `expired`) | `expires` is outside the window. |
+| `expired` | error | `expires` is outside the window. An error code of its own, not `conflict` with a reason. |
 | `invalid` | error | Schema or size, no live session with this `session_id`, `revision` above the current revision, or a malformed field. A live session with another `epoch` is `conflict`, not `invalid`. |
 | `unauthorized` | error | Not paired, not activated, revoked, or the signature does not verify. |
 
@@ -127,9 +127,10 @@ Replies:
 | `resolved` | result | This call resolved the request and the hook was answered. |
 | `already_resolved` | result | The same device already resolved this request with this `idem`; a retry with no effect. |
 | `conflict` | error | Another resolver won first (the Mac terminal or another device), or the same device resolved it under a different `idem`. Nothing changed. |
-| `expired` | error (`conflict`, reason `expired`) | The pending request or the signed `expires` is past its window. |
+| `expired` | error | The pending request or the signed `expires` is past its window. An error code of its own, not `conflict` with a reason. |
 | `invalid` | error | Schema or size; unknown `request_id`; `host_nonce`, `digest` or `revision` differ from the pending request; or a `decision` that does not fit the request. |
 | `unauthorized` | error | Not paired, not activated, revoked, or the signature does not verify. |
+| `pending` | error | `serve` only: the command was written to the session's bridge and no answer came within 5 s, so the bridge may have resolved the request. **Retry the same `idem`**, which gets `already_resolved` if it did, or `conflict` if another resolver won. |
 
 ### Replay and freshness rules
 
@@ -166,7 +167,7 @@ Replies:
 3. **Window** (`expired`): `now - 30 s <= expires <= now + 120 s + 30 s`.
 4. **Signature** (`unauthorized`): over `respond_message`, with the device's registered approval key and the host key fingerprint.
 
-Only then is the request forwarded to the session's bridge: the same discovery and ADR-0018 handshake as `session.subscribe`, then one `permission_respond` command whose `device_fingerprint` is the lowercase hex SHA-256 of the device's 65-byte approval key, and one `permission_result` read. The bridge's `status` is the phone's reply: `resolved` and `already_resolved` are `{"result":{"status":"…"}}`; `conflict`, `expired`, `invalid` and `unauthorized` are `{"error":"<same name>"}` (`expired` is its own error code on this wire, not `conflict` with a reason); a status this version does not know is `conflict`. A bridge that answers `read_only` or `unknown_command` has no trust configuration: the phone gets `unauthorized` and the operator one `Approval not delivered: bridge_has_no_trust_config` notice per streak (the [runbook](runbooks/serve.md) names the two variables to set). No live bridge for the session, a bridge error, or no answer within 5 s for the discovery, the view and the answer together is `conflict`; the connection stays usable and the loop is never held longer.
+Only then is the request forwarded to the session's bridge: the same discovery and ADR-0018 handshake as `session.subscribe`, then one `permission_respond` command whose `device_fingerprint` is the lowercase hex SHA-256 of the device's 65-byte approval key, and one `permission_result` read. The bridge's `status` is the phone's reply: `resolved` and `already_resolved` are `{"result":{"status":"…"}}`; `conflict`, `expired`, `invalid` and `unauthorized` are `{"error":"<same name>"}` (`expired` is its own error code on this wire, not `conflict` with a reason); a status this version does not know is `conflict`. A bridge that answers `read_only` has no trust configuration, and one that answers `unknown_command` is out of date: the phone gets `unauthorized` for both, and the operator one notice per class and streak, `Approval not delivered: bridge_has_no_trust_config` or `bridge_too_old` (the [runbook](runbooks/serve.md) names the remedies). The whole exchange (discovery, handshake, command, answer) has one budget of 5 s. A failure **before the command was written**, which cannot have resolved anything (no live bridge for the session, no connection in time, a bridge that failed), is `conflict`, with the notice `bridge_absent`, `bridge_unavailable` or `bridge_error`. A deadline **after the command was written** is `pending`: the bridge may have resolved the request, so the phone retries the same `idem` (the bridge's idempotency answers `already_resolved`), with the notice `bridge_unavailable`. Every notice is said once per class until a bridge answers an approval again. The connection stays usable and the loop is never held longer.
 
 ### The bridge channel: `permission_respond` (T41)
 
@@ -309,7 +310,7 @@ body: empty (hashed, never parsed; at most 1024 bytes, else 413)
 - **Host client:** the request carries `content-length: 0` and no body. The host reuses a pass until fewer than 150 s remain (the relay refreshes a control session 60 to 120 s before expiry and needs a new token then), retries a 429 after `Retry-After` (capped at 30 s, default 5 s) and a 5xx or network failure after 1 s then 2 s, at most 3 requests per call, and never retries a 401 (static text: not enrolled, revoked, or clock more than a minute off). See [the runbook](runbooks/mint-key.md).
 
 ## Errors
-Typed error taxonomy (finalized in EPIC-5): `unauthorized` (including a missing or invalid signature), `revoked`, `not_found`, `conflict` (already resolved, stale revision, or reason `expired` for an expired request or nonce), `invalid` (schema/size, request digest mismatch, a `host.info` `since_counter` that names no record), `rate_limited`, `unavailable` (host shutting down or terminal closed), `version_unsupported`.
+Typed error taxonomy (finalized in EPIC-5): `unauthorized` (including a missing or invalid signature), `revoked`, `not_found`, `conflict` (already resolved, stale revision), `expired` (an expired request, nonce or signed window), `invalid` (schema/size, request digest mismatch, a `host.info` `since_counter` that names no record), `rate_limited`, `unavailable` (host shutting down or terminal closed), `version_unsupported`.
 
 ## State synchronization
 Snapshot at revision N followed by ordered deltas N+1. Subscribe with last revision and session epoch; replay bounded history or send fresh snapshot. The bridge extension produces the revisions and the session epoch. The epoch changes when the Gentle Shell process restarts or whenever the extension cannot guarantee delta continuity. Atomic snapshot/subscription boundary; detect gaps, duplicates and epoch changes. No raw Pi event mapping is duplicated on mobile. Serialize only explicit remote DTOs; exclude secrets.
