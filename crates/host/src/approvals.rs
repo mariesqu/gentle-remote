@@ -21,6 +21,7 @@ use gentle_remote_shell_client::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::time::{Instant, timeout};
 
 use crate::requests::{Clock, Pending, SKEW_SECS, spki, system_clock};
 
@@ -30,6 +31,8 @@ pub const METHOD_PERMISSION_RESPOND: &str = "permission.respond";
 pub const RESPOND_WINDOW_SECS: u64 = 120;
 /// How long the bridge may take to answer before the phone is told `conflict`.
 pub const FORWARD_DEADLINE: Duration = Duration::from_secs(5);
+/// Added to an `Approvals`' own deadline before `Responder` gives up on it.
+const BACKSTOP_GRACE: Duration = Duration::from_millis(500);
 
 /// The bridge's bounds, which `serve` applies first so it forwards nothing the bridge refuses.
 const MAX_ID_UNITS: usize = 128;
@@ -45,8 +48,42 @@ pub enum Verdict {
     Status(PermissionStatus),
     /// The bridge has no trust configuration (it answered `read_only` or `unknown_command`).
     NoTrust,
-    /// No live bridge for the session, or it failed or did not answer.
-    Failed,
+    /// The bridge does not know the command (`unknown_command`): it is out of date.
+    TooOld,
+    /// The command was not written to the bridge (no bridge, no connection in time, or a bridge
+    /// that failed): nothing can have been resolved, so the phone may retry.
+    Failed(Problem),
+    /// The command was written and no answer came before the deadline. The bridge may have
+    /// resolved the request, so the phone retries the same `idem`.
+    Unanswered,
+}
+
+/// What the operator is told when an approval could not be delivered; the class only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Problem {
+    /// The bridge answered `read_only`: it has no trust configuration.
+    NoTrustConfig,
+    /// The bridge answered `unknown_command`: an outdated bridge extension.
+    BridgeTooOld,
+    /// No live bridge for the session.
+    BridgeAbsent,
+    /// The bridge did not answer within the deadline.
+    BridgeUnavailable,
+    /// The bridge failed in any other way.
+    BridgeError,
+}
+
+impl Problem {
+    /// The static name `serve` prints.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoTrustConfig => "bridge_has_no_trust_config",
+            Self::BridgeTooOld => "bridge_too_old",
+            Self::BridgeAbsent => "bridge_absent",
+            Self::BridgeUnavailable => "bridge_unavailable",
+            Self::BridgeError => "bridge_error",
+        }
+    }
 }
 
 /// Where a pre-verified response is sent. A seam, so `serve` is tested without a bridge.
@@ -60,7 +97,9 @@ pub trait Approvals: Send + Sync {
         request: PermissionRespondRequest,
     ) -> Pending<'_, Verdict>;
 
-    /// How long `forward` may take before it counts as [`Verdict::Failed`].
+    /// How long `forward` may take before the phone is told `conflict` (or `pending`, once the
+    /// command was written). `BridgeApprovals` keeps this time itself; `Responder` only adds a
+    /// short grace on top as a backstop.
     fn deadline(&self) -> Duration {
         FORWARD_DEADLINE
     }
@@ -107,25 +146,37 @@ impl Approvals for BridgeApprovals {
     ) -> Pending<'_, Verdict> {
         let (session_id, fingerprint) = (session_id.to_owned(), device_fingerprint.to_owned());
         Box::pin(async move {
-            let Some(mut client) = open_session(
-                &session_socket_dir(&self.agent_dir),
-                &session_id,
-                self.limits,
-                current_uid(),
+            // One budget for the discovery, the handshake and the answer together.
+            let started = Instant::now();
+            let found = timeout(
+                self.deadline,
+                open_session(
+                    &session_socket_dir(&self.agent_dir),
+                    &session_id,
+                    self.limits,
+                    current_uid(),
+                ),
             )
-            .await
-            else {
-                return Verdict::Failed;
+            .await;
+            let Ok(found) = found else {
+                return Verdict::Failed(Problem::BridgeUnavailable);
             };
+            let Some(mut client) = found else {
+                return Verdict::Failed(Problem::BridgeAbsent);
+            };
+            client.set_request_timeout(self.deadline.saturating_sub(started.elapsed()));
             match client.permission_respond(&fingerprint, request).await {
                 Ok(status) => Verdict::Status(status),
-                // Without a trust configuration the bridge serves no approvals at all.
-                Err(ShellError::Server { code, .. })
-                    if code == "read_only" || code == "unknown_command" =>
-                {
-                    Verdict::NoTrust
+                // A bridge without a trust configuration serves no approvals at all.
+                Err(ShellError::Server { code, .. }) if code == "read_only" => Verdict::NoTrust,
+                // A bridge that does not know the command is out of date.
+                Err(ShellError::Server { code, .. }) if code == "unknown_command" => {
+                    Verdict::TooOld
                 }
-                Err(_) => Verdict::Failed,
+                // Written, and the bridge may have resolved the request.
+                Err(ShellError::Timeout("permission_result")) => Verdict::Unanswered,
+                Err(ShellError::Timeout(_)) => Verdict::Failed(Problem::BridgeUnavailable),
+                Err(_) => Verdict::Failed(Problem::BridgeError),
             }
         })
     }
@@ -135,9 +186,9 @@ impl Approvals for BridgeApprovals {
     }
 }
 
-/// Told after every forward that reached a verdict: `true` when the bridge has no trust
-/// configuration, `false` when it answered with a status.
-pub type TrustNotice = Arc<dyn Fn(bool) + Send + Sync>;
+/// Told after every forward: `Some(problem)` when it could not be delivered, `None` when the
+/// bridge answered with a status.
+pub type TrustNotice = Arc<dyn Fn(Option<Problem>) + Send + Sync>;
 
 /// A response that passed the pre-filter.
 pub struct Verified {
@@ -311,20 +362,24 @@ impl Responder {
         let sent = self
             .approvals
             .forward(&session_id, &device_fingerprint, request);
-        let verdict = tokio::time::timeout(self.approvals.deadline(), sent)
+        let verdict = tokio::time::timeout(self.approvals.deadline() + BACKSTOP_GRACE, sent)
             .await
-            .unwrap_or(Verdict::Failed);
+            .unwrap_or(Verdict::Failed(Problem::BridgeUnavailable));
         if let Some(notice) = &self.notice {
-            match verdict {
-                Verdict::NoTrust => notice(true),
-                Verdict::Status(_) => notice(false),
-                Verdict::Failed => {}
-            }
+            notice(match verdict {
+                Verdict::Status(_) => None,
+                Verdict::NoTrust => Some(Problem::NoTrustConfig),
+                Verdict::TooOld => Some(Problem::BridgeTooOld),
+                Verdict::Failed(problem) => Some(problem),
+                Verdict::Unanswered => Some(Problem::BridgeUnavailable),
+            });
         }
         match verdict {
             Verdict::Status(status) => status_value(status),
-            Verdict::NoTrust => json!({"error":"unauthorized"}),
-            Verdict::Failed => json!({"error":"conflict"}),
+            Verdict::NoTrust | Verdict::TooOld => json!({"error":"unauthorized"}),
+            Verdict::Failed(_) => json!({"error":"conflict"}),
+            // Retry the same `idem`, as for a prompt whose write is under way.
+            Verdict::Unanswered => json!({"error":"pending"}),
         }
     }
 }
@@ -414,7 +469,7 @@ mod tests {
 
     #[test]
     fn the_negative_signatures_and_decisions_are_refused_before_any_forward() {
-        let (responder, fake) = responder(Verdict::Failed);
+        let (responder, fake) = responder(Verdict::Failed(Problem::BridgeError));
         let base = respond_cases().remove(0);
         let negatives = vectors()["negative_signatures"].as_array().unwrap().clone();
         let valid_sigs: Vec<Value> = respond_cases()
@@ -473,7 +528,7 @@ mod tests {
 
     #[test]
     fn schema_window_and_signature_are_checked_in_that_order() {
-        let (responder, _fake) = responder(Verdict::Failed);
+        let (responder, _fake) = responder(Verdict::Failed(Problem::BridgeError));
         let valid = params(&respond_cases()[0]);
         let reply = |request: &Value| responder.verify(&approval(), request).err();
         // Schema first, even when the window and the signature are also wrong.
@@ -533,7 +588,12 @@ mod tests {
                 json!({"error":"conflict"}),
             ),
             (Verdict::NoTrust, json!({"error":"unauthorized"})),
-            (Verdict::Failed, json!({"error":"conflict"})),
+            (Verdict::TooOld, json!({"error":"unauthorized"})),
+            (
+                Verdict::Failed(Problem::BridgeAbsent),
+                json!({"error":"conflict"}),
+            ),
+            (Verdict::Unanswered, json!({"error":"pending"})),
         ];
         for (verdict, expected) in cases {
             let (responder, _fake) = responder(verdict);

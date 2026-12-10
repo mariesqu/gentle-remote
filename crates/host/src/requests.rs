@@ -247,7 +247,8 @@ impl Prompts for BridgePrompts {
     }
 }
 
-/// What a request is answered with. The wire form never carries a reason beyond `expired`.
+/// What a request is answered with. The wire form never carries a reason; `expired` is an error
+/// code of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Accepted,
@@ -266,7 +267,7 @@ impl Outcome {
             Self::Accepted => json!({"result":{"status":"accepted"}}),
             Self::Replayed => json!({"result":{"status":"replayed"}}),
             Self::Conflict => json!({"error":"conflict"}),
-            Self::Expired => json!({"error":"conflict","reason":"expired"}),
+            Self::Expired => json!({"error":"expired"}),
             Self::Invalid => json!({"error":"invalid"}),
             Self::Unauthorized => json!({"error":"unauthorized"}),
             Self::Pending => json!({"error":"pending"}),
@@ -883,7 +884,7 @@ mod tests {
     }
 
     fn expired() -> Value {
-        json!({"error":"conflict","reason":"expired"})
+        json!({"error":"expired"})
     }
 
     fn invalid() -> Value {

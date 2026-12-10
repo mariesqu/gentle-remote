@@ -390,7 +390,9 @@ impl Client {
     /// only pre-filtered the request; the bridge verifies it again. An `error` frame (for example
     /// `read_only` from a bridge without a trust configuration) is [`Error::Server`]. Meant for a
     /// connection used for this one exchange: events that arrive meanwhile are epoch-checked and
-    /// dropped. Any failure, including the `request_timeout`, ends the client.
+    /// dropped. Any failure ends the client. The `request_timeout` is [`Error::Timeout`] naming
+    /// `permission_result` once the command was written (the bridge may have acted on it) and
+    /// `permission_send` before.
     pub async fn permission_respond(
         &mut self,
         device_fingerprint: &str,
@@ -401,6 +403,7 @@ impl Client {
         }
         let epoch = self.hello.epoch.clone();
         let wire = &mut self.wire;
+        let written = AtomicBool::new(false);
         let exchange = async {
             let id = wire.queue(|id| Command::PermissionRespond {
                 id,
@@ -408,6 +411,7 @@ impl Client {
                 request,
             })?;
             wire.flush().await?;
+            written.store(true, Ordering::Relaxed);
             loop {
                 match wire
                     .read_frame()
@@ -434,11 +438,23 @@ impl Client {
         };
         let result = timeout(self.request_timeout, exchange)
             .await
-            .unwrap_or(Err(Error::Timeout("permission_result")));
+            .unwrap_or_else(|_| {
+                Err(Error::Timeout(if written.load(Ordering::Relaxed) {
+                    "permission_result"
+                } else {
+                    "permission_send"
+                }))
+            });
         if result.is_err() {
             self.failed = true;
         }
         result
+    }
+
+    /// Replaces the budget of one `permission_respond` (the default is the configured
+    /// `request_timeout`).
+    pub fn set_request_timeout(&mut self, timeout: Duration) {
+        self.request_timeout = timeout;
     }
 
     /// The revision of the last event handed out (or the baseline revision before the first).
