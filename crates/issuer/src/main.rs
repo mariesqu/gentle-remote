@@ -8,8 +8,10 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use gentle_remote_issuer::{
-    DEFAULT_ACTIVATE_DELAY_SECS, DEFAULT_TTL_SECS, EnrolStatus, IssuerError, KeyStore, MintRequest,
-    serve,
+    DEFAULT_ACTIVATE_DELAY_SECS, DEFAULT_TTL_SECS, EnrolCache, EnrolStatus, IssuerError, KeyStore,
+    MintRequest,
+    mint_auth::{MAX_IN_FLIGHT_MINTS, MintGate},
+    serve, serve_with_mint,
 };
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -71,10 +73,13 @@ enum Command {
     },
     /// List enrolled keys: keyid, status, sub, prof, org, host id, created (never the public key).
     List,
-    /// Serve /jwks.json (loopback by default).
+    /// Serve /jwks.json (loopback by default), and with --mint-enabled POST /v1/issuer/mint.
     Serve {
         #[arg(long, default_value = "127.0.0.1:18081")]
         bind: SocketAddr,
+        /// Mount the signed mint route; refuses to start if the enrolment file is insecure.
+        #[arg(long, env = "ISSUER_MINT_ENABLED")]
+        mint_enabled: bool,
     },
     /// Print a host-control token to stdout.
     Mint {
@@ -163,8 +168,13 @@ async fn run(cli: Cli) -> Result<(), IssuerError> {
             };
             println!("{}", store.load()?.mint(&req, ttl, now())?);
         }
-        Command::Serve { bind } => {
+        Command::Serve { bind, mint_enabled } => {
             store.load()?; // fail at boot on a missing or insecure key file
+            if mint_enabled {
+                // `serve_with_mint` repeats this check for library callers; it runs here too only
+                // so the operator gets the plain `IssuerError` text, not an i/o error wrapper.
+                store.enrolments(&EnrolCache::default())?;
+            }
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .map_err(|source| IssuerError::Io {
@@ -180,18 +190,33 @@ async fn run(cli: Cli) -> Result<(), IssuerError> {
                 source,
             })?;
             eprintln!("serving JWKS on http://{local}/jwks.json");
+            if mint_enabled {
+                eprintln!("minting enabled on http://{local}/v1/issuer/mint");
+            }
             let stop = async move {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}
                     _ = term.recv() => {}
                 }
             };
-            serve(listener, store.path().to_path_buf(), stop)
+            let path = store.path().to_path_buf();
+            let served = if mint_enabled {
+                serve_with_mint(
+                    listener,
+                    path,
+                    stop,
+                    MintGate::new(),
+                    MAX_IN_FLIGHT_MINTS,
+                    None,
+                )
                 .await
-                .map_err(|source| IssuerError::Io {
-                    path: bind.to_string(),
-                    source,
-                })?;
+            } else {
+                serve(listener, path, stop).await
+            };
+            served.map_err(|source| IssuerError::Io {
+                path: bind.to_string(),
+                source,
+            })?;
         }
     }
     Ok(())
