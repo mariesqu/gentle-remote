@@ -217,23 +217,33 @@ fn init_args(dir: &std::path::Path) -> Command {
 
 #[cfg(unix)]
 #[test]
-fn init_requires_the_mint_key_file() {
+fn init_without_a_mint_key_file_is_still_a_valid_invocation() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.path().join("signer"), b"trust").unwrap();
+    // The three flags `init` took before: it parses, and refuses on the existing file (not on
+    // a missing argument), creating nothing.
     let out = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
-        .args([
-            "init",
-            "--identity-file",
-            "a",
-            "--signer-file",
-            "b",
-            "--registry-file",
-            "c",
-        ])
+        .arg("init")
+        .arg("--identity-file")
+        .arg(dir.path().join("identity"))
+        .arg("--signer-file")
+        .arg(dir.path().join("signer"))
+        .arg("--registry-file")
+        .arg(dir.path().join("registry"))
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.starts_with("error: the following required arguments were not provided:\n  --mint-key-file <MINT_KEY_FILE>\n"), "{stderr}");
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "refusing to overwrite existing file: {}\n",
+            dir.path().join("signer").display()
+        )
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[cfg(unix)]
@@ -293,6 +303,17 @@ fn mint_key_option_rules() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
+    // --activate reads no identity, so naming one is an error, not silently ignored.
+    let out = mint_key_args(dir.path(), &["--activate", "--identity-file", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("cannot be used with")
+    );
     // Without --activate the identity file is required.
     let out = mint_key_args(dir.path(), &[]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));

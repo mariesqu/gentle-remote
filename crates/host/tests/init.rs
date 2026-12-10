@@ -53,7 +53,7 @@ fn init(
     registry: &Path,
     prompt: Box<dyn PassphrasePrompt + Send>,
 ) -> Result<Created, String> {
-    init_all(id, signer, registry, &mint_of(signer), prompt)
+    init_all(id, signer, registry, Some(&mint_of(signer)), prompt)
 }
 
 fn init_with(
@@ -63,7 +63,14 @@ fn init_with(
     prompt: Box<dyn PassphrasePrompt + Send>,
     control: &Control,
 ) -> Result<Created, String> {
-    init_with_all(id, signer, registry, &mint_of(signer), prompt, control)
+    init_with_all(
+        id,
+        signer,
+        registry,
+        Some(&mint_of(signer)),
+        prompt,
+        control,
+    )
 }
 
 #[test]
@@ -79,13 +86,27 @@ fn init_creates_the_mint_credential_the_owner_enrols() {
         &id,
         &signer,
         &registry,
-        &mint,
+        Some(&mint),
         Box::new(Script(vec![PHRASE, PHRASE])),
     )
     .unwrap();
     let key = MintKey::load(&mint).unwrap();
-    assert_eq!(created.mint_pubkey, key.pubkey_b64u());
-    assert_eq!(created.mint_keyid, key.keyid());
+    assert_eq!(created.mint_pubkey, Some(key.pubkey_b64u()));
+    assert_eq!(created.mint_keyid, Some(key.keyid()));
+    assert_eq!(
+        created.report(Some(&mint)),
+        format!(
+            "Relay host ID: {host}\nRegistry head: 1 {digest}\nMint credential: {path}\n{enrol}",
+            host = created.relay_host_id,
+            digest = created.digest_prefix,
+            path = mint.display(),
+            enrol = gentle_remote_host::mint_key::enrol_lines(
+                &key.pubkey_b64u(),
+                &key.keyid(),
+                &created.relay_host_id
+            )
+        )
+    );
     assert_eq!(
         fs::metadata(&mint).unwrap().permissions().mode() & 0o777,
         0o600
@@ -101,6 +122,34 @@ fn init_creates_the_mint_credential_the_owner_enrols() {
 }
 
 #[test]
+fn init_without_a_mint_key_file_creates_exactly_what_it_did_before_and_hints() {
+    let dir = private_dir();
+    let created = init_all(
+        &dir.path().join("id"),
+        &dir.path().join("signer"),
+        &dir.path().join("registry"),
+        None,
+        Box::new(Script(vec![PHRASE, PHRASE])),
+    )
+    .unwrap();
+    assert_eq!(
+        names(dir.path()),
+        ["id", "registry", "registry.lock", "signer"]
+    );
+    assert_eq!(
+        (created.mint_pubkey.clone(), created.mint_keyid.clone()),
+        (None, None)
+    );
+    assert_eq!(
+        created.report(None),
+        format!(
+            "Relay host ID: {}\nRegistry head: 1 {}\nRelay passes: create a mint credential with `gentle-remote mint-key` (see docs/runbooks/mint-key.md), or keep using --relay-token-file.\n",
+            created.relay_host_id, created.digest_prefix
+        )
+    );
+}
+
+#[test]
 fn an_existing_mint_credential_is_refused_unchanged_before_prompting() {
     let dir = private_dir();
     let mint = dir.path().join("mint");
@@ -109,7 +158,7 @@ fn an_existing_mint_credential_is_refused_unchanged_before_prompting() {
         &dir.path().join("id"),
         &dir.path().join("signer"),
         &dir.path().join("registry"),
-        &mint,
+        Some(&mint),
         Box::new(Script(vec![])),
     )
     .unwrap_err();

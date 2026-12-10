@@ -124,9 +124,10 @@ enum Command {
         #[arg(long)]
         registry_file: PathBuf,
         /// New relay-pass credential: a private key file (0600) that `serve` signs its pass
-        /// requests with. Init prints the public key to enrol on the relay server.
+        /// requests with. Init prints the public key to enrol on the relay server. Without it,
+        /// `init` creates the three files above only; `mint-key` can create it later.
         #[arg(long)]
-        mint_key_file: PathBuf,
+        mint_key_file: Option<PathBuf>,
     },
     /// Create the relay-pass credential on an install that predates it, or rotate it. Prints
     /// the public key to enrol on the relay server. Rotation is two steps so the host never
@@ -138,7 +139,11 @@ enum Command {
         #[arg(long)]
         mint_key_file: PathBuf,
         /// Existing host identity file; its relay host ID is printed for the enrol command.
-        #[arg(long, required_unless_present = "activate")]
+        #[arg(
+            long,
+            required_unless_present = "activate",
+            conflicts_with = "activate"
+        )]
         identity_file: Option<PathBuf>,
         /// Write a second credential beside the current one (`<file>.new`).
         #[arg(long, conflicts_with = "activate")]
@@ -583,7 +588,7 @@ async fn run_init(
     identity: PathBuf,
     signer: PathBuf,
     registry: PathBuf,
-    mint_key: PathBuf,
+    mint_key: Option<PathBuf>,
     past_commit_point: &Cell<bool>,
 ) -> Result<(), String> {
     use gentle_remote_host::init::{Control, init_with};
@@ -600,27 +605,15 @@ async fn run_init(
                 &identity,
                 &signer,
                 &registry,
-                &mint_key,
+                mint_key.as_deref(),
                 Box::new(prompt),
                 &control,
             )
         }
     });
     let created = supervise(worker, &control, restore, cancellation()).await?;
-    write!(
-        io::stdout(),
-        "Relay host ID: {}\nRegistry head: {} {}\nMint credential: {}\n{}",
-        created.relay_host_id,
-        created.counter,
-        created.digest_prefix,
-        mint_key.display(),
-        mint_key::enrol_lines(
-            &created.mint_pubkey,
-            &created.mint_keyid,
-            &created.relay_host_id
-        )
-    )
-    .map_err(|_| "init succeeded but could not print the result; the files were kept".into())
+    write!(io::stdout(), "{}", created.report(mint_key.as_deref()))
+        .map_err(|_| "init succeeded but could not print the result; the files were kept".into())
 }
 
 /// Confirm and sign on a worker thread so a signal can still stop the prompts. The worker
@@ -832,7 +825,7 @@ mod init_supervision {
                     &dir.join("id"),
                     &dir.join("signer"),
                     &dir.join("registry"),
-                    &dir.join("mint"),
+                    Some(&dir.join("mint")),
                     Box::new(Blocked(released, entered)),
                     &control,
                 )
@@ -877,7 +870,7 @@ async fn run_init(
     _: PathBuf,
     _: PathBuf,
     _: PathBuf,
-    _: PathBuf,
+    _: Option<PathBuf>,
     _: &Cell<bool>,
 ) -> Result<(), String> {
     check_init_platform(false)

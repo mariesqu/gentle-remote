@@ -216,6 +216,8 @@ pub fn run(path: &Path, identity_file: Option<&Path>, mode: Mode) -> Result<Stri
 }
 
 fn activate(path: &Path) -> Result<String, String> {
+    // The same directory rule as creating the file: whoever can write there can swap the key.
+    check_parent(path)?;
     let pending = pending_path(path);
     if !exists(&pending)? {
         return Err(format!(
@@ -225,6 +227,27 @@ fn activate(path: &Path) -> Result<String, String> {
     }
     let new = MintKey::load(&pending)?;
     let old = MintKey::load(path).ok();
+    // The install comes first and the removal last, so a crash between them leaves both files
+    // holding the new key. Running `--activate` again then finds that, removes the pending file
+    // and names no key to revoke: the active one must never be offered for revocation.
+    if old.as_ref().is_some_and(|old| old.keyid() == new.keyid()) {
+        let mut out = format!(
+            "Mint credential already active: {} holds key {}.\n",
+            path.display(),
+            new.keyid()
+        );
+        match fs::remove_file(&pending) {
+            Ok(()) => out.push_str("The pending file was removed.\n"),
+            Err(_) => out.push_str(&format!(
+                "warning: could not remove {}; remove it by hand\n",
+                pending.display()
+            )),
+        }
+        out.push_str(
+            "If the previous key is still enrolled, find its key ID with: gentle-remote-issuer list\n",
+        );
+        return Ok(out);
+    }
     // A directory sync failure after the rename leaves the new key in place; only the durability
     // is in doubt, and the file this replaced is already gone, so carry on.
     match write_blob(path, &new.file_bytes()) {

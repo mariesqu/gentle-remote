@@ -6,7 +6,7 @@ The host side is the `gentle-remote init` credential, the `mint-key` command and
 
 ## Create it
 
-- A new install: `gentle-remote init ... --mint-key-file '<mint-credential-file>'` creates it with the other trust files.
+- A new install: `gentle-remote init ... --mint-key-file '<mint-credential-file>'` creates it with the other trust files. The flag is optional: without it `init` creates the three files it always did and prints a hint to use `mint-key`.
 - An install that predates it, or any later time:
 
   ```sh
@@ -29,8 +29,10 @@ The host never has no working key:
 
 1. `gentle-remote mint-key --mint-key-file '<file>' --identity-file '<identity>' --rotate` writes a second key to `<file>.new` and prints its enrol line. The current key is untouched. It refuses to run while a `.new` file exists (activate it, or remove it to start over).
 2. Run the printed `gentle-remote-issuer enrol` line on the relay server.
-3. `gentle-remote mint-key --mint-key-file '<file>' --activate` moves the new key over the current one in one atomic rename and prints the old key's `gentle-remote-issuer revoke --keyid=...` line. Restart `gentle-remote serve` so it uses the new key.
-4. Run that `revoke` line on the relay server. A pass already issued lives at most 600 s.
+3. `gentle-remote mint-key --mint-key-file '<file>' --activate` moves the new key over the current one in one atomic rename, then removes `<file>.new`, and prints the old key's `gentle-remote-issuer revoke --keyid=...` line. It checks the credential's directory like create does. Restart `gentle-remote serve` so it uses the new key.
+4. Run that `revoke` line on the relay server. A pass already issued lives at most 300 s (the issuer fixes the lifetime).
+
+If `--activate` stops between the rename and the removal, both files hold the new key. Run it again: it reports `already active`, removes `<file>.new` and prints no `revoke` line, because the key it would name is the active one. If you never saw the old key's ID, `gentle-remote-issuer list` shows it.
 
 ## What the provider does
 
