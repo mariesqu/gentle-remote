@@ -49,6 +49,11 @@ export type ControllerDeps = {
   confirmPin: (conn: string, result: Extract<SessionResult, { kind: 'needs_confirmation' }>, digest: string) => Promise<SessionHead>
   /** Keyguard state at the moment the reconnect authenticated; null or a throw logs `unknown`. */
   isLocked?: () => Promise<boolean | null> | boolean | null
+  /** Whether the foreground connection service is running. After a long absence a running service has kept
+   * the app alive, so unlock probes the connection; without it (or when it was not running) unlock redials. */
+  isServiceRunning?: () => Promise<boolean> | boolean
+  /** `AppState.currentState` when the controller is created, so the detail line never says `unknown`. */
+  initialAppState?: string
   random?: () => number
   now?: () => number
   onState?: (state: ControllerState) => void
@@ -86,6 +91,11 @@ function codeOf(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code
   return typeof code === 'string' && /^[A-Za-z_]{1,40}$/.test(code) ? code : 'unexpected'
 }
+/** The relay's close code (`4404`) of a `host_offline` or coded `relay_refused` error, else ''. */
+function relayCodeOf(error: unknown): string {
+  const detail = (error as { detail?: unknown } | null)?.detail
+  return typeof detail === 'string' && /^4\d{3}$/.test(detail) ? ` ${detail}` : ''
+}
 function detailOf(error: unknown): string {
   const detail = (error as { detail?: unknown } | null)?.detail
   return typeof detail === 'string' && /^[a-z_]{1,32}$/.test(detail) ? detail : 'error'
@@ -101,7 +111,7 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
   let failures = 0
   let refusals = 0
   let followed: string | null = null
-  let appStateNow = 'unknown'
+  let appStateNow = deps.initialAppState ?? 'unknown'
   let backgroundedAt: number | null = null
   let lastDialAt = -Infinity
 
@@ -205,7 +215,7 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     if (code === 'repair_needed') return halt({ kind: 'repair_needed', message: PAIR_AGAIN })
     refusals = code === 'relay_refused' ? refusals + 1 : 0
     if (refusals > MAX_REFUSAL_RETRIES) return halt({ kind: 'repair_needed', message: PAIR_AGAIN })
-    log(`reconnect: dial failed (${code})`)
+    log(`reconnect: dial failed (${code}${code === 'host_offline' || code === 'relay_refused' ? relayCodeOf(error) : ''})`)
     backoff()
   }
 
@@ -265,6 +275,10 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     if (active(a)) setState({ kind: 'ready', sessions: list.sessions, ...(list.unavailable && { unavailable: true }) })
   }
 
+  async function serviceRunning(): Promise<boolean> {
+    try { return (await deps.isServiceRunning?.()) === true } catch { return false }
+  }
+
   function appState(value: string) {
     appStateNow = value
     if (value === 'background') {
@@ -281,14 +295,18 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     if (state.kind === 'backoff') {
       if (now() - lastDialAt >= MIN_DIAL_GAP_MS) dial()
     } else if (wasAway && state.kind === 'ready' && a && active(a) && a.conn) {
+      const conn = a.conn
+      const probe = () => conn.hostInfo().then(() => undefined, error => drop(a, error))
       if (away >= REDIAL_AFTER_AWAY_MS) {
-        a.done = true
-        a.conn.close()
-        failures = 0
-        dial()
-      } else {
-        a.conn.hostInfo().then(() => undefined, error => drop(a, error))
-      }
+        void serviceRunning().then(running => {
+          if (!active(a)) return
+          if (running) return probe()
+          a.done = true
+          conn.close()
+          failures = 0
+          dial()
+        })
+      } else void probe()
     }
   }
 

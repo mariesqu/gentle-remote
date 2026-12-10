@@ -13,7 +13,7 @@ npx expo prebuild --platform android
 (cd android && ./gradlew assembleDebug -PreactNativeArchitectures=arm64-v8a)
 ```
 
-Use `pnpm start --localhost` for the debug client's JS bundle. With an ARM64 emulator running and selected in adb, install `android/app/build/outputs/apk/debug/app-debug.apk`, run `adb reverse tcp:8081 tcp:8081`, and open the local Metro project from the dev launcher. Read the result with `adb logcat -d -s ReactNativeJS`. The debug client is not the offline distribution build. Generated `android/` is ignored because Expo prebuild regenerates it from the app config.
+Use `pnpm start --localhost` for the debug client's JS bundle. Do not start Metro with `CI=1`: it disables file watching and served a 19-hour-old bundle; add `--clear` after switching branches. With an ARM64 emulator running and selected in adb, install `android/app/build/outputs/apk/debug/app-debug.apk`, run `adb reverse tcp:8081 tcp:8081`, and open the local Metro project from the dev launcher. Read the result with `adb logcat -d -s ReactNativeJS`. The debug client is not the offline distribution build. Generated `android/` is ignored because Expo prebuild regenerates it from the app config.
 
 While any paired Mac is connecting, reconnecting or connected, the app runs an Android foreground service (type `specialUse`) with an ongoing notification, `Connected to your Mac` or `Reconnecting to your Mac`, fixed text with no session content. It keeps the relay connection alive while the phone is locked and works in release builds; Android 13+ asks for the notification permission once, and without it the notice shows only in the Task Manager.
 
