@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react'
-import { useColorScheme } from 'react-native'
-import { paletteFor, type Palette } from './theme'
+import { Dimensions, useColorScheme, useWindowDimensions } from 'react-native'
+import { bottomInset, paletteFor, type Palette } from './theme'
+
+/** Padding that keeps bottom content clear of the Android navigation bar (see `bottomInset`). */
+export function useBottomInset(): number {
+  const { height } = useWindowDimensions()
+  return bottomInset(Dimensions.get('screen').height, height)
+}
 
 /** The palette of the phone's current dark or light setting. */
 export function useTheme(): Palette {

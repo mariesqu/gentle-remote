@@ -40,6 +40,18 @@ export function toneColors(p: Palette, tone: Tone): { fg: string; bg: string } {
 export const MIN_TARGET = 44
 export const space = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 } as const
 export const radius = { chip: 8, control: 14, sheet: 24 } as const
+/** Bottom margin of a screen, and the clearance below content that is drawn under the navigation bar
+ * (a 3-button bar is 48 dp tall, a gesture bar less). */
+export const BASE_BOTTOM = 24
+export const NAV_BAR_CLEARANCE = 48
+/** A window this much shorter than the screen already stops above the navigation bar (a gesture bar is the
+ * smallest, about 24 dp); a smaller difference is rounding or a status bar, and the bar is under the content. */
+export const WINDOW_SHORTER_BY_BAR = 24
+/** The bottom padding for a window of `windowHeight` on a screen of `screenHeight` (both dp). React Native
+ * reports no navigation bar height. When the window is as tall as the screen the app is drawn edge to edge,
+ * under the bar, so clear a 3-button bar; when the window already stops above it, nothing is under it. */
+export const bottomInset = (screenHeight: number, windowHeight: number): number =>
+  screenHeight - windowHeight >= WINDOW_SHORTER_BY_BAR ? BASE_BOTTOM : NAV_BAR_CLEARANCE
 /** The rail beside a list row, as in the design. */
 export const RAIL_WIDTH = 4
 

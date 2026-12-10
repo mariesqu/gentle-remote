@@ -1,5 +1,6 @@
 import type { FrameBus } from '../reconnect-core'
-import { applyFrame, emptyFeed, resetFeed, type FeedState } from './feed'
+import { debugApprovalData } from './approvals'
+import { applyFrame, emptyFeed, resetFeed, withApproval, type FeedState } from './feed'
 
 /** At most this many feeds are held at once (a screen drops its own on leaving; this is the backstop). */
 export const MAX_FEEDS = 16
@@ -19,6 +20,9 @@ export type FeedStore = {
   /** The feed of one session of one Mac (by connection alias); the same `emptyFeed` object when there is none. */
   get(conn: string, sessionId: string): FeedState
   drop(conn: string, sessionId: string): void
+  /** Development only: put a fake approval into a live feed, as if the Mac had sent it. False (and nothing
+   * happens) in a release build, and for a feed that is not live. The feed's revision does not move. */
+  debugApproval(conn: string, sessionId: string, kind: 'tool' | 'ask_user'): boolean
   subscribe(listener: () => void): () => void
   dispose(): void
 }
@@ -103,6 +107,17 @@ export function createFeedStore(frames: FrameBus, options: FeedStoreOptions = {}
       cancel(key)
       lastAsk.delete(key)
       if (feeds.delete(key)) notify()
+    },
+    debugApproval(conn, sessionId, kind) {
+      if (typeof __DEV__ === 'undefined' || __DEV__ !== true) return false
+      const key = keyOf(conn, sessionId)
+      const before = feeds.get(key)
+      if (!before || before.status !== 'live') return false
+      const after = withApproval(before, debugApprovalData(kind, now()))
+      if (after === before) return false
+      feeds.set(key, after)
+      notify()
+      return true
     },
     subscribe(listener) {
       listeners.add(listener)
