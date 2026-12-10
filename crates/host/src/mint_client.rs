@@ -362,7 +362,13 @@ impl TokenProvider for HttpTokens {
                 Ok(token)
             }
             Err(failure) => {
-                let Some(token) = fallback else {
+                // The request may have taken most of its timeout: judge the pass by the clock
+                // now, not by the one before the request.
+                let still_valid = state
+                    .cached
+                    .as_ref()
+                    .is_some_and(|c| (self.env.now)() < c.exp);
+                let Some(token) = fallback.filter(|_| still_valid) else {
                     return Err(failure.error);
                 };
                 if let (true, Some(wait)) = (failure.limited, failure.wait) {
@@ -419,6 +425,8 @@ mod tests {
         status: u16,
         retry_after: Option<&'static str>,
         body: String,
+        /// Runs once the request has arrived, before the answer: time passing in flight.
+        during: Option<Box<dyn Fn() + Send>>,
     }
 
     impl Reply {
@@ -427,6 +435,7 @@ mod tests {
                 status: 200,
                 retry_after: None,
                 body,
+                during: None,
             }
         }
         fn status(status: u16) -> Self {
@@ -434,7 +443,12 @@ mod tests {
                 status,
                 retry_after: None,
                 body: String::new(),
+                during: None,
             }
+        }
+        fn during(mut self, f: impl Fn() + Send + 'static) -> Self {
+            self.during = Some(Box::new(f));
+            self
         }
         fn limited(retry_after: Option<&'static str>) -> Self {
             Self {
@@ -488,6 +502,9 @@ mod tests {
                         .unwrap()
                         .pop_front()
                         .unwrap_or_else(|| Reply::status(500));
+                    if let Some(during) = &reply.during {
+                        during();
+                    }
                     let _ = socket.write_all(reply.render().as_bytes()).await;
                     let _ = socket.shutdown().await;
                 }
@@ -798,6 +815,41 @@ mod tests {
         );
         // A success clears it, so the next failure is told again.
         assert_eq!(tokens.token().await.unwrap(), jwt("u", T0 + 600));
+        assert_eq!(h.noticed().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_expires_while_the_refresh_is_in_flight_is_not_served() {
+        let h = harness();
+        let clock = h.clock.clone();
+        let server = fake(vec![
+            minted("u", T0 + 300),
+            // The pass is valid when the refresh starts and expired when the failure comes back.
+            Reply::status(500).during(move || clock.store(T0 + 301, SeqCst)),
+        ])
+        .await;
+        let tokens = h.tokens(&server.base);
+        tokens.token().await.unwrap();
+        h.at(T0 + 300 - 1);
+        let error = tokens.token().await.unwrap_err();
+        assert_eq!(error.0, "the relay could not mint a pass (status 500)");
+        assert!(h.noticed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_is_still_valid_after_the_failed_refresh_is_served() {
+        let h = harness();
+        let clock = h.clock.clone();
+        let first = jwt("u", T0 + 300);
+        let server = fake(vec![
+            minted("u", T0 + 300),
+            Reply::status(500).during(move || clock.store(T0 + 299, SeqCst)),
+        ])
+        .await;
+        let tokens = h.tokens(&server.base);
+        tokens.token().await.unwrap();
+        h.at(T0 + 300 - REFRESH_MARGIN_SECS);
+        assert_eq!(tokens.token().await.unwrap(), first);
         assert_eq!(h.noticed().len(), 1);
     }
 
