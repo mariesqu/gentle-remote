@@ -72,6 +72,10 @@ export type ReconnectController = {
   /** Follow one session (null: none). Applied now when ready, and again after every reconnect. */
   follow(sessionId: string | null): Promise<void>
   refreshSessions(): Promise<void>
+  /** Send a signed `permission.respond` on the live connection. Rejects with code `closed` when not connected
+   * (the caller retries the same request once the controller is ready again); a host refusal rejects as
+   * `host_error`, and a transport failure also drops the connection, so the controller redials. */
+  respond(params: object): Promise<{ status: string }>
   /** Revoked: clear the mark and dial once. False when not revoked or the mark could not be cleared. */
   tryAgain(): Promise<boolean>
   /** Needs confirmation: pin the digest the owner compared, then dial. False when refused (still stopped). */
@@ -275,6 +279,15 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     if (active(a)) setState({ kind: 'ready', sessions: list.sessions, ...(list.unavailable && { unavailable: true }) })
   }
 
+  async function respond(params: object): Promise<{ status: string }> {
+    const a = live
+    if (!a || !active(a) || !a.conn || state.kind !== 'ready') throw Object.assign(new Error('Not connected'), { code: 'closed' })
+    try { return await a.conn.respond(params) } catch (error) {
+      requestFailed(a, error, 'respond')
+      throw error
+    }
+  }
+
   async function serviceRunning(): Promise<boolean> {
     try { return (await deps.isServiceRunning?.()) === true } catch { return false }
   }
@@ -332,6 +345,7 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     appState,
     follow,
     refreshSessions,
+    respond,
     async tryAgain() {
       const conn = deps.record.conn
       if (!conn || state.kind !== 'stopped' || state.reason.kind !== 'revoked') return false

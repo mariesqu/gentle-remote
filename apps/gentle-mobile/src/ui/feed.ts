@@ -1,4 +1,5 @@
 import type { PushFrame } from '../reconnect'
+import { addApproval, closeApproval, parseApproval, type Approval } from './approvals'
 
 // The read-only live view, folded from the host's pushed frames (docs/PROTOCOL.md, session.subscribe).
 // Pure and in memory only: nothing here is stored, and a connection reset drops every line. The bridge
@@ -24,6 +25,8 @@ export type FeedState = {
   questionOpen: boolean
   /** The title of the question open at the Mac, if any. */
   prompt: string | null
+  /** Requests the Mac offers for a remote answer (see approvals.ts); a resync or reset leaves none. */
+  approvals: Approval[]
   lines: Line[]
   /** Ids only rise (a resync keeps counting), so the follow counters stay valid. */
   nextId: number
@@ -36,7 +39,7 @@ export type FeedState = {
 }
 
 export const emptyFeed: FeedState = {
-  status: 'waiting', epoch: null, revision: null, working: null, questionOpen: false, prompt: null,
+  status: 'waiting', epoch: null, revision: null, working: null, questionOpen: false, prompt: null, approvals: [],
   lines: [], nextId: 0, bytes: 0, dropped: false, needsResync: false, notice: null,
 }
 
@@ -116,6 +119,8 @@ function applyEvent(s: FeedState, kind: string, d: Record<string, unknown>): Fee
       if (d.phase === 'start') return { ...s, questionOpen: true, prompt: clean(d.title, 200) || 'A question is open' }
       if (d.phase === 'end') return { ...s, questionOpen: false, prompt: null }
       return s
+    case 'approval': return withApproval(s, d)
+    case 'approval_close': return { ...s, approvals: closeApproval(s.approvals, d) }
     case 'session':
       return d.phase === 'compact' ? append(s, { kind: 'note', text: 'The session was compacted.' })
         : d.phase === 'compact_failed' ? append(s, { kind: 'note', text: 'Compaction failed.' })
@@ -124,6 +129,15 @@ function applyEvent(s: FeedState, kind: string, d: Record<string, unknown>): Fee
     default:
       return append(s, { kind: 'note', text: /^[a-z_]{1,32}$/.test(kind) ? `Event: ${kind}` : 'Event' })
   }
+}
+
+/** Add an `approval` event payload seen at the feed's current epoch and revision. */
+export function withApproval(s: FeedState, data: unknown): FeedState {
+  if (s.epoch === null || s.revision === null) return s
+  const item = parseApproval(data, { epoch: s.epoch, revision: s.revision })
+  if (item === null) return s
+  const approvals = addApproval(s.approvals, item)
+  return approvals === s.approvals ? s : { ...s, approvals }
 }
 
 function event(s: FeedState, frame: PushFrame): FeedState {
@@ -143,7 +157,8 @@ export function applyFrame(s: FeedState, frame: PushFrame): FeedState {
   switch (frame.event) {
     case 'session.resync': return resync(s, frame)
     case 'session.event': return event(s, frame)
-    case 'session.ended': return { ...s, status: 'ended' }
+    // The host may end a session without an approval_close: nothing it offered can be answered any more.
+    case 'session.ended': return { ...s, status: 'ended', approvals: [] }
     default: return s
   }
 }

@@ -6,7 +6,6 @@ import { MIN_TARGET, RAIL_WIDTH, radius, space, toneColors, type Palette, type T
 
 /** The app is assumed to draw under the status bar, so content starts below it (no insets library; to be checked on the A22). */
 export const TOP_INSET = StatusBar.currentHeight ?? 0
-export const BOTTOM_INSET = 24
 export const MONO = 'monospace'
 
 export function Screen({ p, children }: { p: Palette; children: ReactNode }) {
