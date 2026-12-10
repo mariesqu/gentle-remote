@@ -209,8 +209,108 @@ fn init_args(dir: &std::path::Path) -> Command {
         .arg("--signer-file")
         .arg(dir.join("signer"))
         .arg("--registry-file")
-        .arg(dir.join("registry"));
+        .arg(dir.join("registry"))
+        .arg("--mint-key-file")
+        .arg(dir.join("mint-key"));
     cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn init_requires_the_mint_key_file() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+        .args([
+            "init",
+            "--identity-file",
+            "a",
+            "--signer-file",
+            "b",
+            "--registry-file",
+            "c",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.starts_with("error: the following required arguments were not provided:\n  --mint-key-file <MINT_KEY_FILE>\n"), "{stderr}");
+}
+
+#[cfg(unix)]
+fn mint_key_args(dir: &std::path::Path, extra: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gentle-remote"));
+    cmd.arg("mint-key")
+        .arg("--mint-key-file")
+        .arg(dir.join("mint-key"))
+        .args(extra);
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn mint_key_creates_the_credential_and_prints_the_enrol_line() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let identity = dir.path().join("identity");
+    let keys = gentle_remote_host_identity::HostIdentityStore::new(&identity)
+        .create()
+        .unwrap();
+    let host = gentle_remote_relay::HostIdentity::from_keys(keys)
+        .relay_host_id()
+        .to_owned();
+    let out = mint_key_args(dir.path(), &["--identity-file", identity.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with(&format!(
+            "Mint credential created: {}\nRelay host ID: {host}\n",
+            dir.path().join("mint-key").display()
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&format!(" --sub <SUB> --prof <PROF> --host-id={host}\n")));
+    // A second run refuses and changes nothing.
+    let before = fs::read(dir.path().join("mint-key")).unwrap();
+    let again = mint_key_args(dir.path(), &["--identity-file", identity.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    assert!(again.stdout.is_empty());
+    assert_eq!(fs::read(dir.path().join("mint-key")).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn mint_key_option_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    // --rotate and --activate exclude each other.
+    let out = mint_key_args(dir.path(), &["--rotate", "--activate"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    // Without --activate the identity file is required.
+    let out = mint_key_args(dir.path(), &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("--identity-file <IDENTITY_FILE>")
+    );
+    // --activate needs none, and fails on its own terms when nothing is pending.
+    let out = mint_key_args(dir.path(), &["--activate"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "no pending rotation: {} does not exist\n",
+            dir.path().join("mint-key.new").display()
+        )
+    );
 }
 
 #[cfg(unix)]

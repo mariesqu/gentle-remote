@@ -1,7 +1,14 @@
 #![cfg(unix)]
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 
-use gentle_remote_host::init::{Control, init, init_with};
+use gentle_remote_host::{
+    init::{Control, Created, init as init_all, init_with as init_with_all},
+    mint_key::MintKey,
+};
 use gentle_remote_host_identity::HostIdentityStore;
 use gentle_remote_host_signer::{PassphrasePrompt, PassphraseSigner, SignError, Signer};
 use gentle_remote_host_trust::StartCheck;
@@ -33,6 +40,85 @@ fn names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// The mint credential these tests ask for lives beside the signer.
+fn mint_of(signer: &Path) -> PathBuf {
+    signer.with_file_name("mint-key")
+}
+
+fn init(
+    id: &Path,
+    signer: &Path,
+    registry: &Path,
+    prompt: Box<dyn PassphrasePrompt + Send>,
+) -> Result<Created, String> {
+    init_all(id, signer, registry, &mint_of(signer), prompt)
+}
+
+fn init_with(
+    id: &Path,
+    signer: &Path,
+    registry: &Path,
+    prompt: Box<dyn PassphrasePrompt + Send>,
+    control: &Control,
+) -> Result<Created, String> {
+    init_with_all(id, signer, registry, &mint_of(signer), prompt, control)
+}
+
+#[test]
+fn init_creates_the_mint_credential_the_owner_enrols() {
+    let dir = private_dir();
+    let (id, signer, registry, mint) = (
+        dir.path().join("id"),
+        dir.path().join("signer"),
+        dir.path().join("registry"),
+        dir.path().join("mint"),
+    );
+    let created = init_all(
+        &id,
+        &signer,
+        &registry,
+        &mint,
+        Box::new(Script(vec![PHRASE, PHRASE])),
+    )
+    .unwrap();
+    let key = MintKey::load(&mint).unwrap();
+    assert_eq!(created.mint_pubkey, key.pubkey_b64u());
+    assert_eq!(created.mint_keyid, key.keyid());
+    assert_eq!(
+        fs::metadata(&mint).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(&mint).unwrap().len(), 33);
+    // Distinct from the registry signer and the host identity: separate keys, separate files.
+    assert_ne!(fs::read(&mint).unwrap(), fs::read(&signer).unwrap());
+    assert!(!format!("{created:?}").contains(PHRASE));
+    assert_eq!(
+        names(dir.path()),
+        ["id", "mint", "registry", "registry.lock", "signer"]
+    );
+}
+
+#[test]
+fn an_existing_mint_credential_is_refused_unchanged_before_prompting() {
+    let dir = private_dir();
+    let mint = dir.path().join("mint");
+    fs::write(&mint, b"keep").unwrap();
+    let error = init_all(
+        &dir.path().join("id"),
+        &dir.path().join("signer"),
+        &dir.path().join("registry"),
+        &mint,
+        Box::new(Script(vec![])),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        format!("refusing to overwrite existing file: {}", mint.display())
+    );
+    assert_eq!(fs::read(&mint).unwrap(), b"keep");
+    assert_eq!(names(dir.path()), ["mint"]);
 }
 
 #[test]
@@ -74,7 +160,7 @@ fn init_creates_files_that_pairs_start_check_accepts() {
     assert!(!format!("{created:?}").contains(PHRASE));
     assert_eq!(
         names(dir.path()),
-        ["id", "registry", "registry.lock", "signer"]
+        ["id", "mint-key", "registry", "registry.lock", "signer"]
     );
     let lock = dir.path().join("registry.lock");
     assert_eq!(
@@ -152,7 +238,7 @@ fn failure_after_signer_creation_removes_only_created_files() {
 
 #[test]
 fn existing_targets_are_refused_unchanged_before_prompting() {
-    for existing in ["id", "signer", "registry"] {
+    for existing in ["id", "signer", "registry", "mint-key"] {
         let dir = private_dir();
         let path = dir.path().join(existing);
         fs::write(&path, b"trust").unwrap();
