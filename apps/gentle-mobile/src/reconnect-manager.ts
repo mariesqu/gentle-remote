@@ -2,7 +2,7 @@ import type { PairedRecord } from './pairing-registration'
 import type { ConnectionService } from './connection-service'
 import type { ControllerEvent, ControllerState, ReconnectController } from './reconnect-controller'
 
-type Paired = Pick<PairedRecord, 'conn' | 'host' | 'head' | 'state'>
+type Paired = Pick<PairedRecord, 'conn' | 'approve' | 'host' | 'head' | 'state'>
 
 export type ManagerDeps = {
   loadRecords: () => Promise<Paired[]>
@@ -12,7 +12,9 @@ export type ManagerDeps = {
   onEvent?: (label: string, event: ControllerEvent) => void
 }
 
-export type MacRow = { conn: string; label: string; controller: ReconnectController }
+/** `approve`: alias of this Mac's approval key. `hostKeyB64`: the host identity key pinned at pairing (its
+ * SHA-256 is the host fingerprint every signed request names). Either is absent on a record that lacks it. */
+export type MacRow = { conn: string; label: string; controller: ReconnectController; approve?: string; hostKeyB64?: string }
 
 export type ReconnectManager = {
   /** Reload the paired records: start a controller for each new one, stop those whose record is gone. */
@@ -53,7 +55,7 @@ export function createReconnectManager(deps: ManagerDeps): ReconnectManager {
         onState: () => { tellService(); notify() },
         onEvent: event => deps.onEvent?.(label, event),
       })
-      macs.set(conn, { conn, label, controller })
+      macs.set(conn, { conn, label, controller, approve: record.approve, hostKeyB64: record.host?.hostKeyB64 })
       controller.start()
     }
     tellService()
