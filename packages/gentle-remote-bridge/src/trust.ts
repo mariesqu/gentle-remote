@@ -235,6 +235,8 @@ export interface LoadedRegistry {
 	head: ChainHead;
 	/** The digest of record 1: the same for every registry of one lineage. */
 	genesisDigest: Buffer;
+	/** The digest of every record, in order: record `n` (counter `n`) is `digests[n - 1]`. */
+	digests: Buffer[];
 	devices: Map<string, TrustedDevice>;
 }
 
@@ -252,7 +254,7 @@ export function decodeRegistry(bytes: Uint8Array): LoadedRegistry {
 	if (!sha256(list).equals(head.devices!)) throw new TrustError("devices_digest_mismatch");
 	const devices = new Map<string, TrustedDevice>();
 	for (const device of parseDeviceList(list)) devices.set(device.fingerprint, device);
-	return { head, genesisDigest: records[0]!.digest, devices };
+	return { head, genesisDigest: records[0]!.digest, digests: records.map((record) => record.digest), devices };
 }
 
 // ---- files ------------------------------------------------------------------------------------
@@ -358,6 +360,8 @@ export type TrustLookup =
 	| { ok: false; error: TrustErrorCode };
 
 interface Accepted { loaded: LoadedRegistry; hash: Buffer; stat: string }
+/** The last registry refused for what it contains. The pin only ever moves up along one lineage, so a refused file stays refused. */
+interface Refused { error: TrustErrorCode; hash: Buffer; stat: string }
 const HEX64 = /^[0-9a-f]{64}$/;
 
 const statKey = (stat: Stats): string => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
@@ -373,6 +377,7 @@ export class TrustStore {
 	/** How many times a registry was fully decoded and verified (a test and diagnostics counter). */
 	verifications = 0;
 	private accepted: Accepted | undefined;
+	private refused: Refused | undefined;
 	private pin: { genesis: Buffer; counter: number; digest: Buffer } | undefined;
 
 	private readonly options: TrustStoreOptions;
@@ -396,17 +401,29 @@ export class TrustStore {
 		const before = lstatChecked(path, this.options);
 		const stat = statKey(before);
 		if (this.accepted?.stat === stat) return this.accepted.loaded;
+		if (this.refused?.stat === stat) throw new TrustError(this.refused.error);
 		const bytes = readRegistryBytes(path, before, this.options);
 		const hash = sha256(bytes);
 		if (this.accepted?.hash.equals(hash)) {
 			this.accepted.stat = stat; // the same bytes in a new file: already verified
 			return this.accepted.loaded;
 		}
+		if (this.refused?.hash.equals(hash)) {
+			this.refused.stat = stat; // the same refused bytes in a new file
+			throw new TrustError(this.refused.error);
+		}
 		this.verifications += 1;
-		const loaded = decodeRegistry(bytes);
-		this.checkLineage(loaded);
-		this.accepted = { loaded, hash, stat };
-		return loaded;
+		try {
+			const loaded = decodeRegistry(bytes);
+			this.checkLineage(loaded);
+			this.accepted = { loaded, hash, stat };
+			this.refused = undefined;
+			return loaded;
+		} catch (error) {
+			// Only what the bytes themselves earned is remembered; a failure that is not a verdict stays retryable.
+			if (error instanceof TrustError) this.refused = { error: error.code, hash, stat };
+			throw error;
+		}
 	}
 
 	private checkLineage(loaded: LoadedRegistry): void {
@@ -417,7 +434,9 @@ export class TrustStore {
 		}
 		if (!this.pin.genesis.equals(genesisDigest)) throw new TrustError("lineage_changed");
 		if (head.counter < this.pin.counter) throw new TrustError("rollback");
-		if (head.counter === this.pin.counter && !head.digest.equals(this.pin.digest)) throw new TrustError("lineage_changed");
+		// The chain must pass through the pinned head: a fork that branches below it is another history, even when it
+		// reaches a higher counter or is signed by a key the real chain has since rotated away from.
+		if (!loaded.digests[this.pin.counter - 1]?.equals(this.pin.digest)) throw new TrustError("lineage_changed");
 		if (head.counter > this.pin.counter) this.pin = { genesis: this.pin.genesis, counter: head.counter, digest: head.digest };
 	}
 }
