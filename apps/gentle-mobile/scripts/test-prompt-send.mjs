@@ -82,7 +82,7 @@ function rig() {
     send: async params => { r.sent.push(params); return r.reply(r.sent.length, params) },
     newIdem: () => `idem-number-${String(++r.idems).padStart(8, '0')}`,
     now: () => r.clock,
-    sleep: async ms => { r.sleeps.push(ms); r.clock += ms },
+    sleep: async ms => { r.sleeps.push(ms); r.clock += ms + (r.jump ?? 0) },
   })
   return r
 }
@@ -224,6 +224,51 @@ test('a pending that never confirmed also warns on a new revision', async () => 
   r.reply = () => ({ status: 'accepted' })
   const warn = await r.sender.send(r.ctx, { ...r.target, revision: 50 }, 'hello')
   assert.match(warn.message, /may already have reached/)
+})
+
+test('a loss, then the phone sleeps past the expiry: the retry is not sent, not confirmed, and the marker stays', async () => {
+  const r = rig()
+  r.reply = lose
+  r.jump = 90_000 // the backoff sleep lasts past the signed expiry
+  const out = await r.sender.send(r.ctx, r.target, 'hello')
+  assert.deepEqual(out, { sent: false, message: 'Not confirmed — check the Mac' })
+  assert.equal(r.sent.length, 1, 'no retry after the expiry')
+  r.jump = 0
+  r.reply = () => ({ status: 'accepted' })
+  const warn = await r.sender.send(r.ctx, { ...r.target, revision: 43 }, 'hello')
+  assert.match(warn.message, /may already have reached/)
+  assert.equal(r.signed.length, 1)
+})
+
+test('a loss, then a retry that gets expired: not confirmed, marker kept, the next send warns', async () => {
+  const r = rig()
+  r.reply = n => { if (n === 1) lose(); throw hostError('expired') }
+  const out = await r.sender.send(r.ctx, r.target, 'hello')
+  assert.deepEqual(out, { sent: false, message: 'Not confirmed — check the Mac' })
+  assert.equal(r.sent.length, 2)
+  r.reply = () => ({ status: 'accepted' })
+  const warn = await r.sender.send(r.ctx, r.target, 'hello')
+  assert.match(warn.message, /may already have reached/, 'even at the same revision: the host said expired, so the old request is not reused')
+  assert.equal(r.sent.length, 2)
+  assert.equal((await r.sender.send(r.ctx, r.target, 'hello')).sent, true)
+  assert.equal(r.signed.length, 2)
+})
+
+test('a pending, then a retry that gets expired, also keeps the marker', async () => {
+  const r = rig()
+  r.reply = n => { throw hostError(n === 1 ? 'pending' : 'expired') }
+  const out = await r.sender.send(r.ctx, r.target, 'hello')
+  assert.match(out.message, /Not confirmed/)
+  assert.match((await r.sender.send(r.ctx, { ...r.target, revision: 43 }, 'hello')).message, /may already have reached/)
+})
+
+test('a refusal of the very first attempt clears everything: the same text at a new revision sends with no warning', async () => {
+  const r = rig()
+  r.reply = () => { throw hostError('conflict') }
+  await r.sender.send(r.ctx, r.target, 'hello')
+  r.reply = () => ({ status: 'accepted' })
+  const out = await r.sender.send(r.ctx, { ...r.target, revision: 43 }, 'hello')
+  assert.deepEqual(out, { sent: true, message: 'Sent' })
 })
 
 test('signing failures send nothing', async () => {
