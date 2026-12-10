@@ -1113,6 +1113,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gentle-remote-phone-request"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "p256",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+]
+
+[[package]]
 name = "gentle-remote-protocol"
 version = "0.1.0"
 dependencies = [

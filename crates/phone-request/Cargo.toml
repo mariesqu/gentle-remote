@@ -1,0 +1,20 @@
+[package]
+name = "gentle-remote-phone-request"
+version = "0.1.0"
+description = "Reference logic for signed phone requests: canonical messages, the approval content digest and the ECDSA P-256 verify (PROTOCOL \"Signed phone requests\")."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+p256.workspace = true
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+hex = "0.4.3"
+serde_json = "1.0.154"
