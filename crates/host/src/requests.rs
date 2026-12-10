@@ -25,7 +25,11 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gentle_remote_pairing::ApprovalKey;
 use gentle_remote_phone_request::{PromptFields, prompt_message, verify};
-use gentle_remote_shell_client::{Limits, current_uid, inbox, open_session, session_socket_dir};
+use gentle_remote_shell_client::{
+    Limits, current_uid, inbox, open_session,
+    outbox::{self, Refusal},
+    session_socket_dir,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -95,7 +99,12 @@ pub enum View {
 /// How a started write ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sent {
+    /// Written, and the feed said it took the prompt.
     Written,
+    /// Written, but the feed gave no answer in time: counted as delivered, and told once.
+    Silent,
+    /// Written, but the feed refused it: not delivered.
+    Declined(Refusal),
     /// The action file for this ID is already in the inbox: this prompt was delivered before.
     Exists,
     /// The session would not take it; the class says why, and nothing else.
@@ -117,6 +126,10 @@ pub enum Failure {
     BridgeUnavailable,
     /// No live bridge for the session.
     BridgeAbsent,
+    /// The feed refused the written prompt.
+    Feed(Refusal),
+    /// The feed did not answer a written prompt in time.
+    FeedSilent,
 }
 
 impl Failure {
@@ -129,6 +142,8 @@ impl Failure {
             Self::TaskFailed => "inbox_task_failed",
             Self::BridgeUnavailable => "bridge_unavailable",
             Self::BridgeAbsent => "bridge_absent",
+            Self::Feed(refusal) => refusal.name(),
+            Self::FeedSilent => "feed_silent",
         }
     }
 }
@@ -148,6 +163,7 @@ pub struct BridgePrompts {
     agent_dir: PathBuf,
     limits: Limits,
     deadline: Duration,
+    result_deadline: Duration,
 }
 
 impl BridgePrompts {
@@ -156,7 +172,15 @@ impl BridgePrompts {
             agent_dir,
             limits: Limits::default(),
             deadline: VIEW_DEADLINE,
+            result_deadline: outbox::DEFAULT_DEADLINE,
         }
+    }
+
+    /// Replaces how long a written prompt waits for the feed's answer (tests).
+    #[must_use]
+    pub fn with_result_deadline(mut self, deadline: Duration) -> Self {
+        self.result_deadline = deadline;
+        self
     }
 
     /// Replaces the discovery limits (tests).
@@ -217,6 +241,7 @@ impl Prompts for BridgePrompts {
     ) -> Pending<'static, Sent> {
         let (agent_dir, session_id) = (self.agent_dir.clone(), session_id.to_owned());
         let (action_id, text) = (action_id.to_owned(), text.to_owned());
+        let result_deadline = self.result_deadline;
         let now_ms = u64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -236,7 +261,19 @@ impl Prompts for BridgePrompts {
         // Spawned here, not on first poll: from this call on the write cannot be cancelled.
         let write = tokio::task::spawn_blocking(move || {
             match inbox::send_prompt(&agent_dir, &session_id, &action_id, &text, now_ms) {
-                Ok(()) => Sent::Written,
+                // The feed answers every action it reads in its outbox; a refusal there is a
+                // prompt that did not happen, whatever the inbox write said.
+                Ok(()) => match outbox::wait_result(
+                    &agent_dir,
+                    &session_id,
+                    &action_id,
+                    result_deadline,
+                    outbox::DEFAULT_POLL,
+                ) {
+                    outbox::Answer::Done => Sent::Written,
+                    outbox::Answer::Refused(refusal) => Sent::Declined(refusal),
+                    outbox::Answer::Silent => Sent::Silent,
+                },
                 Err(inbox::InboxError::Exists) => Sent::Exists,
                 Err(inbox::InboxError::NotLive) => Sent::Refused(Failure::NotLive),
                 Err(inbox::InboxError::Unsafe) => Sent::Refused(Failure::Unsafe),
@@ -634,13 +671,20 @@ impl Requests {
             {
                 let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
                 match sent {
-                    Sent::Written | Sent::Exists => table.deliver(&device, &session, &idem),
-                    Sent::Refused(_) => table.release(&device, &session, &idem),
+                    Sent::Written | Sent::Silent | Sent::Exists => {
+                        table.deliver(&device, &session, &idem);
+                    }
+                    // Not delivered, so a retry of the same key is a fresh prompt.
+                    Sent::Refused(_) | Sent::Declined(_) => {
+                        table.release(&device, &session, &idem);
+                    }
                 }
             }
             if let Some(notice) = notice {
                 notice(match sent {
                     Sent::Refused(class) => Some(class),
+                    Sent::Declined(refusal) => Some(Failure::Feed(refusal)),
+                    Sent::Silent => Some(Failure::FeedSilent),
                     Sent::Written | Sent::Exists => None,
                 });
             }
@@ -652,7 +696,15 @@ impl Requests {
             return Outcome::Pending;
         };
         match settled {
-            Ok(Sent::Written) => Outcome::Accepted,
+            // A feed that is slow to answer may still take it: accepted, as before this check.
+            Ok(Sent::Written | Sent::Silent) => Outcome::Accepted,
+            Ok(Sent::Declined(refusal)) => match refusal {
+                Refusal::Stale => Outcome::Expired,
+                Refusal::InvalidAction | Refusal::TerminalCommand => Outcome::Invalid,
+                Refusal::QuestionOpen | Refusal::SessionCompacting | Refusal::Other => {
+                    Outcome::Conflict
+                }
+            },
             // The file of this exact (device, session, idem) is already there: delivered before.
             Ok(Sent::Exists) => Outcome::Replayed,
             Ok(Sent::Refused(_)) => Outcome::Conflict,
@@ -1267,6 +1319,52 @@ mod tests {
         assert_eq!(call(&requests, &params).await, conflict());
         *fake.result.lock().unwrap() = Sent::Written;
         assert_eq!(call(&requests, &params).await, accepted());
+    }
+
+    #[tokio::test]
+    async fn a_feed_refusal_is_mapped_and_gives_the_key_back_for_a_fresh_retry() {
+        use gentle_remote_shell_client::outbox::Refusal as R;
+        for (refusal, reply) in [
+            (R::QuestionOpen, conflict()),
+            (R::SessionCompacting, conflict()),
+            (R::Stale, expired()),
+            (R::InvalidAction, invalid()),
+            (R::TerminalCommand, invalid()),
+            (R::Other, conflict()),
+        ] {
+            let (requests, fake, _) = rig();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let requests = requests.with_notice(Arc::new(move |f| log.lock().unwrap().push(f)));
+            let params = Req::new("idem-prompt-000001").params();
+            *fake.result.lock().unwrap() = Sent::Declined(refusal);
+            assert_eq!(call(&requests, &params).await, reply, "{refusal:?}");
+            assert_eq!(
+                seen.lock().unwrap().clone(),
+                [Some(Failure::Feed(refusal))],
+                "{refusal:?}"
+            );
+            // Not delivered, so the same key is fresh: written now, not a replay.
+            *fake.result.lock().unwrap() = Sent::Written;
+            assert_eq!(call(&requests, &params).await, accepted(), "{refusal:?}");
+            assert_eq!(fake.sent().len(), 1);
+        }
+        assert_eq!(Failure::Feed(R::Stale).name(), "feed_stale");
+        assert_eq!(Failure::FeedSilent.name(), "feed_silent");
+    }
+
+    #[tokio::test]
+    async fn a_silent_feed_is_accepted_told_once_and_the_key_stays_delivered() {
+        let (requests, fake, _) = rig();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let requests = requests.with_notice(Arc::new(move |f| log.lock().unwrap().push(f)));
+        let params = Req::new("idem-prompt-000001").params();
+        *fake.result.lock().unwrap() = Sent::Silent;
+        assert_eq!(call(&requests, &params).await, accepted());
+        assert_eq!(seen.lock().unwrap().clone(), [Some(Failure::FeedSilent)]);
+        assert_eq!(call(&requests, &params).await, replayed());
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
     }
 
     async fn wait_for(what: &str, done: impl Fn() -> bool) {
