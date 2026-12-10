@@ -584,3 +584,62 @@ fn serve_exits_zero_on_sigterm_even_when_stdout_is_stalled() {
     std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
     assert_eq!(stderr, "", "serve exits cleanly with nothing on stderr");
 }
+
+#[cfg(unix)]
+const PHONE_INPUT_LINE: &str = "Phone input allowed: approvals and replies (signed, fingerprint)";
+
+#[cfg(unix)]
+#[test]
+fn allow_phone_input_without_an_agent_directory_is_refused_at_startup() {
+    let (_dir, mut args) = serve_files(u64::MAX / 2);
+    args.push("--allow-phone-input".into());
+    let out = serve_without_agent_env(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "--allow-phone-input needs an agent directory; pass --agent-dir\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn allow_phone_input_with_an_agent_directory_says_so_once_after_the_session_line() {
+    let (dir, mut args) = serve_files(u64::MAX / 2);
+    let agent = dir.path().join("agent");
+    args.extend([
+        "--agent-dir".into(),
+        agent.into(),
+        "--allow-phone-input".into(),
+    ]);
+    let lines = first_lines(serve_without_agent_env(args), 3);
+    assert!(lines[0].starts_with("Serving paired phones for relay host "));
+    assert!(lines[1].starts_with("Session list: "));
+    assert_eq!(lines[2], PHONE_INPUT_LINE);
+}
+
+#[cfg(unix)]
+#[test]
+fn without_the_flag_no_phone_input_line_is_printed() {
+    let (dir, mut args) = serve_files(u64::MAX / 2);
+    args.extend(["--agent-dir".into(), dir.path().join("agent").into()]);
+    // Lines come in order: head, session list, then (with the flag) the phone input line. The
+    // first relay status line (the dead origin refuses) is a later stable point, so the third line is observed, not awaited.
+    let lines = first_lines(serve_without_agent_env(args), 3);
+    assert!(lines[1].starts_with("Session list: "), "{lines:?}");
+    assert_eq!(lines[2], "relay assignment failed; retrying");
+    assert!(
+        lines.iter().all(|line| !line.contains("Phone input")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn the_flag_is_a_plain_switch_of_serve_help() {
+    let out = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+        .args(["serve", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("--allow-phone-input\n"), "{help}");
+}

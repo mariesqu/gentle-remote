@@ -68,11 +68,29 @@ Start the loop first and let it write the file once before starting `serve`. The
 
 ## Signed prompts (T39)
 
-The `serve` core can take a phone's signed `session.prompt` and write it to the session's Gentle Shell feed inbox, `<agent-dir>/desktop/inbox/<session>/`. **The `gentle-remote serve` command does not turn this on yet** (it is wired in a later slice), so today it still answers `session.prompt` with `unauthorized`, and `host.info` does not list it. When it is on, `serve` is the only verifier of a prompt: it checks the phone's signature against the approval key in the registry, the signed expiry (60 s, with 30 s of skew), a per-phone replay table (in memory, so a restart forgets it) and that the session is live, idle and has no open question; then it writes the file. Anything running as your user can write that inbox as well, which [ADR-0015](../adr/0015-attach-to-gentle-shell-cli.md) accepts. The prompt text, the signature and the keys are never logged. A session that is working, or has a question open, answers `conflict` and the phone retries later.
+The `serve` core can take a phone's signed `session.prompt` and write it to the session's Gentle Shell feed inbox, `<agent-dir>/desktop/inbox/<session>/`. **`gentle-remote serve` turns this on only with `--allow-phone-input`** (see [Phone approvals and replies](#phone-approvals-and-replies)); without it `session.prompt` is `unauthorized` and `host.info` does not list it. When it is on, `serve` is the only verifier of a prompt: it checks the phone's signature against the approval key in the registry, the signed expiry (60 s, with 30 s of skew), a per-phone replay table (in memory, so a restart forgets it) and that the session is live, idle and has no open question; then it writes the file. Anything running as your user can write that inbox as well, which [ADR-0015](../adr/0015-attach-to-gentle-shell-cli.md) accepts. The prompt text, the signature and the keys are never logged. A session that is working, or has a question open, answers `conflict` and the phone retries later.
 
 ## Signed approvals (T41)
 
-The `serve` core can take a phone's signed `permission.respond` (an allow or deny of a tool prompt, or the choice for an `ask_user` question) and hand it to the session's bridge. **The `gentle-remote serve` command does not turn this on yet**, so today it still answers `permission.respond` with `unauthorized`, and `host.info` does not list it. When it is on, `serve` only pre-filters: the schema, the phone's registered approval key, the signed expiry (120 s, with 30 s of skew) and the signature. The bridge then verifies again, against the signed registry it loads itself, and answers the request; `serve` keeps no pending requests. The bridge must have the two variables of the table above, otherwise the phone is `unauthorized`. A session that is gone, or a bridge that does not answer within 5 s before the command is written, gives the phone `conflict`; a bridge that took the command and then did not answer (in time, or its socket closed or failed) gives `pending`, and the phone retries the same request. Signatures, nonces, digests and keys are never logged. `session.steer` and `session.abort` stay `unauthorized`.
+The `serve` core can take a phone's signed `permission.respond` (an allow or deny of a tool prompt, or the choice for an `ask_user` question) and hand it to the session's bridge. **`gentle-remote serve` turns this on only with `--allow-phone-input`** ([below](#phone-approvals-and-replies)); without it `serve` answers `permission.respond` with `unauthorized` and `host.info` does not list it. When it is on, `serve` only pre-filters: the schema, the phone's registered approval key, the signed expiry (120 s, with 30 s of skew) and the signature. The bridge then verifies again, against the signed registry it loads itself, and answers the request; `serve` keeps no pending requests. The bridge must have the two variables of the table above, otherwise the phone is `unauthorized`. A session that is gone, or a bridge that does not answer within 5 s before the command is written, gives the phone `conflict`; a bridge that took the command and then did not answer (in time, or its socket closed or failed) gives `pending`, and the phone retries the same request. Signatures, nonces, digests and keys are never logged. `session.steer` and `session.abort` stay `unauthorized`.
+
+## Phone approvals and replies
+
+Add `--allow-phone-input` to `serve` to let a paired phone send signed replies (`session.prompt`) and approvals (`permission.respond`). One flag turns on both; `host.info` then lists `session.prompt` and `permission.respond`. It needs an agent directory (`--agent-dir`, or one of the environment variables above), because the session list and the inbox live there; without one `serve` refuses to start with `--allow-phone-input needs an agent directory; pass --agent-dir`. When on, `serve` prints `Phone input allowed: approvals and replies (signed, fingerprint)` after the session line.
+
+```sh
+gentle-remote serve … --agent-dir '<gentle-shell-agent-dir>' --allow-phone-input
+```
+
+Start Gentle Shell with the bridge extension and the two variables, as **absolute paths to the same files `serve` uses** (`--registry-file` and `--identity-file`):
+
+```sh
+export GENTLE_REMOTE_REGISTRY_FILE='<your config dir>/approved-devices'
+export GENTLE_REMOTE_IDENTITY_FILE='<your config dir>/host-identity'
+GENTLE_PI_AGENT_HOME='<gentle-shell-agent-dir>' gentle-shell -e <repo>/packages/gentle-remote-bridge/src/extension.ts
+```
+
+The bridge verifies every approval again against that registry; without the variables the phone is `unauthorized` (`Approval not delivered: bridge_has_no_trust_config`). What each `Prompt not delivered: <class>` and `Approval not delivered: <class>` line means is in the [output table](#output). A phone connected to a `serve` started without the flag sees `unauthorized` for both methods.
 
 ## Stop
 
