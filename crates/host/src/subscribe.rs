@@ -207,9 +207,22 @@ impl Feed for BridgeFeed {
     }
 }
 
-/// The snapshot a phone rebuilds from: the two flags of the bridge's hello and nothing else.
+/// The most one pending approval may take in a snapshot, serialized. The bridge bounds a request
+/// to about 8 KiB of message plus 16 options of 256 bytes and a title; this leaves room for that.
+/// With the cap of 16 approvals a snapshot stays far inside one 1 MiB frame.
+pub const MAX_APPROVAL_BYTES: usize = 16 * 1024;
+
+/// The snapshot a phone rebuilds from: the two flags of the bridge's hello and the approvals still
+/// open (`[{revision, data}]`, empty for a bridge that reports none), nothing else. An approval
+/// over its size bound is left out, not cut: a request is shown exactly or not at all.
 pub fn snapshot_dto(hello: &Hello) -> Value {
-    json!({"working": hello.working, "question_open": hello.question_open})
+    let approvals: Vec<Value> = hello
+        .approvals
+        .iter()
+        .filter(|a| a.data.to_string().len() <= MAX_APPROVAL_BYTES)
+        .map(|a| json!({"revision": a.revision, "data": a.data}))
+        .collect();
+    json!({"working": hello.working, "question_open": hello.question_open, "approvals": approvals})
 }
 
 /// `{event:"session.event", ...}`: one ordered event.
@@ -523,6 +536,7 @@ async fn follow(feeds: Arc<dyn SessionFeeds>, lane: Lane, mut feed: Box<dyn Feed
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    use gentle_remote_protocol::PendingApproval;
     use gentle_remote_shell_client::compute_mac;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -549,6 +563,17 @@ mod tests {
     fn fake_bridge_frames(
         id: &str,
         rev: u64,
+        live: Vec<Value>,
+        replay: bool,
+    ) -> (tempfile::TempDir, tokio::task::JoinHandle<()>) {
+        fake_bridge_with(id, rev, json!({}), live, replay)
+    }
+
+    /// `fake_bridge_frames`, with these extra fields in both hellos.
+    fn fake_bridge_with(
+        id: &str,
+        rev: u64,
+        extra: Value,
         live: Vec<Value>,
         replay: bool,
     ) -> (tempfile::TempDir, tokio::task::JoinHandle<()>) {
@@ -584,6 +609,9 @@ mod tests {
                 let mut frame = json!({"type":"hello","epoch":EPOCH,"rev":rev,"oldest_rev":1,
                     "sessionId":id,"working":true,"question_open":false,
                     "cwd":"/work/secret-project","title":"T"});
+                for (key, value) in extra.as_object().unwrap() {
+                    frame[key] = value.clone();
+                }
                 if let Some(reply_to) = reply_to {
                     frame["id"] = json!(reply_to);
                 }
@@ -786,7 +814,8 @@ mod tests {
             Position {
                 epoch: EPOCH.into(),
                 revision: 3,
-                snapshot: Some(json!({"working":true,"question_open":false})),
+                // An older bridge without the field: an empty list.
+                snapshot: Some(json!({"working":true,"question_open":false,"approvals":[]})),
             }
         );
         for rev in [4, 5] {
@@ -859,7 +888,14 @@ mod tests {
 
     #[test]
     fn the_snapshot_carries_the_two_flags_and_no_path_or_title() {
-        let hello = Hello {
+        assert_eq!(
+            snapshot_dto(&hello_with(vec![])),
+            json!({"working":false,"question_open":true,"approvals":[]})
+        );
+    }
+
+    fn hello_with(approvals: Vec<PendingApproval>) -> Hello {
+        Hello {
             id: None,
             epoch: EPOCH.into(),
             rev: 1,
@@ -870,11 +906,68 @@ mod tests {
             cwd: Some("/work/secret-project".into()),
             title: Some("T".into()),
             last_activity_ms: Some(5),
-        };
+            approvals,
+        }
+    }
+
+    #[test]
+    fn the_snapshot_forwards_pending_approvals_with_their_revision_and_exact_data() {
+        let data = json!({"request_id":"r1","type":"tool","digest":"ab"});
+        let hello = hello_with(vec![PendingApproval {
+            revision: 4,
+            data: data.clone(),
+        }]);
         assert_eq!(
             snapshot_dto(&hello),
-            json!({"working":false,"question_open":true})
+            json!({"working":false,"question_open":true,
+                   "approvals":[{"revision":4,"data":data}]})
         );
+    }
+
+    #[test]
+    fn an_approval_over_its_size_bound_is_left_out_of_the_snapshot_and_the_rest_stay_in_frame() {
+        let big = PendingApproval {
+            revision: 1,
+            data: json!({"message":"x".repeat(MAX_APPROVAL_BYTES)}),
+        };
+        let small = PendingApproval {
+            revision: 2,
+            data: json!({"request_id":"ok"}),
+        };
+        let snapshot = snapshot_dto(&hello_with(vec![big, small]));
+        assert_eq!(
+            snapshot["approvals"],
+            json!([{"revision":2,"data":{"request_id":"ok"}}])
+        );
+        // Sixteen at the bound plus the flags fit well inside one 1 MiB frame.
+        let full = (0..16)
+            .map(|i| PendingApproval {
+                revision: i,
+                data: json!({"m":"y".repeat(MAX_APPROVAL_BYTES - 64)}),
+            })
+            .collect();
+        assert_eq!(
+            snapshot_dto(&hello_with(full))["approvals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+        assert!(snapshot_dto(&hello_with(vec![])).to_string().len() < 1024 * 1024 / 2);
+    }
+
+    #[tokio::test]
+    async fn a_fake_bridge_with_a_pending_approval_gives_a_snapshot_that_carries_it() {
+        let offer = json!({"revision":2,"data":{"request_id":"r1","type":"tool","digest":"ab"}});
+        let (dir, bridge) =
+            fake_bridge_with("live-1", 3, json!({"approvals":[offer]}), vec![], false);
+        let feed = open(&dir, "live-1", None).await.unwrap();
+        assert_eq!(
+            feed.position().snapshot,
+            Some(json!({"working":true,"question_open":false,"approvals":[offer]}))
+        );
+        drop(feed);
+        bridge.await.unwrap();
     }
 
     #[test]
@@ -885,9 +978,14 @@ mod tests {
                    "payload":{"kind":"agent","data":{}}})
         );
         assert_eq!(
-            resync_frame("s", "e", 9, &json!({"working":true,"question_open":false})),
+            resync_frame(
+                "s",
+                "e",
+                9,
+                &json!({"working":true,"question_open":false,"approvals":[]})
+            ),
             json!({"event":"session.resync","session_id":"s","epoch":"e","revision":9,
-                   "snapshot":{"working":true,"question_open":false}})
+                   "snapshot":{"working":true,"question_open":false,"approvals":[]}})
         );
         assert_eq!(
             ended_frame("s"),

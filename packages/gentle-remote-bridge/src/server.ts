@@ -8,7 +8,7 @@ import {
 } from "./handshake.ts";
 import {
 	encode, errorFrame, eventFrame, gapFrame, helloFrame, MAX_COMMAND_BYTES, parseCommand, replayFrame,
-	type Command, type EventBody, type EventKind, type PermissionResultFrame, type ServerFrame,
+	type Command, type EventBody, type EventKind, type PendingOffer, type PermissionResultFrame, type ServerFrame,
 } from "./protocol.ts";
 import { BridgeStartError, clearStaleSocket, ensurePrivateDir, withSocketLock } from "./socket-path.ts";
 
@@ -42,7 +42,7 @@ const CLOSE_GRACE_MS = 500;
  */
 const MUTATING = new Set(["prompt", "steer", "abort", "permission.resolve", "permission_respond"]);
 
-export interface SessionState { working: boolean; questionOpen: boolean; cwd?: string; title?: string }
+export interface SessionState { working: boolean; questionOpen: boolean; cwd?: string; title?: string; approvals?: PendingOffer[] }
 
 export interface BridgeServerOptions {
 	sockPath: string;
@@ -272,7 +272,7 @@ export class BridgeServer {
 	private hello(id?: string) {
 		let state: SessionState = { working: false, questionOpen: false };
 		try { state = this.options.state?.() ?? state; } catch { /* a stale ctx must not break hello */ }
-		return helloFrame({ id, epoch: this.epoch, rev: this.revision, oldestRev: this.oldestRev, sessionId: this.sessionId, working: state.working, questionOpen: state.questionOpen, cwd: state.cwd, title: state.title, lastActivityMs: this.lastActivityMs });
+		return helloFrame({ id, epoch: this.epoch, rev: this.revision, oldestRev: this.oldestRev, sessionId: this.sessionId, working: state.working, questionOpen: state.questionOpen, cwd: state.cwd, title: state.title, lastActivityMs: this.lastActivityMs, approvals: state.approvals });
 	}
 
 	private handle(client: Client, line: string): void {

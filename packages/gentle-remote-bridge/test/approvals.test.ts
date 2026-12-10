@@ -507,3 +507,35 @@ test("what the bridge remembers is bounded: closed requests, pending requests an
 	assert.ok(w.approvals.stats().closed <= 64);
 	assert.equal(w.closeEvents().length, 100);
 });
+
+// ---- the offers still pending (carried in the hello, so a late phone sees them) --------------------------
+
+test("pendingOffers lists each open request with its exact event data and the revision it was emitted at", (t) => {
+	const w = world(t);
+	assert.deepEqual(w.approvals.pendingOffers(), []);
+	w.notify(toolDecision());
+	w.notify(askDecision());
+	const [tool, ask] = w.approvalEvents();
+	assert.deepEqual(w.approvals.pendingOffers(), [{ revision: tool!.rev, data: tool!.data }, { revision: ask!.rev, data: ask!.data }]);
+	assert.deepEqual(w.approvals.pendingOffers().map((o) => o.revision), [1, 2]);
+});
+
+test("a request leaves pendingOffers when it closes (terminal, cancel, remote answer) and when it expires, even before its timer runs", (t) => {
+	const w = world(t);
+	const a = toolDecision("a"); const b = toolDecision("b"); const c = toolDecision("c"); const d = toolDecision("d");
+	w.notify(a); w.notify(b); w.notify(c); w.notify(d);
+	a.terminal();
+	b.cancel();
+	assert.equal(w.status(w.respondTo(w.approvalEvents()[2]!)), "resolved");
+	assert.deepEqual(w.approvals.pendingOffers().map((o) => o.data.request_id), ["d"]);
+	w.clock.now = NOW + 120_000; // the signed expiry second has come; the timer has not fired
+	assert.deepEqual(w.approvals.pendingOffers(), []);
+});
+
+test("pendingOffers holds at most 16 and nothing after detach", (t) => {
+	const w = world(t);
+	for (let i = 0; i < 20; i += 1) w.notify(toolDecision(`bulk-${i}`));
+	assert.equal(w.approvals.pendingOffers().length, 16);
+	w.approvals.detach();
+	assert.deepEqual(w.approvals.pendingOffers(), []);
+});
