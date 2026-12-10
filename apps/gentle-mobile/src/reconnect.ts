@@ -2,6 +2,7 @@ import { decodeCanonicalBase64Bytes, encodeBase64Bytes } from '@orca-mobile/src/
 import { hexToBytes } from '@noble/hashes/utils'
 import { z } from 'zod'
 import { connectionProof, keystore } from './keystore'
+import { setTimer } from './native-timers'
 import { openChannel, PairingError, type Options } from './pairing-transport'
 import type { PairedRecord } from './pairing-registration'
 import { resumeTokenFor } from './resume-credential'
@@ -23,6 +24,8 @@ export class ReconnectError extends Error {
 
 export type PushFrame = { event: string; [key: string]: unknown }
 export type ReconnectOptions = Pick<Options, 'createSocket' | 'handshakeTimeoutMs'> & {
+  /** Aborting ends the dial (or the live connection) by closing its socket; the dial then rejects as `closed`. */
+  signal?: AbortSignal
   /** Deadline for each request's reply. */
   requestTimeoutMs?: number
   /** With no frame received for this long (default 25 s) and no request pending, probe with `host.info`. */
@@ -42,8 +45,8 @@ const REPLY_TIMEOUT = 'Reconnect reply timed out'
 /** Settle with `promise`, or reject with a `timeout` error once `deadline` passes. */
 function before<T>(promise: Promise<T>, deadline: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new ReconnectError('timeout', HANDSHAKE_TIMEOUT)), Math.max(0, deadline - Date.now()))
-    promise.then(value => { clearTimeout(timer); resolve(value) }, error => { clearTimeout(timer); reject(error) })
+    const cancel = setTimer(() => reject(new ReconnectError('timeout', HANDSHAKE_TIMEOUT)), Math.max(0, deadline - Date.now()))
+    promise.then(value => { cancel(); resolve(value) }, error => { cancel(); reject(error) })
   })
 }
 // The host's worst burst while the reader decrypts: 4 subscriptions x 64 queued frames, plus replies
@@ -136,7 +139,7 @@ export async function connect(
     channel = await openChannel({
       cellUrl: host.cellUrl, relayHostId: host.relayHostId, hostKeyB64: host.hostKeyB64,
       credential: token, credentialKind: 'resume', refusal: REFUSED, timeout: HANDSHAKE_TIMEOUT, deadline,
-      createSocket: options.createSocket, capacity: INBOX_CAPACITY,
+      createSocket: options.createSocket, signal: options.signal, capacity: INBOX_CAPACITY,
       maxQueuedBytes: INBOX_BYTES, maxFrame: MAX_FRAME_BYTES,
     })
   } catch (error) { throw classify(error) }
@@ -167,17 +170,18 @@ export async function connect(
   let inflight: { settle: (frame: unknown) => void; fail: (error: ReconnectError) => void } | undefined
   const idleProbe = options.idleProbeMs ?? 25_000
   const probeTimeout = options.probeTimeoutMs ?? 10_000
-  let idleTimer: ReturnType<typeof setTimeout> | undefined
-  let probeTimer: ReturnType<typeof setTimeout> | undefined
+  // Cancel functions of `setTimer`: these deadlines also fire on native ticks, so they hold while locked.
+  let idleTimer: (() => void) | undefined
+  let probeTimer: (() => void) | undefined
   let pending = 0
   let tail: Promise<unknown> = Promise.resolve()
-  const startProbeTimer = () => setTimeout(() => end(new ReconnectError('timeout', REPLY_TIMEOUT)), probeTimeout)
+  const startProbeTimer = () => setTimer(() => end(new ReconnectError('timeout', REPLY_TIMEOUT)), probeTimeout)
   // Any received frame, keepalive included, proves the link: restart the idle clock. It never moves a
   // running probe's reply deadline, so a stream of pushes cannot hold the request queue open.
   function heard() {
     if (ended) return
-    clearTimeout(idleTimer)
-    idleTimer = setTimeout(onIdle, idleProbe)
+    idleTimer?.()
+    idleTimer = setTimer(onIdle, idleProbe)
   }
   function onIdle() {
     if (ended) return
@@ -191,7 +195,7 @@ export async function connect(
     if (ended) return
     await new Promise<void>(resolve => {
       probeTimer = startProbeTimer()
-      const done = () => { clearTimeout(probeTimer); probeTimer = undefined; resolve() }
+      const done = () => { probeTimer?.(); probeTimer = undefined; resolve() }
       inflight = { settle: done, fail: done }
       try { seal({ method: 'host.info' }) } catch (error) { end(classify(error)) }
     })
@@ -199,8 +203,8 @@ export async function connect(
   function end(reason: ReconnectError, notify = true) {
     if (ended) return
     ended = reason
-    clearTimeout(idleTimer)
-    clearTimeout(probeTimer)
+    idleTimer?.()
+    probeTimer?.()
     wire.close(new PairingError('Reconnect connection closed'))
     const waiting = inflight
     inflight = undefined
@@ -237,10 +241,10 @@ export async function connect(
       sent = true
       const reply = await new Promise<unknown>((resolve, reject) => {
         // Once sent, a missed reply could desync the link: that timeout ends the connection.
-        const timer = setTimeout(() => end(new ReconnectError('timeout', REPLY_TIMEOUT)), Math.max(0, deadline - Date.now()))
+        const cancel = setTimer(() => end(new ReconnectError('timeout', REPLY_TIMEOUT)), Math.max(0, deadline - Date.now()))
         inflight = {
-          settle: frame => { clearTimeout(timer); resolve(frame) },
-          fail: error => { clearTimeout(timer); reject(error) },
+          settle: frame => { cancel(); resolve(frame) },
+          fail: error => { cancel(); reject(error) },
         }
         try { seal(params === undefined ? { method } : { method, params }) } catch (error) { end(classify(error)) }
       })
@@ -260,8 +264,8 @@ export async function connect(
     // The queue advances only when this request has actually finished, however early its caller gave up.
     tail = ran.then(() => {}, () => {}).finally(() => { pending-- })
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => { if (!sent) reject(new ReconnectError('timeout', REPLY_TIMEOUT)) }, requestTimeout)
-      ran.then(value => { clearTimeout(timer); resolve(value) }, error => { clearTimeout(timer); reject(error) })
+      const cancel = setTimer(() => { if (!sent) reject(new ReconnectError('timeout', REPLY_TIMEOUT)) }, requestTimeout)
+      ran.then(value => { cancel(); resolve(value) }, error => { cancel(); reject(error) })
     })
   }
 
