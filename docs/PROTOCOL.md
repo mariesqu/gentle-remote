@@ -97,6 +97,10 @@ The bridge pushes a pending request to subscribers as `session.event` of kind `a
 
 `digest` is SHA-256 of these length-prefixed fields: domain `gentle-remote/v1/approval-content`, `request_id`, `type`, `tool` (empty when absent), `title`, `message`, and one field holding the options (each option as its own 4-byte length and bytes, concatenated; empty when there are none). The inner lengths mean `["a","bc"]` and `["ab","c"]` differ. **The phone recomputes the digest from the fields it displays and refuses (shows nothing to approve, signs nothing) on a mismatch.** The digest replaces the JSON-array digest of the spike hook (`permissionDigest`); T40 aligns the hook.
 
+**What is offered.** The phone sees exactly what the Mac terminal shows, never a redacted or shortened version, because the digest covers the displayed text. For `tool`, `title` and `message` are the prompt's own. For `ask_user`, `title` is the constant `Question`, `message` is the question text, and each option is the option's label, or `label — description` when it has a description; the index of an option is its position in the terminal list. A request is **not offered** (no `approval` event; the Mac answers it) when any field is longer than its cap (`message` 8 KiB, an option 256 bytes, 16 options), a displayed text contains a control character (other than newline and tab) or a Unicode format character (bidi overrides, zero-width characters, BOM), an `ask_user` has no options, or 16 requests are already pending.
+
+**Closing.** When a pending request ends, the bridge emits a session event of kind `approval_close`: `{"request_id":"…","reason":"answered_here|cancelled|resolved_remotely|expired"}`. `answered_here` is the terminal dialog, `cancelled` the tool call or session ending, `resolved_remotely` a phone's signed answer (this one or another device's), and `expired` the request's own deadline passing (the terminal prompt stays open; only the remote offer ends). A phone clears the prompt on any of them and treats a late `permission.respond` as `conflict`.
+
 Free-text `ask_user` answers are **out of scope for v1**: a phone answers by choosing one of `options`, so what the user saw is what the digest covers and the signed `decision` names an index. A question without options is not offered for remote answer (the Mac answers it). If free text is added later it needs a new decision form that signs `SHA-256(answer text)`; v1 verifiers refuse any decision not listed below.
 
 ### `permission.respond`
@@ -130,7 +134,7 @@ Replies:
 
 - **Single-use `host_nonce`.** One per pending request, from a CSPRNG, accepted for that request only. It is spent by the first valid resolution, and discarded with the request when it expires or the Mac answers.
 - **Expiry window.** `expires` must satisfy `now - 30 s <= expires <= now + window + 30 s` on the verifier's clock: window 120 s for `permission.respond`, 60 s for `session.prompt`; 30 s is the allowed clock skew. A far-future `expires` is refused so a signer cannot choose its own validity. The pending request also has its own deadline (the event's `expires`, checked on the bridge's clock with no skew).
-- **Idempotency.** `idem` is a unique string of 16 to 64 printable ASCII characters. Keys are remembered per (device, session), at most 256 keys, each until its `expires` plus the skew has passed; a full table refuses new requests with `conflict` rather than forgetting a live key. A key is stored only after the signature verifies.
+- **Idempotency.** `idem` is a unique string of 16 to 64 printable ASCII characters. Keys are remembered per (device, session), at most 256 keys, each until its `expires` plus the skew has passed; a full table refuses new requests with `conflict` rather than forgetting a live key. A key is stored only after the signature verifies. A key remembered for one `request_id` and presented again with another is `conflict`, never a retry.
 - **First resolver wins, atomically.** The check of the pending request, the spending of the nonce and the answer to the hook are one step under one lock. Whatever answers first (a phone, the terminal dialog) decides; every later answer gets `conflict` or `already_resolved` and changes nothing.
 - **Order of checks** (no check reveals a later one to an unauthenticated caller): schema and size, then paired, activated and not revoked, then the `expires` window, then the signature, then `idem`, then the session, epoch, revision, nonce and digest, then the atomic resolution.
 - **Request IDs** are unique per (session, epoch); a stale `epoch` is `conflict`.
@@ -152,11 +156,37 @@ Replies:
 
 - This document names only the hook API (`onPermissionPending`, `awaitPermissionDecision`, `permissionDigest`); it says nothing about Gentle Shell internals beyond that.
 
+### The bridge channel: `permission_respond` (T41)
+
+The host forwards a pre-verified `permission.respond` to the session's bridge socket (after the ADR-0018 handshake) as a command, and the bridge answers with one `permission_result` frame. Both are in `crates/protocol/fixtures/frames.json`, shared by the Rust crate and the bridge tests. A frame is tagged by `type`, as every bridge frame is. Status: T41a fixes this contract (frames, parser and signature checks); the bridge's trust files, approval events and dispatch land in T41c and T41d, and until then the bridge answers `permission_respond` with an `unknown_command` error frame.
+
+```json
+{"cmd":"permission_respond","id":"c5","device_fingerprint":"<64 lowercase hex>","request":{"session_id":"…","epoch":"…","revision":12,"request_id":"…","host_nonce":"<hex>","digest":"<hex>","decision":"allow_once","expires":1800000120,"idem":"…","sig":"<base64>"}}
+{"type":"permission_result","id":"c5","status":"resolved"}
+```
+
+`device_fingerprint` is the lowercase hex SHA-256 of the device's 65-byte SEC1 approval key; the bridge uses it only to pick the key from the signed registry, and the signature is the authority. The `request` has exactly the ten fields of [`permission.respond`](#permissionrespond) and no others; every field has a fixed type and bound (`id`, `session_id`, `epoch` and `request_id` are 1 to 128 UTF-16 code units, and an over-long `id` gets an `invalid` error frame because no reply can name it; hex fields are 64 lowercase characters, `sig` is canonical Base64 of at most 96 characters, `idem` is 16 to 64 printable ASCII characters, numbers are non-negative integers below 2^53, `decision` is at most 32 characters), and anything else is `invalid`. `status` is one of the replies of `permission.respond`:
+
+| `status` | Reply |
+|---|---|
+| `resolved` | `resolved` |
+| `already_resolved` | `already_resolved` |
+| `conflict` | `conflict` |
+| `expired` | `expired` |
+| `invalid` | `invalid` |
+| `unauthorized` | `unauthorized` |
+
+A reader that meets another `status` treats it as a refusal. A command with no usable `id` gets an `error` frame with code `invalid` instead. Without a trust configuration the bridge answers `read_only`, as for every command it does not serve.
+
+**Host fingerprint.** The host key fingerprint in a signed message is the SHA-256 of the 32-byte host identity public key (ADR-0019), until the pairing code's own definition is confirmed (see the open question below); the bridge computes it in one function.
+
+**Bridge trust configuration.** The bridge verifies against files it locates itself, never against a path in a command (any process of the same user can send a command). Two environment variables of the Gentle Shell process name them: `GENTLE_REMOTE_REGISTRY_FILE` (the approved-device registry) and `GENTLE_REMOTE_IDENTITY_FILE` (the host identity file, of which the bridge reads only the public key and never the secret). Without both the bridge offers no approvals. A later `init` step prints the exports.
+
 ### Open questions (owner or T40 to settle)
 
 - Staleness of a `session.prompt` `revision` (when `conflict` rather than `accepted`): proposed rule is that `revision` must not exceed the current revision and must be at or after the revision at which the session last became idle. `serve` applies the interim rule in [`session.prompt` in `serve`](#sessionprompt-in-serve-t39) until the bridge reports `idleRev`.
-- How the hook reports an `ask_user` question and its options: the hook API names for it do not exist yet in the spike patch.
-- Whether the host identity fingerprint in the message is the identity-key fingerprint of ADR-0019 verbatim: ADR-0019 defines none; `serve` uses the SHA-256 of the host identity public key, and the phone and the bridge must use the same (lane E and the phone confirm).
+- ~~How the hook reports an `ask_user` question and its options.~~ Settled by T40: a pending `ask_user` decision carries the question and a list of labels with optional descriptions, and is answered by a zero-based option index; see [What is offered](#the-pending-request-event).
+- ~~Whether the host identity fingerprint is the identity-key fingerprint of ADR-0019.~~ Settled: ADR-0019 defines none; `serve`, the bridge (`hostKeyFingerprint`) and the phone all use the SHA-256 of the 32-byte host identity public key.
 
 ## Local host–bridge channel
 The local host–bridge channel uses the implemented, mandatory [ADR-0018 shared-secret handshake](adr/0018-local-channel-handshake.md) on native macOS, Linux and Windows: both ends prove knowledge of a fresh per-session secret before the bridge hello. macOS and Linux use per-session Unix sockets with directory/socket ownership and mode checks (0700/0600) and retain the OS peer-UID check. The Windows named-pipe transport (W4/W5) is planned and not yet built. Once built, it will stay off by default until the W8 run on real Windows hardware passes, verifying remote-client rejection and user-only secret-file access. The planned transport has no OS peer-identity check: any local user could attempt to connect to the pipe, and a same-user process could read the secret and impersonate a local peer. The handshake grants no application authorization.
