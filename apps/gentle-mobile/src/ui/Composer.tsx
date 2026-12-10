@@ -40,10 +40,10 @@ export function Composer({ p, mac, sessionId, feed, drafts }: { p: Palette; mac:
         <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: space.sm }}>
           <TextInput value={text} onChangeText={value => drafts.setText(scope, value)} multiline editable={!sending && blocked === null}
             accessibilityLabel="Reply to this session" placeholder="Reply to this session" placeholderTextColor={p.muted}
-            style={{ flex: 1, maxHeight: 140, minHeight: MIN_TARGET, color: p.fg, fontSize: 15, backgroundColor: p.surf, borderRadius: radius.sheet, paddingHorizontal: 14, paddingVertical: 10 }} />
+            style={{ flex: 1, maxHeight: 140, minHeight: MIN_TARGET, color: p.fg, fontSize: 15, backgroundColor: p.surf, borderRadius: radius.sheet, borderWidth: 1, borderColor: p.line, paddingHorizontal: 16, paddingVertical: 10 }} />
           <Pressable accessibilityRole="button" accessibilityLabel="Send reply" accessibilityState={{ disabled: !canSend }} disabled={!canSend} onPress={send}
-            style={{ minHeight: MIN_TARGET, minWidth: MIN_TARGET + 16, paddingHorizontal: 16, borderRadius: radius.sheet, alignItems: 'center', justifyContent: 'center', backgroundColor: canSend ? p.accent : p.surf2 }}>
-            <Text style={{ color: canSend ? p.on : p.muted, fontWeight: '600', fontSize: 14 }}>Send</Text>
+            style={{ width: MIN_TARGET, height: MIN_TARGET, borderRadius: MIN_TARGET / 2, alignItems: 'center', justifyContent: 'center', backgroundColor: canSend ? p.accent : p.surf2 }}>
+            <Text style={{ color: canSend ? p.on : p.muted, fontWeight: '700', fontSize: 20 }}>{sending ? '…' : '↑'}</Text>
           </Pressable>
         </View>
         {bytes >= COUNTER_FROM && (
