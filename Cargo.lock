@@ -983,6 +983,7 @@ dependencies = [
  "p256",
  "qrcode",
  "rcgen",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
