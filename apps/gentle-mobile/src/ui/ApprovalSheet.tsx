@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Pressable, ScrollView, Text, View, useWindowDimensions } from 'react-native'
-import { CANT_VERIFY, scopeOf, type Responder } from '../approval-respond'
+import { CANT_VERIFY, WAITING_FOR_MAC, scopeOf, type Responder } from '../approval-respond'
 import type { Decision } from '../phone-request'
 import type { MacRow } from '../reconnect-manager'
 import { backStack } from './back'
@@ -23,10 +23,13 @@ export function ApprovalSheet({ p, mac, sessionId, approvals, responder, onNote 
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set())
   const [, rerender] = useState(0)
   const [note, setNote] = useState<string | null>(null)
+  const [waiting, setWaiting] = useState(false)
   const scope = scopeOf(mac.conn, sessionId)
   const busy = responder.busy(scope)
   useEffect(() => responder.subscribe(scope, event => {
     if (event.kind === 'busy') return rerender(n => n + 1)
+    if (event.kind === 'waiting') return setWaiting(true)
+    setWaiting(false)
     const { requestId, outcome } = event
     if (outcome.close) {
       setDismissed(before => new Set(before).add(requestId))
@@ -109,7 +112,7 @@ export function ApprovalSheet({ p, mac, sessionId, approvals, responder, onNote 
               </ScrollView>
             )}
             <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12.5, textAlign: 'center' }}>
-              {busy ? 'Waiting for your fingerprint or PIN…' : note ?? 'Fingerprint, or your PIN as backup.'}
+              {busy ? (waiting ? WAITING_FOR_MAC : 'Waiting for your fingerprint or PIN…') : note ?? 'Fingerprint, or your PIN as backup.'}
             </Text>
           </>
         )}
