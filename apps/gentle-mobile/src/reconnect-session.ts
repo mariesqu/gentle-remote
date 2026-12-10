@@ -59,21 +59,25 @@ async function firstPin(head: NonNullable<PairedRecord['head']>, call: ReturnTyp
 }
 
 // The pin step: verify (and store) the head, or ask for the head record when there is nothing to bind to.
+// A reconnect that was stopped (Forget, or the dial deadline) writes nothing more.
+const notAborted = (signal?: AbortSignal) => { if (signal?.aborted) throw new Error('aborted') }
+
 async function pinStep(
-  record: Pick<PairedRecord, 'conn' | 'head'>, call: ReturnType<typeof asCall>,
+  record: Pick<PairedRecord, 'conn' | 'head'>, call: ReturnType<typeof asCall>, signal?: AbortSignal,
 ): Promise<{ head: SessionHead; pinned: 'first' | 'advanced' | 'kept' } | Extract<SessionResult, { kind: 'needs_confirmation' | 'trust_list_changed' }>> {
   const alias = record.conn!
   const stored = await loadPin(alias)
   if (stored) {
     const next = await verifyExtension(stored, call)
     const advanced = next.counter > stored.counter
-    if (advanced) await savePin(alias, next)
+    if (advanced) { notAborted(signal); await savePin(alias, next) }
     return { head: headOf(next), pinned: advanced ? 'advanced' : 'kept' }
   }
   if (!record.head) return needsConfirmation(call)
   // A stored head that cannot be a head never gets better by retrying: the phone must pair again.
   if (!validHead(record.head)) return { kind: 'trust_list_changed', code: 'StoredHeadCorrupt' }
   const next = await firstPin(record.head, call)
+  notAborted(signal)
   await savePin(alias, next)
   return { head: headOf(next), pinned: 'first' }
 }
@@ -93,11 +97,12 @@ async function needsConfirmation(call: ReturnType<typeof asCall>): Promise<Extra
 // Pin first, then promote: both are idempotent, so a crash between them is repaired by the next reconnect
 // (which verifies a zero-length extension and promotes).
 async function check(
-  record: Pick<PairedRecord, 'conn' | 'head'>, state: PairedRecord['state'], conn: Reconnected,
+  record: Pick<PairedRecord, 'conn' | 'head'>, state: PairedRecord['state'], conn: Reconnected, signal?: AbortSignal,
 ): Promise<Omit<Extract<SessionResult, { kind: 'ready' }>, 'conn'> | Exclude<SessionResult, { kind: 'ready' } | { kind: 'revoked' }>> {
-  const step = await pinStep(record, asCall(conn))
+  const step = await pinStep(record, asCall(conn), signal)
   if ('kind' in step) return step
   const promoted = state === 'unconfirmed'
+  if (promoted) notAborted(signal)
   if (promoted) await updateRecord(record.conn!, { state: 'activated' })
   return { kind: 'ready', ...step, promoted }
 }
@@ -148,7 +153,7 @@ export async function reconnectSession(
       return { kind: 'revoked', message: REVOKED_MESSAGE }
     }
     let outcome: Awaited<ReturnType<typeof check>>
-    try { outcome = await check(record, state, conn) } catch (error) {
+    try { outcome = await check(record, state, conn, rest.signal) } catch (error) {
       conn.close()
       if (error instanceof Refusal) {
         return error.code === 'HeadChanged' ? { kind: 'retry', why: 'head_changed' } : { kind: 'trust_list_changed', code: error.code }

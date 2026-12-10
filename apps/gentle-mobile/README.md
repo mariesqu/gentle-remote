@@ -75,6 +75,8 @@ Limits, checked on the phone before anything is signed and again by the host: 1 
 
 Phones paired before the reconnect transport (`src/reconnect.ts`) store no host dial data in their paired record and must re-pair to reconnect.
 
+**Forget a Mac.** Each Mac under "Your Macs" on the Inbox has a Forget button; after a confirmation, `forgetPairing` (`src/forget-pairing.ts`) stops its reconnect attempt and deletes what this phone keeps for it: registry pin, relay resume token, last-known session list, its connection key and its approval key, then the paired record. Both keys are per pairing (`gr-conn-…` and `gr-approve-…` are generated for each Mac), so no other Mac loses a key. It never contacts the Mac: to remove the phone from the Mac's registry too, run `gentle-remote revoke` on the Mac.
+
 `reconnectSession` (`src/reconnect-session.ts`) reconnects, pins the Mac's registry head on first use (the head pairing reported) and then verifies every later head extends it, activates an `unconfirmed` record, and marks a record `revoked` (never dialled again until `clearRevoked`) when the host refuses the device proof; a record with no known head returns `needs_confirmation` for `confirmPin`.
 
 `pnpm test` exercises registration over real Orca v2 framing with a fake relay/host and mocked Keystore, including refusal and restart cleanup. It does not establish Android WebSocket interoperability or verify real attestation chains.

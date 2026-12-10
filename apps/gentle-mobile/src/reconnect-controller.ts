@@ -65,8 +65,10 @@ export type ReconnectController = {
   readonly followed: string | null
   /** Idle only: begin dialling. */
   start(): void
-  /** Cancel timers, close the connection and go idle. A dial in flight is closed when it finishes. */
-  stop(): void
+  /** Cancel timers, abort and close the connection and go idle. A dial in flight is aborted, and closed when it
+   * finishes; the promise resolves once that dial has settled (immediately when none is in flight), so the
+   * caller knows nothing more of this controller will touch storage. */
+  stop(): Promise<void>
   /** `AppState` value: 'active' or 'background' (anything else is ignored). */
   appState(value: string): void
   /** Follow one session (null: none). Applied now when ready, and again after every reconnect. */
@@ -90,6 +92,8 @@ type Attempt = {
   cancelDeadline?: () => void
   /** Aborted when the dial deadline passes, so the transport closes the socket instead of leaving it running. */
   abort: AbortController
+  /** Settles when `deps.reconnect` has returned or thrown (never rejects). */
+  dialDone?: Promise<void>
 }
 
 // Only fixed words reach the log: an error's own text could carry anything.
@@ -179,12 +183,14 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
   async function run(a: Attempt) {
     let result: SessionResult
     try {
-      result = await deps.reconnect(deps.record, {
+      const call = deps.reconnect(deps.record, {
         signal: a.abort.signal,
         // A close while the dial is still running is that dial's own failure, not a second event.
         onClose: reason => { if (active(a) && !a.dialing) drop(a, reason) },
         onPush: frame => { if (active(a)) deps.onEvent?.({ type: 'push', gen: a.gen, frame }) },
       })
+      a.dialDone = call.then(() => {}, () => {})
+      result = await call
     } catch (error) {
       a.dialing = false
       a.cancelDeadline?.()
@@ -350,8 +356,10 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     stop() {
       gen++
       clearTimer()
-      if (live) { live.done = true; live.cancelDeadline?.(); live.conn?.close(); live = null }
+      const stopped = live
+      if (stopped) { stopped.done = true; stopped.cancelDeadline?.(); stopped.abort.abort(); stopped.conn?.close(); live = null }
       setState({ kind: 'idle' })
+      return stopped?.dialDone ?? Promise.resolve()
     },
     appState,
     follow,
