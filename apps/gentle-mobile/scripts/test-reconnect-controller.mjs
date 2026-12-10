@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, test, mock } from 'node:test'
+import './mobile-test-hooks.mjs' // resolves the extension-less imports between the sources
 
-const { createReconnectController } = await import('../src/reconnect-controller.ts')
+const { createReconnectController, DIAL_DEADLINE_MS } = await import('../src/reconnect-controller.ts')
+const { emitNativeTick } = await import('../src/native-timers.ts')
 
 const ALIAS = 'gr-conn-' + '1'.repeat(32)
 const RECORD = { conn: ALIAS, state: 'activated' }
@@ -68,6 +70,7 @@ function rig(overrides = {}) {
     ...overrides,
   }
   r.c = createReconnectController(r.deps)
+  rigs.push(r)
   r.logs = () => r.events.filter(e => e.type === 'log').map(e => e.message)
   r.resets = () => r.events.filter(e => e.type === 'reset')
   r.delays = () => r.states.filter(s => s.kind === 'backoff').map(s => s.delayMs)
@@ -80,7 +83,13 @@ function deferred() {
 }
 
 beforeEach(() => mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 }))
-afterEach(() => mock.timers.reset())
+// Stop every controller first: its pending timers live in the shared native-timers registry, and a native
+// tick in a later test would otherwise fire them and clear unrelated mock timers by id.
+afterEach(() => {
+  for (const r of rigs.splice(0)) r.c.stop()
+  mock.timers.reset()
+})
+const rigs = []
 
 test('ready: resets, lists the sessions and logs the authenticated line with the lock state', async () => {
   const r = rig()
@@ -373,7 +382,7 @@ test('only one dial is in flight; triggers while connecting are ignored', async 
   r.c.start()
   r.c.start()
   await settle()
-  r.c.appState('background'); await advance(60_000); r.c.appState('active')
+  r.c.appState('background'); await advance(30_000); r.c.appState('active')
   await settle()
   assert.equal(r.calls.length, 1)
   assert.equal(r.c.state.kind, 'connecting')
@@ -648,4 +657,86 @@ test('the dial receives the paired record it was created with', async () => {
   r.c.start()
   await settle()
   assert.equal(r.calls[0].record, RECORD)
+})
+
+// The phone locked: React Native's JS timers never fire, but the clock moves and the foreground service
+// sends native ticks. `frozen` replaces the (mocked) global setTimeout with one that never fires.
+async function frozen(body) {
+  const timers = globalThis.setTimeout
+  globalThis.setTimeout = () => 0
+  try { await body() } finally { globalThis.setTimeout = timers }
+}
+const tickAfter = async ms => { mock.timers.tick(ms); emitNativeTick(); await settle() }
+
+test('locked: with the JS timers frozen, native ticks run the backoff and dial again', async () => {
+  await frozen(async () => {
+    const r = rig()
+    r.script.push(thrown('timeout'), thrown('timeout'), ready(makeConn()))
+    r.c.start()
+    await settle()
+    assert.equal(r.c.state.kind, 'backoff')
+    await tickAfter(999)
+    assert.equal(r.calls.length, 1, 'not due yet')
+    await tickAfter(1)
+    assert.equal(r.calls.length, 2)
+    await tickAfter(2000)
+    assert.equal(r.calls.length, 3)
+    assert.equal(r.c.state.kind, 'ready')
+    assert.deepEqual(r.logs().filter(m => m.startsWith('reconnect: dial attempt=')),
+      ['reconnect: dial attempt=1', 'reconnect: dial attempt=2', 'reconnect: dial attempt=3'])
+  })
+})
+
+test('a dial that never settles ends at the overall deadline and backs off', async () => {
+  const r = rig()
+  const hung = deferred()
+  r.script.push(() => hung.promise, ready(makeConn()))
+  r.c.start()
+  await settle()
+  await advance(DIAL_DEADLINE_MS - 1)
+  assert.equal(r.c.state.kind, 'connecting')
+  await advance(1)
+  assert.equal(r.c.state.kind, 'backoff')
+  assert.ok(r.logs().includes('reconnect: dial failed (timeout)'))
+  await advance(1000)
+  assert.equal(r.calls.length, 2)
+  assert.equal(r.c.state.kind, 'ready')
+})
+
+test('locked: the overall dial deadline also holds on native ticks alone', async () => {
+  await frozen(async () => {
+    const r = rig()
+    r.script.push(() => new Promise(() => {}), ready(makeConn()))
+    r.c.start()
+    await settle()
+    await tickAfter(DIAL_DEADLINE_MS)
+    assert.equal(r.c.state.kind, 'backoff')
+    await tickAfter(1000)
+    assert.equal(r.calls.length, 2)
+  })
+})
+
+test('a connection that arrives after the dial deadline is closed and ignored', async () => {
+  const r = rig()
+  const late = deferred()
+  const conn = makeConn()
+  r.script.push(() => late.promise, ready(makeConn()))
+  r.c.start()
+  await settle()
+  await advance(DIAL_DEADLINE_MS)
+  late.resolve(ready(conn))
+  await settle()
+  assert.equal(conn.closes, 1)
+  assert.equal(conn.lists, 0)
+  assert.equal(r.c.state.kind, 'backoff')
+})
+
+test('a dial that finishes in time clears its deadline', async () => {
+  const r = rig()
+  r.script.push(ready(makeConn()))
+  r.c.start()
+  await settle()
+  await advance(DIAL_DEADLINE_MS * 2)
+  assert.equal(r.c.state.kind, 'ready')
+  assert.equal(r.calls.length, 1)
 })
