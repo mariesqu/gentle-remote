@@ -45,7 +45,7 @@ src=$(cd -- "$(dirname -- "$0")" && pwd -P)
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 mkdir -p "$root/bin" "$root/checkout/deploy/relay-docker"
-cp "$src/"{compose.yaml,deploy.sh,issuer-entrypoint.sh,relay-settings.example,*Dockerfile,*Dockerfile.dockerignore} "$root/checkout/deploy/relay-docker/"
+cp "$src/"{compose.yaml,compose.mint.yaml,deploy.sh,issuer-entrypoint.sh,relay-settings.example,*Dockerfile,*Dockerfile.dockerignore} "$root/checkout/deploy/relay-docker/"
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 git init -q "$root/checkout"
 cp "$0" "$root/bin/stub"
@@ -89,6 +89,103 @@ if [[ $(<"$root/activation/.relay.release.lock") == sentinel ]]; then report pas
 : >"$calls"
 TEST_HOST=other.example.invalid run deploy
 if [[ $rc == 1 ]] && grep -q 'Deployment settings changed' "$root/err" && ! grep -Eq ' build$| up -d |^dns$' "$calls"; then report pass 'reject changed host before deploy'; else report fail 'reject changed host before deploy'; fi
+
+# Minting is an opt-in override: default mode never publishes the issuer.
+# The stub cannot render a Compose merge, so the issuer service is read from exactly the files that
+# deploy.sh passed to `config`, in order (what Compose would merge), not from the source tree.
+rendered_issuer() {
+    local words i
+    read -r -a words <<<"$(grep ' config --format json$' "$calls" | head -1)"
+    for ((i = 0; i < ${#words[@]}; i++)); do
+        if [[ ${words[i]} == -f ]]; then awk '/^  issuer:/ {f=1; next} /^  [a-z]/ {f=0} f' "${words[i + 1]}"; fi
+    done
+}
+# name, settings line ('-' removes it), expected: on | off | fail
+mint_case() {
+    local issuer
+    setup "mint-$1" 0700
+    awk -v l="$2" '/^ISSUER_MINT_ENABLED=/ { if (l != "-") printf "%s\n", l; next } { print }' relay-settings.example >"$settings"
+    run deploy
+    issuer=$(rendered_issuer)
+    case $3 in
+        on) [[ $rc == 0 ]] && grep -q ' -f compose.yaml -f compose.mint.yaml config --format json$' "$calls" &&
+            [[ $(grep -c '^    networks:' <<<"$issuer") == 2 ]] && grep -Fq 'networks: [private, traefik]' <<<"$issuer" &&
+            grep -Fq -- '-mint.rule=Host(' <<<"$issuer" &&
+            grep -Fq -- '-mint.middlewares=${ROUTER_PREFIX:-gentle-relay}-mint-inflight,${ROUTER_PREFIX:-gentle-relay}-mint-rate"' <<<"$issuer" &&
+            grep -Fq -- '-mint-inflight.inflightreq.amount=10"' <<<"$issuer" &&
+            grep -Fq -- '-mint-rate.ratelimit.average=10"' <<<"$issuer" &&
+            grep -Fq -- '-mint-rate.ratelimit.burst=20"' <<<"$issuer" ;;
+        off) [[ $rc == 0 ]] && ! grep -q 'compose.mint.yaml' "$calls" &&
+            [[ $(grep '^    networks:' <<<"$issuer") == '    networks: [private]' ]] &&
+            ! grep -q 'traefik.http' <<<"$issuer" && grep -Fq 'traefik.enable=false' <<<"$issuer" ;;
+        fail) [[ $rc == 1 && ! -s $calls ]] && grep -q 'ISSUER_MINT_ENABLED must be exactly true or false' "$root/err" ;;
+    esac && report pass "minting $1" || report fail "minting $1 (exit $rc)"
+}
+mint_case default-false ISSUER_MINT_ENABLED=false off
+mint_case absent - off
+mint_case plain ISSUER_MINT_ENABLED=true on
+mint_case quoted 'ISSUER_MINT_ENABLED="true"  # note' on
+mint_case single-quoted "ISSUER_MINT_ENABLED='true'" on
+mint_case crlf $'ISSUER_MINT_ENABLED=true\r' on
+mint_case spaced 'ISSUER_MINT_ENABLED = true # note' on
+mint_case quoted-false 'ISSUER_MINT_ENABLED="false"' off
+mint_case hash-no-space 'ISSUER_MINT_ENABLED=true#x' fail
+mint_case hash-after-space 'ISSUER_MINT_ENABLED=true # c' on
+mint_case hash-tab $'ISSUER_MINT_ENABLED=true\t# c' on
+mint_case spaces-around-equals 'ISSUER_MINT_ENABLED  =  false  # c' off
+mint_case capitalised ISSUER_MINT_ENABLED=True fail
+mint_case yes ISSUER_MINT_ENABLED=yes fail
+mint_case empty ISSUER_MINT_ENABLED= fail
+rules=$(grep -h 'traefik.http.routers.*\.rule=' "$src/compose.yaml" "$src/compose.mint.yaml")
+mint_rules=$(grep -c 'issuer/mint' <<<"$rules" || true)
+if ! grep -qi jwks <<<"$rules" && [[ $mint_rules == 1 ]]; then report pass 'no Traefik rule routes jwks and one rule routes the mint path'
+else report fail 'no Traefik rule routes jwks and one rule routes the mint path'; fi
+if grep -Fq 'Host(`${RELAY_HOST:?set RELAY_HOST}`) && Path(`/v1/issuer/mint`)' "$src/compose.mint.yaml" && grep -q 'loadbalancer.server.port=18081' "$src/compose.mint.yaml"; then
+    report pass 'mint router matches the host and the exact path on port 18081'
+else report fail 'mint router matches the host and the exact path on port 18081'; fi
+
+# The switch is part of the release identity: flipping it with identical files must switch releases.
+set_mint() { awk -v l="ISSUER_MINT_ENABLED=$1" '/^ISSUER_MINT_ENABLED=/ {print l; next} {print}' relay-settings.example >"$settings"; }
+activated() { grep -q ' up -d ' "$calls"; }
+setup flip-on 0700
+set_mint false
+run deploy
+[[ $rc == 0 ]] || { echo 'Failed to deploy the disabled release'; exit 1; }
+: >"$calls"
+run deploy
+if [[ $rc == 0 ]] && ! activated && ! grep -q ' build$' "$calls"; then report pass 'unchanged mint switch is a no-op'; else report fail 'unchanged mint switch is a no-op'; fi
+set_mint true
+: >"$calls"
+run deploy
+if [[ $rc == 0 ]] && activated && grep -q ' -f compose.yaml -f compose.mint.yaml config --format json$' "$calls" &&
+    grep -q ' -f compose.yaml -f compose.mint.yaml build$' "$calls" && grep -q -- '-mint.rule=' <<<"$(rendered_issuer)"; then
+    report pass 'false to true activates a release with the override'
+else report fail "false to true activates a release with the override (exit $rc)"; fi
+: >"$calls"
+run deploy
+if [[ $rc == 0 ]] && ! activated; then report pass 'enabled and unchanged is a no-op'; else report fail 'enabled and unchanged is a no-op'; fi
+set_mint false
+: >"$calls"
+run deploy
+if [[ $rc == 0 ]] && activated && ! grep -q 'compose.mint.yaml' "$calls" && ! grep -q -- '-mint.rule=' <<<"$(rendered_issuer)"; then
+    report pass 'true to false activates a release without the override or the route'
+else report fail "true to false activates a release without the override or the route (exit $rc)"; fi
+
+setup flip-rollback 0700
+set_mint false
+run deploy
+[[ $rc == 0 ]] || { echo 'Failed to deploy the disabled release'; exit 1; }
+disabled_up=$(grep '^up interval=' "$calls" | tail -1)
+disabled_tag=${disabled_up##*:}
+set_mint true
+run deploy
+[[ $rc == 0 ]] || { echo 'Failed to deploy the enabled release'; exit 1; }
+: >"$calls"
+run rollback
+read -r _ rolled_to _ <"$root/flip-rollback/.relay.release"
+if [[ $rc == 0 && $rolled_to == "$disabled_tag" ]] && grep -Fxq "$disabled_up" "$calls" && ! grep -q 'compose.mint.yaml' "$calls"; then
+    report pass 'rollback after enabling returns to the disabled release'
+else report fail "rollback after enabling returns to the disabled release (exit $rc)"; fi
 
 setup recovery 0700
 TEST_UP_STATUS=12 run deploy

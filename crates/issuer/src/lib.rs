@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub use enrol::{EnrolCache, EnrolStatus, Enrolment, MAX_ENROL_FILE_BYTES};
-pub use server::{DRAIN_TIMEOUT, serve, serve_with_drain};
+pub use server::{DRAIN_TIMEOUT, LogSink, serve, serve_with_drain, serve_with_mint};
 pub use store::{KeyStore, Rotation};
 
 /// `aud` claim the pinned relay requires.

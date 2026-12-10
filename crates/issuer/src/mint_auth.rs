@@ -10,6 +10,7 @@
 //! them to a static 401, 429 or 500 and never says why.
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroUsize,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -37,6 +38,15 @@ pub const NONCE_PER_KEY_CAP: usize =
     2 * (HOST_BURST as usize + (NONCE_TTL_SECS / HOST_REFILL_SECS) as usize + 1);
 pub const NONCE_MIN_BYTES: usize = 16;
 pub const NONCE_MAX_BYTES: usize = 32;
+/// Mint requests handled at once (blocking work included); more are refused with a 429 before any
+/// parsing, so an unauthenticated flood cannot pile up in the blocking pool.
+pub const MAX_IN_FLIGHT_MINTS: NonZeroUsize = NonZeroUsize::new(32).expect("32 is not zero");
+/// What the caller logs, throttled, when it refuses for [`MAX_IN_FLIGHT_MINTS`]. Static.
+pub const BUSY_LOG: &str = "mint busy; refusing";
+/// `Retry-After` for a full nonce cache. The cache only drains after [`NONCE_TTL_SECS`], but a host
+/// that backs off that long would miss its token refresh margin (tokens last 300 s); a short wait
+/// just earns another cheap 429 until room returns.
+pub const CACHE_FULL_RETRY_AFTER_SECS: u64 = 30;
 /// Requests with a larger body are refused (413) before any of this runs.
 pub const MAX_BODY_BYTES: usize = 1024;
 /// Per host: a burst of 6, then one mint per 10 s.
@@ -52,13 +62,28 @@ const MAX_KEYID_LEN: usize = 64;
 pub enum MintError {
     /// 401: malformed, unknown key, revoked, stale, replayed or wrongly signed.
     Unauthorized,
-    /// 429: a rate limit was hit.
+    /// 429: the host's own bucket is empty.
     RateLimited,
+    /// 429: the global bucket (all hosts) is empty.
+    GlobalLimited,
     /// 429 as well, but the nonce cache (or one key's share) is full: the caller logs
     /// [`CACHE_FULL_LOG`], throttled, because it means a flood or a stuck wall clock.
     CacheFull,
     /// 500: stored data is unusable. The caller logs the cause itself.
     Internal,
+}
+
+impl MintError {
+    /// Seconds a 429 tells the caller to wait: when what refused it can next have room. `None` for
+    /// errors that are not a limit.
+    pub fn retry_after_secs(self) -> Option<u64> {
+        match self {
+            Self::RateLimited => Some(HOST_REFILL_SECS),
+            Self::GlobalLimited => Some(GLOBAL_REFILL_SECS),
+            Self::CacheFull => Some(CACHE_FULL_RETRY_AFTER_SECS),
+            Self::Unauthorized | Self::Internal => None,
+        }
+    }
 }
 
 /// `base64url(SHA-256(SEC1 uncompressed point))`: names a host credential key.
@@ -380,8 +405,11 @@ impl RateLimiter {
             .or_insert_with(|| Bucket::new(HOST_BURST, HOST_REFILL_SECS, now));
         bucket.refill(now);
         global.refill(now);
-        if bucket.tokens == 0 || global.tokens == 0 {
+        if bucket.tokens == 0 {
             return Err(MintError::RateLimited);
+        }
+        if global.tokens == 0 {
+            return Err(MintError::GlobalLimited);
         }
         bucket.tokens -= 1;
         global.tokens -= 1;
