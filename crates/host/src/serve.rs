@@ -161,6 +161,10 @@ impl Event {
             Self::WriteStalled => "Phone connection closed: write timed out".into(),
             Self::ReloadFailed => "Registry reload failed; all phones refused".into(),
             Self::ReloadRecovered => "Registry reload recovered".into(),
+            // Written, but unconfirmed: the phone was told `accepted`.
+            Self::Inbox(Failure::FeedSilent) => {
+                format!("Prompt not confirmed: {}", Failure::FeedSilent.name())
+            }
             Self::Inbox(class) => format!("Prompt not delivered: {}", class.name()),
             Self::Approval(class) => format!("Approval not delivered: {}", class.name()),
             Self::SessionDir(status) => match status {
