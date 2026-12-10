@@ -1,4 +1,4 @@
-//! Wire types of the gentle-remote-bridge local channel (EPIC-1 M1, read-only).
+//! Wire types of the gentle-remote-bridge local channel (EPIC-1 M1 stream, T41 signed approvals).
 //!
 //! Newline-delimited JSON, one frame per line, over a per-session unix socket. The bridge
 //! (`packages/gentle-remote-bridge`) writes [`Frame`]s and reads [`Command`]s. Both sides are
@@ -19,6 +19,8 @@ pub enum Frame {
     Replay(Replay),
     Gap(Gap),
     Error(ErrorFrame),
+    /// The answer to a `permission_respond` command.
+    PermissionResult(PermissionResult),
 }
 
 /// Deserializes an informational field leniently: a value of the wrong type is `None`, so a
@@ -103,7 +105,48 @@ pub struct ErrorFrame {
     pub message: String,
 }
 
-/// Client to bridge. M1 has no command that changes the session; the bridge refuses any other.
+/// The bridge's verdict on a `permission_respond` command (PROTOCOL.md, Signed phone requests).
+/// A status this version does not know reads as [`PermissionStatus::Unknown`], so a newer bridge
+/// never makes the frame unreadable; a client treats it as a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionStatus {
+    Resolved,
+    AlreadyResolved,
+    Conflict,
+    Expired,
+    Invalid,
+    Unauthorized,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionResult {
+    pub id: String,
+    pub status: PermissionStatus,
+}
+
+/// The signed `permission.respond` fields exactly as the phone sent them. `host_nonce` and
+/// `digest` are lowercase hex and `sig` is canonical Base64 of the DER signature; this crate
+/// carries them undecoded and the bridge verifies them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRespondRequest {
+    pub session_id: String,
+    pub epoch: String,
+    pub revision: u64,
+    pub request_id: String,
+    pub host_nonce: String,
+    pub digest: String,
+    pub decision: String,
+    pub expires: u64,
+    pub idem: String,
+    pub sig: String,
+}
+
+/// Client to bridge. The bridge refuses any command it does not know. `permission_respond`
+/// carries a signed phone response; the host has only pre-filtered it, and the bridge verifies
+/// it again before it answers the session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
@@ -115,5 +158,11 @@ pub enum Command {
         after: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<String>,
+    },
+    PermissionRespond {
+        id: String,
+        /// Lowercase hex SHA-256 of the 65-byte SEC1 approval key of the signing device.
+        device_fingerprint: String,
+        request: PermissionRespondRequest,
     },
 }

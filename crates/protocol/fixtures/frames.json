@@ -59,6 +59,47 @@
     "code": "invalid",
     "message": "not json"
   },
+  "event_approval": {
+    "type": "event",
+    "epoch": "00112233445566aa",
+    "rev": 12,
+    "kind": "approval",
+    "data": {
+      "request_id": "req-tool-1",
+      "type": "tool",
+      "tool": "bash",
+      "title": "Run command",
+      "message": "ls -la",
+      "digest": "fe95a0cc26830d58e95d85c4acd7fae9f2be7c497277e3ef512663c66356b105",
+      "host_nonce": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+      "expires": 1800000120
+    }
+  },
+  "event_approval_close": {
+    "type": "event",
+    "epoch": "00112233445566aa",
+    "rev": 13,
+    "kind": "approval_close",
+    "data": { "request_id": "req-tool-1", "reason": "resolved_remotely" }
+  },
+  "permission_result": { "type": "permission_result", "id": "c5", "status": "resolved" },
+  "command_permission_respond": {
+    "cmd": "permission_respond",
+    "id": "c5",
+    "device_fingerprint": "1111111111111111111111111111111111111111111111111111111111111111",
+    "request": {
+      "session_id": "session-1",
+      "epoch": "00112233445566aa",
+      "revision": 12,
+      "request_id": "req-tool-1",
+      "host_nonce": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+      "digest": "fe95a0cc26830d58e95d85c4acd7fae9f2be7c497277e3ef512663c66356b105",
+      "decision": "allow_once",
+      "expires": 1800000120,
+      "idem": "idem-respond-00001",
+      "sig": "MAYCAQECAQE="
+    }
+  },
   "command_hello": { "cmd": "hello", "id": "c1" },
   "command_replay": { "cmd": "replay", "id": "c2", "after": 5, "epoch": "00112233445566aa" }
 }
