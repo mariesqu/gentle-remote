@@ -73,7 +73,7 @@ const result = value => ({ result: value })
 const info = { versions: ['serve-provisional-1'], features: ['session.list', 'session.subscribe'], head: { counter: 3, digest: 'ab'.repeat(32) } }
 
 /** A relay plus host. `respond(request, index)` returns the sealed frames to send back, in order. */
-function fixture({ kind = 'resume', trust = phoneKey, respond = () => [], hello, authReply, burst = false } = {}) {
+function fixture({ kind = 'resume', trust = phoneKey, respond = () => [], hello, helloCode, authReply, burst = false } = {}) {
   let step = 0, inCount = 0n, outCount = 0n, keys, closes = 0, dials = 0, outstanding = 0, proven = false
   const requests = []
   const emit = data => queueMicrotask(() => socket.onmessage?.({ data }))
@@ -106,6 +106,7 @@ function fixture({ kind = 'resume', trust = phoneKey, respond = () => [], hello,
         assert.deepEqual(JSON.parse(frame), { type: 'relay-auth', v: 1, mode: 'connect', credential: TOKEN })
         if (hello === 'hangup') return queueMicrotask(() => socket.onclose?.({ code: 1006 }))
         if (hello === 'silent') return
+        if (helloCode !== undefined) return emit(JSON.stringify({ type: 'relay-hello', ok: false, code: helloCode }))
         const reply = { type: 'relay-hello', ok: true, credentialKind: kind, leaseExpiresAt: Date.now() + 60_000 }
         if (kind === 'resume') Object.assign(reply, { acceptedCredentialVersion: 1, acceptedAs: 'current', resumeExpiresAt: reply.leaseExpiresAt })
         emit(JSON.stringify(reply))
@@ -253,6 +254,24 @@ test('refuses a relay hello of the wrong credential kind', async () => {
   assert.equal(f.steps(), 1)
   assert.equal(f.closes(), 1)
 })
+
+test('relay hello 4401 is relay_refused: the credential is bad', async () => {
+  arrange()
+  const f = fixture({ helloCode: 4401 })
+  await assert.rejects(connect(paired, f.options()), error => error instanceof ReconnectError
+    && error.code === 'relay_refused' && error.detail === '4401')
+  assert.equal(f.closes(), 1)
+})
+
+for (const code of [4404, 4408, 4409, 4429, 4503]) {
+  test(`relay hello ${code} is host_offline with the code in detail, never relay_refused`, async () => {
+    arrange()
+    const f = fixture({ helloCode: code })
+    await assert.rejects(connect(paired, f.options()), error => error instanceof ReconnectError
+      && error.code === 'host_offline' && error.detail === String(code))
+    assert.equal(f.closes(), 1)
+  })
+}
 
 test('a relay that hangs up after relay-auth is a closed error', async () => {
   arrange()
