@@ -754,6 +754,45 @@ test('refreshSessions lists again while ready', async () => {
   assert.equal(idle.c.state.kind, 'idle')
 })
 
+test('prompt: rejects as closed when not ready, and sends through the live connection when ready', async () => {
+  const idle = rig()
+  await assert.rejects(idle.c.prompt({ text: 'x' }), { code: 'closed' })
+  const r = rig()
+  const conn = makeConn()
+  conn.prompt = async params => { conn.prompts = [...(conn.prompts ?? []), params]; return { status: 'accepted' } }
+  r.script.push(ready(conn))
+  await assert.rejects(r.c.prompt({ text: 'early' }), { code: 'closed' }, 'before the dial finishes')
+  r.c.start()
+  await settle()
+  assert.deepEqual(await r.c.prompt({ text: 'x' }), { status: 'accepted' })
+  assert.deepEqual(conn.prompts, [{ text: 'x' }])
+})
+
+test('prompt: a host refusal is logged and the connection stays ready', async () => {
+  const r = rig()
+  const conn = makeConn()
+  conn.prompt = async () => { throw new FakeError('host_error', 'conflict') }
+  r.script.push(ready(conn))
+  r.c.start()
+  await settle()
+  await assert.rejects(r.c.prompt({}), { code: 'host_error', detail: 'conflict' })
+  assert.equal(r.c.state.kind, 'ready')
+  assert.equal(conn.closes, 0)
+  assert.ok(r.logs().some(m => m.includes('prompt refused (conflict)')))
+})
+
+test('prompt: a transport failure drops the connection and rejects', async () => {
+  const r = rig()
+  const conn = makeConn()
+  conn.prompt = async () => { throw new FakeError('closed') }
+  r.script.push(ready(conn), ready(makeConn()))
+  r.c.start()
+  await settle()
+  await assert.rejects(r.c.prompt({}), { code: 'closed' })
+  assert.equal(conn.closes, 1)
+  assert.equal(r.c.state.kind, 'backoff')
+})
+
 test('the dial receives the paired record it was created with', async () => {
   const r = rig()
   r.script.push(thrown('repair_needed'))
