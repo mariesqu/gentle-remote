@@ -2,6 +2,7 @@ import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from
 import { AppState, BackHandler, ScrollView, StatusBar, useColorScheme } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { resyncSession, type Reconnect } from '../reconnect-core'
+import { backStack } from './back'
 import { createFeedStore, type FeedStore } from './feed-store'
 import { emptyFeed } from './feed'
 import { HomeScreen } from './HomeScreen'
@@ -99,7 +100,9 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
   })
 
   useEffect(() => {
+    // The one back listener of the app: an open sheet (or anything else on top) is asked first.
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (backStack.handle()) return true
       if (!canGoBack(stackRef.current)) return false
       dispatch({ type: 'pop' })
       return true
@@ -115,7 +118,8 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
     screen = (
       <SessionScreen key={route.conn + route.sessionId} p={p} mac={mac} sessionId={route.sessionId} now={now}
         feed={feeds?.get(mac.conn, route.sessionId) ?? emptyFeed} onBack={back}
-        onClose={() => feeds?.drop(mac.conn, route.sessionId)} />
+        onClose={() => feeds?.drop(mac.conn, route.sessionId)}
+        onDebugApproval={__DEV__ ? kind => { feeds?.debugApproval(mac.conn, route.sessionId, kind) } : undefined} />
     )
   } else if (route.name === 'debug' && debug) {
     screen = (

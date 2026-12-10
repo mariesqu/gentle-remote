@@ -4,6 +4,46 @@ import './mobile-test-hooks.mjs'
 
 const { light, dark, paletteFor, toneColors, contrast, MIN_TARGET } = await import('../src/ui/theme.ts')
 const { initial, reduce, canGoBack, current, dropMissing } = await import('../src/ui/router.ts')
+const { bottomInset, BASE_BOTTOM, NAV_BAR_CLEARANCE } = await import('../src/ui/theme.ts')
+const { createBackStack } = await import('../src/ui/back.ts')
+
+test('back stack: nothing registered does not handle; the newest interceptor is asked first and a handled press stops there', () => {
+  const back = createBackStack()
+  assert.equal(back.handle(), false)
+  const calls = []
+  const offOld = back.push(() => { calls.push('old'); return true })
+  const offNew = back.push(() => { calls.push('new'); return true })
+  assert.equal(back.handle(), true)
+  assert.deepEqual(calls, ['new'])
+  offNew()
+  assert.equal(back.handle(), true)
+  assert.deepEqual(calls, ['new', 'old'])
+  offOld()
+  assert.equal(back.handle(), false)
+})
+
+test('back stack: an interceptor that declines passes the press on; removing twice is harmless; order is by registration, not by renewal', () => {
+  const back = createBackStack()
+  const calls = []
+  const offA = back.push(() => { calls.push('a'); return true })
+  const offB = back.push(() => { calls.push('b'); return false })
+  assert.equal(back.handle(), true)
+  assert.deepEqual(calls, ['b', 'a'])
+  offB(); offB()
+  assert.equal(back.handle(), true)
+  offA()
+  assert.equal(back.handle(), false)
+})
+
+test('bottom inset: clears the navigation bar when the window is drawn under it, else the plain margin', () => {
+  // Edge to edge: the window is as tall as the screen, so the bar is under the content.
+  assert.equal(bottomInset(2400, 2400), NAV_BAR_CLEARANCE)
+  assert.equal(bottomInset(2400, 2399), NAV_BAR_CLEARANCE)
+  // The window already stops above the bar (a 3-button bar is 48 dp, a gesture bar about 24): no extra clearance.
+  assert.equal(bottomInset(2400, 2352), BASE_BOTTOM)
+  assert.equal(bottomInset(2400, 2376), BASE_BOTTOM)
+  assert.ok(NAV_BAR_CLEARANCE >= 48 && BASE_BOTTOM >= 24)
+})
 
 test('both palettes define the same tokens, as 6-digit colours (line and scrim carry alpha)', () => {
   assert.deepEqual(Object.keys(light).sort(), Object.keys(dark).sort())

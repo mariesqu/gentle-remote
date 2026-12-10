@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import './mobile-test-hooks.mjs'
+
+const { emptyFeed, applyFrame, resetFeed } = await import('../src/ui/feed.ts')
+const { createFeedStore } = await import('../src/ui/feed-store.ts')
+const { parseApproval, pending, endedNote } = await import('../src/ui/approvals.ts')
+const { approvalDigest } = await import('../src/phone-request.ts')
+
+const v = JSON.parse(readFileSync(new URL('../../../docs/vectors/phone-requests.json', import.meta.url)))
+const vec = name => v.valid.find(x => x.content?.request_id === name)
+const tool = vec('req-tool-1')
+const ask = vec('req-ask-1')
+
+const resync = (rev, epoch = 'e1') => ({ event: 'session.resync', session_id: 's1', epoch, revision: rev, snapshot: {} })
+const ev = (rev, kind, data) => ({ event: 'session.event', session_id: 's1', epoch: 'e1', revision: rev, payload: { kind, data } })
+const wire = (vector, extra = {}) => ({
+  request_id: vector.content.request_id, type: vector.content.type, ...(vector.content.tool ? { tool: vector.content.tool } : {}),
+  title: vector.content.title, message: vector.content.message, ...(vector.content.options.length ? { options: vector.content.options } : {}),
+  digest: vector.digest, host_nonce: v.host_nonce, expires: 1800000120, ...extra,
+})
+const run = (...frames) => frames.reduce(applyFrame, emptyFeed)
+
+test('an approval event is kept with its epoch, event revision and verified digest', () => {
+  const s = run(resync(10), ev(11, 'approval', wire(tool)))
+  assert.equal(s.approvals.length, 1)
+  assert.deepEqual(
+    [s.approvals[0].requestId, s.approvals[0].kind, s.approvals[0].tool, s.approvals[0].epoch, s.approvals[0].revision, s.approvals[0].verified],
+    ['req-tool-1', 'tool', 'bash', 'e1', 11, true])
+  assert.equal(s.approvals[0].message, 'rm -rf build/')
+  assert.equal(s.lines.length, 0, 'an approval is not a transcript line')
+})
+
+test('an ask_user approval verifies against its options', () => {
+  const s = run(resync(0), ev(1, 'approval', wire(ask)))
+  assert.deepEqual([s.approvals[0].kind, s.approvals[0].options, s.approvals[0].verified], ['ask_user', ['postgres', 'sqlite', 'none of these'], true])
+})
+
+test('a digest that does not match the displayed fields is kept but not verified', () => {
+  const s = run(resync(0), ev(1, 'approval', wire(tool, { message: 'rm -rf /' })))
+  assert.equal(s.approvals[0].verified, false)
+  const flipped = run(resync(0), ev(1, 'approval', wire(tool, { digest: '0'.repeat(64) })))
+  assert.equal(flipped.approvals[0].verified, false)
+})
+
+test('an event whose shape cannot be a request (kind, tool, options) is unverified, or dropped without an id', () => {
+  const at = { epoch: 'e1', revision: 1 }
+  assert.equal(parseApproval(wire(tool, { type: 'tool', options: ['x'] }), at).verified, false)
+  assert.equal(parseApproval(wire(ask, { type: 'ask_user', options: [] }), at).verified, false)
+  assert.equal(parseApproval(wire(tool, { tool: '' }), at).verified, false)
+  assert.equal(parseApproval(wire(tool, { digest: 'ABC' }), at).verified, false)
+  assert.equal(parseApproval(wire(tool, { host_nonce: 'zz' }), at).verified, false)
+  assert.equal(parseApproval({ ...wire(tool), request_id: '' }, at), null)
+  assert.equal(parseApproval('nope', at), null)
+})
+
+test('odd text is refused: control or format characters, or over the caps', () => {
+  const at = { epoch: 'e1', revision: 1 }
+  const base = { ...wire(tool) }
+  // The digest is made over the odd text so only the phone's own rule can refuse it.
+  const bytesToHex = a => Buffer.from(a).toString('hex')
+  const odd = message => {
+    const data = { ...base, message }
+    data.digest = bytesToHex(approvalDigest({ requestId: data.request_id, kind: 'tool', tool: 'bash', title: data.title, message, options: [] }))
+    return parseApproval(data, at)
+  }
+  assert.equal(odd('ls\n\tok').verified, true)
+  assert.equal(odd('a\u0000b').verified, false)
+  assert.equal(odd('a\u001bb').verified, false)
+  assert.equal(odd('rm ‮-fr').verified, false)
+  assert.equal(odd('a​b').verified, false)
+  assert.equal(odd('a﻿b').verified, false)
+  assert.equal(odd('x'.repeat(8192)).verified, true)
+  assert.equal(odd('x'.repeat(8193)).verified, false)
+  assert.equal(odd('é'.repeat(4097)).verified, false, 'the cap is in UTF-8 bytes')
+})
+
+test('approval_close removes only its request; an unknown id changes nothing', () => {
+  const second = { ...wire(ask) }
+  let s = run(resync(0), ev(1, 'approval', wire(tool)), ev(2, 'approval', second))
+  assert.equal(s.approvals.length, 2)
+  s = applyFrame(s, ev(3, 'approval_close', { request_id: 'nope', reason: 'expired' }))
+  assert.equal(s.approvals.length, 2)
+  s = applyFrame(s, ev(4, 'approval_close', { request_id: 'req-tool-1', reason: 'answered_here' }))
+  assert.deepEqual(s.approvals.map(a => a.requestId), ['req-ask-1'])
+  s = applyFrame(s, ev(5, 'approval_close', { request_id: 'req-ask-1', reason: 'resolved_remotely' }))
+  assert.deepEqual(s.approvals, [])
+})
+
+test('a repeated request id keeps the first event', () => {
+  const s = run(resync(0), ev(1, 'approval', wire(tool)), ev(2, 'approval', wire(tool, { message: 'other' })))
+  assert.equal(s.approvals.length, 1)
+  assert.equal(s.approvals[0].message, 'rm -rf build/')
+})
+
+test('pending hides a request from its expires second on', () => {
+  const s = run(resync(0), ev(1, 'approval', wire(tool)))
+  assert.equal(pending(s.approvals, 1800000120 * 1000 - 1).length, 1)
+  assert.equal(pending(s.approvals, 1800000120 * 1000).length, 0)
+})
+
+test('a resync, a reset, an epoch change and a gap leave no stale approval to answer', () => {
+  const live = run(resync(0), ev(1, 'approval', wire(tool)))
+  assert.equal(applyFrame(live, resync(5)).approvals.length, 0)
+  assert.equal(resetFeed(live).approvals.length, 0)
+  const gap = applyFrame(live, ev(9, 'tool_execution', { phase: 'start', toolName: 'x', toolCallId: 'a' }))
+  assert.equal(gap.needsResync, true)
+  assert.equal(applyFrame(gap, resync(9)).approvals.length, 0)
+})
+
+test('a feed that is not live ignores an approval event', () => {
+  assert.equal(applyFrame(emptyFeed, ev(1, 'approval', wire(tool))).approvals.length, 0)
+})
+
+function bus() {
+  const listeners = new Set()
+  return { subscribe: l => { listeners.add(l); return () => listeners.delete(l) }, push: (conn, frame) => { for (const l of listeners) l(conn, { type: 'push', gen: 1, frame }) } }
+}
+
+test('the store folds approvals per session', () => {
+  const frames = bus()
+  const store = createFeedStore(frames)
+  frames.push('c1', resync(0))
+  frames.push('c1', ev(1, 'approval', wire(tool)))
+  assert.equal(store.get('c1', 's1').approvals.length, 1)
+  assert.equal(store.get('c2', 's1').approvals.length, 0)
+  store.dispose()
+})
+
+test('debug injection exists only when __DEV__ is true, and never moves the revision', () => {
+  const frames = bus()
+  const now = () => 1_800_000_000_000
+  const store = createFeedStore(frames, { now })
+  frames.push('c1', resync(7))
+  const saved = globalThis.__DEV__
+  try {
+    globalThis.__DEV__ = false
+    assert.equal(store.debugApproval('c1', 's1', 'tool'), false)
+    assert.equal(store.get('c1', 's1').approvals.length, 0)
+    delete globalThis.__DEV__
+    assert.equal(store.debugApproval('c1', 's1', 'tool'), false, 'an unset __DEV__ is release')
+    globalThis.__DEV__ = true
+    assert.equal(store.debugApproval('c1', 's1', 'tool'), true)
+    assert.equal(store.debugApproval('c1', 's1', 'ask_user'), true)
+    assert.equal(store.debugApproval('c1', 'other', 'tool'), false, 'only a live feed')
+  } finally { globalThis.__DEV__ = saved }
+  const s = store.get('c1', 's1')
+  assert.deepEqual(s.approvals.map(a => [a.kind, a.verified, a.revision, a.epoch]), [['tool', true, 7, 'e1'], ['ask_user', true, 7, 'e1']])
+  assert.equal(s.approvals[0].expires, 1_800_000_120)
+  assert.equal(s.revision, 7)
+  frames.push('c1', ev(8, 'message', { phase: 'end', role: 'user', text: 'real event still applies' }))
+  assert.equal(store.get('c1', 's1').lines.length, 1)
+  store.dispose()
+})
+
+test('a request that was shown ends with a plain note: expired, or no longer open; none while it is open', () => {
+  const s = run(resync(0), ev(1, 'approval', wire(tool)))
+  const item = s.approvals[0]
+  const before = 1800000120 * 1000 - 1
+  assert.equal(endedNote(item, true, before), null)
+  assert.equal(endedNote(item, true, before + 1), 'This request expired')
+  assert.equal(endedNote(item, false, before + 1), 'This request expired', 'expired wins when both are true')
+  assert.equal(endedNote(item, false, before), 'This request is no longer open.')
+})
