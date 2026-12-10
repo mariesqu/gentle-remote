@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use gentle_remote_attestation::{ExpectedApp, HttpRevocationSource, SystemClock, Verifier};
 use gentle_remote_host::{
     issue_offer,
+    mint_key::{self, Mode},
     pair_session::PairSession,
     pair_transport, revoke,
     serve::Serve,
@@ -122,6 +123,29 @@ enum Command {
         /// New approved-device registry file.
         #[arg(long)]
         registry_file: PathBuf,
+        /// New relay-pass credential: a private key file (0600) that `serve` signs its pass
+        /// requests with. Init prints the public key to enrol on the relay server.
+        #[arg(long)]
+        mint_key_file: PathBuf,
+    },
+    /// Create the relay-pass credential on an install that predates it, or rotate it. Prints
+    /// the public key to enrol on the relay server. Rotation is two steps so the host never
+    /// has no working key: --rotate writes a second key beside the first, and --activate
+    /// moves it over the first once it is enrolled.
+    MintKey {
+        /// The relay-pass credential file (created if absent; never replaced except by
+        /// --activate).
+        #[arg(long)]
+        mint_key_file: PathBuf,
+        /// Existing host identity file; its relay host ID is printed for the enrol command.
+        #[arg(long, required_unless_present = "activate")]
+        identity_file: Option<PathBuf>,
+        /// Write a second credential beside the current one (`<file>.new`).
+        #[arg(long, conflicts_with = "activate")]
+        rotate: bool,
+        /// Move the second credential over the current one, then revoke the old key.
+        #[arg(long)]
+        activate: bool,
     },
 }
 
@@ -399,9 +423,32 @@ async fn run(
             identity_file,
             signer_file,
             registry_file,
+            mint_key_file,
         } => {
             check_init_platform(cfg!(unix) && prompts_supported())?;
-            return run_init(identity_file, signer_file, registry_file, past_commit_point).await;
+            return run_init(
+                identity_file,
+                signer_file,
+                registry_file,
+                mint_key_file,
+                past_commit_point,
+            )
+            .await;
+        }
+        Command::MintKey {
+            mint_key_file,
+            identity_file,
+            rotate,
+            activate,
+        } => {
+            let mode = match (rotate, activate) {
+                (_, true) => Mode::Activate,
+                (true, _) => Mode::Rotate,
+                _ => Mode::Create,
+            };
+            let out = mint_key::run(&mint_key_file, identity_file.as_deref(), mode)?;
+            return write!(io::stdout(), "{out}")
+                .map_err(|_| "the credential was written but could not print the result".into());
         }
         Command::Revoke {
             registry_file,
@@ -536,6 +583,7 @@ async fn run_init(
     identity: PathBuf,
     signer: PathBuf,
     registry: PathBuf,
+    mint_key: PathBuf,
     past_commit_point: &Cell<bool>,
 ) -> Result<(), String> {
     use gentle_remote_host::init::{Control, init_with};
@@ -546,15 +594,31 @@ async fn run_init(
     let (prompt, restore) = pair_terminal::PairTerminalPrompt::new();
     let worker = tokio::task::spawn_blocking({
         let control = control.clone();
-        move || init_with(&identity, &signer, &registry, Box::new(prompt), &control)
+        let mint_key = mint_key.clone();
+        move || {
+            init_with(
+                &identity,
+                &signer,
+                &registry,
+                &mint_key,
+                Box::new(prompt),
+                &control,
+            )
+        }
     });
     let created = supervise(worker, &control, restore, cancellation()).await?;
-    writeln!(
+    write!(
         io::stdout(),
-        "Relay host ID: {}\nRegistry head: {} {}",
+        "Relay host ID: {}\nRegistry head: {} {}\nMint credential: {}\n{}",
         created.relay_host_id,
         created.counter,
-        created.digest_prefix
+        created.digest_prefix,
+        mint_key.display(),
+        mint_key::enrol_lines(
+            &created.mint_pubkey,
+            &created.mint_keyid,
+            &created.relay_host_id
+        )
     )
     .map_err(|_| "init succeeded but could not print the result; the files were kept".into())
 }
@@ -768,6 +832,7 @@ mod init_supervision {
                     &dir.join("id"),
                     &dir.join("signer"),
                     &dir.join("registry"),
+                    &dir.join("mint"),
                     Box::new(Blocked(released, entered)),
                     &control,
                 )
@@ -808,7 +873,13 @@ mod init_supervision {
 }
 
 #[cfg(not(unix))]
-async fn run_init(_: PathBuf, _: PathBuf, _: PathBuf, _: &Cell<bool>) -> Result<(), String> {
+async fn run_init(
+    _: PathBuf,
+    _: PathBuf,
+    _: PathBuf,
+    _: PathBuf,
+    _: &Cell<bool>,
+) -> Result<(), String> {
     check_init_platform(false)
 }
 

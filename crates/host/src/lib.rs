@@ -1,4 +1,6 @@
 pub mod init;
+pub mod mint_client;
+pub mod mint_key;
 mod pair_commit;
 mod pair_resume;
 pub mod pair_session;
