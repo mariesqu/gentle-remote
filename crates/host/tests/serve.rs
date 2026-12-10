@@ -2502,14 +2502,30 @@ async fn a_real_working_session_gets_a_conflict_and_no_inbox_file() {
 
 // ---- T39: the feed's own answer ----
 
+/// The private outbox folders a running feed makes when its session starts.
+fn make_outbox(agent: &std::path::Path) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let outbox = agent.join("desktop/outbox/live-1");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&outbox)
+        .unwrap();
+    for dir in [agent.join("desktop/outbox"), outbox] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 /// A thread that plays the feed: once an action file shows up in the inbox it writes
-/// `result(id, n)` to the outbox, as a private file, unless that gives nothing.
+/// `result(id, text)` to the outbox, as a private file, unless that gives nothing. The answer is
+/// chosen by the prompt's text (each prompt of a test has its own), not by the order of arrival.
 fn fake_feed(
     agent: &std::path::Path,
     count: usize,
-    result: impl Fn(&str, usize) -> Option<Value> + Send + 'static,
+    result: impl Fn(&str, &str) -> Option<Value> + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
+    make_outbox(agent);
     let agent = agent.to_owned();
     let inbox = agent.join("desktop/inbox/live-1");
     let outbox = agent.join("desktop/outbox/live-1");
@@ -2530,17 +2546,12 @@ fn fake_feed(
                     continue;
                 }
                 done.push(id.clone());
-                let Some(body) = result(&id, done.len() - 1) else {
+                let action: Value =
+                    serde_json::from_slice(&std::fs::read(inbox.join(&name)).unwrap()).unwrap();
+                let text = action["args"]["text"].as_str().unwrap().to_owned();
+                let Some(body) = result(&id, &text) else {
                     continue;
                 };
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&outbox)
-                    .unwrap();
-                for dir in [agent.join("desktop/outbox"), outbox.clone()] {
-                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-                }
                 let file = outbox.join(format!("{id}.json"));
                 std::fs::write(&file, format!("{body}\n")).unwrap();
                 std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -2570,10 +2581,10 @@ async fn through_the_real_write_a_refusal_is_final_for_its_idem_and_never_leaks_
     let (agent, inbox, bridge) = live_agent("gt", false);
     // Answers by arrival: a stale refusal; then, for the next action, a refusal that is a minute
     // old (left from some earlier attempt); then a real success.
-    let feed = fake_feed(agent.path(), 3, |id, n| {
-        Some(match n {
-            0 => feed_result(id, Some("stale")),
-            1 => feed_result_aged(id, Some("question_open"), 60),
+    let feed = fake_feed(agent.path(), 3, |id, text| {
+        Some(match text {
+            "first" => feed_result(id, Some("stale")),
+            "second" => feed_result_aged(id, Some("question_open"), 60),
             _ => feed_result(id, None),
         })
     });
@@ -2589,7 +2600,7 @@ async fn through_the_real_write_a_refusal_is_final_for_its_idem_and_never_leaks_
             &vector_key(),
             "live-1",
             ("00112233445566aa", 1),
-            "Run the tests.",
+            ["", "first", "second", "third"][n as usize],
             &format!("idem-prompt-{n:06}"),
         )
     };
@@ -2650,9 +2661,8 @@ async fn a_refusal_from_the_feed_is_mapped_and_said_once_per_class_without_its_t
         (Some("brand_new_code"), json!({"error":"conflict"})),
     ];
     let answers: Vec<Option<&'static str>> = codes.iter().map(|(c, _)| *c).collect();
-    // The feed answers in the order the prompts were written; file names are hashes, so the
-    // fake sorts by arrival, which the one-at-a-time loop below keeps in step.
-    let feed = fake_feed(agent.path(), codes.len(), move |id, n| {
+    let feed = fake_feed(agent.path(), codes.len(), move |id, text| {
+        let n: usize = text.trim_start_matches("prompt ").parse().unwrap();
         Some(feed_result(id, answers[n]))
     });
     let env = Env::with_prompts(Arc::new(BridgePrompts::new(agent.path().to_owned())));
@@ -2665,7 +2675,7 @@ async fn a_refusal_from_the_feed_is_mapped_and_said_once_per_class_without_its_t
             &vector_key(),
             "live-1",
             ("00112233445566aa", 1),
-            "Run the tests.",
+            &format!("prompt {n}"),
             &format!("idem-prompt-{n:06}"),
         );
         assert_eq!(&conn.call(request).await, reply, "{n}");
@@ -2693,6 +2703,8 @@ async fn a_refusal_from_the_feed_is_mapped_and_said_once_per_class_without_its_t
 #[tokio::test]
 async fn a_feed_that_stays_silent_is_accepted_with_one_notice() {
     let (agent, _inbox, bridge) = live_agent("gs", false);
+    // A feed that makes its outbox but never answers: the wait runs to its deadline.
+    make_outbox(agent.path());
     let prompts = BridgePrompts::new(agent.path().to_owned())
         .with_result_deadline(Duration::from_millis(200));
     let env = Env::with_prompts(Arc::new(prompts));
@@ -2710,6 +2722,33 @@ async fn a_feed_that_stays_silent_is_accepted_with_one_notice() {
         );
         assert_eq!(conn.call(request).await, accepted(), "{n}");
     }
+    assert_eq!(prompt_notices(&env), ["Prompt not confirmed: feed_silent"]);
+    drop(bridge);
+}
+
+#[tokio::test]
+async fn a_feed_without_an_outbox_is_accepted_at_once_with_the_silent_notice() {
+    // An older Gentle Shell writes no results, so there is nothing to wait for.
+    let (agent, _inbox, bridge) = live_agent("gu", false);
+    let env = Env::with_prompts(Arc::new(BridgePrompts::new(agent.path().to_owned())));
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let request = signed_prompt(
+        &env,
+        &vector_key(),
+        "live-1",
+        ("00112233445566aa", 1),
+        "Run the tests.",
+        "idem-prompt-000001",
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(conn.call(request).await, accepted());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(prompt_notices(&env), ["Prompt not confirmed: feed_silent"]);
     drop(bridge);
 }
