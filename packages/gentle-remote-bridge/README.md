@@ -1,6 +1,15 @@
-# gentle-remote-bridge (EPIC-1 M1, read-only)
+# gentle-remote-bridge (read-only stream, signed approvals)
 
-Gentle Shell / Pi extension. On `session_start` it opens one private unix socket per session and streams ordered, read-only session events as newline-delimited JSON. It closes on `session_shutdown` and reopens on the next `session_start` with a new epoch. M1 accepts no command that changes a session; M2 (signed commands, approvals) is gated by the [M2 gate](../../spikes/README.md#m2-gate-canonical-definition).
+Gentle Shell / Pi extension. On `session_start` it opens one private unix socket per session and streams ordered session events as newline-delimited JSON. It closes on `session_shutdown` and reopens on the next `session_start` with a new epoch. It accepts no command that changes the session, with one exception: the signed `permission_respond` that answers a pending permission or `ask_user` prompt (T41, below). `prompt`, `steer`, `abort` and `permission.resolve` are refused as `read_only`.
+
+## Signed approvals (T41)
+
+Off unless both environment variables are set in the Gentle Shell process, so nothing is offered and `permission_respond` is `read_only`:
+
+- `GENTLE_REMOTE_REGISTRY_FILE`: the approved-device registry the host signs (the `--registry-file` of `gentle-remote`).
+- `GENTLE_REMOTE_IDENTITY_FILE`: the host identity file (`--identity-file`). The bridge reads only its first 37 bytes, the public key, never the secret.
+
+Both must be this user's regular files, mode 0600. The bridge verifies the signed registry itself (`src/trust.ts`) on every answer, so a revoked phone is refused at once, and trusts no flag from the host. The paths come only from the environment, never from a command. Each session subscribes to Gentle Shell's remote decision hook (`src/approvals.ts`, through the `Symbol.for("gentle-shell.remote-decision-hook.listeners/v1")` registry, so there is no import); an older Gentle Shell without the hook simply never offers anything. Pending decisions go out as `approval` events and end with `approval_close`; the wire, the verification order and the statuses are in [docs/PROTOCOL.md](../../docs/PROTOCOL.md#signed-phone-requests-t39-t41). A request that cannot be shown exactly (too long, odd characters) is left to the Mac terminal. If the registry is rolled back or replaced by another history, approvals stay refused until Gentle Shell restarts. A later `init` step will print the two exports.
 
 ## Handshake (ADR-0018)
 Before any other frame, both ends prove they share a per-session secret ([ADR-0018](../../docs/adr/0018-local-channel-handshake.md), on all three systems):
@@ -19,8 +28,8 @@ Shared test vectors for both implementations: `docs/vectors/local-channel-handsh
 - Directory 0700, socket 0600, both owned by the user and never symlinks. A socket file is replaced only when it is ours and nobody listens on it; a live socket, a regular file or a symlink is refused (a bind or startup failure is reported through `ctx.ui.notify` and `console.error`, and the session keeps running without the bridge).
 
 ## Frames
-Server to client: `hello {epoch, rev, oldest_rev, sessionId, working, question_open, cwd?, title?, lastActivityMs?}` (unsolicited once the ADR-0018 handshake completes, and again for a `hello` command), `event {epoch, rev, kind, data}` (kinds `message`, `tool_execution`, `agent`, `ui_prompt`, `session`), `replay {id, epoch, gap, frames}`, `gap {epoch, rev}` (live frames were dropped for a client that stopped reading), `error {id?, code, message}`.
-Client to server: the three ADR-0018 auth frames first (`auth.init`, then `auth.proof`), then `{cmd:"hello", id}` and `{cmd:"replay", id, after, epoch?}`. Any other command is answered with `read_only` or `unknown_command`; before the handshake completes, anything but the expected auth frame closes the connection.
+Server to client: `hello {epoch, rev, oldest_rev, sessionId, working, question_open, cwd?, title?, lastActivityMs?}` (unsolicited once the ADR-0018 handshake completes, and again for a `hello` command), `event {epoch, rev, kind, data}` (kinds `message`, `tool_execution`, `agent`, `ui_prompt`, `session`, and with approvals on `approval` and `approval_close`), `replay {id, epoch, gap, frames}`, `gap {epoch, rev}` (live frames were dropped for a client that stopped reading), `error {id?, code, message}`.
+Client to server: the three ADR-0018 auth frames first (`auth.init`, then `auth.proof`), then `{cmd:"hello", id}` and `{cmd:"replay", id, after, epoch?}`, and with approvals on `{cmd:"permission_respond", id, device_fingerprint, request}`, answered by a `permission_result {id, status}` frame. Any other command is answered with `read_only` or `unknown_command`; before the handshake completes, anything but the expected auth frame closes the connection.
 
 Bounds: replay ring by bytes (default 2 MiB, max 4 MiB so a replay answer stays under the 8 MiB line cap); per-connection queued bytes (default 1 MiB, then live frames are dropped and a `gap` marker follows once the client drains; a single event is always sent when nothing else is queued); replay answers are bounded separately (twice the ring) so a legitimate replay never disconnects a healthy client, while a peer that keeps requesting replays without reading is still disconnected; 16 clients; commands up to 64 KiB. An event whose data cannot be serialised is sent as `{truncated:true}` and still takes its revision, so revisions stay contiguous.
 
