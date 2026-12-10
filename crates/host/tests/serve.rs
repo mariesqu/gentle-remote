@@ -17,6 +17,7 @@ use gentle_remote_e2ee::{
     Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, Zeroizing,
     derive_session_keys,
 };
+use gentle_remote_host::requests::{BridgePrompts, Pending, Prompts, SessionView};
 use gentle_remote_host::serve::{
     ADMISSION_TIMEOUT, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_HOST_INFO_RECORDS, Serve,
     WRITE_TIMEOUT,
@@ -102,6 +103,18 @@ impl Env {
     }
 
     fn build(sessions: Arc<dyn SessionSource>, feeds: Arc<dyn SessionFeeds>) -> Self {
+        Self::build_with(sessions, feeds, None)
+    }
+
+    fn with_prompts(prompts: Arc<dyn Prompts>) -> Self {
+        Self::build_with(Arc::new(NoSessions), Arc::new(NoFeeds), Some(prompts))
+    }
+
+    fn build_with(
+        sessions: Arc<dyn SessionSource>,
+        feeds: Arc<dyn SessionFeeds>,
+        prompts: Option<Arc<dyn Prompts>>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry");
         let signer = SoftwareSigner::generate();
@@ -109,9 +122,20 @@ impl Env {
         let host = Arc::new(HostIdentity::generate());
         let events = Arc::new(Mutex::new(Vec::new()));
         let log = events.clone();
-        let serve = Serve::open_full(path.clone(), host.clone(), sessions, feeds, move |event| {
+        let on_event = move |event: gentle_remote_host::serve::Event| {
             log.lock().unwrap().push(event.line());
-        })
+        };
+        let serve = match prompts {
+            Some(prompts) => Serve::open_prompts(
+                path.clone(),
+                host.clone(),
+                sessions,
+                feeds,
+                prompts,
+                on_event,
+            ),
+            None => Serve::open_full(path.clone(), host.clone(), sessions, feeds, on_event),
+        }
         .unwrap();
         Self {
             _dir: dir,
@@ -1859,6 +1883,387 @@ async fn a_slow_phone_and_a_chatty_session_reopen_once_per_drain_not_per_event()
     assert_eq!(resyncs, [json!(30)]);
     conn.silent().await;
     assert_eq!(s1.opens().len(), 2);
+}
+
+// ---- T39: signed prompts ----
+
+/// The approval key of the shared vectors: private scalar `07` repeated, the key `docs/vectors`
+/// signs with.
+fn vector_key() -> SigningKey {
+    SigningKey::from_slice(&[7u8; 32]).unwrap()
+}
+
+/// A phone whose registered approval key is the vector key, so a test can sign for it.
+fn signing_phone(seed: u8) -> Phone {
+    let public = vector_key().verifying_key().to_sec1_point(false);
+    Phone {
+        key: connection_keys::signing_key(seed),
+        approval: ApprovalKey::from_sec1(public.as_bytes()).unwrap(),
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A `session.prompt` request for `env`'s host key, signed with `key` at the given epoch and
+/// revision.
+fn signed_prompt(
+    env: &Env,
+    key: &SigningKey,
+    session: &str,
+    (epoch, revision): (&str, u64),
+    text: &str,
+    idem: &str,
+) -> Value {
+    use gentle_remote_phone_request::{PromptFields, prompt_message};
+    use p256::ecdsa::{Signature, signature::Signer};
+    use sha2::{Digest, Sha256};
+    let fingerprint: [u8; 32] = Sha256::digest(env.host.public_key()).into();
+    let expires = now_secs() + 30;
+    let message = prompt_message(&PromptFields {
+        host_fingerprint: &fingerprint,
+        session_id: session,
+        epoch,
+        revision,
+        text,
+        expires,
+        idem,
+    });
+    let sig: Signature = key.sign(&message);
+    json!({"method":"session.prompt","params":{
+        "session_id":session,"epoch":epoch,"revision":revision,"text":text,"idem":idem,
+        "expires":expires,"sig":STANDARD.encode(sig.normalize_s().to_der().as_bytes())}})
+}
+
+/// A prompt for the fake source's session (`epoch-a`, revision 3).
+fn prompt_request(env: &Env, key: &SigningKey, session: &str, text: &str, idem: &str) -> Value {
+    signed_prompt(env, key, session, ("epoch-a", 3), text, idem)
+}
+
+/// A scripted session source: one live session, every prompt written is recorded.
+struct FakePrompts {
+    view: Mutex<Option<SessionView>>,
+    sent: Mutex<Vec<(String, String)>>,
+    views: AtomicUsize,
+    entered: Notify,
+    release: Option<Arc<Notify>>,
+}
+
+impl FakePrompts {
+    fn new(release: Option<Arc<Notify>>) -> Arc<Self> {
+        Arc::new(Self {
+            view: Mutex::new(Some(SessionView {
+                epoch: "epoch-a".into(),
+                revision: 3,
+                working: false,
+                question_open: false,
+            })),
+            sent: Mutex::new(Vec::new()),
+            views: AtomicUsize::new(0),
+            entered: Notify::new(),
+            release,
+        })
+    }
+
+    fn sent(&self) -> Vec<(String, String)> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl Prompts for FakePrompts {
+    fn view(&self, _session_id: &str) -> Pending<'_, Option<SessionView>> {
+        Box::pin(async move {
+            self.views.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+            self.view.lock().unwrap().clone()
+        })
+    }
+
+    fn send(&self, session_id: &str, _action_id: &str, text: &str) -> Pending<'_, bool> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((session_id.to_owned(), text.to_owned()));
+        Box::pin(std::future::ready(true))
+    }
+}
+
+/// A paired, admitted phone with the vector approval key on a host that takes prompts.
+async fn prompter(prompts: &Arc<FakePrompts>) -> (Env, Phone, Conn) {
+    let env = Env::with_prompts(prompts.clone());
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let conn = admitted(&env, &phone).await;
+    (env, phone, conn)
+}
+
+fn accepted() -> Value {
+    json!({"result":{"status":"accepted"}})
+}
+
+#[tokio::test]
+async fn a_signed_prompt_from_a_paired_phone_is_written_once() {
+    let prompts = FakePrompts::new(None);
+    let (env, _phone, mut conn) = prompter(&prompts).await;
+    let request = prompt_request(
+        &env,
+        &vector_key(),
+        "sess-1",
+        "Run the tests, please.",
+        "idem-prompt-000001",
+    );
+    assert_eq!(conn.call(request.clone()).await, accepted());
+    assert_eq!(
+        prompts.sent(),
+        [("sess-1".to_owned(), "Run the tests, please.".to_owned())]
+    );
+    // The same request again is a retry: no second write, and the connection stays open.
+    assert_eq!(
+        conn.call(request).await,
+        json!({"result":{"status":"replayed"}})
+    );
+    assert_eq!(prompts.sent().len(), 1);
+    let next = prompt_request(
+        &env,
+        &vector_key(),
+        "sess-1",
+        "And lint.",
+        "idem-prompt-000002",
+    );
+    assert_eq!(conn.call(next).await, accepted());
+    assert_eq!(prompts.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn a_prompt_signed_with_a_key_that_is_not_the_devices_registered_key_is_refused() {
+    let prompts = FakePrompts::new(None);
+    let env = Env::with_prompts(prompts.clone());
+    // Registered with an unrelated approval key; the signer holds the vector key.
+    let phone = Phone::new(2);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let request = prompt_request(
+        &env,
+        &vector_key(),
+        "sess-1",
+        "hi there",
+        "idem-prompt-000001",
+    );
+    assert_eq!(conn.call(request).await.to_string(), UNAUTHORIZED);
+    assert!(prompts.sent().is_empty());
+    assert_eq!(prompts.views.load(Ordering::SeqCst), 0);
+    // Still served.
+    assert_eq!(
+        conn.call(json!({"method":"host.info"})).await["result"]["versions"],
+        json!(["serve-provisional-1"])
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_prompt_is_invalid_and_reads_nothing() {
+    let prompts = FakePrompts::new(None);
+    let (_env, _phone, mut conn) = prompter(&prompts).await;
+    for params in [
+        json!(null),
+        json!({}),
+        json!({"session_id":"s"}),
+        json!([1]),
+    ] {
+        assert_eq!(
+            conn.call(json!({"method":"session.prompt","params":params}))
+                .await,
+            json!({"error":"invalid"})
+        );
+    }
+    assert_eq!(prompts.views.load(Ordering::SeqCst), 0);
+    assert!(prompts.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_prompt_for_a_session_that_is_not_live_is_invalid_and_a_busy_one_is_a_conflict() {
+    let prompts = FakePrompts::new(None);
+    let (env, _phone, mut conn) = prompter(&prompts).await;
+    let request = prompt_request(
+        &env,
+        &vector_key(),
+        "sess-1",
+        "hi there",
+        "idem-prompt-000001",
+    );
+    *prompts.view.lock().unwrap() = None;
+    assert_eq!(conn.call(request.clone()).await, json!({"error":"invalid"}));
+    *prompts.view.lock().unwrap() = Some(SessionView {
+        epoch: "epoch-a".into(),
+        revision: 3,
+        working: true,
+        question_open: false,
+    });
+    assert_eq!(conn.call(request).await, json!({"error":"conflict"}));
+    assert!(prompts.sent().is_empty());
+}
+
+#[tokio::test]
+async fn host_info_lists_the_prompt_method_only_when_the_host_takes_prompts() {
+    let (env, phone) = (Env::new(), signing_phone(1));
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let info = conn.call(json!({"method":"host.info"})).await;
+    assert_eq!(
+        info["result"]["features"],
+        json!(["session.list", "session.subscribe"])
+    );
+    let prompts = FakePrompts::new(None);
+    let (_env, _phone, mut conn) = prompter(&prompts).await;
+    let info = conn.call(json!({"method":"host.info"})).await;
+    assert_eq!(
+        info["result"]["features"],
+        json!(["session.list", "session.subscribe", "session.prompt"])
+    );
+}
+
+#[tokio::test]
+async fn without_prompt_support_the_method_stays_unauthorized_and_nothing_else_opens() {
+    // PRESERVE: a host built without prompts refuses `session.prompt` like any unserved method.
+    let env = Env::new();
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let request = prompt_request(
+        &env,
+        &vector_key(),
+        "sess-1",
+        "hi there",
+        "idem-prompt-000001",
+    );
+    assert_eq!(conn.call(request).await.to_string(), UNAUTHORIZED);
+    // And with prompt support, the other mutating methods are still refused, unsigned or not.
+    let prompts = FakePrompts::new(None);
+    let (_env, _phone, mut conn) = prompter(&prompts).await;
+    for method in ["session.steer", "session.abort", "permission.respond"] {
+        let reply = conn
+            .call(json!({"method":method,"params":{"session_id":"sess-1"}}))
+            .await;
+        assert_eq!(reply.to_string(), UNAUTHORIZED, "{method}");
+    }
+    assert_eq!(prompts.views.load(Ordering::SeqCst), 0);
+    assert!(prompts.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_device_removed_while_its_prompt_is_checked_gets_no_reply_and_nothing_is_written() {
+    let release = Arc::new(Notify::new());
+    let prompts = FakePrompts::new(Some(release.clone()));
+    let (env, phone, mut conn) = prompter(&prompts).await;
+    let request = prompt_request(
+        &env,
+        &vector_key(),
+        "sess-1",
+        "hi there",
+        "idem-prompt-000001",
+    );
+    conn.send_request(request).await;
+    timeout(Duration::from_secs(5), prompts.entered.notified())
+        .await
+        .expect("the session was looked at");
+    env.apply(Change::Revoke(phone.approval.clone()));
+    env.serve.poll_registry();
+    release.notify_one();
+    while let Some(Ok(frame)) = timeout(Duration::from_secs(5), conn.ws.next())
+        .await
+        .expect("the connection ends")
+    {
+        assert!(
+            !frame.is_binary() && !frame.is_text(),
+            "a frame reached a removed device"
+        );
+    }
+    timeout(Duration::from_secs(5), &mut conn.task)
+        .await
+        .expect("connection task ends")
+        .unwrap();
+    assert!(prompts.sent().is_empty());
+}
+
+/// An agent directory with a live session's private inbox, and its fake bridge. The fake
+/// bridge's epoch is `00112233445566aa` and its revision 1.
+fn live_agent(prefix: &str, working: bool) -> (tempfile::TempDir, PathBuf, JoinHandle<()>) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // Short, so the bridge socket path fits sun_path.
+    let agent = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let inbox = agent.path().join("desktop/inbox/live-1");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&inbox)
+        .unwrap();
+    for dir in [
+        agent.path().join("desktop"),
+        agent.path().join("desktop/inbox"),
+    ] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(inbox.join(".owner"), "1").unwrap();
+    let bridge = fake_bridge(agent.path(), "live-1", working);
+    (agent, inbox, bridge)
+}
+
+#[tokio::test]
+async fn the_real_source_writes_the_prompt_to_the_sessions_feed_inbox() {
+    let (agent, inbox, bridge) = live_agent("gp", false);
+    let env = Env::with_prompts(Arc::new(BridgePrompts::new(agent.path().to_owned())));
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let request = signed_prompt(
+        &env,
+        &vector_key(),
+        "live-1",
+        ("00112233445566aa", 1),
+        "Run the tests.",
+        "idem-prompt-000001",
+    );
+    assert_eq!(conn.call(request).await, accepted());
+    let files: Vec<_> = std::fs::read_dir(&inbox)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    assert_eq!(files.len(), 1);
+    let action: Value = serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(action["kind"], "send_prompt");
+    assert_eq!(action["sessionId"], "live-1");
+    assert_eq!(action["args"], json!({"text":"Run the tests."}));
+    drop(bridge);
+}
+
+#[tokio::test]
+async fn a_real_working_session_gets_a_conflict_and_no_inbox_file() {
+    let (agent, inbox, bridge) = live_agent("gq", true);
+    let env = Env::with_prompts(Arc::new(BridgePrompts::new(agent.path().to_owned())));
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let request = signed_prompt(
+        &env,
+        &vector_key(),
+        "live-1",
+        ("00112233445566aa", 1),
+        "Run the tests.",
+        "idem-prompt-000001",
+    );
+    assert_eq!(conn.call(request).await, json!({"error":"conflict"}));
+    assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1); // only `.owner`
+    drop(bridge);
 }
 
 #[tokio::test]

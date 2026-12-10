@@ -58,6 +58,10 @@ Start the loop first and let it write the file once before starting `serve`. The
 | `Session list available` | The directory became readable again after one of the lines above. |
 | `Registry reload failed; all phones refused` / `Registry reload recovered` | The registry could not be verified, so everyone is refused and every connection is closed until it verifies again. |
 
+## Signed prompts (T39)
+
+The `serve` core can take a phone's signed `session.prompt` and write it to the session's Gentle Shell feed inbox, `<agent-dir>/desktop/inbox/<session>/`. **The `gentle-remote serve` command does not turn this on yet** (it is wired in a later slice), so today it still answers `session.prompt` with `unauthorized`, and `host.info` does not list it. When it is on, `serve` is the only verifier of a prompt: it checks the phone's signature against the approval key in the registry, the signed expiry (60 s, with 30 s of skew), a per-phone replay table (in memory, so a restart forgets it) and that the session is live, idle and has no open question; then it writes the file. Anything running as your user can write that inbox as well, which [ADR-0015](../adr/0015-attach-to-gentle-shell-cli.md) accepts. The prompt text, the signature and the keys are never logged. A session that is working, or has a question open, answers `conflict` and the phone retries later.
+
 ## Stop
 
 Press Ctrl-C, or send SIGTERM or SIGHUP. `serve` closes the relay control connection and exits 0.
