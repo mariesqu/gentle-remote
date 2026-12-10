@@ -60,7 +60,7 @@ function Empty({ p }: { p: Palette }) {
 }
 
 /** A Mac, compact: its name and state; the reason it is not live; the saved list while it is being reached again. */
-function MacStrip({ p, mac, known, now }: { p: Palette; mac: MacRow; known: KnownList | null | undefined; now: number }) {
+function MacStrip({ p, mac, known, now, onForget }: { p: Palette; mac: MacRow; known: KnownList | null | undefined; now: number; onForget: () => void }) {
   const state = mac.controller.state
   const status = macStatus(state)
   return (
@@ -68,6 +68,10 @@ function MacStrip({ p, mac, known, now }: { p: Palette; mac: MacRow; known: Know
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.sm, paddingHorizontal: space.lg, minHeight: MIN_TARGET }}>
         <Text accessibilityRole="header" numberOfLines={1} style={{ flex: 1, color: p.fg, fontSize: 16, fontWeight: '600' }}>{mac.label}</Text>
         <Chip p={p} tone={status.tone} text={status.text} />
+        <Pressable accessibilityRole="button" accessibilityLabel={`Forget ${mac.label}`} accessibilityHint="Asks to confirm, then removes this Mac from this phone"
+          onPress={onForget} style={({ pressed }) => ({ minHeight: MIN_TARGET, justifyContent: 'center', paddingHorizontal: space.sm, opacity: pressed ? 0.6 : 1 })}>
+          <Text style={{ color: p.muted, fontSize: 13.5, fontWeight: '600' }}>Forget</Text>
+        </Pressable>
       </View>
       {status.detail ? <Banner p={p} tone={status.tone === 'ok' ? 'warn' : status.tone}>{status.detail}</Banner> : null}
       {showsLastKnown(state) && (known && known.sessions.length > 0 ? (
@@ -82,9 +86,9 @@ function MacStrip({ p, mac, known, now }: { p: Palette; mac: MacRow; known: Know
   )
 }
 
-export function HomeScreen({ p, macs, known, now, onOpen, onPair, onDebug }: {
+export function HomeScreen({ p, macs, known, now, onOpen, onPair, onForget, onDebug }: {
   p: Palette; macs: MacRow[]; known: Record<string, KnownList | null | undefined>; now: number
-  onOpen: (conn: string, sessionId: string) => void; onPair: () => void; onDebug: (() => void) | null
+  onOpen: (conn: string, sessionId: string) => void; onPair: () => void; onForget: (mac: MacRow) => void; onDebug: (() => void) | null
 }) {
   const inbox = buildInbox(liveSessions(macs), now)
   const anyReady = macs.some(mac => mac.controller.state.kind === 'ready' && !mac.controller.state.unavailable)
@@ -108,7 +112,7 @@ export function HomeScreen({ p, macs, known, now, onOpen, onPair, onDebug }: {
         ))}
         {inbox.total === 0 && anyReady ? <Empty p={p} /> : null}
         <Eyebrow p={p} text="Your Macs" />
-        {ordered.map(mac => <MacStrip key={mac.conn} p={p} mac={mac} known={known[mac.conn]} now={now} />)}
+        {ordered.map(mac => <MacStrip key={mac.conn} p={p} mac={mac} known={known[mac.conn]} now={now} onForget={() => onForget(mac)} />)}
         <Pressable accessibilityRole="button" onPress={onPair} style={({ pressed }) => ({ minHeight: MIN_TARGET, justifyContent: 'center', padding: space.lg, opacity: pressed ? 0.6 : 1 })}>
           <Text style={{ color: p.accent, fontWeight: '600' }}>Pair another Mac</Text>
         </Pressable>

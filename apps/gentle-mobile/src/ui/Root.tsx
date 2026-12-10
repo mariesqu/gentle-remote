@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
-import { AppState, BackHandler, ScrollView, StatusBar, useColorScheme, View } from 'react-native'
+import { Alert, AppState, BackHandler, ScrollView, StatusBar, useColorScheme, View } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { createResponder } from '../approval-respond'
 import { createSender } from '../prompt-send'
 import { createDraftStore } from './draft-store'
 import { signApproval } from '../keystore'
+import { forgetPairing } from '../forget-pairing'
 import { setTimer } from '../native-timers'
 import { resyncSession, type Reconnect } from '../reconnect-core'
 import { backStack } from './back'
 import { createFeedStore, type FeedStore } from './feed-store'
 import { emptyFeed } from './feed'
 import { BotsScreen } from './BotsScreen'
+import type { MacRow } from '../reconnect-manager'
 import { HomeScreen, liveSessions } from './HomeScreen'
 import { needsYouCount } from './inbox'
 import { TabBar } from './TabBar'
@@ -145,6 +147,22 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
   }, [])
 
   const back = () => dispatch({ type: 'pop' })
+  // Forget asks first. The Mac itself is not contacted, so the text says how to remove the phone there.
+  const confirmForget = (target: MacRow) => Alert.alert(
+    'Forget this Mac?',
+    'This phone will stop connecting to it. To remove the phone on the Mac too, run gentle-remote revoke there.',
+    [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Forget', style: 'destructive',
+        onPress: () => {
+          forgetPairing(target.conn, reconnect.manager).catch(() => {
+            Alert.alert('Could not forget this Mac', 'Some of its saved data could not be removed. Try again.')
+          })
+        },
+      },
+    ],
+  )
   const route = current(stack)
   // The tab bar belongs to the two top-level screens; sessions, pairing and debug cover it.
   const showTabs = isTabRoute(route)
@@ -178,6 +196,7 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
       <HomeScreen p={p} macs={macs} known={known} now={now}
         onOpen={(conn, sessionId) => dispatch({ type: 'push', route: { name: 'session', conn, sessionId } })}
         onPair={() => dispatch({ type: 'push', route: { name: 'pair' } })}
+        onForget={confirmForget}
         onDebug={debug ? () => dispatch({ type: 'push', route: { name: 'debug' } }) : null} />
     )
   }
