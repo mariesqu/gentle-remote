@@ -114,6 +114,18 @@ export async function updateRecord(conn: string, patch: Partial<Omit<PairedRecor
   })
 }
 
+/** Drop the record that owns connection alias `conn` from the marker, leaving every other record as it was.
+ * Returns the removed record, or undefined when there was none (not an error: forgetting is idempotent). */
+export async function removeRecord(conn: string): Promise<PairedRecord | undefined> {
+  return queued(async () => {
+    const records = await loadRecords()
+    const gone = records.find(r => r.conn === conn)
+    if (!gone) return undefined
+    await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify({ v: 1, records: records.filter(r => r !== gone) }))
+    return gone
+  })
+}
+
 // Launch recovery keeps post-pending keys: the host may already have committed them.
 // Pre-pending slots are deleted regardless of the marker; an unreadable marker only fails the result.
 async function cleanupPairingAliases(): Promise<boolean> {
