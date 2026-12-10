@@ -83,9 +83,11 @@ const MAX_SEEDED = 16
 /** The approvals still open when the snapshot was taken (`[{revision, data}]`), through the same parse and
  * digest check as a live `approval` event, each at the revision it was emitted at. Anything else is skipped. */
 function seedApprovals(snapshot: Record<string, unknown>, epoch: string): Approval[] {
-  const offered = Array.isArray(snapshot.approvals) ? snapshot.approvals.slice(0, MAX_SEEDED) : []
+  const offered = Array.isArray(snapshot.approvals) ? snapshot.approvals : []
   let approvals: Approval[] = []
+  // Malformed entries are skipped before the cap, so junk never takes a valid request's place.
   for (const offer of offered) {
+    if (approvals.length >= MAX_SEEDED) break
     if (!isRecord(offer) || !isRevision(offer.revision)) continue
     const item = parseApproval(offer.data, { epoch, revision: offer.revision })
     if (item !== null) approvals = addApproval(approvals, item)

@@ -204,3 +204,9 @@ test('a resync seeds at most 16 approvals', () => {
   const many = Array.from({ length: 20 }, (_, i) => ({ revision: i + 1, data: wire(tool, { request_id: `r-${i}` }) }))
   assert.equal(run(snap(...many)).approvals.length, 16)
 })
+
+test('junk entries ahead of valid ones never take a seed slot', () => {
+  const junk = Array.from({ length: 16 }, () => ({ revision: 'x', data: null }))
+  const valid = Array.from({ length: 3 }, (_, i) => ({ revision: i + 1, data: wire(tool, { request_id: `v-${i}` }) }))
+  assert.equal(run(snap(...junk, ...valid)).approvals.length, 3)
+})

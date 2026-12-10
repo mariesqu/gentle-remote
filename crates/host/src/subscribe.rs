@@ -946,14 +946,9 @@ mod tests {
                 data: json!({"m":"y".repeat(MAX_APPROVAL_BYTES - 64)}),
             })
             .collect();
-        assert_eq!(
-            snapshot_dto(&hello_with(full))["approvals"]
-                .as_array()
-                .unwrap()
-                .len(),
-            16
-        );
-        assert!(snapshot_dto(&hello_with(vec![])).to_string().len() < 1024 * 1024 / 2);
+        let snapshot = snapshot_dto(&hello_with(full));
+        assert_eq!(snapshot["approvals"].as_array().unwrap().len(), 16);
+        assert!(snapshot.to_string().len() < 1024 * 1024 / 2);
     }
 
     #[tokio::test]
