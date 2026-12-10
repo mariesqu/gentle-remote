@@ -13,7 +13,7 @@
 //! logs or formats a payload, and errors are reduced to a step without their text. The wire
 //! shape is provisional (EPIC-5 owns the final schema): see `docs/PROTOCOL.md`.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -54,6 +54,13 @@ pub const MAX_EVENT_BYTES: usize = 1 << 20;
 /// shares together never exceed the channel and a frame under its share never finds it full.
 const SHARE_FRAMES: usize = QUEUE_FRAMES / MAX_SUBSCRIPTIONS - 1;
 const SHARE_BYTES: usize = QUEUE_BYTES / MAX_SUBSCRIPTIONS;
+/// The history a fresh subscription starts with: at most this many of the newest events and
+/// this many serialized bytes, and never more than fits the subscription's queue share (less a
+/// few slots of headroom for live events arriving meanwhile), so the resync is never dropped and
+/// the backfill alone never sends the subscription "behind".
+pub const BACKFILL_MAX_EVENTS: u64 = 200;
+pub const BACKFILL_MAX_BYTES: usize = 512 * 1024;
+const BACKFILL_SHARE_EVENTS: u64 = SHARE_FRAMES as u64 - 1 - 8;
 /// Longest session ID accepted from a phone, like the list's.
 const MAX_ID_BYTES: usize = 128;
 
@@ -167,19 +174,114 @@ impl SessionFeeds for BridgeFeeds {
                     .replay_from(since.revision)
                     .map_err(|_| OpenError::NotFound)?;
             }
+            let (revision, ready) = if replay.is_none() {
+                match backfill(&mut client, &hello, &session_id).await {
+                    Some(found) => found,
+                    // A bridge that cannot replay: the connection is no longer usable, so
+                    // start again without history (today's behaviour).
+                    None => {
+                        drop(client);
+                        return self.open_plain(&session_id).await;
+                    }
+                }
+            } else {
+                (hello.rev, VecDeque::new())
+            };
             let position = Position {
                 epoch: hello.epoch.clone(),
-                revision: hello.rev,
+                revision,
                 snapshot: replay.is_none().then(|| snapshot_dto(&hello)),
             };
-            Ok(Box::new(BridgeFeed { client, position }) as Box<dyn Feed>)
+            Ok(Box::new(BridgeFeed {
+                client,
+                position,
+                ready,
+            }) as Box<dyn Feed>)
         })
     }
+}
+
+impl BridgeFeeds {
+    /// A fresh feed with no history, for a bridge that cannot backfill.
+    async fn open_plain(&self, session_id: &str) -> Result<Box<dyn Feed>, OpenError> {
+        let client = open_session(
+            &self.socket_dir,
+            session_id,
+            Limits::default(),
+            current_uid(),
+        )
+        .await
+        .ok_or(OpenError::NotFound)?;
+        let hello = client.hello().clone();
+        let position = Position {
+            epoch: hello.epoch.clone(),
+            revision: hello.rev,
+            snapshot: Some(snapshot_dto(&hello)),
+        };
+        Ok(Box::new(BridgeFeed {
+            client,
+            position,
+            ready: VecDeque::new(),
+        }))
+    }
+}
+
+/// Reads the bridge's recent events for a fresh subscription: the held range, the newest
+/// [`BACKFILL_MAX_EVENTS`] at most, no more than the queue share takes and no more than
+/// [`BACKFILL_MAX_BYTES`]. Returns the revision the resync sits at (the one before the first kept
+/// event) and the kept events, oldest first; `None` when the bridge did not serve the replay as an
+/// unbroken run. The events are the bridge's redacted `{kind, data}`, untouched.
+async fn backfill(
+    client: &mut Client,
+    hello: &Hello,
+    session_id: &str,
+) -> Option<(u64, VecDeque<Step>)> {
+    let wanted = BACKFILL_MAX_EVENTS.min(BACKFILL_SHARE_EVENTS);
+    let start = hello
+        .oldest_rev
+        .saturating_sub(1)
+        .max(hello.rev.saturating_sub(wanted));
+    if start >= hello.rev {
+        return Some((hello.rev, VecDeque::new()));
+    }
+    client.replay_from(start).ok()?;
+    let mut steps = Vec::new();
+    let mut sizes = Vec::new();
+    for expected in start + 1..=hello.rev {
+        let Ok(Some(Item::Event(e))) = client.next().await else {
+            return None;
+        };
+        if e.rev != expected || e.epoch != hello.epoch {
+            return None;
+        }
+        let payload = json!({"kind": e.kind, "data": e.data});
+        // An oversize event goes out as its short truncated form, so it counts as that.
+        let cost = event_frame(session_id, &e.epoch, e.rev, &payload)
+            .to_string()
+            .len();
+        sizes.push(if cost > MAX_EVENT_BYTES {
+            truncated_frame(session_id, &e.epoch, e.rev)
+                .to_string()
+                .len()
+        } else {
+            cost
+        });
+        steps.push(Step::Event {
+            epoch: e.epoch,
+            revision: e.rev,
+            payload,
+        });
+    }
+    let kept = newest_within(&sizes, BACKFILL_MAX_BYTES);
+    let steps: VecDeque<Step> = steps.split_off(steps.len() - kept).into();
+    Some((hello.rev - kept as u64, steps))
 }
 
 struct BridgeFeed {
     client: Client,
     position: Position,
+    /// Backfilled events not yet handed out, oldest first.
+    ready: VecDeque<Step>,
 }
 
 impl Feed for BridgeFeed {
@@ -189,6 +291,9 @@ impl Feed for BridgeFeed {
 
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Step> + Send + '_>> {
         Box::pin(async move {
+            if let Some(step) = self.ready.pop_front() {
+                return step;
+            }
             match self.client.next().await {
                 Ok(Some(Item::Event(e))) => Step::Event {
                     epoch: e.epoch,
@@ -211,6 +316,20 @@ impl Feed for BridgeFeed {
 /// to about 8 KiB of message plus 16 options of 256 bytes and a title; this leaves room for that.
 /// With the cap of 16 approvals a snapshot stays far inside one 1 MiB frame.
 pub const MAX_APPROVAL_BYTES: usize = 16 * 1024;
+
+/// How many of the newest frames (sizes oldest first) fit `budget` bytes.
+fn newest_within(sizes: &[usize], budget: usize) -> usize {
+    let mut total = 0usize;
+    let mut kept = 0;
+    for size in sizes.iter().rev() {
+        total = total.saturating_add(*size);
+        if total > budget {
+            break;
+        }
+        kept += 1;
+    }
+    kept
+}
 
 /// The snapshot a phone rebuilds from: the two flags of the bridge's hello and the approvals still
 /// open (`[{revision, data}]`, empty for a bridge that reports none), nothing else. An approval
@@ -606,7 +725,10 @@ mod tests {
             let host_nonce = B64.decode(init["nonce"].as_str().unwrap()).unwrap();
             let mac = compute_mac(&secret, b"bridge", &host_nonce, &[9u8; 32], "s-fake.sock");
             let hello = |reply_to: Option<&str>| {
-                let mut frame = json!({"type":"hello","epoch":EPOCH,"rev":rev,"oldest_rev":1,
+                // A bridge that can replay holds everything; one without replay holds nothing.
+                let oldest = extra.get("oldest_rev").and_then(Value::as_u64);
+                let mut frame = json!({"type":"hello","epoch":EPOCH,"rev":rev,
+                    "oldest_rev":oldest.unwrap_or(if replay { 1 } else { rev + 1 }),
                     "sessionId":id,"working":true,"question_open":false,
                     "cwd":"/work/secret-project","title":"T"});
                 for (key, value) in extra.as_object().unwrap() {
@@ -858,6 +980,86 @@ mod tests {
             }
         }
         assert_eq!(feed.next().await, Step::Ended);
+        bridge.await.unwrap();
+    }
+
+    fn event_step(rev: u64) -> Step {
+        Step::Event {
+            epoch: EPOCH.into(),
+            revision: rev,
+            payload: json!({"kind":"message","data":{"n":rev}}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_subscription_starts_with_the_held_history_after_a_resync_at_oldest_minus_one()
+    {
+        // The bridge holds revisions 3..=6.
+        let (dir, bridge) = fake_bridge_with("live-1", 6, json!({"oldest_rev":3}), vec![], true);
+        let mut feed = open(&dir, "live-1", None).await.unwrap();
+        let position = feed.position().clone();
+        assert_eq!(position.revision, 2);
+        assert!(position.snapshot.is_some());
+        for rev in 3..=6 {
+            assert_eq!(feed.next().await, event_step(rev));
+        }
+        assert_eq!(feed.next().await, Step::Ended);
+        bridge.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_subscription_through_serve_pushes_the_resync_first_then_the_history_in_order() {
+        let (dir, bridge) = fake_bridge_with("live-1", 6, json!({"oldest_rev":3}), vec![], true);
+        let feeds: Arc<dyn SessionFeeds> = Arc::new(BridgeFeeds::in_dir(dir.path().to_owned()));
+        let mut subs = Subscriptions::default();
+        let reply = subs
+            .subscribe(&feeds, &json!({"session_id":"live-1"}))
+            .await;
+        assert_eq!(reply["result"]["revision"], 2);
+        let first = subs.next_push().await;
+        assert_eq!(first["event"], "session.resync");
+        assert_eq!(first["revision"], 2);
+        for rev in 3..=6 {
+            let frame = subs.next_push().await;
+            assert_eq!(frame["event"], "session.event");
+            assert_eq!(frame["revision"], rev);
+        }
+        bridge.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_long_history_is_trimmed_to_the_newest_events_that_fit_the_share() {
+        let rev = 500;
+        let (dir, bridge) = fake_bridge_with("live-1", rev, json!({"oldest_rev":1}), vec![], true);
+        let mut feed = open(&dir, "live-1", None).await.unwrap();
+        let kept = BACKFILL_MAX_EVENTS.min(BACKFILL_SHARE_EVENTS);
+        assert!(kept < SHARE_FRAMES as u64);
+        assert_eq!(feed.position().revision, rev - kept);
+        for r in rev - kept + 1..=rev {
+            assert_eq!(feed.next().await, event_step(r));
+        }
+        assert_eq!(feed.next().await, Step::Ended);
+        bridge.await.unwrap();
+    }
+
+    #[test]
+    fn the_byte_cap_keeps_the_newest_frames_that_fit() {
+        assert_eq!(newest_within(&[100, 100, 100], 250), 2);
+        assert_eq!(newest_within(&[500, 10, 10], 250), 2);
+        assert_eq!(newest_within(&[10, 10, 300], 250), 0);
+        assert_eq!(newest_within(&[], 250), 0);
+        assert_eq!(newest_within(&[100; 8], usize::MAX), 8);
+    }
+
+    #[tokio::test]
+    async fn a_bridge_holding_nothing_is_unchanged() {
+        // Nothing held (oldest = rev + 1): no replay is asked for, the position is the head.
+        let (dir, bridge) = fake_bridge("live-1", 4, vec![5], false);
+        let mut feed = open(&dir, "live-1", None).await.unwrap();
+        assert_eq!(feed.position().revision, 4);
+        assert!(feed.position().snapshot.is_some());
+        assert_eq!(feed.next().await, event_step(5));
+        drop(feed);
         bridge.await.unwrap();
     }
 
