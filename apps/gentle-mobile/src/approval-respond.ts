@@ -75,7 +75,7 @@ export function errorOutcome(error: unknown): Outcome {
 const UNREACHABLE: Outcome = { close: false, message: 'Could not reach your Mac. Tap again to retry.' }
 
 /** The refusal code of a host error, null for a transport failure (closed, timeout, not connected). */
-function hostRefusal(error: unknown): string | null {
+export function hostRefusal(error: unknown): string | null {
   if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== 'host_error') return null
   return 'detail' in error && typeof error.detail === 'string' ? error.detail : 'unknown'
 }
