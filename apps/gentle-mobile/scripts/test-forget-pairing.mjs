@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
 import { journal, keys, secrets, storage } from './mobile-test-hooks.mjs'
+import { chainOf, fakeHost, headAt } from './registry-chain.mjs'
 
 const { forgetPairing } = await import('../src/forget-pairing.ts')
 const { createReconnectManager } = await import('../src/reconnect-manager.ts')
 const { loadRecords } = await import('../src/pairing-registration.ts')
 const { KEY_PREFIX } = await import('../src/ui/last-known.ts')
+const { createReconnectController } = await import('../src/reconnect-controller.ts')
+const { reconnectSession } = await import('../src/reconnect-session.ts')
+const { loadPin } = await import('../src/pin-store.ts')
 
 const A = { conn: 'gr-conn-' + 'a'.repeat(32), approve: 'gr-approve-' + 'a'.repeat(32), state: 'activated', host: { cellUrl: 'https://cell.example', directorUrl: 'https://director.example', relayHostId: 'aaaaaa0123456789', hostKeyB64: 'A'.repeat(43) + '=' } }
 const B = { conn: 'gr-conn-' + 'b'.repeat(32), approve: 'gr-approve-' + 'b'.repeat(32), state: 'unconfirmed' }
@@ -103,4 +107,54 @@ test('manager.forget stops the controller, drops the row and tells subscribers',
   assert.ok(told >= 1)
   await m.forget(A.conn)
   assert.equal(made[0].stopped, 1, 'forgetting an unknown Mac does nothing')
+})
+
+test('a dial in flight cannot write the pin again after Forget', async () => {
+  const chain = chainOf(3)
+  const record = { conn: A.conn, approve: A.approve, state: 'activated', head: headAt(chain, 3) }
+  seed([record])
+  const host = fakeHost(chain)
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let dialing
+  const reached = new Promise(resolve => { dialing = resolve })
+  const connect = async () => {
+    dialing()
+    await gate // an uncooperative dial: it ignores the abort signal until the gate opens
+    return { close() {}, hostInfoPage: async params => host.call(params) }
+  }
+  const m = createReconnectManager({
+    loadRecords,
+    createController: (rec, hooks) => createReconnectController({
+      record: rec, onState: hooks.onState, onEvent: hooks.onEvent,
+      reconnect: (r, options) => reconnectSession(r, { ...options, connect }),
+      clearRevoked: async () => false, confirmPin: async () => { throw new Error('unused') },
+    }),
+    service: { update: async () => {}, dispose: async () => {} },
+  })
+  await m.refresh()
+  await reached
+  let forgotten = false
+  const forgetting = forgetPairing(A.conn, m, storage).then(() => { forgotten = true })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(forgotten, false, 'Forget waits for the dial in flight')
+  release()
+  await forgetting
+  assert.equal(await loadPin(A.conn), null, 'the dial did not recreate the pin')
+  assert.equal(secrets.has(`gentle-pin-${A.conn}`), false)
+  assert.deepEqual(await loadRecords(), [])
+  assert.deepEqual(m.rows(), [])
+})
+
+test('a last-known list that cannot be deleted keeps the record so Forget can be tried again', async () => {
+  seed([A])
+  const { m } = manager()
+  await m.refresh()
+  const failing = { ...storage, removeItem: async () => { throw new Error('storage busy') } }
+  await assert.rejects(forgetPairing(A.conn, m, failing), /storage busy/)
+  assert.deepEqual((await loadRecords()).map(r => r.conn), [A.conn])
+  assert.ok(journal.has(KEY_PREFIX + A.conn))
+  await forgetPairing(A.conn, m, storage)
+  assert.deepEqual(await loadRecords(), [])
+  assert.equal(journal.has(KEY_PREFIX + A.conn), false)
 })

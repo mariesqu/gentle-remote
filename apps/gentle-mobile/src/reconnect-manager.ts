@@ -19,7 +19,8 @@ export type MacRow = { conn: string; label: string; controller: ReconnectControl
 export type ReconnectManager = {
   /** Reload the paired records: start a controller for each new one, stop those whose record is gone. */
   refresh(): Promise<void>
-  /** Stop reconnecting to one Mac and drop its row at once (its record is removed by `forgetPairing`). */
+  /** Stop reconnecting to one Mac, drop its row at once, and resolve once its dial in flight has settled
+   * (its record is removed by `forgetPairing`). */
   forget(conn: string): Promise<void>
   rows(): MacRow[]
   subscribe(listener: () => void): () => void
@@ -69,13 +70,13 @@ export function createReconnectManager(deps: ManagerDeps): ReconnectManager {
     refresh() { return (refreshing = refreshing.then(load)) },
     // Runs in the refresh chain, so a load in flight cannot put the controller back afterwards.
     forget(conn) {
-      return (refreshing = refreshing.then(() => {
+      return (refreshing = refreshing.then(async () => {
         const mac = macs.get(conn)
         if (!mac) return
         macs.delete(conn)
-        mac.controller.stop()
         tellService()
         notify()
+        await mac.controller.stop() // resolves once a dial in flight has settled
       }))
     },
     rows: () => [...macs.values()],
