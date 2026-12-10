@@ -2549,15 +2549,84 @@ fn fake_feed(
     })
 }
 
-fn feed_result(id: &str, code: Option<&str>) -> Value {
+/// The feed's answer, finished `age_secs` ago.
+fn feed_result_aged(id: &str, code: Option<&str>, age_secs: u64) -> Value {
     let mut body = json!({"schema":"gentle-shell.desktop-action-result/v1","id":id,
         "sessionId":"live-1","kind":"send_prompt","ok":code.is_none(),
-        "finishedAt":"2026-12-10T10:00:00.000Z"});
+        "finishedAt":gentle_remote_shell_client::inbox::iso_utc((now_secs() - age_secs) * 1000)});
     match code {
         None => body["data"] = json!({"queued":false}),
         Some(code) => body["error"] = json!({"code":code,"message":"private words"}),
     }
     body
+}
+
+fn feed_result(id: &str, code: Option<&str>) -> Value {
+    feed_result_aged(id, code, 0)
+}
+
+#[tokio::test]
+async fn through_the_real_write_a_refusal_is_final_for_its_idem_and_never_leaks_into_another() {
+    let (agent, inbox, bridge) = live_agent("gt", false);
+    // Answers by arrival: a stale refusal; then, for the next action, a refusal that is a minute
+    // old (left from some earlier attempt); then a real success.
+    let feed = fake_feed(agent.path(), 3, |id, n| {
+        Some(match n {
+            0 => feed_result(id, Some("stale")),
+            1 => feed_result_aged(id, Some("question_open"), 60),
+            _ => feed_result(id, None),
+        })
+    });
+    let prompts = BridgePrompts::new(agent.path().to_owned())
+        .with_result_deadline(Duration::from_millis(600));
+    let env = Env::with_prompts(Arc::new(prompts));
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let ask = |env: &Env, n: u32| {
+        signed_prompt(
+            env,
+            &vector_key(),
+            "live-1",
+            ("00112233445566aa", 1),
+            "Run the tests.",
+            &format!("idem-prompt-{n:06}"),
+        )
+    };
+    let files = || {
+        std::fs::read_dir(&inbox)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".json")
+            })
+            .count()
+    };
+    let first = ask(&env, 1);
+    assert_eq!(conn.call(first.clone()).await, json!({"error":"expired"}));
+    assert_eq!(files(), 1);
+    // The same request again: the stored refusal, at once, and no second inbox write.
+    let started = std::time::Instant::now();
+    assert_eq!(conn.call(first).await, json!({"error":"expired"}));
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(files(), 1);
+    // A new idem is a new action; the old refusal on disk is not its answer, and a minute-old
+    // answer for it is ignored (the feed was silent).
+    assert_eq!(conn.call(ask(&env, 2)).await, accepted());
+    assert_eq!(files(), 2);
+    assert_eq!(conn.call(ask(&env, 3)).await, accepted());
+    feed.join().unwrap();
+    assert_eq!(
+        prompt_notices(&env),
+        [
+            "Prompt not delivered: feed_stale",
+            "Prompt not confirmed: feed_silent"
+        ]
+    );
+    drop(bridge);
 }
 
 fn prompt_notices(env: &Env) -> Vec<String> {

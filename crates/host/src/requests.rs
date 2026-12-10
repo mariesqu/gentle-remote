@@ -248,6 +248,8 @@ impl Prompts for BridgePrompts {
                 .map_or(0, |d| d.as_millis()),
         )
         .unwrap_or(0);
+        // When this write is published: only a feed answer finished after it is its answer.
+        let published_ms = now_ms;
         // The action is dated by the request's own signed time (its expiry minus the window),
         // never later than now. The feed refuses an action more than 60 s old, so a replay of
         // this request after a restart (an empty idem table) is stale once its signed time is,
@@ -269,6 +271,7 @@ impl Prompts for BridgePrompts {
                     &action_id,
                     result_deadline,
                     outbox::DEFAULT_POLL,
+                    published_ms,
                 ) {
                     outbox::Answer::Done => Sent::Written,
                     outbox::Answer::Refused(refusal) => Sent::Declined(refusal),
@@ -281,6 +284,15 @@ impl Prompts for BridgePrompts {
             }
         });
         Box::pin(async move { write.await.unwrap_or(Sent::Refused(Failure::TaskFailed)) })
+    }
+}
+
+/// The reply for a prompt the feed refused.
+fn refusal_outcome(refusal: Refusal) -> Outcome {
+    match refusal {
+        Refusal::Stale => Outcome::Expired,
+        Refusal::InvalidAction | Refusal::TerminalCommand => Outcome::Invalid,
+        Refusal::QuestionOpen | Refusal::SessionCompacting | Refusal::Other => Outcome::Conflict,
     }
 }
 
@@ -365,6 +377,8 @@ pub(crate) fn spki(key: &ApprovalKey) -> Vec<u8> {
 enum KeyState {
     InFlight,
     Delivered,
+    /// The feed refused it: the same reply for every retry of this key.
+    Refused(Outcome),
 }
 
 /// A key, the second until which it is kept, and its state.
@@ -383,6 +397,8 @@ enum Reserved {
     Fresh,
     /// Delivered before.
     Replay,
+    /// The feed refused it before: this is the reply, with no write.
+    Refused(Outcome),
     /// Another request holds it and its write has not finished.
     InFlight,
     Full,
@@ -415,6 +431,7 @@ impl Idem {
         if let Some(entry) = sessions.get(session).and_then(|keys| keys.get(idem)) {
             return match entry.state {
                 KeyState::Delivered => Reserved::Replay,
+                KeyState::Refused(outcome) => Reserved::Refused(outcome),
                 KeyState::InFlight => Reserved::InFlight,
             };
         }
@@ -442,6 +459,18 @@ impl Idem {
             .and_then(|keys| keys.get_mut(idem))
         {
             entry.state = KeyState::Delivered;
+        }
+    }
+
+    /// The feed refused the prompt: the key keeps that reply until it expires.
+    fn refuse(&mut self, device: &[u8; 65], session: &str, idem: &str, outcome: Outcome) {
+        if let Some(entry) = self
+            .devices
+            .get_mut(device)
+            .and_then(|sessions| sessions.get_mut(session))
+            .and_then(|keys| keys.get_mut(idem))
+        {
+            entry.state = KeyState::Refused(outcome);
         }
     }
 
@@ -594,6 +623,7 @@ impl Requests {
         {
             Reserved::Fresh => {}
             Reserved::Replay => return Outcome::Replayed,
+            Reserved::Refused(outcome) => return outcome,
             Reserved::InFlight => return Outcome::Pending,
             Reserved::Full => return Outcome::Conflict,
         }
@@ -674,9 +704,13 @@ impl Requests {
                     Sent::Written | Sent::Silent | Sent::Exists => {
                         table.deliver(&device, &session, &idem);
                     }
-                    // Not delivered, so a retry of the same key is a fresh prompt.
-                    Sent::Refused(_) | Sent::Declined(_) => {
-                        table.release(&device, &session, &idem);
+                    // The write itself failed: nothing was published, a retry is fresh.
+                    Sent::Refused(_) => table.release(&device, &session, &idem),
+                    // The feed refused it, and keeps that answer and the action's ID, so a
+                    // rewrite could never reach it: the refusal is final for this key, and the
+                    // phone signs a new one to try again.
+                    Sent::Declined(refusal) => {
+                        table.refuse(&device, &session, &idem, refusal_outcome(refusal));
                     }
                 }
             }
@@ -698,13 +732,7 @@ impl Requests {
         match settled {
             // A feed that is slow to answer may still take it: accepted, as before this check.
             Ok(Sent::Written | Sent::Silent) => Outcome::Accepted,
-            Ok(Sent::Declined(refusal)) => match refusal {
-                Refusal::Stale => Outcome::Expired,
-                Refusal::InvalidAction | Refusal::TerminalCommand => Outcome::Invalid,
-                Refusal::QuestionOpen | Refusal::SessionCompacting | Refusal::Other => {
-                    Outcome::Conflict
-                }
-            },
+            Ok(Sent::Declined(refusal)) => refusal_outcome(refusal),
             // The file of this exact (device, session, idem) is already there: delivered before.
             Ok(Sent::Exists) => Outcome::Replayed,
             Ok(Sent::Refused(_)) => Outcome::Conflict,
@@ -1322,7 +1350,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_feed_refusal_is_mapped_and_gives_the_key_back_for_a_fresh_retry() {
+    async fn a_feed_refusal_is_final_for_its_idem_and_a_new_idem_is_fresh() {
         use gentle_remote_shell_client::outbox::Refusal as R;
         for (refusal, reply) in [
             (R::QuestionOpen, conflict()),
@@ -1344,9 +1372,16 @@ mod tests {
                 [Some(Failure::Feed(refusal))],
                 "{refusal:?}"
             );
-            // Not delivered, so the same key is fresh: written now, not a replay.
+            // Final for this key: the same reply at once, no second write, no second notice.
+            // (The feed keeps its answer and remembers the action, so a rewrite could not
+            // reach it.)
             *fake.result.lock().unwrap() = Sent::Written;
-            assert_eq!(call(&requests, &params).await, accepted(), "{refusal:?}");
+            assert_eq!(call(&requests, &params).await, reply, "{refusal:?} again");
+            assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            // A new idem is a new action: written now.
+            let fresh = Req::new("idem-prompt-000002").params();
+            assert_eq!(call(&requests, &fresh).await, accepted(), "{refusal:?}");
             assert_eq!(fake.sent().len(), 1);
         }
         assert_eq!(Failure::Feed(R::Stale).name(), "feed_stale");

@@ -100,6 +100,57 @@ struct Result {
     session_id: String,
     ok: bool,
     error: Option<Failure>,
+    #[serde(rename = "finishedAt")]
+    finished_at: String,
+}
+
+/// How much earlier than the write the feed's clock may read and still count as this write's.
+const SKEW_MS: u64 = 2_000;
+
+/// Unix milliseconds of `YYYY-MM-DDTHH:MM:SS.mmmZ` (what `Date.toISOString` writes), or `None`.
+fn parse_iso_ms(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    if b.len() != 24
+        || [
+            (4, b'-'),
+            (7, b'-'),
+            (10, b'T'),
+            (13, b':'),
+            (16, b':'),
+            (19, b'.'),
+            (23, b'Z'),
+        ]
+        .iter()
+        .any(|&(i, c)| b[i] != c)
+    {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<i64> {
+        let digits = &text[from..to];
+        digits
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| digits.parse().ok())?
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, minute, second, millis) = (num(11, 13)?, num(14, 16)?, num(17, 19)?, num(20, 23)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Civil date to days since 1970-01-01, after Howard Hinnant.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second;
+    u64::try_from(secs * 1000 + millis).ok()
 }
 
 #[derive(Deserialize)]
@@ -107,13 +158,15 @@ struct Failure {
     code: String,
 }
 
-/// Waits up to `deadline` for the answer to `action_id`, as the current user.
+/// Waits up to `deadline` for the answer to `action_id`, as the current user. Only an answer
+/// finished at or after `not_before_ms` (Unix milliseconds, less a 2 s skew) counts.
 pub fn wait_result(
     agent_dir: &Path,
     session_id: &str,
     action_id: &str,
     deadline: Duration,
     poll: Duration,
+    not_before_ms: u64,
 ) -> Answer {
     wait_result_as(
         agent_dir,
@@ -121,6 +174,7 @@ pub fn wait_result(
         action_id,
         deadline,
         poll,
+        not_before_ms,
         current_uid(),
     )
 }
@@ -133,11 +187,12 @@ pub fn wait_result_as(
     action_id: &str,
     deadline: Duration,
     poll: Duration,
+    not_before_ms: u64,
     uid: u32,
 ) -> Answer {
     let end = Instant::now() + deadline;
     loop {
-        if let Some(answer) = read_result(agent_dir, session_id, action_id, uid) {
+        if let Some(answer) = read_result(agent_dir, session_id, action_id, not_before_ms, uid) {
             return answer;
         }
         let now = Instant::now();
@@ -149,7 +204,13 @@ pub fn wait_result_as(
 }
 
 /// One look: the answer when a safe, well-formed file for this action is there.
-fn read_result(agent_dir: &Path, session_id: &str, action_id: &str, uid: u32) -> Option<Answer> {
+fn read_result(
+    agent_dir: &Path,
+    session_id: &str,
+    action_id: &str,
+    not_before_ms: u64,
+    uid: u32,
+) -> Option<Answer> {
     let desktop = agent_dir.join("desktop");
     let root = desktop.join("outbox");
     let dir = outbox_dir(agent_dir, session_id);
@@ -189,8 +250,18 @@ fn read_result(agent_dir: &Path, session_id: &str, action_id: &str, uid: u32) ->
     if result.schema != SCHEMA || result.id != action_id || result.session_id != session_id {
         return None;
     }
+    // An answer from before this write (the feed keeps them for minutes, and an action ID is
+    // reused by a retry) is not this write's.
+    if parse_iso_ms(&result.finished_at)? < not_before_ms.saturating_sub(SKEW_MS) {
+        return None;
+    }
     if result.ok {
         return Some(Answer::Done);
     }
-    Some(Answer::Refused(Refusal::from_code(&result.error?.code)))
+    // A refusal that names no reason is still a refusal.
+    Some(Answer::Refused(
+        result
+            .error
+            .map_or(Refusal::Other, |e| Refusal::from_code(&e.code)),
+    ))
 }
