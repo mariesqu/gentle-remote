@@ -12,3 +12,8 @@ android {
     minSdk 31
   }
 }
+
+dependencies {
+  // BiometricPrompt with a CryptoObject for signApproval. Same version expo-secure-store pins.
+  implementation "androidx.biometric:biometric:1.1.0"
+}
