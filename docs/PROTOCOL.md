@@ -178,7 +178,7 @@ The host forwards a pre-verified `permission.respond` to the session's bridge so
 
 A reader that meets another `status` treats it as a refusal. A command with no usable `id` gets an `error` frame with code `invalid` instead. Without a trust configuration the bridge answers `read_only`, as for every command it does not serve.
 
-**Host fingerprint.** The host key fingerprint in a signed message is the SHA-256 of the 32-byte host identity public key (ADR-0019), until the pairing code's own definition is confirmed (see the open question below); the bridge computes it in one function.
+**Host fingerprint.** The host key fingerprint in a signed message is the SHA-256 of the 32-byte host identity public key (ADR-0019), the same in `serve`, the bridge and the phone; the bridge computes it in one function.
 
 **Bridge trust configuration.** The bridge verifies against files it locates itself, never against a path in a command (any process of the same user can send a command). Two environment variables of the Gentle Shell process name them: `GENTLE_REMOTE_REGISTRY_FILE` (the approved-device registry) and `GENTLE_REMOTE_IDENTITY_FILE` (the host identity file, of which the bridge reads only the public key and never the secret). Without both the bridge offers no approvals. A later `init` step prints the exports.
 
