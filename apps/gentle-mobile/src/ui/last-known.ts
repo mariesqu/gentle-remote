@@ -19,6 +19,8 @@ export type KeyValueStore = {
   getItem(key: string): Promise<string | null>
   setItem(key: string, value: string): Promise<void>
   removeItem(key: string): Promise<void>
+  /** Optional: lets `prune` find lists of Macs that went away while the app was closed. */
+  getAllKeys?(): Promise<readonly string[]>
 }
 
 const text = (value: unknown): string | null => (typeof value === 'string' ? value.slice(0, MAX_TEXT) : null)
@@ -82,6 +84,17 @@ export function createLastKnown(store: KeyValueStore, now: () => number = () => 
     },
     async load(conn: string): Promise<KnownList | null> {
       try { return parse(await store.getItem(KEY_PREFIX + conn)) } catch { return null }
+    },
+    /** Remove every saved list whose Mac is not in `keep` (a Mac deleted while the app was not running). */
+    async prune(keep: readonly string[]): Promise<void> {
+      try {
+        const keys = (await store.getAllKeys?.()) ?? []
+        for (const key of keys) {
+          if (!key.startsWith(KEY_PREFIX) || keep.includes(key.slice(KEY_PREFIX.length))) continue
+          cache.delete(key.slice(KEY_PREFIX.length))
+          await store.removeItem(key)
+        }
+      } catch { /* the next start tries again */ }
     },
     async forget(conn: string): Promise<void> {
       cache.delete(conn)

@@ -5,9 +5,10 @@ import { createReconnectManager, type ManagerDeps, type ReconnectManager } from 
 
 // The wiring with every native dependency passed in, so it runs under node:test.
 
-/** Every controller `reset` and `push` event, with the label of its Mac (log lines are not passed on).
- * A listener that throws is skipped: the UI can never break the reconnect. */
-export type FrameBus = { subscribe(listener: (label: string, event: ControllerEvent) => void): () => void }
+/** Every controller `reset` and `push` event, with the connection alias of its Mac (log lines are not
+ * passed on; a display label is not unique, the alias is). A listener that throws is skipped: the UI can
+ * never break the reconnect. */
+export type FrameBus = { subscribe(listener: (conn: string, event: ControllerEvent) => void): () => void }
 
 export type Reconnect = { manager: ReconnectManager; log: EventLog; frames: FrameBus; dispose(): Promise<void> }
 
@@ -34,16 +35,24 @@ export function wireReconnect(deps: CoreDeps): Reconnect {
       return () => { listeners.delete(listener) }
     },
   }
+  const emit = (conn: string, event: ControllerEvent) => {
+    if (event.type === 'log') return
+    for (const listener of [...listeners]) {
+      try { listener(conn, event) } catch { /* a UI bug must not stop the reconnect */ }
+    }
+  }
   const manager = createReconnectManager({
     loadRecords: deps.loadRecords,
-    createController: deps.createController,
+    // The manager only knows the label of an event; the alias comes from the record the controller is for.
+    createController: (record, hooks) => deps.createController(record, {
+      ...hooks,
+      onEvent: event => {
+        if (record.conn) emit(record.conn, event)
+        hooks.onEvent(event)
+      },
+    }),
     service: deps.service,
     onEvent: (label, event) => {
-      if (event.type !== 'log') {
-        for (const listener of [...listeners]) {
-          try { listener(label, event) } catch { /* a UI bug must not stop the reconnect */ }
-        }
-      }
       const line = describeEvent(event)
       if (line === null) return
       if (event.type === 'log' && line.startsWith('reconnect:')) deps.console?.(line)
@@ -66,6 +75,17 @@ export function wireReconnect(deps: CoreDeps): Reconnect {
       await manager.dispose()
     },
   }
+}
+
+/** Ask the Mac for a fresh snapshot of the session this phone follows: unfollow, then follow again (no
+ * `since`, so the host sends a `session.resync`). False when there is nothing to do: the Mac is unknown or
+ * not connected (the reconnect resubscribes by itself) or the session is not the followed one. */
+export async function resyncSession(manager: Pick<ReconnectManager, 'rows'>, conn: string, sessionId: string): Promise<boolean> {
+  const mac = manager.rows().find(row => row.conn === conn)
+  if (!mac || mac.controller.state.kind !== 'ready' || mac.controller.followed !== sessionId) return false
+  await mac.controller.follow(null)
+  await mac.controller.follow(sessionId)
+  return true
 }
 
 /** Instances must not overlap: a second one starts only after the first finished disposing. */

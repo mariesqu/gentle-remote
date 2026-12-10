@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import './mobile-test-hooks.mjs'
 
 const { emptyFeed, applyFrame, resetFeed, MAX_LINES, MAX_BYTES, followOnLines, followOnScroll, unseen } = await import('../src/ui/feed.ts')
-const { createFeedStore } = await import('../src/ui/feed-store.ts')
+const { createFeedStore, RESYNC_GAP_MS } = await import('../src/ui/feed-store.ts')
 
 const resync = (rev, epoch = 'e1', snapshot = { working: true, question_open: false }) =>
   ({ event: 'session.resync', session_id: 's1', epoch, revision: rev, snapshot })
@@ -135,6 +135,25 @@ test('the text kept stays under 256 KiB however long the lines are', () => {
   assert.equal(s.lines.at(-1).id, 249)
 })
 
+test('the byte cap counts UTF-8 bytes, not UTF-16 units: two-byte text hits the cap at half the length', () => {
+  let s = run(resync(0))
+  // 100 lines of 2000 two-byte characters: 200,000 UTF-16 units (under the cap) but 400,000 bytes.
+  for (let i = 1; i <= 100; i++) s = applyFrame(s, ev(i, 'message', { phase: 'end', role: 'assistant', text: 'é'.repeat(2000) }))
+  const bytes = s.lines.reduce((n, l) => n + Buffer.byteLength(l.text, 'utf8'), 0)
+  assert.ok(bytes <= MAX_BYTES, `${bytes} bytes kept`)
+  assert.ok(s.lines.length < 100 && s.dropped)
+  assert.equal(s.bytes, bytes)
+})
+
+test('the byte cap counts four-byte characters (emoji) and three-byte ones (CJK) correctly', () => {
+  let s = run(resync(0))
+  for (let i = 1; i <= 120; i++) s = applyFrame(s, ev(i, 'message', { phase: 'end', role: 'user', text: i % 2 ? '\u{1F600}'.repeat(1000) : '中'.repeat(2000) }))
+  const bytes = s.lines.reduce((n, l) => n + Buffer.byteLength(l.text, 'utf8'), 0)
+  assert.ok(bytes <= MAX_BYTES, `${bytes} bytes kept`)
+  assert.equal(s.bytes, bytes)
+  assert.ok(s.dropped)
+})
+
 test('a connection reset clears every line and waits; the next resync says it reconnected', () => {
   let s = run(resync(0), ev(1, 'message', { phase: 'end', role: 'user', text: 'secret' }))
   s = resetFeed(s)
@@ -217,4 +236,111 @@ test('the store never keeps more than 16 feeds', () => {
   assert.equal(store.get('Mac a', 'x0'), emptyFeed)
   assert.equal(store.get('Mac a', 'x19').status, 'live')
   assert.equal(store.get('Mac a', 'x4').status, 'live')
+})
+
+// ---- recovering from a gap ----
+
+function gapRig(options = {}) {
+  const r = { clock: 0, calls: [], timers: [], bus: fakeBus() }
+  r.store = createFeedStore(r.bus, {
+    resync: async (conn, id) => { r.calls.push([conn, id, r.clock]); if (options.reject) throw new Error('boom') },
+    now: () => r.clock,
+    setTimer: (fn, ms) => { const t = { fn, ms, live: true }; r.timers.push(t); return t },
+    clearTimer: t => { t.live = false },
+  })
+  r.gap = (conn = 'c1', rev = 5) => r.bus.emit(conn, push(ev(rev, 'message', { phase: 'end', role: 'user', text: 'x' })))
+  r.start = (conn = 'c1') => r.bus.emit(conn, push(resync(0)))
+  r.fire = () => { for (const t of r.timers.filter(t => t.live)) { t.live = false; t.fn() } }
+  return r
+}
+
+test('a gap makes the store ask for a resync of that session at once', () => {
+  const r = gapRig()
+  r.start()
+  r.gap()
+  assert.deepEqual(r.calls, [['c1', 's1', 0]])
+  assert.equal(r.store.get('c1', 's1').needsResync, true)
+  r.bus.emit('c1', push(ev(6, 'message', { phase: 'end', role: 'user', text: 'y' })))
+  assert.equal(r.calls.length, 1)
+})
+
+test('no gap, no request: normal events, duplicates and a new epoch resync frame ask for nothing', () => {
+  const r = gapRig()
+  r.start()
+  r.bus.emit('c1', push(ev(1, 'message', { phase: 'end', role: 'user', text: 'a' })))
+  r.bus.emit('c1', push(ev(1, 'message', { phase: 'end', role: 'user', text: 'a' })))
+  r.bus.emit('c1', push(resync(9, 'e2')))
+  assert.deepEqual(r.calls, [])
+})
+
+test('a request is made at most once per 10 seconds per session; a later one waits for a timer', () => {
+  const r = gapRig()
+  r.start()
+  r.gap()
+  r.clock = 3000
+  r.bus.emit('c1', push(resync(10)))
+  r.gap('c1', 20)
+  assert.equal(r.calls.length, 1)
+  assert.equal(r.timers.filter(t => t.live).length, 1)
+  assert.equal(r.timers[0].ms, RESYNC_GAP_MS - 3000)
+  r.gap('c1', 21)
+  assert.equal(r.timers.length, 1)
+  r.clock = RESYNC_GAP_MS
+  r.fire()
+  assert.deepEqual(r.calls.map(c => c[2]), [0, RESYNC_GAP_MS])
+})
+
+test('a timer that finds the feed already resynced asks for nothing', () => {
+  const r = gapRig()
+  r.start()
+  r.gap()
+  r.clock = 1000
+  r.bus.emit('c1', push(resync(10)))
+  r.gap('c1', 20)
+  r.bus.emit('c1', push(resync(30)))
+  r.clock = RESYNC_GAP_MS
+  r.fire()
+  assert.equal(r.calls.length, 1)
+})
+
+test('the limit is per session and per Mac, and a different Mac with the same label text is its own feed', () => {
+  const r = gapRig()
+  r.start('c1')
+  r.start('c2')
+  r.gap('c1')
+  r.gap('c2')
+  assert.deepEqual(r.calls.map(c => c[0]), ['c1', 'c2'])
+})
+
+test('a failing resync is swallowed; drop, reset and dispose cancel the waiting timer', async () => {
+  const r = gapRig({ reject: true })
+  r.start()
+  r.gap()
+  await Promise.resolve()
+  r.clock = 1000
+  r.bus.emit('c1', push(resync(10)))
+  r.gap('c1', 20)
+  assert.equal(r.timers.filter(t => t.live).length, 1)
+  r.store.drop('c1', 's1')
+  assert.equal(r.timers.filter(t => t.live).length, 0)
+  r.start()
+  r.gap('c1', 9)
+  r.bus.emit('c1', push(resync(20)))
+  r.gap('c1', 40)
+  assert.equal(r.timers.filter(t => t.live).length, 1)
+  r.bus.emit('c1', { type: 'reset', gen: 2 })
+  assert.equal(r.timers.filter(t => t.live).length, 0)
+  r.start()
+  r.gap('c1', 9)
+  assert.equal(r.timers.filter(t => t.live).length, 1)
+  r.store.dispose()
+  assert.equal(r.timers.filter(t => t.live).length, 0)
+})
+
+test('without a resync option the store only folds frames', () => {
+  const bus = fakeBus()
+  const store = createFeedStore(bus)
+  bus.emit('c1', push(resync(0)))
+  bus.emit('c1', push(ev(5, 'message', { phase: 'end', role: 'user', text: 'x' })))
+  assert.equal(store.get('c1', 's1').needsResync, true)
 })

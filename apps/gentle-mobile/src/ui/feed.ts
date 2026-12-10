@@ -6,6 +6,7 @@ import type { PushFrame } from '../reconnect'
 // does not know becomes a quiet note.
 
 export const MAX_LINES = 300
+/** The text kept is at most this many UTF-8 bytes. */
 export const MAX_BYTES = 256 * 1024
 const MAX_TEXT = 2000
 
@@ -39,7 +40,21 @@ export const emptyFeed: FeedState = {
   lines: [], nextId: 0, bytes: 0, dropped: false, needsResync: false, notice: null,
 }
 
-const sizeOf = (line: Line) => (line.kind === 'tool' ? line.name.length + line.args.length + line.toolCallId.length : line.text.length)
+/** The UTF-8 length of a string, counted by hand (a lone surrogate counts 3, as its replacement character does). */
+export function utf8Length(text: string): number {
+  let bytes = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c < 0x80) bytes += 1
+    else if (c < 0x800) bytes += 2
+    else if (c >= 0xd800 && c < 0xdc00 && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { bytes += 4; i++ }
+    else bytes += 3
+  }
+  return bytes
+}
+
+const sizeOf = (line: Line) =>
+  line.kind === 'tool' ? utf8Length(line.name) + utf8Length(line.args) + utf8Length(line.toolCallId) : utf8Length(line.text)
 
 function clean(value: unknown, max = MAX_TEXT): string {
   return typeof value === 'string' ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').slice(0, max) : ''
