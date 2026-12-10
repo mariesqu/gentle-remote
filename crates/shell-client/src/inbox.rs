@@ -11,8 +11,9 @@
 //! owned by the expected user, the session folder must be mode 0700 and hold the session's
 //! `.owner` file (what marks a live session), and no parent may be writable by group or others.
 //! The file is written under a hidden temporary name (the feed skips names starting with a dot)
-//! with `O_EXCL` and mode 0600, then linked to its final name, which fails if that exists, so a
-//! reader never sees a partial file and an existing action is never replaced.
+//! with `O_EXCL` and mode 0600, then moved to its final name with a no-replace rename (a single
+//! link at every instant, which the feed requires), which fails if that exists, so a reader
+//! never sees a partial file and an existing action is never replaced.
 use std::{
     fs,
     io::Write,
@@ -178,17 +179,35 @@ pub fn send_prompt_as(
     };
     let written = (|| {
         file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-        // Fails when the target exists, which `rename` would silently replace.
-        fs::hard_link(&temp, &target)
+        file.sync_all()
     })();
     drop(file);
-    // The file exists because this call created it.
-    let _ = fs::remove_file(&temp);
-    written.map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => InboxError::Exists,
-        _ => InboxError::Io,
-    })
+    let published = match written {
+        Ok(()) => publish(&temp, &target),
+        Err(_) => Err(InboxError::Io),
+    };
+    if published.is_err() {
+        // The file exists because this call created it; after a rename it is gone already.
+        let _ = fs::remove_file(&temp);
+    }
+    published
+}
+
+/// Moves `temp` to `target` in one step that fails, and changes nothing, when `target` exists.
+/// The file is never visible under two names: a hard link would show the feed a link count of 2
+/// for an instant, which its reader refuses (and then discards the entry for good). Where the
+/// filesystem cannot do a no-replace rename the write fails closed; a replacing rename is never
+/// used.
+fn publish(temp: &Path, target: &Path) -> Result<(), InboxError> {
+    use rustix::{
+        fs::{CWD, RenameFlags, renameat_with},
+        io::Errno,
+    };
+    match renameat_with(CWD, temp, CWD, target, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => Err(InboxError::Exists),
+        Err(_) => Err(InboxError::Io),
+    }
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` for Unix milliseconds, the form `Date.parse` reads.
