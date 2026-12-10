@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { approvalDigest, decisionFits, parseDecision, respondMessage, verifyRequestSignature, type ApprovalContent } from "./phone-request.ts";
-import { parsePermissionRespond, permissionResultFrame, type Command, type ErrorFrame, type PermissionRespondRequest, type PermissionResultFrame, type PermissionStatus } from "./protocol.ts";
+import { parsePermissionRespond, permissionResultFrame, type Command, type ErrorFrame, type PendingOffer, type PermissionRespondRequest, type PermissionResultFrame, type PermissionStatus } from "./protocol.ts";
 import type { TrustLookup } from "./trust.ts";
 
 // Remote approvals of one session (T41d, docs/PROTOCOL.md "Signed phone requests"). The coordinator
@@ -71,6 +71,8 @@ interface Pending {
 	digest: Buffer;
 	nonce: Buffer;
 	revision: number;
+	/** The event's data as emitted: what a late phone is shown. */
+	data: Record<string, unknown>;
 	deadlineMs: number;
 	timer: NodeJS.Timeout;
 	unsubscribe?: () => void;
@@ -99,6 +101,20 @@ export class Approvals {
 
 	stats(): { pending: number; closed: number; idemKeys: number } {
 		return { pending: this.pending.size, closed: this.closed.size, idemKeys: this.idem.size };
+	}
+
+	/**
+	 * The requests still open for the phone, oldest first, each with its event data and the revision it was emitted at
+	 * (what a `permission_respond` signs). A request past its signed expiry is left out even before its timer runs.
+	 * At most MAX_PENDING by construction; the data is a copy, so a reader cannot change what is verified.
+	 */
+	pendingOffers(): PendingOffer[] {
+		const now = this.clock();
+		const offers: PendingOffer[] = [];
+		for (const pending of this.pending.values()) {
+			if (now < pending.deadlineMs) offers.push({ revision: pending.revision, data: structuredClone(pending.data) });
+		}
+		return offers;
 	}
 
 	/** Subscribes to the hook. A registry value that is not a Set is reported once and approvals stay off. */
@@ -194,7 +210,7 @@ export class Approvals {
 		if (revision === undefined) { stopWatching(); return; }
 		const timer = setTimeout(() => this.close(id, "expired"), this.ttlMs);
 		timer.unref();
-		this.pending.set(id, { decision, content, digest, nonce, revision, deadlineMs: expiresSeconds * 1000, timer, unsubscribe: stopWatching });
+		this.pending.set(id, { decision, content, digest, nonce, revision, data, deadlineMs: expiresSeconds * 1000, timer, unsubscribe: stopWatching });
 		live = true;
 	}
 

@@ -67,6 +67,18 @@ test("a hello without session metadata has no cwd or title, and a throwing state
 	assert.equal(typeof (await client.request({ cmd: "hello" })).lastActivityMs, "number");
 });
 
+test("the hello carries the pending approvals the state gives, and has no field when there are none", async (t) => {
+	const offers = [{ revision: 3, data: { request_id: "r1", type: "tool", digest: "ab" } }];
+	let current: { revision: number; data: Record<string, unknown> }[] = offers;
+	const { sock } = await open(t, { state: () => ({ working: true, questionOpen: true, approvals: current }) });
+	const client = await connect(t, sock);
+	assert.deepEqual(client.frames[0]!.approvals, offers);
+	current = [];
+	assert.ok(!("approvals" in await client.request({ cmd: "hello" })), "an empty list is omitted, so older fixtures stay as they are");
+	current = [{ revision: -1, data: {} }, { revision: 1, data: [] as never }, { revision: 2, data: { ok: true } }];
+	assert.deepEqual((await client.request({ cmd: "hello" })).approvals, [{ revision: 2, data: { ok: true } }]);
+});
+
 test("an event emitted with countsAsActivity=false does not set lastActivityMs", async (t) => {
 	const { server, sock } = await open(t, { clock: () => 7 });
 	const client = await connect(t, sock);
