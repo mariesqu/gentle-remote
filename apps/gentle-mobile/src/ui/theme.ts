@@ -24,7 +24,7 @@ export const dark: Palette = {
 
 export const paletteFor = (scheme: string | null | undefined): Palette => (scheme === 'dark' ? dark : light)
 
-export type Tone = 'ok' | 'info' | 'warn' | 'err' | 'idle'
+export type Tone = 'ok' | 'info' | 'warn' | 'err' | 'idle' | 'accent'
 
 export function toneColors(p: Palette, tone: Tone): { fg: string; bg: string } {
   switch (tone) {
@@ -33,6 +33,7 @@ export function toneColors(p: Palette, tone: Tone): { fg: string; bg: string } {
     case 'warn': return { fg: p.warn, bg: p.warnbg }
     case 'err': return { fg: p.err, bg: p.errbg }
     case 'idle': return { fg: p.muted, bg: p.surf2 }
+    case 'accent': return { fg: p.accent, bg: p.tint }
   }
 }
 
