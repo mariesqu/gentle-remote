@@ -53,6 +53,8 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 			const manager = meta.ctx?.sessionManager as Partial<Pick<ExtensionContext["sessionManager"], "getCwd" | "getSessionName">> | undefined;
 			try { const cwd = manager?.getCwd?.(); if (typeof cwd === "string") state.cwd = cwd; } catch { /* stale ctx */ }
 			try { const title = manager?.getSessionName?.(); if (typeof title === "string") state.title = title; } catch { /* stale ctx */ }
+			// The requests still open, so a phone that connects after one was raised is shown it (an empty list is omitted).
+			try { const offers = live?.approvals?.pendingOffers(); if (offers && offers.length > 0) state.approvals = offers; } catch { /* a hello never fails for them */ }
 			return state;
 		};
 		let live: Live | undefined;
