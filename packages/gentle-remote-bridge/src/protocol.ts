@@ -1,4 +1,4 @@
-// Wire format of the gentle-remote-bridge local channel (EPIC-1 M1, read-only).
+// Wire format of the gentle-remote-bridge local channel (EPIC-1 M1 stream, T41 signed approvals).
 // Newline-delimited JSON, one frame per line. The Rust mirror lives in crates/protocol;
 // both are pinned to crates/protocol/fixtures/frames.json.
 
@@ -7,7 +7,7 @@ export const MAX_LINE_BYTES = 8 * 1024 * 1024;
 /** Commands are tiny; a longer line is an abusive peer and closes the connection. */
 export const MAX_COMMAND_BYTES = 64 * 1024;
 
-export type EventKind = "message" | "tool_execution" | "agent" | "ui_prompt" | "session";
+export type EventKind = "message" | "tool_execution" | "agent" | "ui_prompt" | "session" | "approval" | "approval_close";
 
 export interface EventBody {
 	epoch: string;
@@ -37,7 +37,10 @@ export interface EventFrame extends EventBody { type: "event" }
 export interface ReplayFrame { type: "replay"; id: string; epoch: string; gap: boolean; frames: EventBody[] }
 export interface GapFrame { type: "gap"; epoch: string; rev: number }
 export interface ErrorFrame { type: "error"; id?: string; code: ErrorCode; message: string }
-export type ServerFrame = HelloFrame | EventFrame | ReplayFrame | GapFrame | ErrorFrame;
+/** The bridge's verdict on a `permission_respond` command (docs/PROTOCOL.md, Signed phone requests). */
+export type PermissionStatus = "resolved" | "already_resolved" | "conflict" | "expired" | "invalid" | "unauthorized";
+export interface PermissionResultFrame { type: "permission_result"; id: string; status: PermissionStatus }
+export type ServerFrame = HelloFrame | EventFrame | ReplayFrame | GapFrame | ErrorFrame | PermissionResultFrame;
 
 export interface Command { cmd: string; id?: string; epoch?: string; after?: unknown; [key: string]: unknown }
 
@@ -91,9 +94,65 @@ export function errorFrame(input: { id?: string; code: ErrorCode; message: strin
 	return frame;
 }
 
+export const permissionResultFrame = (input: { id: string; status: PermissionStatus }): PermissionResultFrame => ({ type: "permission_result", id: input.id, status: input.status });
+
 export const encode = (frame: ServerFrame): string => `${JSON.stringify(frame)}\n`;
 
 export type ParsedCommand = { ok: true; command: Command } | { ok: false; error: ErrorFrame };
+
+/** The signed `permission.respond` fields as the phone sent them: hex and Base64 stay text here; the verifier decodes them. */
+export interface PermissionRespondRequest {
+	session_id: string;
+	epoch: string;
+	revision: number;
+	request_id: string;
+	host_nonce: string;
+	digest: string;
+	decision: string;
+	expires: number;
+	idem: string;
+	sig: string;
+}
+export interface PermissionRespond { id: string; deviceFingerprint: string; request: PermissionRespondRequest }
+export type ParsedPermissionRespond = { ok: true; value: PermissionRespond } | { ok: false; reply: PermissionResultFrame | ErrorFrame };
+
+/** Longest id, session id, epoch or request id the bridge accepts, in UTF-16 units. */
+const MAX_ID_LENGTH = 128;
+const MAX_DECISION_LENGTH = 32;
+/** A DER ECDSA P-256 signature is at most 72 bytes: 96 Base64 characters. */
+const MAX_SIG_LENGTH = 96;
+const HEX64 = /^[0-9a-f]{64}$/;
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const IDEM = /^[\x20-\x7e]{16,64}$/;
+
+const boundedText = (value: unknown, max: number): value is string => typeof value === "string" && value.length > 0 && value.length <= max;
+const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const canonicalBase64 = (value: string): boolean => value.length > 0 && value.length <= MAX_SIG_LENGTH && BASE64.test(value) && Buffer.from(value, "base64").toString("base64") === value;
+
+const REQUEST_KEYS = ["session_id", "epoch", "revision", "request_id", "host_nonce", "digest", "decision", "expires", "idem", "sig"];
+const COMMAND_KEYS = ["cmd", "id", "device_fingerprint", "request"];
+const sameKeys = (value: Record<string, unknown>, keys: string[]): boolean => Object.keys(value).length === keys.length && keys.every((key) => key in value);
+
+/**
+ * Strict schema check of a `permission_respond` command (the first step of the verification order).
+ * Every field has a fixed type and bound and an unknown field is refused. A refusal is the reply to
+ * send: `permission_result` `invalid` on the command's id, or an `invalid` error frame when it has no
+ * usable id. Never throws.
+ */
+export function parsePermissionRespond(command: Command): ParsedPermissionRespond {
+	const id = boundedText(command.id, MAX_ID_LENGTH) ? command.id : undefined;
+	const refuse = (): ParsedPermissionRespond => ({ ok: false, reply: id === undefined ? errorFrame({ code: "invalid", message: "permission_respond needs an id" }) : permissionResultFrame({ id, status: "invalid" }) });
+	const request = command.request;
+	if (id === undefined || !sameKeys(command, COMMAND_KEYS) || typeof command.device_fingerprint !== "string" || !HEX64.test(command.device_fingerprint)) return refuse();
+	if (request === null || typeof request !== "object" || Array.isArray(request) || !sameKeys(request as Record<string, unknown>, REQUEST_KEYS)) return refuse();
+	const r = request as Record<string, unknown>;
+	const ok = boundedText(r.session_id, MAX_ID_LENGTH) && boundedText(r.epoch, MAX_ID_LENGTH) && count(r.revision) && boundedText(r.request_id, MAX_ID_LENGTH)
+		&& typeof r.host_nonce === "string" && HEX64.test(r.host_nonce) && typeof r.digest === "string" && HEX64.test(r.digest)
+		&& boundedText(r.decision, MAX_DECISION_LENGTH) && count(r.expires) && typeof r.idem === "string" && IDEM.test(r.idem)
+		&& typeof r.sig === "string" && canonicalBase64(r.sig);
+	if (!ok) return refuse();
+	return { ok: true, value: { id, deviceFingerprint: command.device_fingerprint, request: r as unknown as PermissionRespondRequest } };
+}
 
 /** Never throws: a malformed line is answered with an `invalid` error frame. */
 export function parseCommand(line: string): ParsedCommand {
