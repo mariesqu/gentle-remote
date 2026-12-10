@@ -971,6 +971,7 @@ dependencies = [
  "gentle-remote-issuer",
  "gentle-remote-pairing",
  "gentle-remote-phone-pin",
+ "gentle-remote-phone-request",
  "gentle-remote-protocol",
  "gentle-remote-registration",
  "gentle-remote-registry",
@@ -1241,6 +1242,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "subtle",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
