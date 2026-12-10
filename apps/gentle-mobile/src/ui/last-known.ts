@@ -96,6 +96,11 @@ export function createLastKnown(store: KeyValueStore, now: () => number = () => 
         }
       } catch { /* the next start tries again */ }
     },
+    /** Like `forget`, but a storage failure is thrown, for callers that must not go on while the list remains. */
+    async remove(conn: string): Promise<void> {
+      cache.delete(conn)
+      await store.removeItem(KEY_PREFIX + conn)
+    },
     async forget(conn: string): Promise<void> {
       cache.delete(conn)
       try { await store.removeItem(KEY_PREFIX + conn) } catch { /* nothing to do */ }
