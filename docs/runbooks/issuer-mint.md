@@ -12,6 +12,10 @@ issuer() {
 }
 ```
 
+## Turning minting on or off
+
+Flipping `ISSUER_MINT_ENABLED` in the settings file and running `deploy` switches to a new release (a rebuild-and-activate, with the same checks as any deploy), even when no source file changed: the switch is part of the release identity. `true` publishes the mint route; `false` removes it. If the switch fails verification, or you change your mind, `rollback` returns to the previous release in its previous mode, because each release's Compose snapshot records the override it ran with.
+
 ## Enrol a host (once per host key)
 
 The host creates its P-256 credential key and shows its public key (base64url SEC1 uncompressed point, 65 bytes) and its relay host id (16 characters). Check both with the person at that host, then:

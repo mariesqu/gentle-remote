@@ -144,6 +144,49 @@ if grep -Fq 'Host(`${RELAY_HOST:?set RELAY_HOST}`) && Path(`/v1/issuer/mint`)' "
     report pass 'mint router matches the host and the exact path on port 18081'
 else report fail 'mint router matches the host and the exact path on port 18081'; fi
 
+# The switch is part of the release identity: flipping it with identical files must switch releases.
+set_mint() { awk -v l="ISSUER_MINT_ENABLED=$1" '/^ISSUER_MINT_ENABLED=/ {print l; next} {print}' relay-settings.example >"$settings"; }
+activated() { grep -q ' up -d ' "$calls"; }
+setup flip-on 0700
+set_mint false
+run deploy
+[[ $rc == 0 ]] || { echo 'Failed to deploy the disabled release'; exit 1; }
+: >"$calls"
+run deploy
+if [[ $rc == 0 ]] && ! activated && ! grep -q ' build$' "$calls"; then report pass 'unchanged mint switch is a no-op'; else report fail 'unchanged mint switch is a no-op'; fi
+set_mint true
+: >"$calls"
+run deploy
+if [[ $rc == 0 ]] && activated && grep -q ' -f compose.yaml -f compose.mint.yaml config --format json$' "$calls" &&
+    grep -q ' -f compose.yaml -f compose.mint.yaml build$' "$calls" && grep -q -- '-mint.rule=' <<<"$(rendered_issuer)"; then
+    report pass 'false to true activates a release with the override'
+else report fail "false to true activates a release with the override (exit $rc)"; fi
+: >"$calls"
+run deploy
+if [[ $rc == 0 ]] && ! activated; then report pass 'enabled and unchanged is a no-op'; else report fail 'enabled and unchanged is a no-op'; fi
+set_mint false
+: >"$calls"
+run deploy
+if [[ $rc == 0 ]] && activated && ! grep -q 'compose.mint.yaml' "$calls" && ! grep -q -- '-mint.rule=' <<<"$(rendered_issuer)"; then
+    report pass 'true to false activates a release without the override or the route'
+else report fail "true to false activates a release without the override or the route (exit $rc)"; fi
+
+setup flip-rollback 0700
+set_mint false
+run deploy
+[[ $rc == 0 ]] || { echo 'Failed to deploy the disabled release'; exit 1; }
+disabled_up=$(grep '^up interval=' "$calls" | tail -1)
+disabled_tag=${disabled_up##*:}
+set_mint true
+run deploy
+[[ $rc == 0 ]] || { echo 'Failed to deploy the enabled release'; exit 1; }
+: >"$calls"
+run rollback
+read -r _ rolled_to _ <"$root/flip-rollback/.relay.release"
+if [[ $rc == 0 && $rolled_to == "$disabled_tag" ]] && grep -Fxq "$disabled_up" "$calls" && ! grep -q 'compose.mint.yaml' "$calls"; then
+    report pass 'rollback after enabling returns to the disabled release'
+else report fail "rollback after enabling returns to the disabled release (exit $rc)"; fi
+
 setup recovery 0700
 TEST_UP_STATUS=12 run deploy
 if [[ $rc != 12 ]]; then echo "Failed to establish interrupted first install (exit $rc)" >&2; exit 1; fi
