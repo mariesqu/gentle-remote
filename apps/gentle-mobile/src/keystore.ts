@@ -48,6 +48,12 @@ interface KeystoreModule {
   generateConnection(alias: string, challengeHex: string): Promise<AttestedKey>
   generateApproval(alias: string, challengeHex: string): Promise<AttestedKey>
   signConnection(alias: string, transcriptHashHex: string): Promise<string>
+  /** Shows a BiometricPrompt (fingerprint, or the device PIN as fallback) for this one signature and resolves with
+   * the DER signature hex. Rejects ERR_CANCELLED, ERR_AUTH_FAILED, ERR_KEY_INVALIDATED, ERR_NO_SECURE_LOCK,
+   * ERR_UNAVAILABLE. */
+  signApproval(alias: string, messageHex: string, title: string, subtitle: string): Promise<string>
+  /** Non-interactive: true when the approval key refuses to sign without authentication. */
+  approvalRefusesWithoutAuth(alias: string): Promise<boolean>
   publicKey(alias: string): Promise<string | null>
   delete(alias: string): Promise<void>
   securityLevel(alias: string): Promise<KeySecurityLevel | null>
@@ -67,6 +73,42 @@ export async function connectionProof(alias: string, transcriptHash: Uint8Array)
   return normalizeLowS(await keystore.signConnection(alias, bytesToHex(transcriptHash)))
 }
 
+export type ApprovalSignError =
+  'cancelled' | 'auth_failed' | 'key_invalidated' | 'no_secure_lock' | 'unavailable'
+
+const approvalErrors: Record<string, ApprovalSignError> = {
+  ERR_CANCELLED: 'cancelled',
+  ERR_AUTH_FAILED: 'auth_failed',
+  ERR_KEY_INVALIDATED: 'key_invalidated',
+  ERR_NO_SECURE_LOCK: 'no_secure_lock',
+}
+
+/** The typed refusal of `signApproval`; anything else (bad alias or key, no activity) is `unavailable`. */
+export class ApprovalSignFailure extends Error {
+  constructor(readonly reason: ApprovalSignError) {
+    super(reason)
+    this.name = 'ApprovalSignFailure'
+  }
+}
+
+/**
+ * Signs `message` (built by phone-request.ts) with the approval key behind a per-use biometric/device-credential
+ * prompt, returning the low-S DER signature hex. `title` and `subtitle` are a short fixed summary of what is being
+ * approved: they are shown on the prompt, so they never carry secrets. Throws `ApprovalSignFailure`.
+ */
+export async function signApproval(
+  alias: string, message: Uint8Array, prompt: { title: string; subtitle: string },
+): Promise<string> {
+  let der: string
+  try {
+    der = await keystore.signApproval(alias, bytesToHex(message), prompt.title, prompt.subtitle)
+  } catch (error) {
+    const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : ''
+    throw new ApprovalSignFailure(approvalErrors[code] ?? 'unavailable')
+  }
+  return normalizeLowS(der)
+}
+
 export function keystoreErrorCode(error: unknown) {
   const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : null
   switch (code) {
@@ -77,6 +119,10 @@ export function keystoreErrorCode(error: unknown) {
     case 'ERR_UNSUPPORTED':
     case 'ERR_INVALID_ARGUMENT':
     case 'ERR_WRONG_PROFILE':
+    case 'ERR_CANCELLED':
+    case 'ERR_AUTH_FAILED':
+    case 'ERR_KEY_INVALIDATED':
+    case 'ERR_UNAVAILABLE':
       return code
     default:
       return 'ERR_FAILED'

@@ -118,6 +118,7 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
   }
 
   let policyMatches: boolean
+  let noAuthRefused = true
   try {
     try {
       await keystore.debugSelfCheckGenerate(profile)
@@ -134,11 +135,17 @@ async function checkProfile(profile: KeyProfile): Promise<string> {
       throw new Error('Keystore round trip mismatch')
     }
     policyMatches = hasExpectedPolicy(profile, await keystore.policy(alias))
+    if (profile === 'approval') {
+      // Non-interactive: the per-use key must refuse to sign without a BiometricPrompt authentication.
+      noAuthRefused = await keystore.approvalRefusesWithoutAuth(alias).catch(() => false)
+      console.log(`${tag} approval-no-auth: ${noAuthRefused ? 'PASS' : 'FAIL'}`)
+    }
   } finally {
     await keystore.debugSelfCheckDelete(profile)
   }
   await checkAbsent()
   if (!policyMatches) return 'FAIL(policy)'
+  if (!noAuthRefused) return 'FAIL(noauth)'
   if (!await checkOrdinaryLifecycle(profile)) return 'FAIL(ordinary)'
   return `PASS (${generated.securityLevel})`
 }
