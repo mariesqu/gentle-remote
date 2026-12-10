@@ -3,7 +3,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gentle_remote_protocol::{Command, Event, Frame, Hello, MAX_LINE_BYTES, Replay};
+use gentle_remote_protocol::{
+    Command, Event, Frame, Hello, MAX_LINE_BYTES, PermissionRespondRequest, PermissionStatus,
+    Replay,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -381,6 +384,87 @@ impl Client {
     /// The baseline snapshot (the latest after a resync).
     pub fn hello(&self) -> &Hello {
         &self.hello
+    }
+
+    /// Forwards a signed `permission.respond` and returns the bridge's verdict (T41). The host has
+    /// only pre-filtered the request; the bridge verifies it again. An `error` frame (for example
+    /// `read_only` from a bridge without a trust configuration) is [`Error::Server`]. Meant for a
+    /// connection used for this one exchange: events that arrive meanwhile are epoch-checked and
+    /// dropped. Any failure ends the client. The `request_timeout` is [`Error::Timeout`] naming
+    /// `permission_send` before the command was written. Any failure after it was written,
+    /// except an error frame (the bridge's own answer), is [`Error::AfterSend`]: the bridge may
+    /// have acted on the command.
+    pub async fn permission_respond(
+        &mut self,
+        device_fingerprint: &str,
+        request: PermissionRespondRequest,
+    ) -> Result<PermissionStatus, Error> {
+        if self.failed || self.pending.is_some() {
+            return Err(Error::Failed);
+        }
+        let epoch = self.hello.epoch.clone();
+        let wire = &mut self.wire;
+        let written = AtomicBool::new(false);
+        let exchange = async {
+            let id = wire.queue(|id| Command::PermissionRespond {
+                id,
+                device_fingerprint: device_fingerprint.to_owned(),
+                request,
+            })?;
+            wire.flush().await?;
+            written.store(true, Ordering::Relaxed);
+            loop {
+                match wire
+                    .read_frame()
+                    .await?
+                    .ok_or(Error::Closed("permission_result"))?
+                {
+                    Frame::PermissionResult(r) if r.id == id => return Ok(r.status),
+                    Frame::Event(e) => check_epoch(&epoch, &e.epoch)?,
+                    Frame::Gap(g) => check_epoch(&epoch, &g.epoch)?,
+                    Frame::Error(e) if e.id.is_none() || e.id.as_deref() == Some(id.as_str()) => {
+                        return Err(Error::Server {
+                            code: e.code,
+                            message: e.message,
+                        });
+                    }
+                    other => {
+                        return Err(Error::Protocol(format!(
+                            "unexpected {} frame while waiting for permission_result",
+                            frame_name(&other)
+                        )));
+                    }
+                }
+            }
+        };
+        let result = timeout(self.request_timeout, exchange)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Timeout(if written.load(Ordering::Relaxed) {
+                    "permission_result"
+                } else {
+                    "permission_send"
+                }))
+            })
+            .map_err(|e| {
+                // An error frame is the bridge's answer: it refused the command. Any other
+                // failure after the write leaves open what the bridge did with it.
+                if written.load(Ordering::Relaxed) && !matches!(e, Error::Server { .. }) {
+                    Error::AfterSend(Box::new(e))
+                } else {
+                    e
+                }
+            });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    /// Replaces the budget of one `permission_respond` (the default is the configured
+    /// `request_timeout`).
+    pub fn set_request_timeout(&mut self, timeout: Duration) {
+        self.request_timeout = timeout;
     }
 
     /// The revision of the last event handed out (or the baseline revision before the first).
