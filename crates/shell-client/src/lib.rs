@@ -17,6 +17,7 @@ mod discover;
 mod error;
 mod guard;
 pub mod inbox;
+pub mod outbox;
 
 pub use auth::{DOMAIN, MAC_BYTES, compute_mac};
 pub use client::{Client, Config, Item};
