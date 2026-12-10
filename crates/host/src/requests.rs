@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -68,63 +68,119 @@ pub struct SessionView {
 /// Where a verified prompt is read from and written to. A seam, so `serve` is tested without
 /// sockets or an agent directory.
 pub trait Prompts: Send + Sync {
-    /// The live session `session_id`, or `None` when there is none (or its bridge fails a check).
-    fn view(&self, session_id: &str) -> Pending<'_, Option<SessionView>>;
-    /// Writes the prompt. `action_id` is unique per (device, session, idem). `false` when the
-    /// session would not take it (no inbox, not private, already written).
-    fn send(&self, session_id: &str, action_id: &str, text: &str) -> Pending<'_, bool>;
+    /// The live session `session_id`: [`View::Absent`] when there is none (or its bridge fails a
+    /// check), [`View::Unavailable`] when the bridge did not answer in time.
+    fn view(&self, session_id: &str) -> Pending<'_, View>;
+    /// Starts writing the prompt and returns at once; the returned future only waits for the
+    /// outcome. **Calling this is the commit point**: the write runs to its end even when the
+    /// future is dropped. `action_id` is unique per (device, session, idem).
+    fn start(&self, session_id: &str, action_id: &str, text: &str) -> Pending<'static, Sent>;
 }
+
+/// What [`Prompts::view`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum View {
+    Live(SessionView),
+    Absent,
+    Unavailable,
+}
+
+/// How a started write ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    Written,
+    /// The action file for this ID is already in the inbox: this prompt was delivered before.
+    Exists,
+    /// The session would not take it (no inbox, not private, an I/O error).
+    Refused,
+}
+
+/// How long the bridge may take to answer before the session counts as unavailable.
+pub const VIEW_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The bridge sockets and feed inboxes of one agent directory.
 pub struct BridgePrompts {
     agent_dir: PathBuf,
+    limits: Limits,
+    deadline: Duration,
 }
 
 impl BridgePrompts {
     pub fn new(agent_dir: PathBuf) -> Self {
-        Self { agent_dir }
+        Self {
+            agent_dir,
+            limits: Limits::default(),
+            deadline: VIEW_DEADLINE,
+        }
+    }
+
+    /// Replaces the discovery limits (tests).
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Replaces the deadline of `view` (tests).
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
     }
 }
 
 impl Prompts for BridgePrompts {
-    fn view(&self, session_id: &str) -> Pending<'_, Option<SessionView>> {
+    fn view(&self, session_id: &str) -> Pending<'_, View> {
         let session_id = session_id.to_owned();
         Box::pin(async move {
             // The same discovery and checks as `session.subscribe`: socket, secret, peer uid and
-            // the ADR-0018 handshake. Only the hello is read.
-            let client = open_session(
-                &session_socket_dir(&self.agent_dir),
-                &session_id,
-                Limits::default(),
-                current_uid(),
-            )
-            .await?;
-            let hello = client.hello();
-            Some(SessionView {
-                epoch: hello.epoch.clone(),
-                revision: hello.rev,
-                working: hello.working,
-                question_open: hello.question_open,
-            })
+            // the ADR-0018 handshake. Only the hello is read. `Limits::default` already bounds
+            // one socket to 1 s and the whole search to 3 s (and the hello is read inside
+            // `Client::connect`, under the same bound); the explicit deadline is the outer
+            // guarantee that a stalled bridge can never hold the phone's connection longer,
+            // whatever the limits are.
+            let read = async {
+                let client = open_session(
+                    &session_socket_dir(&self.agent_dir),
+                    &session_id,
+                    self.limits,
+                    current_uid(),
+                )
+                .await?;
+                let hello = client.hello();
+                Some(SessionView {
+                    epoch: hello.epoch.clone(),
+                    revision: hello.rev,
+                    working: hello.working,
+                    question_open: hello.question_open,
+                })
+            };
+            match tokio::time::timeout(self.deadline, read).await {
+                Ok(Some(view)) => View::Live(view),
+                Ok(None) => View::Absent,
+                Err(_) => View::Unavailable,
+            }
         })
     }
 
-    fn send(&self, session_id: &str, action_id: &str, text: &str) -> Pending<'_, bool> {
+    fn start(&self, session_id: &str, action_id: &str, text: &str) -> Pending<'static, Sent> {
         let (agent_dir, session_id) = (self.agent_dir.clone(), session_id.to_owned());
         let (action_id, text) = (action_id.to_owned(), text.to_owned());
-        Box::pin(async move {
-            let now_ms = u64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis()),
-            )
-            .unwrap_or(0);
-            tokio::task::spawn_blocking(move || {
-                inbox::send_prompt(&agent_dir, &session_id, &action_id, &text, now_ms).is_ok()
-            })
-            .await
-            .unwrap_or(false)
-        })
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis()),
+        )
+        .unwrap_or(0);
+        // Spawned here, not on first poll: from this call on the write cannot be cancelled.
+        let write = tokio::task::spawn_blocking(move || {
+            match inbox::send_prompt(&agent_dir, &session_id, &action_id, &text, now_ms) {
+                Ok(()) => Sent::Written,
+                Err(inbox::InboxError::Exists) => Sent::Exists,
+                Err(_) => Sent::Refused,
+            }
+        });
+        Box::pin(async move { write.await.unwrap_or(Sent::Refused) })
     }
 }
 
@@ -321,10 +377,24 @@ impl Requests {
 
     /// Answers a `session.prompt` from the device whose registered approval key is `approval`.
     pub async fn prompt(&self, approval: &ApprovalKey, params: &Value) -> Value {
-        self.prompt_outcome(approval, params).await.value()
+        self.prompt_gated(approval, params, |start| Some(start()))
+            .await
     }
 
-    async fn prompt_outcome(&self, approval: &ApprovalKey, params: &Value) -> Outcome {
+    /// [`Self::prompt`], where `gate` is given the write's starter and decides whether to call it
+    /// (`serve` checks, under its state lock, that the device is still connected, and starts the
+    /// write in the same step). `None` means the write was refused and nothing was started.
+    pub async fn prompt_gated<G>(&self, approval: &ApprovalKey, params: &Value, gate: G) -> Value
+    where
+        G: FnOnce(&mut dyn FnMut() -> Pending<'static, Sent>) -> Option<Pending<'static, Sent>>,
+    {
+        self.prompt_outcome(approval, params, gate).await.value()
+    }
+
+    async fn prompt_outcome<G>(&self, approval: &ApprovalKey, params: &Value, gate: G) -> Outcome
+    where
+        G: FnOnce(&mut dyn FnMut() -> Pending<'static, Sent>) -> Option<Pending<'static, Sent>>,
+    {
         let Some(Prompt { params, sig }) = parse(params) else {
             return Outcome::Invalid;
         };
@@ -366,15 +436,25 @@ impl Requests {
             idem: &params.idem,
             keep: false,
         };
-        let outcome = self.deliver(approval, &params).await;
-        reservation.keep = outcome == Outcome::Accepted;
-        outcome
+        self.deliver(approval, &params, gate, &mut reservation)
+            .await
     }
 
     /// The session and the write, for a request whose signature and key are in order.
-    async fn deliver(&self, approval: &ApprovalKey, params: &PromptParams) -> Outcome {
-        let Some(view) = self.prompts.view(&params.session_id).await else {
-            return Outcome::Invalid;
+    async fn deliver<G>(
+        &self,
+        approval: &ApprovalKey,
+        params: &PromptParams,
+        gate: G,
+        reservation: &mut Reservation<'_>,
+    ) -> Outcome
+    where
+        G: FnOnce(&mut dyn FnMut() -> Pending<'static, Sent>) -> Option<Pending<'static, Sent>>,
+    {
+        let view = match self.prompts.view(&params.session_id).await {
+            View::Live(view) => view,
+            View::Absent => return Outcome::Invalid,
+            View::Unavailable => return Outcome::Conflict,
         };
         if view.epoch != params.epoch {
             return Outcome::Conflict;
@@ -390,14 +470,27 @@ impl Requests {
             return Outcome::Conflict;
         }
         let action = action_id(approval, &params.session_id, &params.idem);
-        if self
-            .prompts
-            .send(&params.session_id, &action, &params.text)
-            .await
-        {
-            Outcome::Accepted
-        } else {
-            Outcome::Conflict
+        let mut start = || {
+            self.prompts
+                .start(&params.session_id, &action, &params.text)
+        };
+        // The commit point. The gate decides whether the write starts (it checks, atomically
+        // with starting it, that the connection is still live). From the moment it has started
+        // the write runs to its end whatever happens to this request, so the key stays consumed
+        // even if the request is dropped; only a write that ended without delivering gives it
+        // back.
+        let Some(write) = gate(&mut start) else {
+            return Outcome::Conflict;
+        };
+        reservation.keep = true;
+        match write.await {
+            Sent::Written => Outcome::Accepted,
+            // The file of this exact (device, session, idem) is already there: delivered before.
+            Sent::Exists => Outcome::Replayed,
+            Sent::Refused => {
+                reservation.keep = false;
+                Outcome::Conflict
+            }
         }
     }
 }
@@ -499,11 +592,17 @@ mod tests {
         }
     }
 
+    /// A scripted session source. Its writes run detached, as the real one does: a write that
+    /// was started finishes (once `release` is signalled, when `hang` is set) whatever happens
+    /// to the request that started it.
     struct Fake {
         view: Mutex<Option<SessionView>>,
-        sent: Mutex<Vec<(String, String, String)>>,
-        send_ok: AtomicBool,
+        stalled: AtomicBool,
+        sent: Arc<Mutex<Vec<(String, String, String)>>>,
+        result: Mutex<Sent>,
         hang: AtomicBool,
+        release: Arc<tokio::sync::Notify>,
+        started: AtomicUsize,
         views: AtomicUsize,
     }
 
@@ -516,9 +615,12 @@ mod tests {
                     working: false,
                     question_open: false,
                 })),
-                sent: Mutex::new(Vec::new()),
-                send_ok: AtomicBool::new(true),
+                stalled: AtomicBool::new(false),
+                sent: Arc::new(Mutex::new(Vec::new())),
+                result: Mutex::new(Sent::Written),
                 hang: AtomicBool::new(false),
+                release: Arc::new(tokio::sync::Notify::new()),
+                started: AtomicUsize::new(0),
                 views: AtomicUsize::new(0),
             })
         }
@@ -533,23 +635,36 @@ mod tests {
     }
 
     impl Prompts for Fake {
-        fn view(&self, _session_id: &str) -> Pending<'_, Option<SessionView>> {
+        fn view(&self, _session_id: &str) -> Pending<'_, View> {
             self.views.fetch_add(1, Ordering::SeqCst);
-            Box::pin(std::future::ready(self.view.lock().unwrap().clone()))
+            let view = if self.stalled.load(Ordering::SeqCst) {
+                View::Unavailable
+            } else {
+                self.view
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map_or(View::Absent, View::Live)
+            };
+            Box::pin(std::future::ready(view))
         }
 
-        fn send(&self, session_id: &str, action_id: &str, text: &str) -> Pending<'_, bool> {
+        fn start(&self, session_id: &str, action_id: &str, text: &str) -> Pending<'static, Sent> {
+            self.started.fetch_add(1, Ordering::SeqCst);
             let call = (session_id.to_owned(), action_id.to_owned(), text.to_owned());
-            Box::pin(async move {
-                if self.hang.load(Ordering::SeqCst) {
-                    std::future::pending::<()>().await;
+            let (sent, release) = (self.sent.clone(), self.release.clone());
+            let result = *self.result.lock().unwrap();
+            let hang = self.hang.load(Ordering::SeqCst);
+            let write = tokio::spawn(async move {
+                if hang {
+                    release.notified().await;
                 }
-                if !self.send_ok.load(Ordering::SeqCst) {
-                    return false;
+                if result == Sent::Written {
+                    sent.lock().unwrap().push(call);
                 }
-                self.sent.lock().unwrap().push(call);
-                true
-            })
+                result
+            });
+            Box::pin(async move { write.await.unwrap() })
         }
     }
 
@@ -562,8 +677,11 @@ mod tests {
         (requests, fake, time)
     }
 
+    /// Every call has its own deadline, so a stuck write fails its test instead of hanging.
     async fn call(requests: &Requests, params: &Value) -> Value {
-        requests.prompt(&approval(), params).await
+        tokio::time::timeout(Duration::from_secs(5), requests.prompt(&approval(), params))
+            .await
+            .expect("the request was answered within 5 s")
     }
 
     fn accepted() -> Value {
@@ -958,20 +1076,94 @@ mod tests {
     async fn a_refused_write_is_a_conflict_that_keeps_no_key() {
         let (requests, fake, _) = rig();
         let params = Req::new("idem-prompt-000001").params();
-        fake.send_ok.store(false, Ordering::SeqCst);
+        *fake.result.lock().unwrap() = Sent::Refused;
         assert_eq!(call(&requests, &params).await, conflict());
-        fake.send_ok.store(true, Ordering::SeqCst);
+        *fake.result.lock().unwrap() = Sent::Written;
+        assert_eq!(call(&requests, &params).await, accepted());
+    }
+
+    async fn wait_for(what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_after_the_write_started_keeps_its_key_and_the_write_lands() {
+        let (requests, fake, _) = rig();
+        let params = Req::new("idem-prompt-000001").params();
+        fake.hang.store(true, Ordering::SeqCst);
+        let cut = tokio::time::timeout(Duration::from_millis(100), call(&requests, &params)).await;
+        assert!(cut.is_err(), "the write is still blocked");
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+        // The key stays consumed: a retry is a replay, not a second write and not a conflict.
+        assert_eq!(call(&requests, &params).await, replayed());
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+        // The detached write finishes, exactly once.
+        fake.release.notify_one();
+        wait_for("the write lands", || fake.sent().len() == 1).await;
+        assert_eq!(call(&requests, &params).await, replayed());
+        assert_eq!(fake.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_action_that_already_exists_means_delivered_and_is_replayed() {
+        let (requests, fake, _) = rig();
+        let params = Req::new("idem-prompt-000001").params();
+        *fake.result.lock().unwrap() = Sent::Exists;
+        assert_eq!(call(&requests, &params).await, replayed());
+        // The key was kept: the retry never starts a write.
+        assert_eq!(call(&requests, &params).await, replayed());
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+        assert!(fake.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_refuses_starts_no_write_and_keeps_no_key() {
+        let (requests, fake, _) = rig();
+        let params = Req::new("idem-prompt-000001").params();
+        let refused = requests
+            .prompt_gated(&approval(), &params, |_start| None)
+            .await;
+        assert_eq!(refused, conflict());
+        assert_eq!(fake.started.load(Ordering::SeqCst), 0);
+        assert!(fake.sent().is_empty());
         assert_eq!(call(&requests, &params).await, accepted());
     }
 
     #[tokio::test]
-    async fn a_request_dropped_mid_write_keeps_no_key() {
+    async fn the_gate_starts_the_write_itself() {
         let (requests, fake, _) = rig();
         let params = Req::new("idem-prompt-000001").params();
-        fake.hang.store(true, Ordering::SeqCst);
-        let cut = tokio::time::timeout(Duration::from_millis(50), call(&requests, &params)).await;
-        assert!(cut.is_err());
-        fake.hang.store(false, Ordering::SeqCst);
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let reply = requests
+            .prompt_gated(&approval(), &params, |start| {
+                started.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    fake.started.load(Ordering::SeqCst),
+                    0,
+                    "not before the gate"
+                );
+                Some(start())
+            })
+            .await;
+        assert_eq!(reply, accepted());
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_bridge_that_does_not_answer_is_a_conflict_that_keeps_no_key() {
+        let (requests, fake, _) = rig();
+        let params = Req::new("idem-prompt-000001").params();
+        fake.stalled.store(true, Ordering::SeqCst);
+        assert_eq!(call(&requests, &params).await, conflict());
+        assert_eq!(fake.started.load(Ordering::SeqCst), 0);
+        fake.stalled.store(false, Ordering::SeqCst);
         assert_eq!(call(&requests, &params).await, accepted());
     }
 

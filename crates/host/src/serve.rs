@@ -783,7 +783,13 @@ impl Serve {
                     tokio::select! {
                         biased;
                         () = token.cancelled() => return,
-                        reply = requests.prompt(approval, &params) => reply,
+                        reply = requests.prompt_gated(approval, &params, |start| {
+                            // Under the state lock, which `close_device` also holds: a device
+                            // removed before this point never has its write started, and one
+                            // removed after it has a write that is already past recall.
+                            let _state = self.lock();
+                            (!token.is_cancelled()).then(start)
+                        }) => reply,
                     }
                 }
                 _ => dispatch(&request, &head, self.requests.is_some()),

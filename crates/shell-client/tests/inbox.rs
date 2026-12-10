@@ -90,6 +90,49 @@ fn a_second_write_with_the_same_id_is_refused_and_the_first_stays() {
 }
 
 #[test]
+fn a_temp_file_that_another_writer_made_is_never_removed() {
+    let (dir, inbox) = agent("sess-1");
+    let theirs = inbox.join(format!(".{ID}.tmp"));
+    fs::write(&theirs, "another writer's half-written action").unwrap();
+    let sent = send_prompt(dir.path(), "sess-1", ID, "hi", 1);
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(
+        fs::read_to_string(&theirs).unwrap(),
+        "another writer's half-written action"
+    );
+    assert_eq!(
+        entries(&inbox),
+        [format!(".{ID}.tmp"), format!("{ID}.json")]
+    );
+}
+
+#[test]
+fn writers_racing_for_one_id_leave_one_action_and_no_temp_file() {
+    let (dir, inbox) = agent("sess-1");
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|n| {
+                let path = dir.path();
+                scope.spawn(move || send_prompt(path, "sess-1", ID, &format!("text {n}"), 1))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Ok(()) | Err(InboxError::Exists))),
+        "{results:?}"
+    );
+    assert_eq!(entries(&inbox), [format!("{ID}.json")]);
+}
+
+#[test]
 fn an_id_that_could_escape_the_folder_is_hashed_like_gentle_shell_does() {
     assert_eq!(feed_name("sess_1-A"), "sess_1-A");
     for unsafe_id in ["../x", "a/b", "has space", "", &"a".repeat(65)] {

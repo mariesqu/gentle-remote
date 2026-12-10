@@ -18,6 +18,7 @@ use std::{
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::json;
@@ -155,20 +156,34 @@ pub fn send_prompt_as(
         "createdAt": iso_utc(now_ms),
     })
     .to_string();
-    let temp = dir.join(format!(".{action_id}.tmp"));
+    // A name of its own per call (process and counter), so concurrent writers of one action ID
+    // never share a temporary file, and a file someone else left under another name is never ours
+    // to remove.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = dir.join(format!(
+        ".{action_id}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     let target = dir.join(format!("{action_id}.json"));
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+    {
+        Ok(file) => file,
+        // Not created by this call, so not removed by it, and not "already delivered".
+        Err(_) => return Err(InboxError::Io),
+    };
     let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
-        drop(file);
         // Fails when the target exists, which `rename` would silently replace.
         fs::hard_link(&temp, &target)
     })();
+    drop(file);
+    // The file exists because this call created it.
     let _ = fs::remove_file(&temp);
     written.map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => InboxError::Exists,
