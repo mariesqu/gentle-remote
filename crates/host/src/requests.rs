@@ -73,8 +73,15 @@ pub trait Prompts: Send + Sync {
     fn view(&self, session_id: &str) -> Pending<'_, View>;
     /// Starts writing the prompt and returns at once; the returned future only waits for the
     /// outcome. **Calling this is the commit point**: the write runs to its end even when the
-    /// future is dropped. `action_id` is unique per (device, session, idem).
-    fn start(&self, session_id: &str, action_id: &str, text: &str) -> Pending<'static, Sent>;
+    /// future is dropped. `action_id` is unique per (device, session, idem); `signed_at` is the
+    /// request's signed `expires`, from which the action's date is derived.
+    fn start(
+        &self,
+        session_id: &str,
+        action_id: &str,
+        text: &str,
+        signed_at: u64,
+    ) -> Pending<'static, Sent>;
 }
 
 /// What [`Prompts::view`] found.
@@ -106,6 +113,10 @@ pub enum Failure {
     Io,
     /// The blocking write task itself failed.
     TaskFailed,
+    /// The session's bridge did not answer within the deadline.
+    BridgeUnavailable,
+    /// No live bridge for the session.
+    BridgeAbsent,
 }
 
 impl Failure {
@@ -116,12 +127,18 @@ impl Failure {
             Self::Unsafe => "inbox_unsafe",
             Self::Io => "inbox_io",
             Self::TaskFailed => "inbox_task_failed",
+            Self::BridgeUnavailable => "bridge_unavailable",
+            Self::BridgeAbsent => "bridge_absent",
         }
     }
 }
 
 /// Told of every finished write: `Some(class)` for a failure, `None` for a delivery.
 pub type Notice = Arc<dyn Fn(Option<Failure>) + Send + Sync>;
+
+/// How long a request waits for its write to end. Past it the phone is told `pending`; the write
+/// goes on and settles its key later.
+pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long the bridge may take to answer before the session counts as unavailable.
 pub const VIEW_DEADLINE: Duration = Duration::from_secs(5);
@@ -191,7 +208,13 @@ impl Prompts for BridgePrompts {
         })
     }
 
-    fn start(&self, session_id: &str, action_id: &str, text: &str) -> Pending<'static, Sent> {
+    fn start(
+        &self,
+        session_id: &str,
+        action_id: &str,
+        text: &str,
+        signed_at: u64,
+    ) -> Pending<'static, Sent> {
         let (agent_dir, session_id) = (self.agent_dir.clone(), session_id.to_owned());
         let (action_id, text) = (action_id.to_owned(), text.to_owned());
         let now_ms = u64::try_from(
@@ -200,6 +223,16 @@ impl Prompts for BridgePrompts {
                 .map_or(0, |d| d.as_millis()),
         )
         .unwrap_or(0);
+        // The action is dated by the request's own signed time (its expiry minus the window),
+        // never later than now. The feed refuses an action more than 60 s old, so a replay of
+        // this request after a restart (an empty idem table) is stale once its signed time is,
+        // whatever the write-time clock says. A time ahead of the host's clock is capped at now,
+        // as the feed also refuses an action dated in the future.
+        let now_ms = now_ms.min(
+            signed_at
+                .saturating_sub(PROMPT_WINDOW_SECS)
+                .saturating_mul(1000),
+        );
         // Spawned here, not on first poll: from this call on the write cannot be cancelled.
         let write = tokio::task::spawn_blocking(move || {
             match inbox::send_prompt(&agent_dir, &session_id, &action_id, &text, now_ms) {
@@ -223,6 +256,8 @@ enum Outcome {
     Expired,
     Invalid,
     Unauthorized,
+    /// Its write is under way; the phone retries the same `idem` later.
+    Pending,
 }
 
 impl Outcome {
@@ -234,6 +269,7 @@ impl Outcome {
             Self::Expired => json!({"error":"conflict","reason":"expired"}),
             Self::Invalid => json!({"error":"invalid"}),
             Self::Unauthorized => json!({"error":"unauthorized"}),
+            Self::Pending => json!({"error":"pending"}),
         }
     }
 }
@@ -309,7 +345,7 @@ enum Reserved {
     Fresh,
     /// Delivered before.
     Replay,
-    /// Another request holds it and has not finished.
+    /// Another request holds it and its write has not finished.
     InFlight,
     Full,
 }
@@ -319,8 +355,9 @@ impl Idem {
     fn sweep(&mut self, now: u64) {
         self.devices.retain(|_, sessions| {
             sessions.retain(|_, keys| {
-                // A key in flight is never swept: its write will settle it.
-                keys.retain(|_, e| e.until >= now || e.state == KeyState::InFlight);
+                // A key in flight expires like any other, so a write that never returns cannot
+                // pin it. If it settles later and the key is gone, that is a no-op.
+                keys.retain(|_, e| e.until >= now);
                 !keys.is_empty()
             });
             !sessions.is_empty()
@@ -419,6 +456,7 @@ pub struct Requests {
     /// Shared with the write tasks, which settle their own key.
     idem: Arc<Mutex<Idem>>,
     notice: Option<Notice>,
+    write_deadline: Duration,
 }
 
 impl Requests {
@@ -431,6 +469,7 @@ impl Requests {
             clock: Arc::new(system_clock),
             idem: Arc::new(Mutex::new(Idem::default())),
             notice: None,
+            write_deadline: WRITE_DEADLINE,
         }
     }
 
@@ -441,11 +480,24 @@ impl Requests {
         self
     }
 
+    /// Replaces the deadline of the write wait (tests).
+    #[must_use]
+    pub fn with_write_deadline(mut self, deadline: Duration) -> Self {
+        self.write_deadline = deadline;
+        self
+    }
+
     /// Replaces the clock (tests).
     #[must_use]
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    fn tell(&self, failure: Failure) {
+        if let Some(notice) = &self.notice {
+            notice(Some(failure));
+        }
     }
 
     fn table(&self) -> MutexGuard<'_, Idem> {
@@ -504,7 +556,8 @@ impl Requests {
         {
             Reserved::Fresh => {}
             Reserved::Replay => return Outcome::Replayed,
-            Reserved::InFlight | Reserved::Full => return Outcome::Conflict,
+            Reserved::InFlight => return Outcome::Pending,
+            Reserved::Full => return Outcome::Conflict,
         }
         let mut reservation = Reservation {
             requests: self,
@@ -530,8 +583,14 @@ impl Requests {
     {
         let view = match self.prompts.view(&params.session_id).await {
             View::Live(view) => view,
-            View::Absent => return Outcome::Invalid,
-            View::Unavailable => return Outcome::Conflict,
+            View::Absent => {
+                self.tell(Failure::BridgeAbsent);
+                return Outcome::Invalid;
+            }
+            View::Unavailable => {
+                self.tell(Failure::BridgeUnavailable);
+                return Outcome::Conflict;
+            }
         };
         if view.epoch != params.epoch {
             return Outcome::Conflict;
@@ -549,7 +608,7 @@ impl Requests {
         let action = action_id(approval, &params.session_id, &params.idem);
         let mut start = || {
             self.prompts
-                .start(&params.session_id, &action, &params.text)
+                .start(&params.session_id, &action, &params.text, params.expires)
         };
         // The commit point. The gate decides whether the write starts (it checks, atomically
         // with starting it, that the connection is still live). From the moment it has started
@@ -586,7 +645,12 @@ impl Requests {
             }
             sent
         });
-        match settle.await {
+        let Ok(settled) = tokio::time::timeout(self.write_deadline, settle).await else {
+            // A stalled filesystem: the write may still land, and the key stays in flight until
+            // its task settles it or it expires.
+            return Outcome::Pending;
+        };
+        match settled {
             Ok(Sent::Written) => Outcome::Accepted,
             // The file of this exact (device, session, idem) is already there: delivered before.
             Ok(Sent::Exists) => Outcome::Replayed,
@@ -712,6 +776,7 @@ mod tests {
         hang: AtomicBool,
         release: Arc<tokio::sync::Notify>,
         started: AtomicUsize,
+        signed: Mutex<Vec<u64>>,
         views: AtomicUsize,
     }
 
@@ -730,6 +795,7 @@ mod tests {
                 hang: AtomicBool::new(false),
                 release: Arc::new(tokio::sync::Notify::new()),
                 started: AtomicUsize::new(0),
+                signed: Mutex::new(Vec::new()),
                 views: AtomicUsize::new(0),
             })
         }
@@ -758,7 +824,14 @@ mod tests {
             Box::pin(std::future::ready(view))
         }
 
-        fn start(&self, session_id: &str, action_id: &str, text: &str) -> Pending<'static, Sent> {
+        fn start(
+            &self,
+            session_id: &str,
+            action_id: &str,
+            text: &str,
+            signed_at: u64,
+        ) -> Pending<'static, Sent> {
+            self.signed.lock().unwrap().push(signed_at);
             self.started.fetch_add(1, Ordering::SeqCst);
             let call = (session_id.to_owned(), action_id.to_owned(), text.to_owned());
             let (sent, release) = (self.sent.clone(), self.release.clone());
@@ -803,6 +876,10 @@ mod tests {
 
     fn conflict() -> Value {
         json!({"error":"conflict"})
+    }
+
+    fn pending() -> Value {
+        json!({"error":"pending"})
     }
 
     fn expired() -> Value {
@@ -1209,9 +1286,9 @@ mod tests {
         let cut = tokio::time::timeout(Duration::from_millis(100), call(&requests, &params)).await;
         assert!(cut.is_err(), "the write is still blocked");
         assert_eq!(fake.started.load(Ordering::SeqCst), 1);
-        // The key stays consumed while the write is in flight: a retry is a conflict and
+        // The key stays consumed while the write is in flight: a retry is pending and
         // starts no second write.
-        assert_eq!(call(&requests, &params).await, conflict());
+        assert_eq!(call(&requests, &params).await, pending());
         assert_eq!(fake.started.load(Ordering::SeqCst), 1);
         // The detached write finishes, exactly once, and the key becomes a delivery.
         fake.release.notify_one();
@@ -1238,7 +1315,7 @@ mod tests {
         let cut = tokio::time::timeout(Duration::from_millis(100), call(&requests, &params)).await;
         assert!(cut.is_err(), "the write is still blocked");
         // Still in flight: nothing was delivered, so it is not a replay.
-        assert_eq!(call(&requests, &params).await, conflict());
+        assert_eq!(call(&requests, &params).await, pending());
         // The detached write ends refused with nobody waiting; it settles the key itself.
         fake.release.notify_one();
         wait_for("the key is given back", || requests.table().is_empty()).await;
@@ -1263,7 +1340,7 @@ mod tests {
             second
         });
         assert_eq!(first, accepted());
-        assert_eq!(second, conflict());
+        assert_eq!(second, pending());
         assert_eq!(fake.started.load(Ordering::SeqCst), 1);
         assert_eq!(call(&requests, &params).await, replayed());
     }
@@ -1293,6 +1370,59 @@ mod tests {
         }
         assert_eq!(seen.lock().unwrap().len(), 4);
         assert_eq!(Failure::Io.name(), "inbox_io");
+    }
+
+    #[tokio::test]
+    async fn a_write_that_never_returns_is_pending_at_the_deadline_and_its_key_expires() {
+        let (requests, fake, time) = rig();
+        let requests = requests.with_write_deadline(Duration::from_millis(100));
+        let params = Req::new("idem-prompt-000001").params();
+        fake.hang.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        assert_eq!(call(&requests, &params).await, pending());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Still the same key in flight: pending again, no second write.
+        assert_eq!(call(&requests, &params).await, pending());
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+        // Past its expiry and the skew the key is gone, so a hung write cannot pin it.
+        time.store(NOW + 91, Ordering::SeqCst);
+        fake.hang.store(false, Ordering::SeqCst);
+        let mut fresh = Req::new("idem-prompt-000001");
+        fresh.expires = NOW + 91 + 60;
+        assert_eq!(call(&requests, &fresh.params()).await, accepted());
+        assert_eq!(fake.started.load(Ordering::SeqCst), 2);
+        fake.release.notify_one();
+    }
+
+    #[tokio::test]
+    async fn the_write_is_stamped_with_the_signed_time_not_the_write_time() {
+        let (requests, fake, _) = rig();
+        let req = Req::new("idem-prompt-000001");
+        assert_eq!(call(&requests, &req.params()).await, accepted());
+        // `start` is given the signed expiry, from which the action's date is derived.
+        assert_eq!(*fake.signed.lock().unwrap(), [req.expires]);
+    }
+
+    #[tokio::test]
+    async fn a_bridge_that_is_absent_or_stalled_is_reported_by_class() {
+        let (requests, fake, _) = rig();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let requests = requests.with_notice(Arc::new(move |f| log.lock().unwrap().push(f)));
+        *fake.view.lock().unwrap() = None;
+        call(&requests, &Req::new("idem-prompt-000001").params()).await;
+        fake.set_live();
+        fake.stalled.store(true, Ordering::SeqCst);
+        call(&requests, &Req::new("idem-prompt-000002").params()).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                Some(Failure::BridgeAbsent),
+                Some(Failure::BridgeUnavailable)
+            ]
+        );
+        assert_eq!(Failure::BridgeAbsent.name(), "bridge_absent");
+        assert_eq!(Failure::BridgeUnavailable.name(), "bridge_unavailable");
     }
 
     #[tokio::test]
