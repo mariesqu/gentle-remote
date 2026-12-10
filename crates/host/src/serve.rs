@@ -57,7 +57,7 @@ use crate::{
     pair_session::{recv, send},
     pair_wire::Request,
     relay_devices,
-    requests::{METHOD_SESSION_PROMPT, Prompts, Requests},
+    requests::{Failure, METHOD_SESSION_PROMPT, Prompts, Requests},
     sessions::{self, NoSessions, SessionSource},
     subscribe::{NoFeeds, SessionFeeds, Subscriptions},
 };
@@ -140,6 +140,9 @@ pub enum Event {
     ReloadRecovered,
     /// The session directory changed state; reported once per change, never per request.
     SessionDir(DirStatus),
+    /// A signed prompt could not be written to its session's inbox; the class only. Reported
+    /// once per class until a prompt is written again.
+    Inbox(Failure),
 }
 
 impl Event {
@@ -154,6 +157,7 @@ impl Event {
             Self::WriteStalled => "Phone connection closed: write timed out".into(),
             Self::ReloadFailed => "Registry reload failed; all phones refused".into(),
             Self::ReloadRecovered => "Registry reload recovered".into(),
+            Self::Inbox(class) => format!("Prompt not delivered: {}", class.name()),
             Self::SessionDir(status) => match status {
                 DirStatus::Ready => "Session list available",
                 DirStatus::Missing => "Session list: session directory not found",
@@ -384,8 +388,30 @@ impl Serve {
     ) -> Result<Arc<Self>, &'static str> {
         // The host key the phone pinned at pairing is the one in every signed message.
         let fingerprint: [u8; 32] = Sha256::digest(host.public_key()).into();
-        let requests = Requests::new(fingerprint, prompts);
-        Self::open_inner(registry, host, sessions, feeds, Some(requests), events)
+        // Each failure class is said once; a delivered prompt ends the streak. The classes
+        // already said are kept here, shared by the write tasks.
+        let events = Arc::new(events);
+        let said = Mutex::new(BTreeSet::new());
+        let notice_events = events.clone();
+        let requests = Requests::new(fingerprint, prompts).with_notice(Arc::new(move |failure| {
+            let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+            match failure {
+                None => said.clear(),
+                Some(class) => {
+                    if said.insert(class) {
+                        notice_events(Event::Inbox(class));
+                    }
+                }
+            }
+        }));
+        Self::open_inner(
+            registry,
+            host,
+            sessions,
+            feeds,
+            Some(requests),
+            move |event| events(event),
+        )
     }
 
     fn open_inner(

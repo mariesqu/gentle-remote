@@ -91,9 +91,37 @@ pub enum Sent {
     Written,
     /// The action file for this ID is already in the inbox: this prompt was delivered before.
     Exists,
-    /// The session would not take it (no inbox, not private, an I/O error).
-    Refused,
+    /// The session would not take it; the class says why, and nothing else.
+    Refused(Failure),
 }
+
+/// Why an inbox write failed, as a class only: never a path, an ID or any text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Failure {
+    /// The session has no live inbox.
+    NotLive,
+    /// The inbox or a parent is a link, foreign or not private.
+    Unsafe,
+    /// Any other I/O error, or an input the feed would refuse.
+    Io,
+    /// The blocking write task itself failed.
+    TaskFailed,
+}
+
+impl Failure {
+    /// The static name `serve` prints.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NotLive => "inbox_not_live",
+            Self::Unsafe => "inbox_unsafe",
+            Self::Io => "inbox_io",
+            Self::TaskFailed => "inbox_task_failed",
+        }
+    }
+}
+
+/// Told of every finished write: `Some(class)` for a failure, `None` for a delivery.
+pub type Notice = Arc<dyn Fn(Option<Failure>) + Send + Sync>;
 
 /// How long the bridge may take to answer before the session counts as unavailable.
 pub const VIEW_DEADLINE: Duration = Duration::from_secs(5);
@@ -177,10 +205,12 @@ impl Prompts for BridgePrompts {
             match inbox::send_prompt(&agent_dir, &session_id, &action_id, &text, now_ms) {
                 Ok(()) => Sent::Written,
                 Err(inbox::InboxError::Exists) => Sent::Exists,
-                Err(_) => Sent::Refused,
+                Err(inbox::InboxError::NotLive) => Sent::Refused(Failure::NotLive),
+                Err(inbox::InboxError::Unsafe) => Sent::Refused(Failure::Unsafe),
+                Err(_) => Sent::Refused(Failure::Io),
             }
         });
-        Box::pin(async move { write.await.unwrap_or(Sent::Refused) })
+        Box::pin(async move { write.await.unwrap_or(Sent::Refused(Failure::TaskFailed)) })
     }
 }
 
@@ -256,15 +286,31 @@ fn spki(key: &ApprovalKey) -> Vec<u8> {
     der
 }
 
-/// The idempotency keys, per device and session, each with the second until which it is kept.
+/// Where a key stands: its prompt is being checked or written, or it was delivered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyState {
+    InFlight,
+    Delivered,
+}
+
+/// A key, the second until which it is kept, and its state.
+struct Entry {
+    until: u64,
+    state: KeyState,
+}
+
+/// The idempotency keys, per device and session.
 #[derive(Default)]
 struct Idem {
-    devices: BTreeMap<[u8; 65], BTreeMap<String, BTreeMap<String, u64>>>,
+    devices: BTreeMap<[u8; 65], BTreeMap<String, BTreeMap<String, Entry>>>,
 }
 
 enum Reserved {
     Fresh,
+    /// Delivered before.
     Replay,
+    /// Another request holds it and has not finished.
+    InFlight,
     Full,
 }
 
@@ -273,7 +319,8 @@ impl Idem {
     fn sweep(&mut self, now: u64) {
         self.devices.retain(|_, sessions| {
             sessions.retain(|_, keys| {
-                keys.retain(|_, until| *until >= now);
+                // A key in flight is never swept: its write will settle it.
+                keys.retain(|_, e| e.until >= now || e.state == KeyState::InFlight);
                 !keys.is_empty()
             });
             !sessions.is_empty()
@@ -290,22 +337,42 @@ impl Idem {
     ) -> Reserved {
         self.sweep(now);
         let sessions = self.devices.entry(device).or_default();
-        if sessions
-            .get(session)
-            .is_some_and(|keys| keys.contains_key(idem))
-        {
-            return Reserved::Replay;
+        if let Some(entry) = sessions.get(session).and_then(|keys| keys.get(idem)) {
+            return match entry.state {
+                KeyState::Delivered => Reserved::Replay,
+                KeyState::InFlight => Reserved::InFlight,
+            };
         }
         let total: usize = sessions.values().map(BTreeMap::len).sum();
         let in_session = sessions.get(session).map_or(0, BTreeMap::len);
         if in_session >= MAX_IDEM_KEYS || total >= MAX_IDEM_KEYS_PER_DEVICE {
             return Reserved::Full;
         }
-        sessions
-            .entry(session.to_owned())
-            .or_default()
-            .insert(idem.to_owned(), until);
+        sessions.entry(session.to_owned()).or_default().insert(
+            idem.to_owned(),
+            Entry {
+                until,
+                state: KeyState::InFlight,
+            },
+        );
         Reserved::Fresh
+    }
+
+    /// The prompt was written: the key is a delivery from now on.
+    fn deliver(&mut self, device: &[u8; 65], session: &str, idem: &str) {
+        if let Some(entry) = self
+            .devices
+            .get_mut(device)
+            .and_then(|sessions| sessions.get_mut(session))
+            .and_then(|keys| keys.get_mut(idem))
+        {
+            entry.state = KeyState::Delivered;
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.devices.is_empty()
     }
 
     fn release(&mut self, device: &[u8; 65], session: &str, idem: &str) {
@@ -349,7 +416,9 @@ pub struct Requests {
     host_fingerprint: [u8; 32],
     prompts: Arc<dyn Prompts>,
     clock: Clock,
-    idem: Mutex<Idem>,
+    /// Shared with the write tasks, which settle their own key.
+    idem: Arc<Mutex<Idem>>,
+    notice: Option<Notice>,
 }
 
 impl Requests {
@@ -360,8 +429,16 @@ impl Requests {
             host_fingerprint,
             prompts,
             clock: Arc::new(system_clock),
-            idem: Mutex::new(Idem::default()),
+            idem: Arc::new(Mutex::new(Idem::default())),
+            notice: None,
         }
+    }
+
+    /// Reports every finished write to `notice` (`serve` turns failures into one line each).
+    #[must_use]
+    pub fn with_notice(mut self, notice: Notice) -> Self {
+        self.notice = Some(notice);
+        self
     }
 
     /// Replaces the clock (tests).
@@ -427,7 +504,7 @@ impl Requests {
         {
             Reserved::Fresh => {}
             Reserved::Replay => return Outcome::Replayed,
-            Reserved::Full => return Outcome::Conflict,
+            Reserved::InFlight | Reserved::Full => return Outcome::Conflict,
         }
         let mut reservation = Reservation {
             requests: self,
@@ -483,12 +560,44 @@ impl Requests {
             return Outcome::Conflict;
         };
         reservation.keep = true;
-        match write.await {
-            Sent::Written => Outcome::Accepted,
+        // The key is settled by a task of its own, so it ends right whether or not this request
+        // is still there to see the result: delivered keys become replays, refused ones are given
+        // back.
+        let (table, notice) = (self.idem.clone(), self.notice.clone());
+        let (device, session, idem) = (
+            reservation.device,
+            params.session_id.clone(),
+            params.idem.clone(),
+        );
+        let settle = tokio::spawn(async move {
+            let sent = write.await;
+            {
+                let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
+                match sent {
+                    Sent::Written | Sent::Exists => table.deliver(&device, &session, &idem),
+                    Sent::Refused(_) => table.release(&device, &session, &idem),
+                }
+            }
+            if let Some(notice) = notice {
+                notice(match sent {
+                    Sent::Refused(class) => Some(class),
+                    Sent::Written | Sent::Exists => None,
+                });
+            }
+            sent
+        });
+        match settle.await {
+            Ok(Sent::Written) => Outcome::Accepted,
             // The file of this exact (device, session, idem) is already there: delivered before.
-            Sent::Exists => Outcome::Replayed,
-            Sent::Refused => {
-                reservation.keep = false;
+            Ok(Sent::Exists) => Outcome::Replayed,
+            Ok(Sent::Refused(_)) => Outcome::Conflict,
+            Err(_) => {
+                // The settling task itself failed: nothing is known to be delivered.
+                self.table()
+                    .release(&reservation.device, &params.session_id, &params.idem);
+                if let Some(notice) = &self.notice {
+                    notice(Some(Failure::TaskFailed));
+                }
                 Outcome::Conflict
             }
         }
@@ -1076,7 +1185,7 @@ mod tests {
     async fn a_refused_write_is_a_conflict_that_keeps_no_key() {
         let (requests, fake, _) = rig();
         let params = Req::new("idem-prompt-000001").params();
-        *fake.result.lock().unwrap() = Sent::Refused;
+        *fake.result.lock().unwrap() = Sent::Refused(Failure::Io);
         assert_eq!(call(&requests, &params).await, conflict());
         *fake.result.lock().unwrap() = Sent::Written;
         assert_eq!(call(&requests, &params).await, accepted());
@@ -1100,14 +1209,90 @@ mod tests {
         let cut = tokio::time::timeout(Duration::from_millis(100), call(&requests, &params)).await;
         assert!(cut.is_err(), "the write is still blocked");
         assert_eq!(fake.started.load(Ordering::SeqCst), 1);
-        // The key stays consumed: a retry is a replay, not a second write and not a conflict.
-        assert_eq!(call(&requests, &params).await, replayed());
+        // The key stays consumed while the write is in flight: a retry is a conflict and
+        // starts no second write.
+        assert_eq!(call(&requests, &params).await, conflict());
         assert_eq!(fake.started.load(Ordering::SeqCst), 1);
-        // The detached write finishes, exactly once.
+        // The detached write finishes, exactly once, and the key becomes a delivery.
         fake.release.notify_one();
         wait_for("the write lands", || fake.sent().len() == 1).await;
-        assert_eq!(call(&requests, &params).await, replayed());
+        let mut retry = call(&requests, &params).await;
+        for _ in 0..200 {
+            if retry == replayed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            retry = call(&requests, &params).await;
+        }
+        assert_eq!(retry, replayed());
         assert_eq!(fake.sent().len(), 1);
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_write_refused_after_the_request_was_dropped_gives_the_key_back() {
+        let (requests, fake, _) = rig();
+        let params = Req::new("idem-prompt-000001").params();
+        fake.hang.store(true, Ordering::SeqCst);
+        *fake.result.lock().unwrap() = Sent::Refused(Failure::NotLive);
+        let cut = tokio::time::timeout(Duration::from_millis(100), call(&requests, &params)).await;
+        assert!(cut.is_err(), "the write is still blocked");
+        // Still in flight: nothing was delivered, so it is not a replay.
+        assert_eq!(call(&requests, &params).await, conflict());
+        // The detached write ends refused with nobody waiting; it settles the key itself.
+        fake.release.notify_one();
+        wait_for("the key is given back", || requests.table().is_empty()).await;
+        fake.hang.store(false, Ordering::SeqCst);
+        *fake.result.lock().unwrap() = Sent::Written;
+        assert_eq!(call(&requests, &params).await, accepted());
+        assert_eq!(fake.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_while_the_first_is_in_flight_is_a_conflict_then_a_replay() {
+        let (requests, fake, _) = rig();
+        let params = Req::new("idem-prompt-000001").params();
+        fake.hang.store(true, Ordering::SeqCst);
+        let (first, second) = tokio::join!(call(&requests, &params), async {
+            wait_for("the write started", || {
+                fake.started.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let second = call(&requests, &params).await;
+            fake.release.notify_one();
+            second
+        });
+        assert_eq!(first, accepted());
+        assert_eq!(second, conflict());
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+        assert_eq!(call(&requests, &params).await, replayed());
+    }
+
+    #[tokio::test]
+    async fn every_finished_write_is_reported_by_class_and_nothing_else() {
+        let (requests, fake, _) = rig();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let requests = requests.with_notice(Arc::new(move |f| log.lock().unwrap().push(f)));
+        for (n, (result, told)) in [
+            (Sent::Refused(Failure::NotLive), Some(Failure::NotLive)),
+            (Sent::Refused(Failure::Unsafe), Some(Failure::Unsafe)),
+            (
+                Sent::Refused(Failure::TaskFailed),
+                Some(Failure::TaskFailed),
+            ),
+            (Sent::Written, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *fake.result.lock().unwrap() = result;
+            let params = Req::new(&format!("idem-prompt-{n:06}")).params();
+            call(&requests, &params).await;
+            assert_eq!(seen.lock().unwrap().last().copied(), Some(told), "{n}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        assert_eq!(Failure::Io.name(), "inbox_io");
     }
 
     #[tokio::test]

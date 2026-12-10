@@ -17,7 +17,9 @@ use gentle_remote_e2ee::{
     Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, Zeroizing,
     derive_session_keys,
 };
-use gentle_remote_host::requests::{BridgePrompts, Pending, Prompts, Sent, SessionView, View};
+use gentle_remote_host::requests::{
+    BridgePrompts, Failure, Pending, Prompts, Sent, SessionView, View,
+};
 use gentle_remote_host::serve::{
     ADMISSION_TIMEOUT, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_HOST_INFO_RECORDS, Serve,
     WRITE_TIMEOUT,
@@ -1953,6 +1955,8 @@ struct FakePrompts {
     release: Option<Arc<Notify>>,
     /// Runs inside `view`, with no await before the answer is returned.
     on_view: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// When set, writes end refused with this class and record nothing.
+    refuse: Mutex<Option<Failure>>,
 }
 
 impl FakePrompts {
@@ -1969,6 +1973,7 @@ impl FakePrompts {
             entered: Notify::new(),
             release,
             on_view: Mutex::new(None),
+            refuse: Mutex::new(None),
         })
     }
 
@@ -1997,6 +2002,9 @@ impl Prompts for FakePrompts {
     }
 
     fn start(&self, session_id: &str, _action_id: &str, text: &str) -> Pending<'static, Sent> {
+        if let Some(class) = *self.refuse.lock().unwrap() {
+            return Box::pin(std::future::ready(Sent::Refused(class)));
+        }
         self.sent
             .lock()
             .unwrap()
@@ -2236,6 +2244,47 @@ async fn a_device_removed_just_before_the_write_starts_gets_no_reply_and_no_writ
         prompts.sent().is_empty(),
         "a removed device's prompt was written"
     );
+}
+
+#[tokio::test]
+async fn an_inbox_failure_is_reported_once_per_class_until_a_prompt_is_written() {
+    let prompts = FakePrompts::new(None);
+    let (env, _phone, mut conn) = prompter(&prompts).await;
+    let ask = |n: u32| {
+        prompt_request(
+            &env,
+            &vector_key(),
+            "sess-1",
+            "hi there",
+            &format!("idem-prompt-{n:06}"),
+        )
+    };
+    let notices = || {
+        env.lines()
+            .into_iter()
+            .filter(|l| l.starts_with("Prompt not delivered"))
+            .collect::<Vec<_>>()
+    };
+    *prompts.refuse.lock().unwrap() = Some(Failure::NotLive);
+    for n in 0..3 {
+        assert_eq!(conn.call(ask(n)).await, json!({"error":"conflict"}));
+    }
+    assert_eq!(notices(), ["Prompt not delivered: inbox_not_live"]);
+    // Another class is its own notice.
+    *prompts.refuse.lock().unwrap() = Some(Failure::Unsafe);
+    assert_eq!(conn.call(ask(3)).await, json!({"error":"conflict"}));
+    assert_eq!(notices().len(), 2);
+    assert_eq!(notices()[1], "Prompt not delivered: inbox_unsafe");
+    // A delivery ends the streak: the same class is said again.
+    *prompts.refuse.lock().unwrap() = None;
+    assert_eq!(conn.call(ask(4)).await, accepted());
+    *prompts.refuse.lock().unwrap() = Some(Failure::NotLive);
+    assert_eq!(conn.call(ask(5)).await, json!({"error":"conflict"}));
+    assert_eq!(notices().len(), 3);
+    // Nothing but the class is printed: no path, id or text.
+    for line in env.lines() {
+        assert!(!line.contains("hi there") && !line.contains("sess-1") && !line.contains('/'));
+    }
 }
 
 /// A bridge socket that takes the connection and never speaks.
