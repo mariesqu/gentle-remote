@@ -77,13 +77,14 @@ export function wireReconnect(deps: CoreDeps): Reconnect {
   }
 }
 
-/** Ask the Mac for a fresh snapshot of the session this phone follows: unfollow, then follow again (no
- * `since`, so the host sends a `session.resync`). False when there is nothing to do: the Mac is unknown or
- * not connected (the reconnect resubscribes by itself) or the session is not the followed one. */
+/** Ask the Mac for a fresh snapshot of the session this phone follows: follow it again (no `since`, so the
+ * host replaces the subscription and sends a `session.resync`). It is one `follow` call made right after the
+ * check, never an unfollow and a follow with an await between them: the followed session is never given up,
+ * so a screen that leaves or switches meanwhile keeps the last word. False when there is nothing to do: the
+ * Mac is unknown or not connected (the reconnect resubscribes by itself) or the session is not the followed one. */
 export async function resyncSession(manager: Pick<ReconnectManager, 'rows'>, conn: string, sessionId: string): Promise<boolean> {
   const mac = manager.rows().find(row => row.conn === conn)
   if (!mac || mac.controller.state.kind !== 'ready' || mac.controller.followed !== sessionId) return false
-  await mac.controller.follow(null)
   await mac.controller.follow(sessionId)
   return true
 }

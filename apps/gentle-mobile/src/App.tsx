@@ -5,13 +5,18 @@ import { linkGate, oneShot, pairingLinkFrom } from './pairing-link'
 import { runSelfCheck } from './self-check'
 import { ReconnectDebug } from './ReconnectDebug'
 import { mountExclusive, newGate, type Reconnect } from './reconnect-core'
+import { createLinkInbox } from './ui/link-inbox'
 import { MainUi } from './ui/Root'
 
 // Reconnect instances never overlap (a StrictMode remount included): the next one starts only after the
 // previous one has finished disposing, so the native service is never stopped under a live instance.
 const reconnectGate = newGate()
 
-function PairingDebug({ ready, onPaired }: { ready: boolean | null; onPaired: () => void }) {
+function PairingDebug({ ready, onPaired, incoming, onTaken }: {
+  ready: boolean | null; onPaired: () => void
+  /** A pairing link the app received (at any time, on any screen). Prefill only; Connect stays a tap. */
+  incoming: string | null; onTaken: () => void
+}) {
   const [code, setCode] = useState('')
   const [label, setLabel] = useState('')
   const [status, setStatus] = useState('')
@@ -34,11 +39,12 @@ function PairingDebug({ ready, onPaired }: { ready: boolean | null; onPaired: ()
   function prefill(value: string, message: string) {
     show(gate.current.offer(value, stateRef.current), message)
   }
+  // Links are received by the app (see App), not here: this screen is not always mounted.
   useEffect(() => {
-    void Linking.getInitialURL().then((url) => url && prefill(url, received), () => undefined)
-    const sub = Linking.addEventListener('url', ({ url }) => prefill(url, received))
-    return () => sub.remove()
-  }, [])
+    if (incoming === null) return
+    prefill(incoming, received)
+    onTaken()
+  }, [incoming])
   // A link held during launch recovery is shown once recovery has finished.
   useEffect(() => show(gate.current.release(stateRef.current), received), [ready])
   async function scan() {
@@ -108,6 +114,19 @@ export function App() {
   const [pairingReady, setPairingReady] = useState<boolean | null>(null)
   const [reconnect, setReconnect] = useState<Reconnect | null>(null)
   const [hasMac, setHasMac] = useState(false)
+  // Pairing links (cold start and while running) are received here, once, and handed to the pairing screen.
+  const inbox = useRef(createLinkInbox())
+  const [incoming, setIncoming] = useState(inbox.current.current())
+  const readyRef = useRef<boolean | null>(null)
+  readyRef.current = pairingReady
+  useEffect(() => {
+    const receive = (url: string) => { if (inbox.current.receive(url, readyRef.current)) setIncoming(inbox.current.current()) }
+    void Linking.getInitialURL().then(url => url && receive(url), () => undefined)
+    const sub = Linking.addEventListener('url', ({ url }) => receive(url))
+    return () => sub.remove()
+  }, [])
+  // A link held while the pending pairing keys were being settled is handed over once they are.
+  useEffect(() => { if (inbox.current.release(pairingReady)) setIncoming(inbox.current.current()) }, [pairingReady])
   // Once a Mac is paired the main UI takes over; until then the (dev) pairing screen below is all there is.
   useEffect(() => {
     if (!reconnect) return setHasMac(false)
@@ -145,7 +164,10 @@ export function App() {
   }, [])
   // The existing pairing view, until UI-2 replaces it: also in release builds (before the first Mac, and
   // from "Pair another Mac" on the home screen).
-  const pairView = <PairingDebug ready={pairingReady} onPaired={() => void reconnect?.manager.refresh()} />
+  const pairView = (
+    <PairingDebug ready={pairingReady} onPaired={() => void reconnect?.manager.refresh()}
+      incoming={incoming?.link ?? null} onTaken={() => { inbox.current.take(); setIncoming(null) }} />
+  )
   const debugView = (
     <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', gap: 12 }}>
       <Text accessibilityRole="header">Gentle Mobile</Text>
@@ -160,5 +182,5 @@ export function App() {
       {__DEV__ && reconnect && <ReconnectDebug reconnect={reconnect} />}
     </View>
   )
-  return reconnect && hasMac ? <MainUi reconnect={reconnect} debug={__DEV__ ? debugView : null} pair={pairView} /> : debugView
+  return reconnect && hasMac ? <MainUi reconnect={reconnect} debug={__DEV__ ? debugView : null} pair={pairView} linkSeq={incoming?.seq ?? null} /> : debugView
 }
