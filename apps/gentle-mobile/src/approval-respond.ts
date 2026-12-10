@@ -99,6 +99,11 @@ export function signFailureOutcome(error: unknown): Outcome {
  * own deadline. */
 export const RETRY_DELAYS_MS = [1000, 2000, 4000] as const
 
+/** Shown while the Mac has not yet confirmed an answer it received (`pending`). */
+export const WAITING_FOR_MAC = 'Waiting for the Mac…'
+/** Final, not success: the request ended and the Mac never confirmed the answer. */
+export const NOT_CONFIRMED: Outcome = { close: true, message: 'Not confirmed — check the Mac' }
+
 export type Prompt = { title: string; subtitle: string }
 export type ResponderDeps = {
   /** The host fingerprint from the stored host key; defaults to `hostFingerprint`. */
@@ -116,7 +121,7 @@ export type RespondContext = { conn?: string; sessionId: string; approveAlias?: 
 
 /** What a sheet hears about the answers of one session of one Mac: `busy` (an answer started or ended) and
  * `outcome` (the result of one answer; `close` and `message` as in `Outcome`). */
-export type ResponderEvent = { kind: 'busy' } | { kind: 'outcome'; requestId: string; outcome: Outcome }
+export type ResponderEvent = { kind: 'busy' } | { kind: 'waiting'; requestId: string } | { kind: 'outcome'; requestId: string; outcome: Outcome }
 export const scopeOf = (conn: string | undefined, sessionId: string) => `${conn ?? ''}\u0000${sessionId}`
 const BACKLOG = 8
 
@@ -143,18 +148,30 @@ export function createResponder(deps: ResponderDeps) {
     if (event.kind === 'outcome') backlog.set(scope, [...(backlog.get(scope) ?? []), event].slice(-BACKLOG))
   }
 
-  async function send(params: RespondParams, ctx: RespondContext): Promise<Outcome> {
-    for (let attempt = 0; ; attempt++) {
+  async function send(params: RespondParams, ctx: RespondContext, onWaiting: () => void): Promise<Outcome> {
+    let lost = 0
+    let waited = 0
+    for (;;) {
       try { return replyOutcome(await deps.send(params, ctx)) } catch (error) {
-        if (hostRefusal(error) !== null) return errorOutcome(error)
-        const delay = RETRY_DELAYS_MS[attempt]
+        const refusal = hostRefusal(error)
+        // `pending`: the Mac passed the answer on but has no result yet. It may already have taken effect, so
+        // the same signed request goes again (backoff, capped) until the request itself ends.
+        if (refusal === 'pending') {
+          const delay = RETRY_DELAYS_MS[Math.min(waited++, RETRY_DELAYS_MS.length - 1)]
+          if (now() + delay >= params.expires * 1000) return { ...NOT_CONFIRMED }
+          onWaiting()
+          await deps.sleep(delay)
+          continue
+        }
+        if (refusal !== null) return errorOutcome(error)
+        const delay = RETRY_DELAYS_MS[lost++]
         if (delay === undefined || now() + delay >= params.expires * 1000) return UNREACHABLE
         await deps.sleep(delay)
       }
     }
   }
 
-  async function answer(ctx: RespondContext, item: Approval, decision: Decision, key: string): Promise<Outcome> {
+  async function answer(ctx: RespondContext, item: Approval, decision: Decision, key: string, onWaiting: () => void): Promise<Outcome> {
     if (!item.verified) return { close: false, message: CANT_VERIFY }
     if (now() >= item.expires * 1000) return { close: true, message: REQUEST_EXPIRED }
     let params = signed.get(key)
@@ -180,7 +197,7 @@ export function createResponder(deps: ResponderDeps) {
       signed.set(key, params)
       if (signed.size > 32) signed.delete(signed.keys().next().value as string)
     }
-    const outcome = await send(params, ctx)
+    const outcome = await send(params, ctx, onWaiting)
     if (outcome.close) signed.delete(key)
     return outcome
   }
@@ -196,7 +213,7 @@ export function createResponder(deps: ResponderDeps) {
       const scope = scopeOf(ctx.conn, ctx.sessionId)
       busyCount.set(scope, (busyCount.get(scope) ?? 0) + 1)
       emit(scope, { kind: 'busy' })
-      const run = answer(ctx, item, decision, key).then(outcome => outcome, () => UNREACHABLE).then(outcome => {
+      const run = answer(ctx, item, decision, key, () => emit(scope, { kind: 'waiting', requestId: item.requestId })).then(outcome => outcome, () => UNREACHABLE).then(outcome => {
         inflight.delete(key)
         busyCount.set(scope, (busyCount.get(scope) ?? 1) - 1)
         emit(scope, { kind: 'busy' })
