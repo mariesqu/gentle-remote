@@ -8,7 +8,7 @@ import {
 } from "./handshake.ts";
 import {
 	encode, errorFrame, eventFrame, gapFrame, helloFrame, MAX_COMMAND_BYTES, parseCommand, replayFrame,
-	type Command, type EventBody, type EventKind, type ServerFrame,
+	type Command, type EventBody, type EventKind, type PermissionResultFrame, type ServerFrame,
 } from "./protocol.ts";
 import { BridgeStartError, clearStaleSocket, ensurePrivateDir, withSocketLock } from "./socket-path.ts";
 
@@ -35,8 +35,12 @@ export const resolveLockWaitMs = (value: number | undefined): number =>
 const REPLAY_SLACK_BYTES = 64 * 1024;
 const MAX_EVENT_BYTES = 256 * 1024;
 const CLOSE_GRACE_MS = 500;
-/** Commands that exist later (M2) and are refused in the read-only M1 stream. */
-const MUTATING = new Set(["prompt", "steer", "abort", "permission.resolve"]);
+/**
+ * Commands that change the session: refused as read-only, except `permission_respond` when a handler is
+ * injected (T41d: it verifies the signed answer itself). `prompt`, `steer` and `abort` come with their own
+ * signed requests later.
+ */
+const MUTATING = new Set(["prompt", "steer", "abort", "permission.resolve", "permission_respond"]);
 
 export interface SessionState { working: boolean; questionOpen: boolean; cwd?: string; title?: string }
 
@@ -60,6 +64,11 @@ export interface BridgeServerOptions {
 	now?: () => number;
 	/** Test seam for the secret write, returning the byte count like `fs.writeSync` (default: `fs.writeSync`). */
 	secretWriter?: (fd: number, data: Buffer) => number;
+	/**
+	 * Answers a `permission_respond` command with its `permission_result` frame (or an error frame). Without
+	 * it the command is `read_only`. The handler verifies everything itself; the server only routes.
+	 */
+	permissions?: (command: Command) => PermissionResultFrame | ServerFrame;
 	/** Runtime errors after startup (startup errors are thrown by `open`). */
 	onError?: (error: Error) => void;
 }
@@ -277,8 +286,14 @@ export class BridgeServer {
 		}
 		if (command.cmd === "hello") this.reply(client, this.hello(id));
 		else if (command.cmd === "replay") this.replay(client, command, id);
+		else if (command.cmd === "permission_respond" && this.options.permissions !== undefined) this.reply(client, this.permissionReply(this.options.permissions, command, id));
 		else if (MUTATING.has(command.cmd)) this.reply(client, errorFrame({ id, code: "read_only", message: "the bridge stream is read-only in this version" }));
 		else this.reply(client, errorFrame({ id, code: "unknown_command", message: "unknown command" }));
+	}
+
+	/** The handler's frame; a handler that throws is an `invalid` error with no detail (nothing of the request or the failure is echoed). */
+	private permissionReply(handler: (command: Command) => ServerFrame, command: Command, id: string | undefined): ServerFrame {
+		try { return handler(command); } catch { return errorFrame({ id, code: "invalid", message: "permission_respond could not be handled" }); }
 	}
 
 	private replay(client: Client, command: Command, id: string | undefined): void {

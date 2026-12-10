@@ -36,6 +36,23 @@ export function normaliseLowS(raw: Buffer): Buffer {
 	return Buffer.concat([raw.subarray(0, 32), Buffer.from((ORDER - s).toString(16).padStart(64, "0"), "hex")]);
 }
 
+const derInt = (bytes: Buffer): Buffer => {
+	let start = 0;
+	while (start < bytes.length - 1 && bytes[start] === 0) start += 1;
+	const trimmed = bytes.subarray(start);
+	const body = (trimmed[0]! & 0x80) !== 0 ? Buffer.concat([Buffer.from([0]), trimmed]) : trimmed;
+	return Buffer.concat([Buffer.from([0x02, body.length]), body]);
+};
+
+/** The minimal strict DER form of a raw r||s signature, as the Android Keystore produces it. */
+export function derFromRaw(raw: Buffer): Buffer {
+	const body = Buffer.concat([derInt(raw.subarray(0, 32)), derInt(raw.subarray(32))]);
+	return Buffer.concat([Buffer.from([0x30, body.length]), body]);
+}
+
+/** A low-S DER signature over SHA-256 of `message`: what a phone sends in `sig` (before Base64). */
+export const signDer = (privateKey: KeyObject, message: Uint8Array): Buffer => derFromRaw(signRaw(privateKey, message));
+
 /** The high-S twin of a valid raw signature: still verifies, but is refused by the registry rules. */
 export function highSTwin(raw: Buffer): Buffer {
 	const s = BigInt(`0x${raw.subarray(32).toString("hex")}`);
