@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, readSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, readSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import test, { after } from "node:test";
 import { hostKeyFingerprint } from "../src/phone-request.ts";
 import {
 	decodeRecord, decodeRegistry, deviceFingerprint, parseDeviceList, readHostIdentityPublicKey, TrustError, TrustStore,
@@ -13,7 +13,12 @@ import {
 	buildRecord, buildRegistry, encodeDeviceList, frame, highSTwin, identityFile, installFile, LIST_TAG, newDevice, newKeyPair, sha256,
 	type BuiltDevice,
 } from "./registry-builder.ts";
-import { scratchDir } from "./support.ts";
+import { scratchDir as makeScratchDir } from "./support.ts";
+
+// Every scratch directory this file makes is removed when the file's tests end.
+const scratchDirs: string[] = [];
+const scratchDir = (): string => { const dir = makeScratchDir(); scratchDirs.push(dir); return dir; };
+after(() => { for (const dir of scratchDirs) rmSync(dir, { recursive: true, force: true }); });
 
 type Json = Record<string, any>;
 const pinVectors = JSON.parse(readFileSync(fileURLToPath(new URL("../../../docs/vectors/registry-pin.json", import.meta.url)), "utf8")) as Json;
@@ -347,6 +352,79 @@ test("a fork at the highest counter, with another head digest, is refused", () =
 	const fork = buildRecord({ counter: 2, prev: sha256(base.records[0]!), devices: sha256(list), key: base.key, signer: base.key });
 	installFile(f.registryFile, frame([base.records[0]!, fork], list));
 	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "lineage_changed");
+});
+
+/** A fork of `base` that keeps record 1 and signs `extra` further records under `key`, so it reaches a higher counter. */
+function forkOf(base: { records: Buffer[]; key: ReturnType<typeof newKeyPair> }, keep: number, key: ReturnType<typeof newKeyPair>, signer: ReturnType<typeof newKeyPair>, total: number): Buffer {
+	const list = encodeDeviceList([phone, newDevice("Fork")]);
+	const records = base.records.slice(0, keep);
+	while (records.length < total) {
+		const record = buildRecord({ counter: records.length + 1, prev: sha256(records[records.length - 1]!), devices: sha256(list), key, signer });
+		records.push(record);
+	}
+	return frame(records, list);
+}
+
+test("a fork that branches below the pinned head and reaches a higher counter is refused, and the pin does not move", () => {
+	const base = buildRegistry([[phone], [phone, tablet], [phone, tablet]]);
+	const f = fixture(base.bytes);
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "none");
+	installFile(f.registryFile, forkOf(base, 1, base.key, base.key, 5)); // the genesis, then a different counter 2, 3, 4 and 5
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "lineage_changed");
+	installFile(f.registryFile, forkOf(base, 2, base.key, base.key, 4)); // branches just below the head
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "lineage_changed");
+	installFile(f.registryFile, base.bytes); // the pin is where it was: the real chain is still accepted
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "none");
+});
+
+test("a fork signed by a superseded key, branching before its rotation, is refused", () => {
+	const oldKey = newKeyPair();
+	const newerKey = newKeyPair();
+	const list = encodeDeviceList([phone]);
+	const genesis = buildRecord({ counter: 1, prev: Buffer.alloc(32), devices: sha256(list), key: oldKey, signer: oldKey });
+	const rotation = buildRecord({ counter: 2, prev: sha256(genesis), devices: sha256(list), key: newerKey, signer: oldKey });
+	const afterRotation = buildRecord({ counter: 3, prev: sha256(rotation), devices: sha256(list), key: newerKey, signer: newerKey });
+	const f = fixture(frame([genesis, rotation, afterRotation], list));
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "none");
+	// The old key keeps signing a branch of its own from record 1: valid as a chain, but not this lineage's.
+	installFile(f.registryFile, forkOf({ records: [genesis], key: oldKey }, 1, oldKey, oldKey, 4));
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "lineage_changed");
+	installFile(f.registryFile, frame([genesis, rotation, afterRotation], list));
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "none");
+});
+
+test("a refused file is verified once: an unchanged refused file returns the same error from its stat alone", () => {
+	const base = buildRegistry([[phone], [phone, tablet]]);
+	const f = fixture(base.bytes);
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "none");
+	assert.equal(f.store.verifications, 1);
+	const forged = Buffer.from(base.bytes);
+	forged[9 + 233 + 200] ^= 1;
+	installFile(f.registryFile, forged);
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "bad_signature");
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "bad_signature");
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "bad_signature");
+	assert.equal(f.store.verifications, 2);
+	installFile(f.registryFile, forged); // the same refused bytes in a new file: still no new verification
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "bad_signature");
+	assert.equal(f.store.verifications, 2);
+	installFile(f.registryFile, base.bytes); // a changed file is looked at again, and accepted
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "none");
+	assert.equal(f.store.verifications, 2); // its hash is the accepted one's
+	const rollback = base.at(0);
+	installFile(f.registryFile, rollback);
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "rollback");
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "rollback");
+	assert.equal(f.store.verifications, 3);
+});
+
+test("a refusal that is about the file, not its content, is not remembered", () => {
+	const base = buildRegistry([[phone]]);
+	const f = fixture(base.bytes);
+	chmodSync(f.registryFile, 0o644);
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "unsafe_file");
+	chmodSync(f.registryFile, 0o600);
+	assert.equal(refusal(f.store.lookup(phone.fingerprint)), "none");
 });
 
 test("a chain that is valid at the file level but forged is refused with the chain's own error", () => {
