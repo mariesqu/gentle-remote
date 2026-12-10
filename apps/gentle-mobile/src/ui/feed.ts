@@ -25,7 +25,7 @@ export type FeedState = {
   questionOpen: boolean
   /** The title of the question open at the Mac, if any. */
   prompt: string | null
-  /** Requests the Mac offers for a remote answer (see approvals.ts); a resync or reset leaves none. */
+  /** Requests the Mac offers for a remote answer (see approvals.ts); a resync seeds those its snapshot carries, a reset leaves none. */
   approvals: Approval[]
   lines: Line[]
   /** Ids only rise (a resync keeps counting), so the follow counters stay valid. */
@@ -77,6 +77,22 @@ function append(s: FeedState, line: NewLine): FeedState {
 const isRevision = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
+/** The most approvals a snapshot seeds: the host's own cap on open requests. */
+const MAX_SEEDED = 16
+
+/** The approvals still open when the snapshot was taken (`[{revision, data}]`), through the same parse and
+ * digest check as a live `approval` event, each at the revision it was emitted at. Anything else is skipped. */
+function seedApprovals(snapshot: Record<string, unknown>, epoch: string): Approval[] {
+  const offered = Array.isArray(snapshot.approvals) ? snapshot.approvals.slice(0, MAX_SEEDED) : []
+  let approvals: Approval[] = []
+  for (const offer of offered) {
+    if (!isRecord(offer) || !isRevision(offer.revision)) continue
+    const item = parseApproval(offer.data, { epoch, revision: offer.revision })
+    if (item !== null) approvals = addApproval(approvals, item)
+  }
+  return approvals
+}
+
 function resync(s: FeedState, frame: PushFrame): FeedState {
   const { epoch, revision, snapshot } = frame
   if (typeof epoch !== 'string' || epoch === '' || !isRevision(revision)) return s
@@ -89,6 +105,7 @@ function resync(s: FeedState, frame: PushFrame): FeedState {
     ...emptyFeed, nextId: s.nextId, status: 'live', epoch, revision, notice,
     working: typeof flags.working === 'boolean' ? flags.working : null,
     questionOpen: flags.question_open === true,
+    approvals: seedApprovals(flags, epoch),
   }
 }
 

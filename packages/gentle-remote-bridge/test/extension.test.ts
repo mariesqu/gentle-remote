@@ -125,6 +125,20 @@ test("with approvals on, prompt, steer, abort and permission.resolve stay read_o
 	assert.deepEqual([replay.type, replay.gap, replay.frames.map((f: Record<string, unknown>) => f.kind)], ["replay", false, ["session"]]);
 });
 
+test("a client that connects after an approval was raised gets it in its hello, until the request closes", async (t) => {
+	const w = approvalWorld(t);
+	await w.pi.fire("session_start", { reason: "startup" }, w.ctx("s1"));
+	const early = await w.connect("s1");
+	const decision = toolDecision();
+	w.notify(decision);
+	const event = await early.waitFor((f) => f.type === "event" && f.kind === "approval");
+	const late = await w.connect("s1");
+	assert.deepEqual(late.frames[0]!.approvals, [{ revision: event.rev, data: event.data }]);
+	assert.deepEqual((await late.request({ cmd: "hello" })).approvals, [{ revision: event.rev, data: event.data }]);
+	decision.terminal();
+	assert.ok(!("approvals" in await late.request({ cmd: "hello" })));
+});
+
 test("without the two environment variables there is no subscription and permission_respond is read_only", async (t) => {
 	delete hookHolder[HOOK_REGISTRY_KEY];
 	t.after(() => { delete hookHolder[HOOK_REGISTRY_KEY]; });

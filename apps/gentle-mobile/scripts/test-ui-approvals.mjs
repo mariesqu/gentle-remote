@@ -175,3 +175,32 @@ test('a request that was shown ends with a plain note: expired, or no longer ope
   assert.equal(endedNote(item, false, before + 1), REQUEST_EXPIRED, 'expired wins when both are true')
   assert.equal(endedNote(item, false, before), 'This request is no longer open.')
 })
+
+// A phone that subscribes after the request was raised gets it in the resync snapshot.
+const snap = (...approvals) => ({ event: 'session.resync', session_id: 's1', epoch: 'e1', revision: 20, snapshot: { working: true, question_open: true, approvals } })
+
+test('a resync whose snapshot carries an approval shows it, at the revision it was emitted at, and a close removes it', () => {
+  const s = run(snap({ revision: 14, data: wire(tool) }))
+  assert.deepEqual(s.approvals.map(a => [a.requestId, a.epoch, a.revision, a.verified]), [['req-tool-1', 'e1', 14, true]])
+  const closed = applyFrame(s, ev(21, 'approval_close', { request_id: 'req-tool-1', reason: 'answered_here' }))
+  assert.deepEqual(closed.approvals, [])
+})
+
+test('a resync seeds several approvals and applies the same digest check: a mismatch stays unverified', () => {
+  const s = run(snap({ revision: 12, data: wire(tool) }, { revision: 13, data: wire(ask, { message: 'something else' }) }))
+  assert.deepEqual(s.approvals.map(a => [a.requestId, a.revision, a.verified]), [['req-tool-1', 12, true], ['req-ask-1', 13, false]])
+})
+
+test('a resync without approvals, with an empty list or with junk entries clears the old ones and seeds nothing', () => {
+  const had = run(snap({ revision: 14, data: wire(tool) }))
+  assert.equal(had.approvals.length, 1)
+  for (const next of [resync(30), snap(), snap(null, 'x', { revision: -1, data: wire(tool) }, { revision: 1.5, data: wire(tool) }, { revision: 2, data: 'no' }, { revision: 3, data: {} })]) {
+    assert.deepEqual(applyFrame(had, next).approvals, [], JSON.stringify(next.snapshot))
+  }
+  assert.deepEqual(applyFrame(had, { ...resync(30), snapshot: { approvals: 'nope' } }).approvals, [])
+})
+
+test('a resync seeds at most 16 approvals', () => {
+  const many = Array.from({ length: 20 }, (_, i) => ({ revision: i + 1, data: wire(tool, { request_id: `r-${i}` }) }))
+  assert.equal(run(snap(...many)).approvals.length, 16)
+})
