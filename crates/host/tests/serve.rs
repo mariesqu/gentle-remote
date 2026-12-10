@@ -609,70 +609,83 @@ fn fake_bridge_with(
         .unwrap();
     std::io::Write::write_all(&mut file, &secret).unwrap();
     let id = id.to_owned();
+    let mut respond = respond;
     tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let mut read = BufReader::new(read);
-        let mut line = String::new();
-        read.read_line(&mut line).await.unwrap();
-        let init: Value = serde_json::from_str(&line).unwrap();
-        let host_nonce = B64.decode(init["nonce"].as_str().unwrap()).unwrap();
-        let bridge_nonce = [9u8; 32];
-        let mac = compute_mac(
-            &secret,
-            b"bridge",
-            &host_nonce,
-            &bridge_nonce,
-            "s-fake.sock",
-        );
-        let hello = |reply_to: Option<&str>| {
-            let mut frame = json!({"type":"hello","epoch":"00112233445566aa","rev":1,
+        // Without a scripted answer the bridge serves any number of connections.
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read);
+            let mut line = String::new();
+            read.read_line(&mut line).await.unwrap();
+            let init: Value = serde_json::from_str(&line).unwrap();
+            let host_nonce = B64.decode(init["nonce"].as_str().unwrap()).unwrap();
+            let bridge_nonce = [9u8; 32];
+            let mac = compute_mac(
+                &secret,
+                b"bridge",
+                &host_nonce,
+                &bridge_nonce,
+                "s-fake.sock",
+            );
+            let hello = |reply_to: Option<&str>| {
+                let mut frame = json!({"type":"hello","epoch":"00112233445566aa","rev":1,
                 "oldest_rev":1,"sessionId":id,"working":working,"question_open":false});
-            if let Some(reply_to) = reply_to {
-                frame["id"] = json!(reply_to);
-            }
-            format!("{frame}\n")
-        };
-        let proof = json!({"t":"auth.proof","v":1,"nonce":B64.encode(bridge_nonce),
+                if let Some(reply_to) = reply_to {
+                    frame["id"] = json!(reply_to);
+                }
+                format!("{frame}\n")
+            };
+            let proof = json!({"t":"auth.proof","v":1,"nonce":B64.encode(bridge_nonce),
             "mac":B64.encode(mac)});
-        write
-            .write_all(format!("{proof}\n").as_bytes())
-            .await
-            .unwrap();
-        line.clear();
-        read.read_line(&mut line).await.unwrap(); // the host's proof
-        write.write_all(hello(None).as_bytes()).await.unwrap();
-        line.clear();
-        read.read_line(&mut line).await.unwrap();
-        let command: Value = serde_json::from_str(&line).unwrap();
-        let reply = hello(command["id"].as_str());
-        write.write_all(reply.as_bytes()).await.unwrap();
-        if let Some((record, mut frame)) = respond {
-            // Hangs up at once, without reading the command.
-            if frame == json!("close_before") {
-                return;
-            }
+            write
+                .write_all(format!("{proof}\n").as_bytes())
+                .await
+                .unwrap();
+            line.clear();
+            read.read_line(&mut line).await.unwrap(); // the host's proof
+            write.write_all(hello(None).as_bytes()).await.unwrap();
             line.clear();
             read.read_line(&mut line).await.unwrap();
             let command: Value = serde_json::from_str(&line).unwrap();
-            // A null frame is a bridge that took the command and never answers.
-            let silent = frame.is_null();
-            // Reads the command, then hangs up without an answer.
-            let hang_up = frame == json!("close");
-            if hang_up {
+            let reply = hello(command["id"].as_str());
+            write.write_all(reply.as_bytes()).await.unwrap();
+            let multi = respond.is_none();
+            if let Some((record, mut frame)) = respond.take() {
+                // Hangs up at once, without reading the command.
+                if frame == json!("close_before") {
+                    return;
+                }
+                line.clear();
+                read.read_line(&mut line).await.unwrap();
+                let command: Value = serde_json::from_str(&line).unwrap();
+                // A null frame is a bridge that took the command and never answers.
+                let silent = frame.is_null();
+                // Reads the command, then hangs up without an answer.
+                let hang_up = frame == json!("close");
+                if hang_up {
+                    record.lock().unwrap().push(command);
+                    return;
+                }
+                frame["id"] = command["id"].clone();
                 record.lock().unwrap().push(command);
-                return;
+                if !silent {
+                    write
+                        .write_all(format!("{frame}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
             }
-            frame["id"] = command["id"].clone();
-            record.lock().unwrap().push(command);
-            if !silent {
-                write
-                    .write_all(format!("{frame}\n").as_bytes())
-                    .await
-                    .unwrap();
+            if multi {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    drop((read, write));
+                });
+                continue;
             }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            break;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
     })
 }
 
@@ -2484,6 +2497,151 @@ async fn a_real_working_session_gets_a_conflict_and_no_inbox_file() {
     );
     assert_eq!(conn.call(request).await, json!({"error":"conflict"}));
     assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1); // only `.owner`
+    drop(bridge);
+}
+
+// ---- T39: the feed's own answer ----
+
+/// A thread that plays the feed: once an action file shows up in the inbox it writes
+/// `result(id, n)` to the outbox, as a private file, unless that gives nothing.
+fn fake_feed(
+    agent: &std::path::Path,
+    count: usize,
+    result: impl Fn(&str, usize) -> Option<Value> + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let agent = agent.to_owned();
+    let inbox = agent.join("desktop/inbox/live-1");
+    let outbox = agent.join("desktop/outbox/live-1");
+    std::thread::spawn(move || {
+        let mut done = Vec::new();
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while done.len() < count && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut names: Vec<String> = std::fs::read_dir(&inbox)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.ends_with(".json") && !n.starts_with('.'))
+                .collect();
+            names.sort();
+            for name in names {
+                let id = name.trim_end_matches(".json").to_owned();
+                if done.contains(&id) {
+                    continue;
+                }
+                done.push(id.clone());
+                let Some(body) = result(&id, done.len() - 1) else {
+                    continue;
+                };
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&outbox)
+                    .unwrap();
+                for dir in [agent.join("desktop/outbox"), outbox.clone()] {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                }
+                let file = outbox.join(format!("{id}.json"));
+                std::fs::write(&file, format!("{body}\n")).unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+    })
+}
+
+fn feed_result(id: &str, code: Option<&str>) -> Value {
+    let mut body = json!({"schema":"gentle-shell.desktop-action-result/v1","id":id,
+        "sessionId":"live-1","kind":"send_prompt","ok":code.is_none(),
+        "finishedAt":"2026-12-10T10:00:00.000Z"});
+    match code {
+        None => body["data"] = json!({"queued":false}),
+        Some(code) => body["error"] = json!({"code":code,"message":"private words"}),
+    }
+    body
+}
+
+fn prompt_notices(env: &Env) -> Vec<String> {
+    env.lines()
+        .into_iter()
+        .filter(|l| l.starts_with("Prompt not"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_refusal_from_the_feed_is_mapped_and_said_once_per_class_without_its_text() {
+    let (agent, _inbox, bridge) = live_agent("gr", false);
+    let codes = [
+        (None, accepted()),
+        (Some("question_open"), json!({"error":"conflict"})),
+        (Some("question_open"), json!({"error":"conflict"})),
+        (Some("session_compacting"), json!({"error":"conflict"})),
+        (Some("stale"), json!({"error":"expired"})),
+        (Some("invalid_action"), json!({"error":"invalid"})),
+        (Some("terminal_command"), json!({"error":"invalid"})),
+        (Some("brand_new_code"), json!({"error":"conflict"})),
+    ];
+    let answers: Vec<Option<&'static str>> = codes.iter().map(|(c, _)| *c).collect();
+    // The feed answers in the order the prompts were written; file names are hashes, so the
+    // fake sorts by arrival, which the one-at-a-time loop below keeps in step.
+    let feed = fake_feed(agent.path(), codes.len(), move |id, n| {
+        Some(feed_result(id, answers[n]))
+    });
+    let env = Env::with_prompts(Arc::new(BridgePrompts::new(agent.path().to_owned())));
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    for (n, (_, reply)) in codes.iter().enumerate() {
+        let request = signed_prompt(
+            &env,
+            &vector_key(),
+            "live-1",
+            ("00112233445566aa", 1),
+            "Run the tests.",
+            &format!("idem-prompt-{n:06}"),
+        );
+        assert_eq!(&conn.call(request).await, reply, "{n}");
+        // The write task is the one that tells; give it its turn before the next prompt.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    feed.join().unwrap();
+    assert_eq!(
+        prompt_notices(&env),
+        [
+            "Prompt not delivered: feed_question_open",
+            "Prompt not delivered: feed_session_compacting",
+            "Prompt not delivered: feed_stale",
+            "Prompt not delivered: feed_invalid_action",
+            "Prompt not delivered: feed_terminal_command",
+            "Prompt not delivered: feed_other",
+        ]
+    );
+    for line in env.lines() {
+        assert!(!line.contains("private words") && !line.contains("brand_new"));
+    }
+    drop(bridge);
+}
+
+#[tokio::test]
+async fn a_feed_that_stays_silent_is_accepted_with_one_notice() {
+    let (agent, _inbox, bridge) = live_agent("gs", false);
+    let prompts = BridgePrompts::new(agent.path().to_owned())
+        .with_result_deadline(Duration::from_millis(200));
+    let env = Env::with_prompts(Arc::new(prompts));
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    for n in 0..2 {
+        let request = signed_prompt(
+            &env,
+            &vector_key(),
+            "live-1",
+            ("00112233445566aa", 1),
+            "Run the tests.",
+            &format!("idem-prompt-{n:06}"),
+        );
+        assert_eq!(conn.call(request).await, accepted(), "{n}");
+    }
+    assert_eq!(prompt_notices(&env), ["Prompt not confirmed: feed_silent"]);
     drop(bridge);
 }
 
