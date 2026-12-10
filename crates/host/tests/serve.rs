@@ -17,6 +17,7 @@ use gentle_remote_e2ee::{
     Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, Zeroizing,
     derive_session_keys,
 };
+use gentle_remote_host::approvals::{Approvals, BridgeApprovals, Verdict};
 use gentle_remote_host::requests::{
     BridgePrompts, Failure, Pending, Prompts, Sent, SessionView, View,
 };
@@ -105,17 +106,28 @@ impl Env {
     }
 
     fn build(sessions: Arc<dyn SessionSource>, feeds: Arc<dyn SessionFeeds>) -> Self {
-        Self::build_with(sessions, feeds, None)
+        Self::build_with(sessions, feeds, None, None)
     }
 
     fn with_prompts(prompts: Arc<dyn Prompts>) -> Self {
-        Self::build_with(Arc::new(NoSessions), Arc::new(NoFeeds), Some(prompts))
+        Self::build_with(Arc::new(NoSessions), Arc::new(NoFeeds), Some(prompts), None)
+    }
+
+    /// A host that takes signed prompts and signed approvals (T41).
+    fn with_approvals(approvals: Arc<dyn Approvals>) -> Self {
+        Self::build_with(
+            Arc::new(NoSessions),
+            Arc::new(NoFeeds),
+            Some(FakePrompts::new(None)),
+            Some(approvals),
+        )
     }
 
     fn build_with(
         sessions: Arc<dyn SessionSource>,
         feeds: Arc<dyn SessionFeeds>,
         prompts: Option<Arc<dyn Prompts>>,
+        approvals: Option<Arc<dyn Approvals>>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry");
@@ -128,12 +140,13 @@ impl Env {
             log.lock().unwrap().push(event.line());
         };
         let serve = match prompts {
-            Some(prompts) => Serve::open_prompts(
+            Some(prompts) => Serve::open_signed(
                 path.clone(),
                 host.clone(),
                 sessions,
                 feeds,
                 prompts,
+                approvals,
                 on_event,
             ),
             None => Serve::open_full(path.clone(), host.clone(), sessions, feeds, on_event),
@@ -567,6 +580,17 @@ async fn the_session_directory_state_is_reported_once_until_it_changes() {
 
 /// A fake bridge for one session: the ADR-0018 exchange, then the hello, as the real bridge does.
 fn fake_bridge(agent: &std::path::Path, id: &str, working: bool) -> JoinHandle<()> {
+    fake_bridge_with(agent, id, working, None)
+}
+
+/// `fake_bridge`, which after the hello exchange records the next command and answers it with
+/// the given frame, its `id` set to the command's.
+fn fake_bridge_with(
+    agent: &std::path::Path,
+    id: &str,
+    working: bool,
+    respond: Option<(Arc<Mutex<Vec<Value>>>, Value)>,
+) -> JoinHandle<()> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     use gentle_remote_shell_client::compute_mac;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -623,6 +647,17 @@ fn fake_bridge(agent: &std::path::Path, id: &str, working: bool) -> JoinHandle<(
         let command: Value = serde_json::from_str(&line).unwrap();
         let reply = hello(command["id"].as_str());
         write.write_all(reply.as_bytes()).await.unwrap();
+        if let Some((record, mut frame)) = respond {
+            line.clear();
+            read.read_line(&mut line).await.unwrap();
+            let command: Value = serde_json::from_str(&line).unwrap();
+            frame["id"] = command["id"].clone();
+            record.lock().unwrap().push(command);
+            write
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
     })
 }
@@ -2435,6 +2470,379 @@ async fn a_real_working_session_gets_a_conflict_and_no_inbox_file() {
     );
     assert_eq!(conn.call(request).await, json!({"error":"conflict"}));
     assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1); // only `.owner`
+    drop(bridge);
+}
+
+// ---- T41: signed approvals ----
+
+const BRIDGE_EPOCH: &str = "00112233445566aa";
+
+/// A `permission.respond` request for `env`'s host key, signed with `key`. A caller that changes
+/// a field afterwards breaks the signature.
+fn signed_respond(
+    env: &Env,
+    key: &SigningKey,
+    session: &str,
+    decision: &str,
+    (idem, expires): (&str, u64),
+) -> Value {
+    use gentle_remote_phone_request::{Decision, RespondFields, respond_message};
+    use p256::ecdsa::{Signature, signature::Signer};
+    use sha2::{Digest, Sha256};
+    let fingerprint: [u8; 32] = Sha256::digest(env.host.public_key()).into();
+    let message = respond_message(&RespondFields {
+        host_fingerprint: &fingerprint,
+        session_id: session,
+        epoch: BRIDGE_EPOCH,
+        revision: 7,
+        request_id: "req-tool-1",
+        host_nonce: &[0x5c; 32],
+        digest: &[0xfe; 32],
+        decision: Decision::parse(decision).unwrap(),
+        expires,
+        idem,
+    });
+    let sig: Signature = key.sign(&message);
+    json!({"method":"permission.respond","params":{
+        "session_id":session,"epoch":BRIDGE_EPOCH,"revision":7,"request_id":"req-tool-1",
+        "host_nonce":"5c".repeat(32),"digest":"fe".repeat(32),"decision":decision,
+        "expires":expires,"idem":idem,
+        "sig":STANDARD.encode(sig.normalize_s().to_der().as_bytes())}})
+}
+
+fn respond_now(env: &Env, session: &str) -> Value {
+    signed_respond(
+        env,
+        &vector_key(),
+        session,
+        "allow_once",
+        ("idem-resp-tool-0001", now_secs() + 60),
+    )
+}
+
+/// A scripted bridge seam: records what would be forwarded and answers with `verdict`.
+struct FakeApprovals {
+    calls: Mutex<Vec<(String, String, Value)>>,
+    verdict: Mutex<Verdict>,
+}
+
+impl FakeApprovals {
+    fn new(verdict: Verdict) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            verdict: Mutex::new(verdict),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl Approvals for FakeApprovals {
+    fn forward(
+        &self,
+        session_id: &str,
+        device_fingerprint: &str,
+        request: gentle_remote_protocol::PermissionRespondRequest,
+    ) -> Pending<'_, Verdict> {
+        self.calls.lock().unwrap().push((
+            session_id.to_owned(),
+            device_fingerprint.to_owned(),
+            serde_json::to_value(&request).unwrap(),
+        ));
+        let verdict = *self.verdict.lock().unwrap();
+        Box::pin(std::future::ready(verdict))
+    }
+}
+
+fn status_reply(status: &str) -> Value {
+    json!({"result":{"status":status}})
+}
+
+const NO_TRUST_NOTICE: &str = "Approval not delivered: bridge_has_no_trust_config";
+
+#[tokio::test]
+async fn each_bridge_status_reaches_the_phone_as_its_own_reply_through_a_real_bridge_socket() {
+    use sha2::{Digest, Sha256};
+    let cases = [
+        ("resolved", status_reply("resolved")),
+        ("already_resolved", status_reply("already_resolved")),
+        ("conflict", json!({"error":"conflict"})),
+        ("expired", json!({"error":"expired"})),
+        ("invalid", json!({"error":"invalid"})),
+        ("unauthorized", json!({"error":"unauthorized"})),
+        // A status this version does not know is a refusal.
+        ("from_a_newer_bridge", json!({"error":"conflict"})),
+    ];
+    for (status, expected) in cases {
+        let agent = tempfile::Builder::new()
+            .prefix("gr")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let record = Arc::new(Mutex::new(Vec::new()));
+        let frame = json!({"type":"permission_result","status":status});
+        let bridge = fake_bridge_with(agent.path(), "live-1", false, Some((record.clone(), frame)));
+        let env = Env::with_approvals(Arc::new(BridgeApprovals::new(agent.path().to_owned())));
+        let phone = signing_phone(1);
+        phone.pair(&env);
+        let mut conn = admitted(&env, &phone).await;
+        let request = respond_now(&env, "live-1");
+        let sent = request["params"].clone();
+        assert_eq!(conn.call(request).await, expected, "{status}");
+        // Forwarded once, exactly as the phone sent it, naming the device by the hash of its key.
+        let commands = record.lock().unwrap().clone();
+        assert_eq!(commands.len(), 1, "{status}");
+        assert_eq!(commands[0]["cmd"], "permission_respond");
+        assert_eq!(commands[0]["request"], sent);
+        assert_eq!(
+            commands[0]["device_fingerprint"],
+            hex::encode(Sha256::digest(phone.approval.as_bytes()))
+        );
+        assert_eq!(env.lines().len(), 1, "only the connection is reported");
+        drop(bridge);
+    }
+}
+
+#[tokio::test]
+async fn a_bridge_without_a_trust_configuration_is_unauthorized_and_said_once() {
+    for code in ["read_only", "unknown_command"] {
+        let agent = tempfile::Builder::new()
+            .prefix("gt")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let record = Arc::new(Mutex::new(Vec::new()));
+        let frame = json!({"type":"error","code":code,"message":"not served"});
+        let bridge = fake_bridge_with(agent.path(), "live-1", false, Some((record, frame)));
+        let env = Env::with_approvals(Arc::new(BridgeApprovals::new(agent.path().to_owned())));
+        let phone = signing_phone(1);
+        phone.pair(&env);
+        let mut conn = admitted(&env, &phone).await;
+        let reply = conn.call(respond_now(&env, "live-1")).await;
+        assert_eq!(reply, json!({"error":"unauthorized"}), "{code}");
+        assert_eq!(env.lines()[1..], [NO_TRUST_NOTICE], "{code}");
+        drop(bridge);
+    }
+}
+
+#[tokio::test]
+async fn the_no_trust_notice_is_said_once_per_streak_and_never_for_other_failures() {
+    let approvals = FakeApprovals::new(Verdict::NoTrust);
+    let env = Env::with_approvals(approvals.clone());
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let notices = || env.lines().iter().filter(|l| *l == NO_TRUST_NOTICE).count();
+    for _ in 0..3 {
+        let reply = conn.call(respond_now(&env, "live-1")).await;
+        assert_eq!(reply, json!({"error":"unauthorized"}));
+    }
+    assert_eq!(notices(), 1);
+    // A bridge that is unreachable is a conflict and not this notice.
+    *approvals.verdict.lock().unwrap() = Verdict::Failed;
+    let reply = conn.call(respond_now(&env, "live-1")).await;
+    assert_eq!(reply, json!({"error":"conflict"}));
+    assert_eq!(notices(), 1);
+    // An answer from the bridge ends the streak: the notice is said again.
+    *approvals.verdict.lock().unwrap() =
+        Verdict::Status(gentle_remote_protocol::PermissionStatus::Resolved);
+    assert_eq!(
+        conn.call(respond_now(&env, "live-1")).await,
+        status_reply("resolved")
+    );
+    *approvals.verdict.lock().unwrap() = Verdict::NoTrust;
+    conn.call(respond_now(&env, "live-1")).await;
+    assert_eq!(notices(), 2);
+    for line in env.lines() {
+        assert!(!line.contains("live-1") && !line.contains('/'), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_fails_a_check_is_refused_before_any_bridge_contact() {
+    let approvals = FakeApprovals::new(Verdict::Status(
+        gentle_remote_protocol::PermissionStatus::Resolved,
+    ));
+    let env = Env::with_approvals(approvals.clone());
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let now = now_secs();
+    let signed = |expires: u64| {
+        signed_respond(
+            &env,
+            &vector_key(),
+            "live-1",
+            "allow_once",
+            ("idem-resp-tool-0001", expires),
+        )
+    };
+    let tweak = |field: &str, value: Value| {
+        let mut request = signed(now + 60);
+        request["params"][field] = value;
+        request
+    };
+    let invalid = json!({"error":"invalid"});
+    let mut extra = signed(now + 60);
+    extra["params"]["extra"] = json!(1);
+    let mut missing = signed(now + 60);
+    missing["params"].as_object_mut().unwrap().remove("digest");
+    let schema = [
+        extra,
+        missing,
+        tweak("decision", json!("allow_always")),
+        tweak("decision", json!("answer:01")),
+        tweak("host_nonce", json!("5C".repeat(32))),
+        tweak("digest", json!("fe")),
+        tweak("idem", json!("short")),
+        tweak("sig", json!("not base64!")),
+        tweak("revision", json!("7")),
+        tweak("session_id", json!("")),
+    ];
+    for request in schema {
+        assert_eq!(conn.call(request.clone()).await, invalid, "{request}");
+    }
+    // The window, before the signature: a stale and a far-future expiry, even with a bad signature.
+    let mut stale = signed(now - 100);
+    stale["params"]["decision"] = json!("deny");
+    for request in [stale, signed(now + 600)] {
+        assert_eq!(conn.call(request).await, json!({"error":"expired"}));
+    }
+    // The signature: a changed field, another key, and another host.
+    let other = SigningKey::from_slice(&[9u8; 32]).unwrap();
+    let by_other = signed_respond(
+        &env,
+        &other,
+        "live-1",
+        "allow_once",
+        ("idem-resp-tool-0001", now + 60),
+    );
+    let other_host = Env::new();
+    let for_other_host = respond_now(&other_host, "live-1");
+    for request in [
+        tweak("decision", json!("deny")),
+        tweak("request_id", json!("req-tool-2")),
+        tweak("digest", json!("ab".repeat(32))),
+        by_other,
+        for_other_host,
+    ] {
+        assert_eq!(conn.call(request).await, json!({"error":"unauthorized"}));
+    }
+    assert_eq!(approvals.calls(), 0);
+    // The connection is still usable, and a good request does go through.
+    assert_eq!(
+        conn.call(respond_now(&env, "live-1")).await,
+        status_reply("resolved")
+    );
+    assert_eq!(approvals.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_revoked_device_gets_no_reply_and_nothing_is_forwarded() {
+    let approvals = FakeApprovals::new(Verdict::Status(
+        gentle_remote_protocol::PermissionStatus::Resolved,
+    ));
+    let env = Env::with_approvals(approvals.clone());
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    env.apply(Change::Revoke(phone.approval.clone()));
+    env.serve.poll_registry();
+    conn.send_request(respond_now(&env, "live-1")).await;
+    while let Some(Ok(frame)) = timeout(Duration::from_secs(5), conn.ws.next())
+        .await
+        .expect("the connection ends")
+    {
+        assert!(
+            !frame.is_binary() && !frame.is_text(),
+            "a frame reached a removed device"
+        );
+    }
+    assert_eq!(approvals.calls(), 0);
+}
+
+#[tokio::test]
+async fn without_approvals_enabled_permission_respond_is_unauthorized_and_unlisted() {
+    let prompts = FakePrompts::new(None);
+    let (env, _phone, mut conn) = prompter(&prompts).await;
+    let reply = conn.call(respond_now(&env, "live-1")).await;
+    assert_eq!(reply.to_string(), UNAUTHORIZED);
+    let info = conn.call(json!({"method":"host.info"})).await;
+    assert_eq!(
+        info["result"]["features"],
+        json!(["session.list", "session.subscribe", "session.prompt"])
+    );
+    // A host with neither is unchanged too.
+    let env = Env::new();
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    assert_eq!(
+        conn.call(respond_now(&env, "live-1")).await.to_string(),
+        UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn with_approvals_enabled_host_info_lists_the_method_and_steer_and_abort_stay_refused() {
+    let approvals = FakeApprovals::new(Verdict::Failed);
+    let env = Env::with_approvals(approvals.clone());
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let info = conn.call(json!({"method":"host.info"})).await;
+    assert_eq!(
+        info["result"]["features"],
+        json!([
+            "session.list",
+            "session.subscribe",
+            "session.prompt",
+            "permission.respond"
+        ])
+    );
+    for method in ["session.steer", "session.abort"] {
+        let reply = conn.call(json!({"method":method,"params":{}})).await;
+        assert_eq!(reply.to_string(), UNAUTHORIZED, "{method}");
+    }
+    assert_eq!(approvals.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_bridge_that_never_answers_a_response_is_a_conflict_at_the_deadline_and_the_connection_lives()
+ {
+    let agent = tempfile::Builder::new()
+        .prefix("gh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let bridge = hung_bridge(agent.path());
+    // Discovery would give up on its own after its limits; here it is allowed far longer, so only
+    // the deadline of the whole exchange can end it.
+    let slow = Limits {
+        per_session: Duration::from_secs(30),
+        total: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let approvals = BridgeApprovals::new(agent.path().to_owned())
+        .with_limits(slow)
+        .with_deadline(Duration::from_millis(300));
+    let env = Env::with_approvals(Arc::new(approvals));
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let started = std::time::Instant::now();
+    assert_eq!(
+        conn.call(respond_now(&env, "live-1")).await,
+        json!({"error":"conflict"})
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        conn.call(json!({"method":"host.info"})).await["result"]["versions"],
+        json!(["serve-provisional-1"])
+    );
     drop(bridge);
 }
 
