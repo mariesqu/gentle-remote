@@ -32,6 +32,11 @@ pub enum Error {
     Timeout(&'static str),
     #[error("the connection closed while waiting for {0}")]
     Closed(&'static str),
+    /// A `permission_respond` failed after its command was written, so the bridge may have
+    /// acted on it. It holds the failure itself. An error frame is not this: it is the bridge's own
+    /// answer.
+    #[error("failed after the command was sent: {0}")]
+    AfterSend(Box<Error>),
     /// A previous call failed; the stream cannot be trusted any more. Reconnect.
     #[error("the client already failed; reconnect")]
     Failed,
