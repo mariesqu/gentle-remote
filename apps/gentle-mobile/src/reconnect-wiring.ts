@@ -45,7 +45,9 @@ export function startReconnect(): Reconnect {
     loadRecords,
     createController: (record, hooks) => createReconnectController({
       record, reconnect: reconnectSession, clearRevoked, confirmPin,
-      isLocked: () => keystore.isDeviceLocked(), ...hooks,
+      isLocked: () => keystore.isDeviceLocked(),
+      isServiceRunning: () => keystore.isConnectionServiceRunning(),
+      initialAppState: AppState.currentState ?? undefined, ...hooks,
     }),
     // The `reconnect:` lines are the evidence the A22 run reads from logcat (`adb logcat -s ReactNativeJS`).
     console: line => console.log(line),
