@@ -648,11 +648,21 @@ fn fake_bridge_with(
         let reply = hello(command["id"].as_str());
         write.write_all(reply.as_bytes()).await.unwrap();
         if let Some((record, mut frame)) = respond {
+            // Hangs up at once, without reading the command.
+            if frame == json!("close_before") {
+                return;
+            }
             line.clear();
             read.read_line(&mut line).await.unwrap();
             let command: Value = serde_json::from_str(&line).unwrap();
             // A null frame is a bridge that took the command and never answers.
             let silent = frame.is_null();
+            // Reads the command, then hangs up without an answer.
+            let hang_up = frame == json!("close");
+            if hang_up {
+                record.lock().unwrap().push(command);
+                return;
+            }
             frame["id"] = command["id"].clone();
             record.lock().unwrap().push(command);
             if !silent {
@@ -2943,6 +2953,37 @@ async fn no_bridge_or_a_failing_one_is_a_conflict_with_its_own_notice() {
         ["Approval not delivered: bridge_error"]
     );
     drop(bridge);
+}
+
+#[tokio::test]
+async fn a_bridge_that_hangs_up_after_reading_the_command_is_pending_and_before_it_a_conflict() {
+    // After: the command may have taken effect, so the phone retries the same idem.
+    // Before: nothing was written, so the phone may start over.
+    for (frame, expected, wrote) in [
+        (json!("close"), json!({"error":"pending"}), 1),
+        (json!("close_before"), json!({"error":"conflict"}), 0),
+    ] {
+        let agent = tempfile::Builder::new()
+            .prefix("gc")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let record = Arc::new(Mutex::new(Vec::new()));
+        let bridge = fake_bridge_with(
+            agent.path(),
+            "live-1",
+            false,
+            Some((record.clone(), frame.clone())),
+        );
+        let env = Env::with_approvals(Arc::new(BridgeApprovals::new(agent.path().to_owned())));
+        let phone = signing_phone(1);
+        phone.pair(&env);
+        let mut conn = admitted(&env, &phone).await;
+        let reply = conn.call(respond_now(&env, "live-1")).await;
+        assert_eq!(reply, expected, "{frame}");
+        assert_eq!(record.lock().unwrap().len(), wrote, "{frame}");
+        assert_eq!(approval_notices(&env).len(), 1, "{frame}");
+        drop(bridge);
+    }
 }
 
 #[tokio::test]

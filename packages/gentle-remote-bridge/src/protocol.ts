@@ -32,7 +32,11 @@ export interface HelloFrame {
 	title?: string;
 	/** Epoch ms of the most recent event the bridge observed for this session. */
 	lastActivityMs?: number;
+	/** Approval requests still open, so a client that connects late can show them. Omitted when there are none. */
+	approvals?: PendingOffer[];
 }
+/** The `data` of an `approval` event exactly as emitted, and the revision it was emitted at. */
+export interface PendingOffer { revision: number; data: Record<string, unknown> }
 export interface EventFrame extends EventBody { type: "event" }
 export interface ReplayFrame { type: "replay"; id: string; epoch: string; gap: boolean; frames: EventBody[] }
 export interface GapFrame { type: "gap"; epoch: string; rev: number }
@@ -75,7 +79,7 @@ export function metaPath(value: unknown): string | undefined {
 	return value;
 }
 
-export function helloFrame(input: { id?: string; epoch: string; rev: number; oldestRev: number; sessionId: string; working: boolean; questionOpen: boolean; cwd?: unknown; title?: unknown; lastActivityMs?: unknown }): HelloFrame {
+export function helloFrame(input: { id?: string; epoch: string; rev: number; oldestRev: number; sessionId: string; working: boolean; questionOpen: boolean; cwd?: unknown; title?: unknown; lastActivityMs?: unknown; approvals?: unknown }): HelloFrame {
 	const frame: HelloFrame = { type: "hello", epoch: input.epoch, rev: input.rev, oldest_rev: input.oldestRev, sessionId: input.sessionId, working: input.working, question_open: input.questionOpen };
 	if (input.id !== undefined) frame.id = input.id;
 	const cwd = metaPath(input.cwd);
@@ -83,6 +87,11 @@ export function helloFrame(input: { id?: string; epoch: string; rev: number; old
 	const title = metaText(input.title);
 	if (title !== undefined) frame.title = title;
 	if (typeof input.lastActivityMs === "number" && Number.isSafeInteger(input.lastActivityMs) && input.lastActivityMs >= 0) frame.lastActivityMs = input.lastActivityMs;
+	if (Array.isArray(input.approvals)) {
+		const offers = input.approvals.filter((o): o is PendingOffer => o !== null && typeof o === "object" && count((o as PendingOffer).revision)
+			&& (o as PendingOffer).data !== null && typeof (o as PendingOffer).data === "object" && !Array.isArray((o as PendingOffer).data));
+		if (offers.length > 0) frame.approvals = offers.map((o) => ({ revision: o.revision, data: o.data }));
+	}
 	return frame;
 }
 export const eventFrame = (body: EventBody): EventFrame => ({ type: "event", epoch: body.epoch, rev: body.rev, kind: body.kind, data: body.data });
