@@ -8,6 +8,7 @@ use std::{
 
 use gentle_remote_shell_client::{
     current_uid,
+    inbox::iso_utc,
     outbox::{Answer, MAX_RESULT_BYTES, Refusal, outbox_dir, wait_result_as},
 };
 use serde_json::{Value, json};
@@ -15,6 +16,12 @@ use serde_json::{Value, json};
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const SESSION: &str = "sess-1";
 const POLL: Duration = Duration::from_millis(10);
+/// When the write under test was published, in Unix milliseconds.
+const PUBLISHED: u64 = 1_800_000_000_000;
+
+fn finished(ms: u64) -> String {
+    iso_utc(ms)
+}
 
 fn agent() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -39,17 +46,17 @@ fn put(out: &Path, body: &Value) -> PathBuf {
 
 fn ok() -> Value {
     json!({"schema":"gentle-shell.desktop-action-result/v1","id":ID,"sessionId":SESSION,
-        "kind":"send_prompt","ok":true,"data":{"queued":false},"finishedAt":"2026-12-10T10:00:00.000Z"})
+        "kind":"send_prompt","ok":true,"data":{"queued":false},"finishedAt":finished(PUBLISHED)})
 }
 
 fn refused(code: &str) -> Value {
     json!({"schema":"gentle-shell.desktop-action-result/v1","id":ID,"sessionId":SESSION,
         "kind":"send_prompt","ok":false,"error":{"code":code,"message":"secret text"},
-        "finishedAt":"2026-12-10T10:00:00.000Z"})
+        "finishedAt":finished(PUBLISHED)})
 }
 
 fn wait(dir: &Path, deadline: Duration) -> Answer {
-    wait_result_as(dir, SESSION, ID, deadline, POLL, current_uid())
+    wait_result_as(dir, SESSION, ID, deadline, POLL, PUBLISHED, current_uid())
 }
 
 #[test]
@@ -101,6 +108,39 @@ fn no_result_is_silent_at_the_deadline_and_not_before() {
 }
 
 #[test]
+fn a_result_older_than_this_write_is_ignored_within_a_small_skew() {
+    let short = Duration::from_millis(80);
+    for (ago, answer) in [
+        (10_000, Answer::Silent),
+        (2_500, Answer::Silent),
+        (1_500, Answer::Refused(Refusal::Stale)),
+        (0, Answer::Refused(Refusal::Stale)),
+    ] {
+        let (dir, out) = agent();
+        let mut body = refused("stale");
+        body["finishedAt"] = json!(finished(PUBLISHED - ago));
+        put(&out, &body);
+        assert_eq!(wait(dir.path(), short), answer, "{ago} ms before");
+    }
+}
+
+#[test]
+fn a_refusal_without_an_error_object_is_other_not_silent() {
+    let (dir, out) = agent();
+    put(
+        &out,
+        &json!({"schema":"gentle-shell.desktop-action-result/v1","id":ID,"sessionId":SESSION,
+            "ok":false,"finishedAt":finished(PUBLISHED)}),
+    );
+    let start = Instant::now();
+    assert_eq!(
+        wait(dir.path(), Duration::from_secs(3)),
+        Answer::Refused(Refusal::Other)
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn a_missing_outbox_is_silent() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(wait(dir.path(), Duration::from_millis(50)), Answer::Silent);
@@ -131,7 +171,15 @@ fn unsafe_or_malformed_results_are_ignored_as_silent() {
     let (dir, out) = agent();
     put(&out, &ok());
     assert_eq!(
-        wait_result_as(dir.path(), SESSION, ID, short, POLL, current_uid() + 1),
+        wait_result_as(
+            dir.path(),
+            SESSION,
+            ID,
+            short,
+            POLL,
+            PUBLISHED,
+            current_uid() + 1
+        ),
         Answer::Silent,
         "owner"
     );
@@ -156,11 +204,15 @@ fn unsafe_or_malformed_results_are_ignored_as_silent() {
         ),
         (
             "verdict",
-            json!({"schema":"gentle-shell.desktop-action-result/v1","id":ID,"sessionId":SESSION}),
+            json!({"schema":"gentle-shell.desktop-action-result/v1","id":ID,"sessionId":SESSION,"finishedAt":finished(PUBLISHED)}),
         ),
         (
-            "code",
-            json!({"schema":"gentle-shell.desktop-action-result/v1","id":ID,"sessionId":SESSION,"ok":false}),
+            "no date",
+            json!({"schema":"gentle-shell.desktop-action-result/v1","id":ID,"sessionId":SESSION,"ok":true}),
+        ),
+        (
+            "bad date",
+            json!({"schema":"gentle-shell.desktop-action-result/v1","id":ID,"sessionId":SESSION,"ok":true,"finishedAt":"yesterday"}),
         ),
     ] {
         let (dir, out) = agent();
