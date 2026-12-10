@@ -34,6 +34,35 @@ where
     Ok(T::deserialize(value).ok())
 }
 
+/// Most pending approvals a hello carries (the bridge's own cap on open requests).
+pub const MAX_HELLO_APPROVALS: usize = 16;
+
+/// An approval request still open at the bridge: the `data` of its `approval` event, exactly as
+/// emitted, and the revision it was emitted at (the revision a `permission_respond` signs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub revision: u64,
+    pub data: Value,
+}
+
+/// Reads the approvals leniently: anything but a list is empty, an entry that is not a
+/// `{revision, data}` with a numeric revision and an object `data` is skipped, and at most
+/// `MAX_HELLO_APPROVALS` are kept.
+fn lenient_approvals<'de, D>(deserializer: D) -> Result<Vec<PendingApproval>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Value::Array(entries) = Value::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<PendingApproval>(entry).ok())
+        .filter(|approval| approval.data.is_object())
+        .take(MAX_HELLO_APPROVALS)
+        .collect())
+}
+
 /// Snapshot of the stream position: the epoch of this bridge instance, the latest revision and
 /// the oldest revision a `replay` can still serve (`rev + 1` when the ring is empty).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +98,14 @@ pub struct Hello {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_activity_ms: Option<u64>,
+    /// Approval requests still open, so a client that connects late can show them. Optional:
+    /// an older bridge omits it, which is an empty list.
+    #[serde(
+        default,
+        deserialize_with = "lenient_approvals",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub approvals: Vec<PendingApproval>,
 }
 
 /// One ordered session event. `rev` increments by exactly one within an `epoch`.
