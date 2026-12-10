@@ -17,7 +17,7 @@ use gentle_remote_e2ee::{
     Direction, Hello, HostKeys, Kind, Opener, Ready, Sealer, StaticHostKey, Zeroizing,
     derive_session_keys,
 };
-use gentle_remote_host::requests::{BridgePrompts, Pending, Prompts, SessionView};
+use gentle_remote_host::requests::{BridgePrompts, Pending, Prompts, Sent, SessionView, View};
 use gentle_remote_host::serve::{
     ADMISSION_TIMEOUT, IDLE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_HOST_INFO_RECORDS, Serve,
     WRITE_TIMEOUT,
@@ -30,7 +30,7 @@ use gentle_remote_phone_pin::{Checked, Head as PinHead, Pin as PhonePin, Reply};
 use gentle_remote_registry::{RECORD_LEN, Record, SigningDomain};
 use gentle_remote_registry_writer::{Change, Device, DeviceList, RegistryWriter, load};
 use gentle_remote_relay::HostIdentity;
-use gentle_remote_shell_client::{DirStatus, SessionState, SessionSummary};
+use gentle_remote_shell_client::{DirStatus, Limits, SessionState, SessionSummary};
 use p256::ecdsa::{SigningKey, VerifyingKey};
 use serde_json::{Value, json};
 use std::{
@@ -1951,6 +1951,8 @@ struct FakePrompts {
     views: AtomicUsize,
     entered: Notify,
     release: Option<Arc<Notify>>,
+    /// Runs inside `view`, with no await before the answer is returned.
+    on_view: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakePrompts {
@@ -1966,6 +1968,7 @@ impl FakePrompts {
             views: AtomicUsize::new(0),
             entered: Notify::new(),
             release,
+            on_view: Mutex::new(None),
         })
     }
 
@@ -1975,23 +1978,30 @@ impl FakePrompts {
 }
 
 impl Prompts for FakePrompts {
-    fn view(&self, _session_id: &str) -> Pending<'_, Option<SessionView>> {
+    fn view(&self, _session_id: &str) -> Pending<'_, View> {
         Box::pin(async move {
             self.views.fetch_add(1, Ordering::SeqCst);
             self.entered.notify_one();
             if let Some(release) = &self.release {
                 release.notified().await;
             }
-            self.view.lock().unwrap().clone()
+            if let Some(hook) = self.on_view.lock().unwrap().take() {
+                hook();
+            }
+            self.view
+                .lock()
+                .unwrap()
+                .clone()
+                .map_or(View::Absent, View::Live)
         })
     }
 
-    fn send(&self, session_id: &str, _action_id: &str, text: &str) -> Pending<'_, bool> {
+    fn start(&self, session_id: &str, _action_id: &str, text: &str) -> Pending<'static, Sent> {
         self.sent
             .lock()
             .unwrap()
             .push((session_id.to_owned(), text.to_owned()));
-        Box::pin(std::future::ready(true))
+        Box::pin(std::future::ready(Sent::Written))
     }
 }
 
@@ -2189,6 +2199,106 @@ async fn a_device_removed_while_its_prompt_is_checked_gets_no_reply_and_nothing_
         .expect("connection task ends")
         .unwrap();
     assert!(prompts.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_device_removed_just_before_the_write_starts_gets_no_reply_and_no_write() {
+    // The removal lands while the session is read, with no await between it and the start of
+    // the write: only the check that starts the write (under the state lock) can catch it.
+    let prompts = FakePrompts::new(None);
+    let (env, phone, mut conn) = prompter(&prompts).await;
+    env.apply(Change::Revoke(phone.approval.clone()));
+    let serve = env.serve.clone();
+    *prompts.on_view.lock().unwrap() = Some(Box::new(move || serve.poll_registry()));
+    let request = prompt_request(
+        &env,
+        &vector_key(),
+        "sess-1",
+        "hi there",
+        "idem-prompt-000001",
+    );
+    conn.send_request(request).await;
+    while let Some(Ok(frame)) = timeout(Duration::from_secs(5), conn.ws.next())
+        .await
+        .expect("the connection ends")
+    {
+        assert!(
+            !frame.is_binary() && !frame.is_text(),
+            "a frame reached a removed device"
+        );
+    }
+    timeout(Duration::from_secs(5), &mut conn.task)
+        .await
+        .expect("connection task ends")
+        .unwrap();
+    assert_eq!(prompts.views.load(Ordering::SeqCst), 1);
+    assert!(
+        prompts.sent().is_empty(),
+        "a removed device's prompt was written"
+    );
+}
+
+/// A bridge socket that takes the connection and never speaks.
+fn hung_bridge(agent: &std::path::Path) -> JoinHandle<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let dir = agent.join("remote");
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let sock = dir.join("s-hung.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("s-hung.secret"))
+        .unwrap();
+    std::io::Write::write_all(&mut file, &[7u8; 32]).unwrap();
+    tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    })
+}
+
+#[tokio::test]
+async fn a_bridge_that_never_answers_is_a_conflict_at_the_deadline_and_the_connection_lives() {
+    let agent = tempfile::Builder::new()
+        .prefix("gh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let bridge = hung_bridge(agent.path());
+    // Discovery would give up on its own after its limits (1 s per socket, 3 s in all); here it
+    // is allowed far longer, so only the explicit deadline of the session read can end it.
+    let slow = Limits {
+        per_session: Duration::from_secs(30),
+        total: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let prompts = BridgePrompts::new(agent.path().to_owned())
+        .with_limits(slow)
+        .with_deadline(Duration::from_millis(300));
+    let env = Env::with_prompts(Arc::new(prompts));
+    let phone = signing_phone(1);
+    phone.pair(&env);
+    let mut conn = admitted(&env, &phone).await;
+    let request = prompt_request(
+        &env,
+        &vector_key(),
+        "live-1",
+        "hi there",
+        "idem-prompt-000001",
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(conn.call(request).await, json!({"error":"conflict"}));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        conn.call(json!({"method":"host.info"})).await["result"]["versions"],
+        json!(["serve-provisional-1"])
+    );
+    drop(bridge);
 }
 
 /// An agent directory with a live session's private inbox, and its fake bridge. The fake
