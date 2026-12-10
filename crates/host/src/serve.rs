@@ -36,7 +36,7 @@ use futures_util::{Sink, SinkExt, Stream};
 use gentle_remote_e2ee::{
     DeviceKey, Established, Kind, Opener, Sealer, Transport, host_channel, respond,
 };
-use gentle_remote_pairing::METHOD_HOST_INFO;
+use gentle_remote_pairing::{ApprovalKey, METHOD_HOST_INFO};
 use gentle_remote_registry::{RECORD_LEN, Record};
 use gentle_remote_registry_writer::{Loaded, WriterError, load_bytes, read_registry};
 use gentle_remote_relay::HostIdentity;
@@ -57,6 +57,7 @@ use crate::{
     pair_session::{recv, send},
     pair_wire::Request,
     relay_devices,
+    requests::{Failure, METHOD_SESSION_PROMPT, Prompts, Requests},
     sessions::{self, NoSessions, SessionSource},
     subscribe::{NoFeeds, SessionFeeds, Subscriptions},
 };
@@ -139,6 +140,9 @@ pub enum Event {
     ReloadRecovered,
     /// The session directory changed state; reported once per change, never per request.
     SessionDir(DirStatus),
+    /// A signed prompt could not be written to its session's inbox; the class only. Reported
+    /// once per class until a prompt is written again.
+    Inbox(Failure),
 }
 
 impl Event {
@@ -153,6 +157,7 @@ impl Event {
             Self::WriteStalled => "Phone connection closed: write timed out".into(),
             Self::ReloadFailed => "Registry reload failed; all phones refused".into(),
             Self::ReloadRecovered => "Registry reload recovered".into(),
+            Self::Inbox(class) => format!("Prompt not delivered: {}", class.name()),
             Self::SessionDir(status) => match status {
                 DirStatus::Ready => "Session list available",
                 DirStatus::Missing => "Session list: session directory not found",
@@ -313,6 +318,9 @@ pub struct Serve {
     state: Mutex<State>,
     sessions: Arc<dyn SessionSource>,
     feeds: Arc<dyn SessionFeeds>,
+    /// Signed phone requests (`session.prompt`); `None` when this host takes none, and the method
+    /// is then refused like any other unserved one.
+    requests: Option<Requests>,
     /// The last session-directory state reported, so a state is reported once until it changes.
     dir_status: Mutex<DirStatus>,
     slots: Arc<Semaphore>,
@@ -365,6 +373,55 @@ impl Serve {
         feeds: Arc<dyn SessionFeeds>,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, &'static str> {
+        Self::open_inner(registry, host, sessions, feeds, None, events)
+    }
+
+    /// `open_full`, and a phone may send signed prompts, which `prompts` reads the sessions of
+    /// and writes to (T39).
+    pub fn open_prompts(
+        registry: PathBuf,
+        host: Arc<HostIdentity>,
+        sessions: Arc<dyn SessionSource>,
+        feeds: Arc<dyn SessionFeeds>,
+        prompts: Arc<dyn Prompts>,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, &'static str> {
+        // The host key the phone pinned at pairing is the one in every signed message.
+        let fingerprint: [u8; 32] = Sha256::digest(host.public_key()).into();
+        // Each failure class is said once; a delivered prompt ends the streak. The classes
+        // already said are kept here, shared by the write tasks.
+        let events = Arc::new(events);
+        let said = Mutex::new(BTreeSet::new());
+        let notice_events = events.clone();
+        let requests = Requests::new(fingerprint, prompts).with_notice(Arc::new(move |failure| {
+            let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+            match failure {
+                None => said.clear(),
+                Some(class) => {
+                    if said.insert(class) {
+                        notice_events(Event::Inbox(class));
+                    }
+                }
+            }
+        }));
+        Self::open_inner(
+            registry,
+            host,
+            sessions,
+            feeds,
+            Some(requests),
+            move |event| events(event),
+        )
+    }
+
+    fn open_inner(
+        registry: PathBuf,
+        host: Arc<HostIdentity>,
+        sessions: Arc<dyn SessionSource>,
+        feeds: Arc<dyn SessionFeeds>,
+        requests: Option<Requests>,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, &'static str> {
         const INVALID: &str = "could not verify approved device registry";
         let (seen, bytes) = read_stamped(&registry).map_err(|_| INVALID)?;
         let (loaded, head) = load_head(&bytes).map_err(|_| INVALID)?;
@@ -385,6 +442,7 @@ impl Serve {
             }),
             sessions,
             feeds,
+            requests,
             dir_status: Mutex::new(DirStatus::Ready),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             next_id: AtomicU64::new(1),
@@ -578,8 +636,14 @@ impl Serve {
         ));
         let prefix = registration.device.approval_key().fingerprint().to_string()[..19].to_owned();
         self.emit(Event::Connected(prefix.clone()));
-        self.session(&mut data, &mut seal, &mut open, &registration.token)
-            .await;
+        self.session(
+            &mut data,
+            &mut seal,
+            &mut open,
+            &registration.token,
+            registration.device.approval_key(),
+        )
+        .await;
         let _ = timeout(Duration::from_secs(1), data.close()).await;
         let replaced = registration.token.why() == Some(Closed::Replaced);
         drop(registration);
@@ -642,8 +706,14 @@ impl Serve {
         }
     }
 
-    async fn session<S>(&self, data: &mut S, seal: &mut Sealer, open: &mut Opener, token: &Cancel)
-    where
+    async fn session<S>(
+        &self,
+        data: &mut S,
+        seal: &mut Sealer,
+        open: &mut Opener,
+        token: &Cancel,
+        approval: &ApprovalKey,
+    ) where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin,
     {
         // Dropping it, on any way out of this function, closes every feed.
@@ -727,7 +797,28 @@ impl Serve {
                 Ok(Request { method, params }) if method == METHOD_SESSION_UNSUBSCRIBE => {
                     subs.unsubscribe(&params)
                 }
-                _ => dispatch(&request, &head),
+                Ok(Request { method, params })
+                    if method == METHOD_SESSION_PROMPT && self.requests.is_some() =>
+                {
+                    let Some(requests) = &self.requests else {
+                        return;
+                    };
+                    // The device's own registered approval key checks the signature. A removed
+                    // device ends the request, whatever step it is at, so nothing is written for
+                    // it afterwards.
+                    tokio::select! {
+                        biased;
+                        () = token.cancelled() => return,
+                        reply = requests.prompt_gated(approval, &params, |start| {
+                            // Under the state lock, which `close_device` also holds: a device
+                            // removed before this point never has its write started, and one
+                            // removed after it has a write that is already past recall.
+                            let _state = self.lock();
+                            (!token.is_cancelled()).then(start)
+                        }) => reply,
+                    }
+                }
+                _ => dispatch(&request, &head, self.requests.is_some()),
             };
             if !self.reply(data, seal, token, reply).await {
                 return;
@@ -797,7 +888,7 @@ fn parse_proof(frame: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 
 /// `host.info`; `session.list` is answered in `session` because it reads the live sessions.
 /// Everything else is `unauthorized`.
-fn dispatch(request: &[u8], head: &Head) -> Value {
+fn dispatch(request: &[u8], head: &Head, prompts: bool) -> Value {
     let Ok(Request { method, params }) = serde_json::from_slice(request) else {
         return json!({"error":"invalid"});
     };
@@ -812,6 +903,12 @@ fn dispatch(request: &[u8], head: &Head) -> Value {
         "features": [METHOD_SESSION_LIST, METHOD_SESSION_SUBSCRIBE],
         "head": {"counter": head.counter, "digest": hex::encode(head.digest)},
     });
+    if prompts {
+        result["features"]
+            .as_array_mut()
+            .into_iter()
+            .for_each(|features| features.push(json!(METHOD_SESSION_PROMPT)));
+    }
     let encode = |record: &[u8; RECORD_LEN]| json!(STANDARD.encode(record));
     if let Some(since) = params.since {
         // Record `n` is at index `n - 1`; a cursor that names no record (including one that
