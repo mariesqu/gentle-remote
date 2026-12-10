@@ -26,6 +26,7 @@ gentle-remote-host-identity = { path = "../host-identity" }
 gentle-remote-host-signer = { path = "../host-signer" }
 gentle-remote-host-trust = { path = "../host-trust" }
 gentle-remote-pairing = { path = "../pairing" }
+gentle-remote-phone-request = { path = "../phone-request" }
 gentle-remote-protocol = { path = "../protocol" }
 gentle-remote-registration = { path = "../registration" }
 gentle-remote-registry = { path = "../registry" }
