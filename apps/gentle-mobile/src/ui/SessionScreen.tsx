@@ -131,7 +131,7 @@ export function SessionScreen({ p, mac, sessionId, feed, now, responder, onBack,
       <Text style={{ color: p.muted, fontSize: 12.5, textAlign: 'center', paddingTop: space.sm, paddingBottom: bottom }}>
         Approvals work here. Typed replies come later.
       </Text>
-      {state.kind === 'ready' && (
+      {state.kind === 'ready' && feed.status !== 'ended' && (
         <ApprovalSheet p={p} mac={mac} sessionId={sessionId} approvals={feed.approvals} responder={responder} onNote={onNote} />
       )}
     </Screen>

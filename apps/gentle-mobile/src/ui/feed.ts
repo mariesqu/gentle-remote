@@ -157,7 +157,8 @@ export function applyFrame(s: FeedState, frame: PushFrame): FeedState {
   switch (frame.event) {
     case 'session.resync': return resync(s, frame)
     case 'session.event': return event(s, frame)
-    case 'session.ended': return { ...s, status: 'ended' }
+    // The host may end a session without an approval_close: nothing it offered can be answered any more.
+    case 'session.ended': return { ...s, status: 'ended', approvals: [] }
     default: return s
   }
 }

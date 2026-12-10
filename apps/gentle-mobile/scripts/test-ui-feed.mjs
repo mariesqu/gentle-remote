@@ -100,6 +100,12 @@ test('session.ended marks the feed ended and keeps the lines; later events are i
   assert.equal(applyFrame(s, ev(2, 'message', { phase: 'end', role: 'user', text: 'b' })), s)
 })
 
+test('session.ended drops pending approvals, so an ended session offers nothing to sign', () => {
+  const live = { ...run(resync(0)), approvals: [{ requestId: 'req-1' }] }
+  const s = applyFrame(live, { event: 'session.ended', session_id: 's1' })
+  assert.deepEqual([s.status, s.approvals], ['ended', []])
+})
+
 test('keepalive, unknown and malformed frames are ignored without throwing', () => {
   const s = run(resync(0))
   for (const frame of [
