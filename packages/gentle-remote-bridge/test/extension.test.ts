@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { HOOK_REGISTRY_KEY } from "../src/approvals.ts";
 import { createBridgeExtension } from "../src/extension.ts";
+import { hostKeyFingerprint, parseDecision, respondMessage } from "../src/phone-request.ts";
 import { sessionSocketPath } from "../src/socket-path.ts";
+import { askDecision, toolDecision, type FakeDecision } from "./fake-hook.ts";
+import { buildRegistry, identityFile, installFile, newDevice, signDer } from "./registry-builder.ts";
 import { leaveBehindSocket, scratchDir, TestClient, until } from "./support.ts";
 
 // Extension wiring against a fake pi: no Gentle Shell, no network. The e2e test covers the real one.
@@ -42,6 +46,107 @@ function setup(t: TestContext, options: { agentDir?: string; env?: NodeJS.Proces
 	t.after(() => pi.fireSync("session_shutdown", { reason: "quit" }, ctx("x")));
 	return { pi, ctx, errors, notices, lifecycle, sock, connect, agentDir };
 }
+
+// ---- signed approvals (T41d): the real socket, a fake Gentle Shell decision hook ---------------------------
+
+const hookHolder = globalThis as unknown as { [HOOK_REGISTRY_KEY]?: unknown };
+const hookListeners = (): number => (hookHolder[HOOK_REGISTRY_KEY] instanceof Set ? hookHolder[HOOK_REGISTRY_KEY].size : 0);
+const identityPublicKey = Buffer.alloc(32, 7);
+
+function approvalWorld(t: TestContext) {
+	delete hookHolder[HOOK_REGISTRY_KEY];
+	t.after(() => { delete hookHolder[HOOK_REGISTRY_KEY]; });
+	const dir = scratchDir("gra-");
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const phone = newDevice("Pixel");
+	const registry = join(dir, "registry");
+	const identity = join(dir, "identity");
+	installFile(registry, buildRegistry([[phone]]).bytes);
+	installFile(identity, identityFile(identityPublicKey));
+	const env = { GENTLE_REMOTE_REGISTRY_FILE: registry, GENTLE_REMOTE_IDENTITY_FILE: identity };
+	const base = setup(t, { env, clock: () => 1_800_000_000_000 });
+	const notify = (decision: FakeDecision): void => { for (const listener of [...(hookHolder[HOOK_REGISTRY_KEY] as Set<(d: unknown) => void>)]) listener(decision); };
+	/** A signed `permission_respond` for the approval event the client was sent, answering `decision`. */
+	const command = (client: TestClient, event: Record<string, any>, over: { decision?: string; device?: ReturnType<typeof newDevice>; sessionId?: string } = {}) => {
+		const device = over.device ?? phone;
+		const data = event.data;
+		const fields = { sessionId: over.sessionId ?? "s1", epoch: client.frames[0]!.epoch as string, revision: event.rev as number, requestId: data.request_id as string, decision: over.decision ?? "allow_once", expires: 1_800_000_060, idem: `idem-ext-0000-${data.request_id}` };
+		const message = respondMessage({ hostFingerprint: hostKeyFingerprint(identityPublicKey), ...fields, hostNonce: Buffer.from(data.host_nonce, "hex"), digest: Buffer.from(data.digest, "hex"), decision: parseDecision(fields.decision) });
+		return { cmd: "permission_respond", device_fingerprint: device.fingerprint, request: { session_id: fields.sessionId, epoch: fields.epoch, revision: fields.revision, request_id: fields.requestId, host_nonce: data.host_nonce, digest: data.digest, decision: fields.decision, expires: fields.expires, idem: fields.idem, sig: signDer(device.approval.privateKey, message).toString("base64") } };
+	};
+	return { ...base, phone, notify, command, env };
+}
+
+test("a pending decision is streamed as an approval event and a signed answer over the socket resolves it", async (t) => {
+	const w = approvalWorld(t);
+	const c = w.ctx("s1");
+	await w.pi.fire("session_start", { reason: "startup" }, c);
+	assert.equal(hookListeners(), 1);
+	const client = await w.connect("s1");
+	const decision = toolDecision();
+	w.notify(decision);
+	const event = await client.waitFor((f) => f.type === "event" && f.kind === "approval");
+	assert.equal(event.data.request_id, "req-tool-1");
+	const reply = await client.request(w.command(client, event));
+	assert.deepEqual([reply.type, reply.status], ["permission_result", "resolved"]);
+	assert.deepEqual(decision.resolved, ["allow_once"]);
+	const closed = await client.waitFor((f) => f.type === "event" && f.kind === "approval_close");
+	assert.deepEqual(closed.data, { request_id: "req-tool-1", reason: "resolved_remotely" });
+	assert.deepEqual([w.errors, w.notices], [[], []]);
+	assert.equal((await client.request(w.command(client, event))).status, "already_resolved");
+});
+
+test("an ask_user answer, an unknown device and a terminal answer each get their own status over the socket", async (t) => {
+	const w = approvalWorld(t);
+	await w.pi.fire("session_start", { reason: "startup" }, w.ctx("s1"));
+	const client = await w.connect("s1");
+	const ask = askDecision();
+	const terminal = toolDecision("t-1");
+	w.notify(ask);
+	w.notify(terminal);
+	const [askEvent, toolEvent] = await (async () => { await until("two approvals", () => client.events.filter((e) => e.kind === "approval").length === 2); return client.events.filter((e) => e.kind === "approval"); })();
+	assert.equal((await client.request(w.command(client, askEvent!, { decision: "answer:1", device: newDevice("Stranger") }))).status, "unauthorized");
+	assert.deepEqual(ask.resolved, []);
+	assert.equal((await client.request(w.command(client, askEvent!, { decision: "answer:1" }))).status, "resolved");
+	assert.deepEqual(ask.resolved, [{ option: 1 }]);
+	terminal.terminal();
+	assert.equal((await client.request(w.command(client, toolEvent!))).status, "conflict");
+	assert.equal((await client.request({ cmd: "permission_respond", device_fingerprint: "nope", request: {} })).status, "invalid");
+});
+
+test("with approvals on, prompt, steer, abort and permission.resolve stay read_only, and hello and replay are unchanged", async (t) => {
+	const w = approvalWorld(t);
+	await w.pi.fire("session_start", { reason: "startup" }, w.ctx("s1"));
+	const client = await w.connect("s1");
+	for (const cmd of ["prompt", "steer", "abort", "permission.resolve"]) assert.equal((await client.request({ cmd, decision: "allow_once" })).code, "read_only", cmd);
+	const hello = await client.request({ cmd: "hello" });
+	assert.deepEqual([hello.type, hello.sessionId, hello.rev], ["hello", "s1", 1]);
+	const replay = await client.request({ cmd: "replay", after: 0 });
+	assert.deepEqual([replay.type, replay.gap, replay.frames.map((f: Record<string, unknown>) => f.kind)], ["replay", false, ["session"]]);
+});
+
+test("without the two environment variables there is no subscription and permission_respond is read_only", async (t) => {
+	delete hookHolder[HOOK_REGISTRY_KEY];
+	t.after(() => { delete hookHolder[HOOK_REGISTRY_KEY]; });
+	for (const env of [{}, { GENTLE_REMOTE_REGISTRY_FILE: "/x" }, { GENTLE_REMOTE_IDENTITY_FILE: "/x" }, { GENTLE_REMOTE_REGISTRY_FILE: "", GENTLE_REMOTE_IDENTITY_FILE: "/x" }]) {
+		const w = setup(t, { env });
+		await w.pi.fire("session_start", { reason: "startup" }, w.ctx("s1"));
+		assert.equal(hookListeners(), 0, JSON.stringify(env));
+		const client = await w.connect("s1");
+		assert.equal((await client.request({ cmd: "permission_respond", device_fingerprint: "1".repeat(64), request: {} })).code, "read_only");
+		await w.pi.fire("session_shutdown", { reason: "quit" }, w.ctx("s1"));
+	}
+});
+
+test("the bridge stops listening when the session ends or is replaced", async (t) => {
+	const w = approvalWorld(t);
+	await w.pi.fire("session_start", { reason: "startup" }, w.ctx("s1"));
+	assert.equal(hookListeners(), 1);
+	await w.pi.fire("session_start", { reason: "new" }, w.ctx("s2"));
+	assert.equal(hookListeners(), 1, "one listener for the one live session");
+	await w.pi.fire("session_shutdown", { reason: "quit" }, w.ctx("s2"));
+	assert.equal(hookListeners(), 0);
+});
 
 test("the extension subscribes to the session and agent events it streams", (t) => {
 	const { pi } = setup(t);

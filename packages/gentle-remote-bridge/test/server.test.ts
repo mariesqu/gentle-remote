@@ -4,6 +4,7 @@ import { connect as rawConnect } from "node:net";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { BridgeServer, type BridgeServerOptions, resolveLockWaitMs, START_LOCK_WAIT_MS } from "../src/server.ts";
+import { permissionResultFrame } from "../src/protocol.ts";
 import { BridgeStartError, withSocketLock } from "../src/socket-path.ts";
 import { scratchDir, TestClient, until } from "./support.ts";
 
@@ -127,6 +128,35 @@ test("the replay ring is bounded by bytes: old frames are evicted, oldest_rev mo
 	assert.equal(edge.gap, false, "the oldest retained frame is still replayable");
 	assert.equal(edge.frames.length, stats.ringFrames);
 	assert.equal(edge.frames[0].rev, hello.oldest_rev);
+});
+
+test("permission_respond without a handler is read_only, like every command the bridge does not serve", async (t) => {
+	const { sock } = await open(t);
+	const client = await connect(t, sock);
+	const reply = await client.request({ cmd: "permission_respond", device_fingerprint: "1".repeat(64), request: {} });
+	assert.deepEqual([reply.type, reply.code], ["error", "read_only"]);
+});
+
+test("permission_respond goes to the injected handler, whose frame is the reply, answered on the command's id", async (t) => {
+	const seen: Array<Record<string, unknown>> = [];
+	const { server, sock } = await open(t, { permissions: (command) => { seen.push(command); return permissionResultFrame({ id: command.id as string, status: "resolved" }); } });
+	const client = await connect(t, sock);
+	const reply = await client.request({ cmd: "permission_respond", device_fingerprint: "1".repeat(64), request: { a: 1 } });
+	assert.deepEqual(reply, { type: "permission_result", id: "c1", status: "resolved" });
+	assert.deepEqual(seen.map((c) => [c.cmd, c.device_fingerprint]), [["permission_respond", "1".repeat(64)]]);
+	assert.equal(server.rev, 0, "answering does not touch the stream");
+	// The other mutating commands still never reach it.
+	for (const cmd of ["prompt", "steer", "abort", "permission.resolve"]) assert.equal((await client.request({ cmd })).code, "read_only", cmd);
+	assert.equal(seen.length, 1);
+});
+
+test("a handler that throws gets an invalid error frame and the connection stays usable", async (t) => {
+	const { sock } = await open(t, { permissions: () => { throw new Error("boom with a secret"); } });
+	const client = await connect(t, sock);
+	const reply = await client.request({ cmd: "permission_respond" });
+	assert.deepEqual([reply.type, reply.code, reply.id], ["error", "invalid", "c1"]);
+	assert.ok(!JSON.stringify(reply).includes("secret"));
+	assert.equal((await client.request({ cmd: "hello" })).type, "hello");
 });
 
 test("M1 is read-only: every command is rejected with an error, the connection stays usable and nothing changes", async (t) => {
