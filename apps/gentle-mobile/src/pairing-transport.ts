@@ -8,7 +8,14 @@ import { setTimer } from './native-timers'
 
 export const MAX_FRAME = 256 * 1024 // host pair_wire::MAX_REQUEST includes the sealed frame overhead
 const admitted = z.strictObject({ result: z.strictObject({ status: z.literal('admitted') }) })
-export class PairingError extends Error {}
+export class PairingError extends Error {
+  /** A relay hello with `ok:false`: the relay's own close code (4000-4999). */
+  readonly relayCode?: number
+  constructor(message: string, relayCode?: number) {
+    super(message)
+    this.relayCode = relayCode
+  }
+}
 
 const GENTLE_SCHEME = /^gentle-remote:\/\//i
 
@@ -174,7 +181,8 @@ export async function openChannel(params: ChannelParams) {
     transmit(JSON.stringify({ type: 'relay-auth', v: 1, mode: 'connect', credential: params.credential }))
     const hello = RelayPhoneHelloSchema.safeParse(parseJson(await next(), 'Invalid relay hello'))
     if (!hello.success) throw new PairingError('Invalid relay hello')
-    if (!hello.data.ok || hello.data.credentialKind !== params.credentialKind) throw new PairingError(params.refusal)
+    if (!hello.data.ok) throw new PairingError(params.refusal, hello.data.code)
+    if (hello.data.credentialKind !== params.credentialKind) throw new PairingError(params.refusal)
     transmit(JSON.stringify(session.hello))
     if (!session.acceptReady(parseJson(await next(), 'Invalid E2EE v2 ready'))) {
       throw new PairingError('Invalid E2EE v2 ready')
