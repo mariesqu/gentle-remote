@@ -7,16 +7,13 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.util.Log
-import com.facebook.react.bridge.Arguments
-import com.facebook.react.bridge.ReactContext
-import com.facebook.react.bridge.UiThreadUtil
-import com.facebook.react.jstasks.HeadlessJsTaskConfig
-import com.facebook.react.jstasks.HeadlessJsTaskContext
-import java.lang.ref.WeakReference
 
 private const val TAG = "GentleConnection"
 private const val CHANNEL_ID = "gentle-connection"
@@ -25,8 +22,10 @@ private const val EXTRA_TITLE = "title"
 private const val EXTRA_TEXT = "text"
 private const val DEFAULT_TITLE = "Gentle Mobile"
 private const val DEFAULT_TEXT = "Reconnecting to your Mac"
-// Registered in index.ts with AppRegistry.registerHeadlessTask; keep the two in step.
-private const val KEEP_ALIVE_TASK = "GentleRemoteKeepAlive"
+// The tick that fires the JS timers (src/native-timers.ts) while the screen is off.
+private const val TICK_MS = 1_000L
+// Debug builds log one "tick" line this often, so a locked run can see the ticks in logcat.
+private const val TICK_LOG_EVERY = 60L
 
 private fun notifications(context: Context) = context.getSystemService(NotificationManager::class.java)
 
@@ -58,57 +57,17 @@ private fun buildNotification(context: Context, title: String, text: String, wit
 }
 
 /**
- * One long-lived Headless JS task that does nothing. React Native's JavaTimerManager (0.88.1) runs JS
- * timers from a Choreographer frame callback and drops it while the host activity is paused (the phone
- * locked) unless a headless task is active (`onHostPause` -> `clearFrameCallback`, which checks
- * `HeadlessJsTaskContext.hasActiveTasks()`). Without this, a socket loss while locked would reach the
- * controller's backoff, whose `setTimeout` could not fire until the screen came back. The JS side
- * (src/keep-alive.ts) keeps the task's promise pending. It holds no wake lock (see ConnectionService).
- */
-private object KeepAliveTask {
-  private var taskId: Int? = null
-  private var context: WeakReference<ReactContext>? = null
-
-  fun begin(reactContext: ReactContext?) {
-    if (reactContext == null) {
-      Log.w(TAG, "no react context for the keep-alive task")
-      return
-    }
-    // HeadlessJsTaskContext.startTask asserts the UI thread.
-    UiThreadUtil.runOnUiThread {
-      synchronized(this) {
-        try {
-          val tasks = HeadlessJsTaskContext.getInstance(reactContext)
-          val running = taskId
-          if (running != null && tasks.isTaskRunning(running)) return@runOnUiThread
-          // Timeout 0: no limit. Allowed in the foreground: the app is usually visible when this starts.
-          taskId = tasks.startTask(HeadlessJsTaskConfig(KEEP_ALIVE_TASK, Arguments.createMap(), 0L, true))
-          context = WeakReference(reactContext)
-        } catch (error: RuntimeException) {
-          Log.w(TAG, "keep-alive task failed to start")
-        }
-      }
-    }
-  }
-
-  fun end() {
-    UiThreadUtil.runOnUiThread {
-      synchronized(this) {
-        val id = taskId ?: return@runOnUiThread
-        taskId = null
-        try { context?.get()?.let { HeadlessJsTaskContext.getInstance(it).finishTask(id) } } catch (error: RuntimeException) {
-          Log.w(TAG, "keep-alive task failed to finish")
-        }
-      }
-    }
-  }
-}
-
-/**
  * Keeps the app's process in the foreground-service state while the phone holds its relay connection,
- * so Doze and the cached-app freezer do not stop it when the screen locks, and keeps one headless task
- * active so React Native's JS timers keep firing with the activity paused. The connection itself lives
- * in JS; this class does no network work.
+ * so Doze and the cached-app freezer do not stop it when the screen locks, and ticks about once a second
+ * from its own HandlerThread. React Native fires JS timers from a Choreographer frame callback, and the
+ * display sends no frames while the phone is locked (a headless task does not change that: the A22 run saw
+ * 13 silent minutes with one running), so the module forwards each tick to JS as `onConnectionTick` and
+ * src/native-timers.ts fires the timers that are due. The connection itself lives in JS; this class does
+ * no network work.
+ *
+ * The ticks use `Handler.postDelayed`, which counts uptime: while the CPU sleeps (deep Doze) they are
+ * late, and they catch up when something wakes it. The host's 60 s keepalive frame is such a wake.
+ * `AlarmManager` is the next step if the A22 run shows ticks stalling that long.
  *
  * It takes no wake lock: Doze ignores wake locks, a permanent partial wake lock costs battery all day, and
  * the host's 60 s keepalive frame wakes the CPU on a subscribed connection. If the A22 run shows timers
@@ -151,7 +110,38 @@ class ConnectionService : Service() {
       stopSelf()
       return
     }
-    KeepAliveTask.begin(reactContext?.get())
+    startTicks()
+  }
+
+  private var tickThread: HandlerThread? = null
+  @Volatile private var tickHandler: Handler? = null
+  private var ticks = 0L
+  private val debuggable get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+  private val tick = object : Runnable {
+    override fun run() {
+      try { tickSink?.invoke() } catch (error: RuntimeException) { Log.w(TAG, "tick failed") }
+      if (debuggable && ++ticks % TICK_LOG_EVERY == 0L) Log.i(TAG, "connection service: tick")
+      tickHandler?.postDelayed(this, TICK_MS)
+    }
+  }
+
+  private fun startTicks() {
+    if (tickThread != null) return
+    val thread = HandlerThread("gentle-connection-tick").also { it.start() }
+    tickThread = thread
+    ticks = 0L
+    tickHandler = Handler(thread.looper).also { it.postDelayed(tick, TICK_MS) }
+    Log.i(TAG, "connection service: tick started")
+  }
+
+  private fun stopTicks() {
+    val thread = tickThread ?: return
+    tickHandler?.removeCallbacks(tick)
+    tickHandler = null
+    tickThread = null
+    thread.quitSafely()
+    Log.i(TAG, "connection service: tick stopped")
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -188,7 +178,7 @@ class ConnectionService : Service() {
       startPending = false
       stopRequested = false
     }
-    KeepAliveTask.end()
+    stopTicks()
     super.onDestroy()
   }
 
@@ -205,12 +195,21 @@ class ConnectionService : Service() {
     // stop() arrived while the start was pending; onCreate stops the service after startForeground.
     private var stopRequested = false
 
-    // The React context the keep-alive task is started on (set by the module before a start).
+    // Where each tick goes: the module sends `onConnectionTick` to JS (set by the module before a start).
     @Volatile
-    private var reactContext: WeakReference<ReactContext>? = null
+    private var tickSink: (() -> Unit)? = null
+    // The module instance that owns the sink: a module recreated after a JS reload takes over, and the old
+    // instance's late `detach` must not remove the new one's sink.
+    private var tickOwner: Any? = null
 
-    fun attach(context: Context?) {
-      reactContext = (context as? ReactContext)?.let { WeakReference(it) }
+    fun attach(owner: Any, sink: () -> Unit) {
+      synchronized(lock) { tickOwner = owner; tickSink = sink }
+    }
+
+    fun detach(owner: Any) {
+      synchronized(lock) {
+        if (tickOwner === owner) { tickOwner = null; tickSink = null }
+      }
     }
 
     /** The one `startForegroundService` call. Call it while the app is visible. */

@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 const { createConnectionService, CONNECTED_TEXT, RECONNECTING_TEXT, SERVICE_TITLE } = await import('../src/connection-service.ts')
-const { createKeepAlive, KEEP_ALIVE_TASK } = await import('../src/keep-alive.ts')
 
 /** A fake native service: `running` can be flipped by the test (the system stopped it), and `foreground`
  * false makes a start fail the way Android refuses one from the background. */
@@ -268,23 +267,6 @@ test('a pending start that never arrives is stopped when nothing is wanted any m
   await r.s.update(['idle'])
   await r.s.update(['idle'])
   assert.deepEqual(r.calls.map(c => c[0]), ['start', 'stop'])
-})
-
-test('the keep-alive task stays pending until released, and a new task releases the old one', async () => {
-  assert.equal(KEEP_ALIVE_TASK, 'GentleRemoteKeepAlive')
-  const keep = createKeepAlive()
-  let first = 'pending', second = 'pending'
-  void keep.taskProvider()({}).then(() => { first = 'done' })
-  await flush()
-  assert.equal(first, 'pending')
-  void keep.taskProvider()({}).then(() => { second = 'done' })
-  await flush()
-  assert.equal(first, 'done', 'a second task frees the first')
-  assert.equal(second, 'pending')
-  keep.release()
-  await flush()
-  assert.equal(second, 'done')
-  keep.release()
 })
 
 test('a throwing update call falls back to a start', async () => {
