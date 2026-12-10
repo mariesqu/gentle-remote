@@ -111,22 +111,35 @@ export function createSender(deps: SenderDeps) {
   // that request. The reply may have landed, so a send that would need a new idem asks first.
   const unconfirmed = new Map<string, string>()
 
-  async function transmit(params: PromptParams, ctx: PromptContext): Promise<{ outcome: PromptOutcome; final: boolean }> {
+  /** `final`: the Mac gave its word on this request (the marker clears). `reusable`: the signed request may
+   * be sent again as it is. `unknown`: an earlier attempt of this request ended without the Mac's word, so
+   * it may have been written and nothing the Mac says now (not even `expired`, which it checks before the
+   * idempotency table) proves it was not. */
+  async function transmit(params: PromptParams, ctx: PromptContext, unknown: boolean): Promise<{ outcome: PromptOutcome; final: boolean; reusable: boolean }> {
     let lost = 0
     let waited = 0
+    const notConfirmed = { outcome: { sent: false, message: NOT_CONFIRMED.message! }, final: false, reusable: false }
     for (;;) {
-      try { return { outcome: promptReplyOutcome(await deps.send(params, ctx)), final: true } } catch (error) {
+      // Retrying after the signed expiry (the phone slept through the backoff) would only earn `expired`.
+      if (unknown && now() >= params.expires * 1000) return notConfirmed
+      try { return { outcome: promptReplyOutcome(await deps.send(params, ctx)), final: true, reusable: false } } catch (error) {
         const refusal = hostRefusal(error)
         // `pending`: the write may still land, so the same signed request goes again until it expires.
         if (refusal === 'pending') {
+          unknown = true
           const delay = RETRY_DELAYS_MS[Math.min(waited++, RETRY_DELAYS_MS.length - 1)]
-          if (now() + delay >= params.expires * 1000) return { outcome: { sent: false, message: NOT_CONFIRMED.message! }, final: false }
+          if (now() + delay >= params.expires * 1000) return { ...notConfirmed, reusable: true }
           await deps.sleep(delay)
           continue
         }
-        if (refusal !== null) return { outcome: promptErrorOutcome(error), final: true }
+        if (refusal !== null) {
+          if (!unknown) return { outcome: promptErrorOutcome(error), final: true, reusable: false }
+          // A refusal on a retry settles nothing about the earlier attempt: keep the marker, drop the request.
+          return refusal === 'expired' ? notConfirmed : { outcome: promptErrorOutcome(error), final: false, reusable: false }
+        }
+        unknown = true
         const delay = RETRY_DELAYS_MS[lost++]
-        if (delay === undefined || now() + delay >= params.expires * 1000) return { outcome: UNREACHABLE, final: false }
+        if (delay === undefined || now() + delay >= params.expires * 1000) return { outcome: UNREACHABLE, final: false, reusable: true }
         await deps.sleep(delay)
       }
     }
@@ -157,9 +170,11 @@ export function createSender(deps: SenderDeps) {
       signed.set(key, params)
       if (signed.size > SIGNED_CACHE_MAX) signed.delete(signed.keys().next().value as string)
     }
-    const { outcome, final } = await transmit(params, ctx)
-    // A host answer ends this request (a refusal wrote nothing and the next try signs anew; success is done).
+    const { outcome, final, reusable } = await transmit(params, ctx, unconfirmed.get(textKey) === key)
+    // The Mac's word on a first attempt ends this request (a refusal wrote nothing and the next try signs anew;
+    // success is done). Without it the marker stays, and the request only if it can still be sent as it is.
     if (final) { signed.delete(key); unconfirmed.delete(textKey) } else {
+      if (!reusable) signed.delete(key)
       unconfirmed.delete(textKey) // keeps the insertion order fresh
       unconfirmed.set(textKey, key)
       if (unconfirmed.size > SIGNED_CACHE_MAX) unconfirmed.delete(unconfirmed.keys().next().value as string)
