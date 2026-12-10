@@ -182,6 +182,12 @@ class GentleKeystoreModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("GentleKeystore")
 
+    // Sent about once a second by the running connection service (see ConnectionService), also with the screen
+    // off, so JS can fire timers that React Native's frame-driven timers cannot.
+    Events("onConnectionTick")
+
+    OnDestroy { ConnectionService.detach() }
+
     Function("isDebuggable") { isDebuggable() }
 
     // Keyguard state at this instant; null when the service is unavailable.
@@ -195,8 +201,8 @@ class GentleKeystoreModule : Module() {
       val context = appContext.reactContext ?: fail(Failure.ERR_UNSUPPORTED)
       // Already running: only the text changes. A second startForegroundService is never sent.
       try {
-        // The keep-alive headless task starts on this React context once the service is promoted.
-        ConnectionService.attach(context)
+        // Ticks are sent from the service's own thread to this module's event emitter.
+        ConnectionService.attach { sendEvent("onConnectionTick", mapOf("at" to System.currentTimeMillis())) }
         if (!ConnectionService.update(context, text)) ConnectionService.start(context, title, text)
       } catch (error: RuntimeException) { fail(Failure.ERR_FAILED) }
     }

@@ -1,8 +1,10 @@
+import { setTimer } from './native-timers'
 import type { PairedRecord } from './pairing-registration'
 import type { PushFrame, Reconnected, SessionList } from './reconnect'
 import type { SessionHead, SessionOptions, SessionResult } from './reconnect-session'
 
-// Pure state machine: no React Native, timers are the global `setTimeout`, and every side effect
+// Pure state machine: no React Native, timers are `setTimer` (native-timers.ts: they also fire on the
+// foreground service's ticks, so they run with the phone locked), and every side effect
 // (`reconnect`, `clearRevoked`, `confirmPin`, the lock check) is injected, so it runs under node:test.
 
 const BASE_MS = 1000
@@ -15,6 +17,9 @@ const REDIAL_AFTER_AWAY_MS = 30_000
 const MIN_DIAL_GAP_MS = 2000
 /** `relay_refused` is retried this many times; the next refusal means the credential is gone. */
 const MAX_REFUSAL_RETRIES = 3
+/** One dial (handshake, device proof and the first pin check) may take this long, then it counts as a
+ * timeout and the backoff goes on. The transport has its own shorter deadlines; this is the backstop. */
+export const DIAL_DEADLINE_MS = 45_000
 const PAIR_AGAIN = 'This phone must be paired again with the Mac.'
 
 export type Session = SessionList['sessions'][number]
@@ -68,7 +73,11 @@ export type ReconnectController = {
   confirm(digest: string): Promise<boolean>
 }
 
-type Attempt = { gen: number; conn: Reconnected | null; upAt: number | null; done: boolean; dialing: boolean }
+type Attempt = {
+  gen: number; conn: Reconnected | null; upAt: number | null; done: boolean; dialing: boolean
+  /** Cancels the overall dial deadline. */
+  cancelDeadline?: () => void
+}
 
 // Only fixed words reach the log: an error's own text could carry anything.
 function codeOf(error: unknown): string {
@@ -86,7 +95,7 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
   let state: ControllerState = { kind: 'idle' }
   let gen = 0
   let live: Attempt | null = null
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let timer: (() => void) | undefined
   let failures = 0
   let refusals = 0
   let followed: string | null = null
@@ -97,7 +106,7 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
   const setState = (next: ControllerState) => { state = next; deps.onState?.(next) }
   const log = (message: string) => deps.onEvent?.({ type: 'log', message })
   const active = (a: Attempt) => a.gen === gen && !a.done
-  const clearTimer = () => { if (timer !== undefined) clearTimeout(timer); timer = undefined }
+  const clearTimer = () => { timer?.(); timer = undefined }
 
   function backoff() {
     const base = Math.min(MAX_MS, BASE_MS * 2 ** Math.min(failures, 20))
@@ -106,7 +115,7 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     failures++
     clearTimer()
     setState({ kind: 'backoff', attempt, delayMs, nextAt: now() + delayMs })
-    timer = setTimeout(() => { timer = undefined; dial() }, delayMs)
+    timer = setTimer(() => { timer = undefined; dial() }, delayMs)
   }
 
   function halt(reason: StopReason) {
@@ -139,6 +148,10 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     deps.onEvent?.({ type: 'reset', gen: a.gen })
     // Seen in logcat while the phone is locked, this line at the backoff delays shows the JS timers run.
     log(`reconnect: dial attempt=${failures + 1}`)
+    // A dial can never hang: past the deadline it fails as a timeout and a late result is dropped.
+    a.cancelDeadline = setTimer(() => {
+      if (active(a) && a.dialing) failed(a, { code: 'timeout' })
+    }, DIAL_DEADLINE_MS)
     void run(a)
   }
 
@@ -152,10 +165,12 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
       })
     } catch (error) {
       a.dialing = false
+      a.cancelDeadline?.()
       if (active(a)) failed(a, error)
       return
     }
     a.dialing = false
+    a.cancelDeadline?.()
     if (!active(a)) {
       if (result.kind === 'ready') result.conn.close()
       return
@@ -283,7 +298,7 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
     stop() {
       gen++
       clearTimer()
-      if (live) { live.done = true; live.conn?.close(); live = null }
+      if (live) { live.done = true; live.cancelDeadline?.(); live.conn?.close(); live = null }
       setState({ kind: 'idle' })
     },
     appState,

@@ -4,6 +4,7 @@ import { MobileE2EEV2ClientSession } from '@orca-mobile/src/transport/encryption
 import { websocketPayloadToUint8 } from '@orca-mobile/src/transport/encryption/websocket-payload-bytes'
 import { RelayPhoneHelloSchema } from '@orca-shared/remote-runtime/relay/mobile-relay-phone-protocol'
 import { z } from 'zod'
+import { setTimer } from './native-timers'
 
 export const MAX_FRAME = 256 * 1024 // host pair_wire::MAX_REQUEST includes the sealed frame overhead
 const admitted = z.strictObject({ result: z.strictObject({ status: z.literal('admitted') }) })
@@ -51,7 +52,7 @@ export function socketInbox(socket: PairingSocket, capacity = 1, maxBytes = Infi
   let orderly = false
   const queued: { data: unknown; arrivedAt: number; size: number }[] = []
   let queuedBytes = 0
-  let waiter: { timer: ReturnType<typeof setTimeout> | undefined; deadline: number | undefined; timeout: string; resolve: (data: unknown) => void; reject: (error: Error) => void } | undefined
+  let waiter: { timer: (() => void) | undefined; deadline: number | undefined; timeout: string; resolve: (data: unknown) => void; reject: (error: Error) => void } | undefined
   function close(error = new PairingError('Pairing connection closed'), drain = false) {
     if (closed) {
       if (orderly && !drain) { orderly = false; closed = error; queued.length = 0; queuedBytes = 0 }
@@ -61,7 +62,7 @@ export function socketInbox(socket: PairingSocket, capacity = 1, maxBytes = Infi
     orderly = drain
     if (!orderly) { queued.length = 0; queuedBytes = 0 }
     if (waiter) {
-      clearTimeout(waiter.timer)
+      waiter.timer?.()
       waiter.reject(error)
       waiter = undefined
     }
@@ -73,7 +74,7 @@ export function socketInbox(socket: PairingSocket, capacity = 1, maxBytes = Infi
     const arrivedAt = Date.now()
     if (waiter) {
       if (waiter.deadline !== undefined && arrivedAt > waiter.deadline) return close(new PairingError(waiter.timeout))
-      clearTimeout(waiter.timer)
+      waiter.timer?.()
       const { resolve } = waiter
       waiter = undefined
       resolve(data)
@@ -105,7 +106,7 @@ export function socketInbox(socket: PairingSocket, capacity = 1, maxBytes = Infi
       return new Promise<unknown>((resolve, reject) => {
         waiter = {
           resolve, reject, deadline, timeout,
-          timer: delay === undefined ? undefined : setTimeout(() => close(new PairingError(timeout)), delay),
+          timer: delay === undefined ? undefined : setTimer(() => close(new PairingError(timeout)), delay),
         }
       })
     },
