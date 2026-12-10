@@ -1,4 +1,5 @@
-//! `gentle-remote init`: create the three trust files `pair` requires, never replacing any.
+//! `gentle-remote init`: create the trust files `pair` requires and the relay-pass credential
+//! `serve` mints with, never replacing any.
 use std::{
     fs,
     io::ErrorKind,
@@ -16,12 +17,40 @@ use gentle_remote_registry_writer::{DeviceList, RegistryWriter, WriterError};
 use gentle_remote_relay::HostIdentity;
 use zeroize::Zeroizing;
 
-/// What the owner needs next: the relay host ID for the token, and the genesis head.
+use crate::mint_key::MintKey;
+
+/// What the owner needs next: the relay host ID and the mint credential's public key to enrol,
+/// and the genesis head.
 #[derive(Debug)]
 pub struct Created {
     pub relay_host_id: String,
+    /// The mint credential's public key, unpadded base64url SEC1: what `enrol --pubkey` takes.
+    /// `None` when `init` was not asked for a mint credential.
+    pub mint_pubkey: Option<String>,
+    pub mint_keyid: Option<String>,
     pub counter: u64,
     pub digest_prefix: String,
+}
+
+impl Created {
+    /// What `init` prints. `mint_key_file` is the credential it was asked to create, if any; with
+    /// none, the output is what it always was plus one hint line.
+    pub fn report(&self, mint_key_file: Option<&Path>) -> String {
+        let head = format!(
+            "Relay host ID: {}\nRegistry head: {} {}\n",
+            self.relay_host_id, self.counter, self.digest_prefix
+        );
+        match (mint_key_file, &self.mint_pubkey, &self.mint_keyid) {
+            (Some(path), Some(pubkey), Some(keyid)) => format!(
+                "{head}Mint credential: {}\n{}",
+                path.display(),
+                crate::mint_key::enrol_lines(pubkey, keyid, &self.relay_host_id)
+            ),
+            _ => format!(
+                "{head}Relay passes: create a mint credential with `gentle-remote mint-key` (see docs/runbooks/mint-key.md), or keep using --relay-token-file.\n"
+            ),
+        }
+    }
 }
 
 /// `create` asks twice (passphrase, confirmation); the registry genesis signature asks once
@@ -47,7 +76,7 @@ impl PassphrasePrompt for ConfirmedOnce {
 }
 
 #[cfg(unix)]
-fn check_parent(path: &Path) -> Result<(), &'static str> {
+pub(crate) fn check_parent(path: &Path) -> Result<(), &'static str> {
     use std::os::unix::fs::MetadataExt;
     const BAD: &str =
         "target directory must exist, be owned by you and not be group- or world-writable";
@@ -64,7 +93,7 @@ fn check_parent(path: &Path) -> Result<(), &'static str> {
 }
 
 #[cfg(not(unix))]
-fn check_parent(_: &Path) -> Result<(), &'static str> {
+pub(crate) fn check_parent(_: &Path) -> Result<(), &'static str> {
     Err("init requires Unix directory permissions")
 }
 
@@ -80,7 +109,13 @@ pub struct Control {
     /// Test seam: replaces `RegistryWriter::create` .
     #[cfg(test)]
     registry_hook: Option<Arc<RegistryHook>>,
+    /// Test seam: runs right after the mint credential is created.
+    #[cfg(test)]
+    mint_hook: Option<Arc<MintHook>>,
 }
+
+#[cfg(test)]
+type MintHook = dyn Fn(&Control) + Send + Sync;
 
 #[cfg(test)]
 type IdentityHook = dyn Fn(&Control) -> Result<(), IdentityError> + Send + Sync;
@@ -136,6 +171,13 @@ fn track_identity_failure(created: &mut Vec<PathBuf>, path: &Path, error: &Ident
     }
 }
 
+/// A credential whose only failure is the directory sync is already in place.
+fn track_mint_failure(created: &mut Vec<PathBuf>, path: &Path, error: &BlobError) {
+    if matches!(error, BlobError::DirSync(_)) {
+        created.push(path.to_owned());
+    }
+}
+
 const LEFT_BEHIND: &str = "could not create approved device registry; a file at the registry path was left behind (it may belong to another process)";
 
 fn create_registry(
@@ -167,12 +209,14 @@ pub fn init(
     identity_file: &Path,
     signer_file: &Path,
     registry_file: &Path,
+    mint_key_file: Option<&Path>,
     prompt: Box<dyn PassphrasePrompt + Send>,
 ) -> Result<Created, String> {
     init_with(
         identity_file,
         signer_file,
         registry_file,
+        mint_key_file,
         prompt,
         &Control::default(),
     )
@@ -183,10 +227,14 @@ pub fn init_with(
     identity_file: &Path,
     signer_file: &Path,
     registry_file: &Path,
+    mint_key_file: Option<&Path>,
     prompt: Box<dyn PassphrasePrompt + Send>,
     control: &Control,
 ) -> Result<Created, String> {
-    for path in [identity_file, signer_file, registry_file] {
+    let targets = [identity_file, signer_file, registry_file]
+        .into_iter()
+        .chain(mint_key_file);
+    for path in targets {
         check_parent(path)?;
         match fs::symlink_metadata(path) {
             Ok(_) => {
@@ -199,14 +247,22 @@ pub fn init_with(
             Err(_) => return Err("could not inspect target path".into()),
         }
     }
-    create_all(identity_file, signer_file, registry_file, prompt, control)
-        .map_err(|reason| format!("init failed: {reason}; {}", control.cleanup()))
+    create_all(
+        identity_file,
+        signer_file,
+        registry_file,
+        mint_key_file,
+        prompt,
+        control,
+    )
+    .map_err(|reason| format!("init failed: {reason}; {}", control.cleanup()))
 }
 
 fn create_all(
     identity_file: &Path,
     signer_file: &Path,
     registry_file: &Path,
+    mint_key_file: Option<&Path>,
     prompt: Box<dyn PassphrasePrompt + Send>,
     control: &Control,
 ) -> Result<Created, &'static str> {
@@ -262,12 +318,32 @@ fn create_all(
         "could not create host identity"
     })?;
     control.record(|created| created.push(identity_file.to_owned()));
+    if control.stopped() {
+        return Err(STOPPED);
+    }
+    let mint = match mint_key_file {
+        Some(path) => {
+            let key = MintKey::create_new(path).map_err(|e| {
+                control.record(|created| track_mint_failure(created, path, &e));
+                "could not create mint credential"
+            })?;
+            control.record(|created| created.push(path.to_owned()));
+            Some(key)
+        }
+        None => None,
+    };
+    #[cfg(test)]
+    if let Some(hook) = &control.mint_hook {
+        hook(control);
+    }
     // An interrupt during the final step still ends in cleanup and a non-zero exit.
     if control.stopped() {
         return Err(STOPPED);
     }
     Ok(Created {
         relay_host_id: HostIdentity::from_keys(keys).relay_host_id().to_owned(),
+        mint_pubkey: mint.as_ref().map(MintKey::pubkey_b64u),
+        mint_keyid: mint.as_ref().map(MintKey::keyid),
         counter: start.head.counter(),
         digest_prefix: hex::encode(start.head.digest())[..12].to_owned(),
     })
@@ -328,7 +404,7 @@ mod tests {
         run_init(dir.path(), &Control::default()).unwrap();
         assert_eq!(
             left(dir.path()),
-            ["id", "registry", "registry.lock", "signer"]
+            ["id", "mint", "registry", "registry.lock", "signer"]
         );
     }
 
@@ -392,6 +468,35 @@ mod tests {
         assert_eq!(created, [PathBuf::from("/d/id")]);
     }
 
+    #[test]
+    fn a_mint_credential_that_failed_only_its_directory_sync_is_removed() {
+        let path = Path::new("/d/mint");
+        let mut created = Vec::new();
+        track_mint_failure(
+            &mut created,
+            path,
+            &BlobError::DirSync(std::io::Error::other("fsync")),
+        );
+        assert_eq!(created, [PathBuf::from("/d/mint")]);
+        let mut created = Vec::new();
+        track_mint_failure(&mut created, path, &BlobError::AlreadyExists);
+        assert!(created.is_empty());
+    }
+
+    #[test]
+    fn a_stop_after_the_mint_credential_removes_it_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = Control {
+            mint_hook: Some(Arc::new(|c| c.stop.store(true, Ordering::SeqCst))),
+            ..Control::default()
+        };
+        assert_eq!(
+            run_init(dir.path(), &control).unwrap_err(),
+            "init failed: interrupted; the files it created were removed"
+        );
+        assert_eq!(left(dir.path()), ["registry.lock"]);
+    }
+
     struct Phrase;
     impl PassphrasePrompt for Phrase {
         fn passphrase(&mut self, _: &str) -> Result<Zeroizing<String>, SignError> {
@@ -405,6 +510,7 @@ mod tests {
             &dir.join("id"),
             &dir.join("signer"),
             &dir.join("registry"),
+            Some(&dir.join("mint")),
             Box::new(Phrase),
             control,
         )
