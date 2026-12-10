@@ -309,3 +309,57 @@ fn a_pending_key_that_is_not_private_is_not_activated() {
     assert!(error.contains("wider than 600"), "{error}");
     assert_eq!(fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn a_rerun_after_a_partial_activation_says_already_active_and_names_no_key_to_revoke() {
+    let dir = private_dir();
+    let (id, _) = identity(dir.path());
+    let path = dir.path().join("mint-key");
+    run(&path, Some(&id), Mode::Create).unwrap();
+    run(&path, Some(&id), Mode::Rotate).unwrap();
+    // The state a crash leaves between the install and the removal: both files hold the new key.
+    fs::copy(pending_path(&path), &path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let new = MintKey::load(&path).unwrap();
+    let out = run(&path, None, Mode::Activate).unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "Mint credential already active: {} holds key {}.\nThe pending file was removed.\nIf the previous key is still enrolled, find its key ID with: gentle-remote-issuer list\n",
+            path.display(),
+            new.keyid()
+        )
+    );
+    assert!(!out.contains("--keyid"));
+    assert!(!pending_path(&path).exists());
+    assert_eq!(MintKey::load(&path).unwrap().keyid(), new.keyid());
+    // And a second re-run has nothing left to do.
+    assert!(
+        run(&path, None, Mode::Activate)
+            .unwrap_err()
+            .starts_with("no pending rotation")
+    );
+}
+
+#[test]
+fn activate_refuses_a_loose_credential_directory_and_changes_nothing() {
+    let dir = private_dir();
+    let (id, _) = identity(dir.path());
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let path = sub.join("mint-key");
+    run(&path, Some(&id), Mode::Create).unwrap();
+    run(&path, Some(&id), Mode::Rotate).unwrap();
+    let (current, pending) = (
+        fs::read(&path).unwrap(),
+        fs::read(pending_path(&path)).unwrap(),
+    );
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o770)).unwrap();
+    let error = run(&path, None, Mode::Activate).unwrap_err();
+    assert_eq!(
+        error,
+        "target directory must exist, be owned by you and not be group- or world-writable"
+    );
+    assert_eq!(fs::read(&path).unwrap(), current);
+    assert_eq!(fs::read(pending_path(&path)).unwrap(), pending);
+}

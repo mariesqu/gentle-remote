@@ -25,10 +25,32 @@ use crate::mint_key::MintKey;
 pub struct Created {
     pub relay_host_id: String,
     /// The mint credential's public key, unpadded base64url SEC1: what `enrol --pubkey` takes.
-    pub mint_pubkey: String,
-    pub mint_keyid: String,
+    /// `None` when `init` was not asked for a mint credential.
+    pub mint_pubkey: Option<String>,
+    pub mint_keyid: Option<String>,
     pub counter: u64,
     pub digest_prefix: String,
+}
+
+impl Created {
+    /// What `init` prints. `mint_key_file` is the credential it was asked to create, if any; with
+    /// none, the output is what it always was plus one hint line.
+    pub fn report(&self, mint_key_file: Option<&Path>) -> String {
+        let head = format!(
+            "Relay host ID: {}\nRegistry head: {} {}\n",
+            self.relay_host_id, self.counter, self.digest_prefix
+        );
+        match (mint_key_file, &self.mint_pubkey, &self.mint_keyid) {
+            (Some(path), Some(pubkey), Some(keyid)) => format!(
+                "{head}Mint credential: {}\n{}",
+                path.display(),
+                crate::mint_key::enrol_lines(pubkey, keyid, &self.relay_host_id)
+            ),
+            _ => format!(
+                "{head}Relay passes: create a mint credential with `gentle-remote mint-key` (see docs/runbooks/mint-key.md), or keep using --relay-token-file.\n"
+            ),
+        }
+    }
 }
 
 /// `create` asks twice (passphrase, confirmation); the registry genesis signature asks once
@@ -187,7 +209,7 @@ pub fn init(
     identity_file: &Path,
     signer_file: &Path,
     registry_file: &Path,
-    mint_key_file: &Path,
+    mint_key_file: Option<&Path>,
     prompt: Box<dyn PassphrasePrompt + Send>,
 ) -> Result<Created, String> {
     init_with(
@@ -205,11 +227,14 @@ pub fn init_with(
     identity_file: &Path,
     signer_file: &Path,
     registry_file: &Path,
-    mint_key_file: &Path,
+    mint_key_file: Option<&Path>,
     prompt: Box<dyn PassphrasePrompt + Send>,
     control: &Control,
 ) -> Result<Created, String> {
-    for path in [identity_file, signer_file, registry_file, mint_key_file] {
+    let targets = [identity_file, signer_file, registry_file]
+        .into_iter()
+        .chain(mint_key_file);
+    for path in targets {
         check_parent(path)?;
         match fs::symlink_metadata(path) {
             Ok(_) => {
@@ -237,7 +262,7 @@ fn create_all(
     identity_file: &Path,
     signer_file: &Path,
     registry_file: &Path,
-    mint_key_file: &Path,
+    mint_key_file: Option<&Path>,
     prompt: Box<dyn PassphrasePrompt + Send>,
     control: &Control,
 ) -> Result<Created, &'static str> {
@@ -296,11 +321,17 @@ fn create_all(
     if control.stopped() {
         return Err(STOPPED);
     }
-    let mint = MintKey::create_new(mint_key_file).map_err(|e| {
-        control.record(|created| track_mint_failure(created, mint_key_file, &e));
-        "could not create mint credential"
-    })?;
-    control.record(|created| created.push(mint_key_file.to_owned()));
+    let mint = match mint_key_file {
+        Some(path) => {
+            let key = MintKey::create_new(path).map_err(|e| {
+                control.record(|created| track_mint_failure(created, path, &e));
+                "could not create mint credential"
+            })?;
+            control.record(|created| created.push(path.to_owned()));
+            Some(key)
+        }
+        None => None,
+    };
     #[cfg(test)]
     if let Some(hook) = &control.mint_hook {
         hook(control);
@@ -311,8 +342,8 @@ fn create_all(
     }
     Ok(Created {
         relay_host_id: HostIdentity::from_keys(keys).relay_host_id().to_owned(),
-        mint_pubkey: mint.pubkey_b64u(),
-        mint_keyid: mint.keyid(),
+        mint_pubkey: mint.as_ref().map(MintKey::pubkey_b64u),
+        mint_keyid: mint.as_ref().map(MintKey::keyid),
         counter: start.head.counter(),
         digest_prefix: hex::encode(start.head.digest())[..12].to_owned(),
     })
@@ -479,7 +510,7 @@ mod tests {
             &dir.join("id"),
             &dir.join("signer"),
             &dir.join("registry"),
-            &dir.join("mint"),
+            Some(&dir.join("mint")),
             Box::new(Phrase),
             control,
         )
