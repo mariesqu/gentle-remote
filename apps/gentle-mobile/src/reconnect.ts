@@ -9,12 +9,15 @@ import { resumeTokenFor } from './resume-credential'
 
 /** `repair_needed`: nothing to dial with (no host data or resume token on the record, or the connection
  * key is gone); the phone must pair again. `relay_refused`: the relay did not accept the resume
- * credential. `proof_refused`: the host answered the device proof with `unauthorized`. */
+ * credential (close code 4401, or a hello of the wrong kind). `host_offline`: the relay refused for another
+ * reason (4404 host offline, 4408, 4409, 4429, 4503): not a credential problem, so back off and retry; the
+ * relay's code is in `detail`. `proof_refused`: the host answered the device proof with `unauthorized`. */
 export type ReconnectErrorCode =
-  | 'repair_needed' | 'relay_refused' | 'proof_refused' | 'protocol' | 'timeout' | 'closed' | 'key_unavailable' | 'host_error'
+  | 'repair_needed' | 'relay_refused' | 'host_offline' | 'proof_refused' | 'protocol' | 'timeout' | 'closed' | 'key_unavailable' | 'host_error'
 
 export class ReconnectError extends Error {
-  /** `host_error` only: the host's own short error code (`invalid`, `not_found`, `busy`, `unauthorized`). */
+  /** `host_error`: the host's own short error code (`invalid`, `not_found`, `busy`, `unauthorized`).
+   * `host_offline` and a coded `relay_refused`: the relay's close code, as text (`4404`). */
   readonly detail?: string
   constructor(readonly code: ReconnectErrorCode, message: string, detail?: string) {
     super(message)
@@ -39,6 +42,8 @@ export type ReconnectOptions = Pick<Options, 'createSocket' | 'handshakeTimeoutM
 }
 
 const REFUSED = 'Relay did not accept the reconnect credential'
+/** `BAD_OUTER_CREDENTIAL` in the relay contract's close-codes.ts: the only code that means the credential is bad. */
+const BAD_OUTER_CREDENTIAL = 4401
 const HANDSHAKE_TIMEOUT = 'Reconnect handshake timed out'
 const REPLY_TIMEOUT = 'Reconnect reply timed out'
 
@@ -113,7 +118,12 @@ export type Reconnected = {
 function classify(error: unknown): ReconnectError {
   if (error instanceof ReconnectError) return error
   if (error instanceof PairingError) {
-    if (error.message === REFUSED) return new ReconnectError('relay_refused', REFUSED)
+    if (error.message === REFUSED) {
+      const relayCode = error.relayCode
+      if (relayCode === undefined) return new ReconnectError('relay_refused', REFUSED)
+      if (relayCode === BAD_OUTER_CREDENTIAL) return new ReconnectError('relay_refused', REFUSED, String(relayCode))
+      return new ReconnectError('host_offline', 'Relay refused the connection', String(relayCode))
+    }
     if (error.message === HANDSHAKE_TIMEOUT || error.message === REPLY_TIMEOUT) return new ReconnectError('timeout', error.message)
     if (/closed|failed/.test(error.message)) return new ReconnectError('closed', 'Reconnect connection closed')
   }
