@@ -74,15 +74,18 @@ function MacSection({ p, mac, known, now, onOpen }: {
   )
 }
 
-export function HomeScreen({ p, macs, known, now, onOpen, onDebug }: {
+export function HomeScreen({ p, macs, known, now, onOpen, onPair, onDebug }: {
   p: Palette; macs: MacRow[]; known: Record<string, KnownList | null | undefined>; now: number
-  onOpen: (conn: string, sessionId: string) => void; onDebug: (() => void) | null
+  onOpen: (conn: string, sessionId: string) => void; onPair: () => void; onDebug: (() => void) | null
 }) {
   return (
     <Screen p={p}>
       <Header p={p} title="Gentle Remote" />
       <ScrollView contentContainerStyle={{ paddingBottom: BOTTOM_INSET }}>
         {macs.map(mac => <MacSection key={mac.conn} p={p} mac={mac} known={known[mac.conn]} now={now} onOpen={id => onOpen(mac.conn, id)} />)}
+        <Pressable accessibilityRole="button" onPress={onPair} style={{ minHeight: MIN_TARGET, justifyContent: 'center', padding: space.lg }}>
+          <Text style={{ color: p.accent, fontWeight: '600' }}>Pair another Mac</Text>
+        </Pressable>
         {onDebug && (
           <Pressable accessibilityRole="button" onPress={onDebug} style={{ minHeight: MIN_TARGET, justifyContent: 'center', padding: space.lg }}>
             <Text style={{ color: p.accent, fontWeight: '600' }}>Debug</Text>

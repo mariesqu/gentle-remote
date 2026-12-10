@@ -4,6 +4,7 @@ export type Route =
   | { name: 'home' }
   | { name: 'session'; conn: string; sessionId: string }
   | { name: 'debug' }
+  | { name: 'pair' }
 
 export type Action = { type: 'push'; route: Route } | { type: 'pop' } | { type: 'reset' }
 

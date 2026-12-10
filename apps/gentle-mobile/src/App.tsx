@@ -143,6 +143,9 @@ export function App() {
         })
     }
   }, [])
+  // The existing pairing view, until UI-2 replaces it: also in release builds (before the first Mac, and
+  // from "Pair another Mac" on the home screen).
+  const pairView = <PairingDebug ready={pairingReady} onPaired={() => void reconnect?.manager.refresh()} />
   const debugView = (
     <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', gap: 12 }}>
       <Text accessibilityRole="header">Gentle Mobile</Text>
@@ -153,9 +156,9 @@ export function App() {
           <Text accessibilityLiveRegion="polite">{keystoreStatus}</Text>
         </View>
       )}
-      {__DEV__ && <PairingDebug ready={pairingReady} onPaired={() => void reconnect?.manager.refresh()} />}
+      {(__DEV__ || !hasMac) && pairView}
       {__DEV__ && reconnect && <ReconnectDebug reconnect={reconnect} />}
     </View>
   )
-  return reconnect && hasMac ? <MainUi reconnect={reconnect} debug={__DEV__ ? debugView : null} /> : debugView
+  return reconnect && hasMac ? <MainUi reconnect={reconnect} debug={__DEV__ ? debugView : null} pair={pairView} /> : debugView
 }

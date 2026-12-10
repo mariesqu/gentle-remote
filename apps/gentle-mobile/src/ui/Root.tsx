@@ -1,18 +1,19 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
 import { BackHandler, ScrollView, StatusBar, useColorScheme } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
-import type { Reconnect } from '../reconnect-core'
+import { resyncSession, type Reconnect } from '../reconnect-core'
 import { createFeedStore, type FeedStore } from './feed-store'
 import { emptyFeed } from './feed'
 import { HomeScreen } from './HomeScreen'
 import { useNow, useRerender, useTheme } from './hooks'
+import { planKnown, type KnownStatus } from './known-sync'
 import { createLastKnown, type KnownList } from './last-known'
 import { Header, Screen } from './parts'
 import { canGoBack, current, dropMissing, initial, reduce } from './router'
 import { SessionScreen } from './SessionScreen'
 
-/** The main UI: the Mac and session list, the live view, and (dev only) the debug screen. */
-export function MainUi({ reconnect, debug }: { reconnect: Reconnect; debug: ReactNode | null }) {
+/** The main UI: the Mac and session list, the live view, the pairing view, and (dev only) the debug screen. */
+export function MainUi({ reconnect, debug, pair }: { reconnect: Reconnect; debug: ReactNode | null; pair: ReactNode }) {
   const p = useTheme()
   const scheme = useColorScheme()
   const now = useNow()
@@ -23,32 +24,52 @@ export function MainUi({ reconnect, debug }: { reconnect: Reconnect; debug: Reac
   const stackRef = useRef(stack)
   stackRef.current = stack
 
-  // The feeds live in memory only, for as long as this UI is mounted.
+  // The feeds live in memory only, for as long as this UI is mounted. A gap the phone detects is recovered
+  // by following the session again (the host resyncs only on its own overflow).
   const [feeds, setFeeds] = useState<FeedStore | null>(null)
   useEffect(() => {
-    const store = createFeedStore(reconnect.frames)
+    const store = createFeedStore(reconnect.frames, { resync: (conn, sessionId) => resyncSession(reconnect.manager, conn, sessionId) })
     setFeeds(store)
     return () => { store.dispose(); setFeeds(null) }
   }, [reconnect])
   useRerender(feeds?.subscribe ?? null)
 
-  // The last-known list: saved while a Mac is live, shown while it is being reached again.
+  // The last-known list: saved while a Mac is live, shown while it is being reached again, and forgotten
+  // when the Mac is gone from the records or its trust is broken.
   const lastKnown = useMemo(() => createLastKnown(AsyncStorage), [])
   const [known, setKnown] = useState<Record<string, KnownList | null | undefined>>({})
-  const wasLive = useRef(new Map<string, boolean>())
+  const status = useRef(new Map<string, KnownStatus>())
   const loading = useRef(new Set<string>())
   useEffect(() => {
+    // Lists of Macs that went away while the app was closed (this UI mounts only once a Mac exists).
+    if (macs.length > 0) void lastKnown.prune(macs.map(mac => mac.conn))
+  }, [lastKnown])
+  useEffect(() => {
+    const { plan, after } = planKnown(status.current, macs.map(mac => ({ conn: mac.conn, state: mac.controller.state })))
+    status.current = after
+    // A result that arrives after the Mac was forgotten (or removed) is dropped.
+    const stillKept = (conn: string) => {
+      const now = status.current.get(conn)
+      return now !== undefined && now !== 'forgotten'
+    }
     for (const mac of macs) {
       const state = mac.controller.state
-      const live = state.kind === 'ready'
-      const store = (list: KnownList | null) => setKnown(before => ({ ...before, [mac.conn]: list }))
-      if (state.kind === 'ready') void lastKnown.save(mac.conn, state.sessions)
-      else if (wasLive.current.get(mac.conn)) void lastKnown.flush(mac.conn).then(list => list && store(list))
-      if (!live && known[mac.conn] === undefined && !loading.current.has(mac.conn)) {
-        loading.current.add(mac.conn)
-        void lastKnown.load(mac.conn).then(store).finally(() => loading.current.delete(mac.conn))
-      }
-      wasLive.current.set(mac.conn, live)
+      if (plan.save.includes(mac.conn) && state.kind === 'ready') void lastKnown.save(mac.conn, state.sessions)
+    }
+    for (const conn of plan.flush) {
+      void lastKnown.flush(conn).then(list => { if (list && stillKept(conn)) setKnown(before => ({ ...before, [conn]: list })) })
+    }
+    for (const conn of plan.forget) {
+      loading.current.delete(conn)
+      void lastKnown.forget(conn)
+      setKnown(before => { const { [conn]: _gone, ...rest } = before; return rest })
+    }
+    for (const mac of macs) {
+      if (after.get(mac.conn) !== 'other' || known[mac.conn] !== undefined || loading.current.has(mac.conn)) continue
+      loading.current.add(mac.conn)
+      void lastKnown.load(mac.conn)
+        .then(list => { if (stillKept(mac.conn)) setKnown(before => ({ ...before, [mac.conn]: list })) })
+        .finally(() => loading.current.delete(mac.conn))
     }
   })
 
@@ -68,8 +89,8 @@ export function MainUi({ reconnect, debug }: { reconnect: Reconnect; debug: Reac
   if (route.name === 'session' && mac) {
     screen = (
       <SessionScreen key={route.conn + route.sessionId} p={p} mac={mac} sessionId={route.sessionId} now={now}
-        feed={feeds?.get(mac.label, route.sessionId) ?? emptyFeed} onBack={back}
-        onClose={() => feeds?.drop(mac.label, route.sessionId)} />
+        feed={feeds?.get(mac.conn, route.sessionId) ?? emptyFeed} onBack={back}
+        onClose={() => feeds?.drop(mac.conn, route.sessionId)} />
     )
   } else if (route.name === 'debug' && debug) {
     screen = (
@@ -78,10 +99,18 @@ export function MainUi({ reconnect, debug }: { reconnect: Reconnect; debug: Reac
         <ScrollView contentContainerStyle={{ flexGrow: 1 }}>{debug}</ScrollView>
       </Screen>
     )
+  } else if (route.name === 'pair') {
+    screen = (
+      <Screen p={p}>
+        <Header p={p} title="Pair a Mac" onBack={back} />
+        <ScrollView contentContainerStyle={{ flexGrow: 1 }} keyboardShouldPersistTaps="handled">{pair}</ScrollView>
+      </Screen>
+    )
   } else {
     screen = (
       <HomeScreen p={p} macs={macs} known={known} now={now}
         onOpen={(conn, sessionId) => dispatch({ type: 'push', route: { name: 'session', conn, sessionId } })}
+        onPair={() => dispatch({ type: 'push', route: { name: 'pair' } })}
         onDebug={debug ? () => dispatch({ type: 'push', route: { name: 'debug' } }) : null} />
     )
   }
