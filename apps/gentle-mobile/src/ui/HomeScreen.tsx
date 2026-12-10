@@ -3,7 +3,8 @@ import type { MacRow } from '../reconnect-manager'
 import type { KnownList } from './last-known'
 import { macStatus, relativeTime, rowsFrom, rowsFromKnown, showsLastKnown, type Row } from './session-rows'
 import { MIN_TARGET, space, type Palette } from './theme'
-import { BOTTOM_INSET, Banner, Button, Chip, Header, MONO, Rail, Screen } from './parts'
+import { useBottomInset } from './hooks'
+import { Banner, Button, Chip, Header, MONO, Rail, Screen } from './parts'
 
 function SessionRow({ p, row, onPress, lastKnown }: { p: Palette; row: Row; onPress?: () => void; lastKnown?: boolean }) {
   const body = (
@@ -78,10 +79,11 @@ export function HomeScreen({ p, macs, known, now, onOpen, onPair, onDebug }: {
   p: Palette; macs: MacRow[]; known: Record<string, KnownList | null | undefined>; now: number
   onOpen: (conn: string, sessionId: string) => void; onPair: () => void; onDebug: (() => void) | null
 }) {
+  const bottom = useBottomInset()
   return (
     <Screen p={p}>
       <Header p={p} title="Gentle Remote" />
-      <ScrollView contentContainerStyle={{ paddingBottom: BOTTOM_INSET }}>
+      <ScrollView contentContainerStyle={{ paddingBottom: bottom }}>
         {macs.map(mac => <MacSection key={mac.conn} p={p} mac={mac} known={known[mac.conn]} now={now} onOpen={id => onOpen(mac.conn, id)} />)}
         <Pressable accessibilityRole="button" onPress={onPair} style={{ minHeight: MIN_TARGET, justifyContent: 'center', padding: space.lg }}>
           <Text style={{ color: p.accent, fontWeight: '600' }}>Pair another Mac</Text>

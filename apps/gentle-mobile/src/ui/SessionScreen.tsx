@@ -4,7 +4,9 @@ import type { MacRow } from '../reconnect-manager'
 import { followOnLines, followOnScroll, unseen, type FeedState, type Follow, type Line } from './feed'
 import { macStatus, rowsFrom } from './session-rows'
 import { radius, space, type Palette, type Tone } from './theme'
-import { BOTTOM_INSET, Banner, Chip, Header, MONO, Screen } from './parts'
+import { ApprovalSheet } from './ApprovalSheet'
+import { useBottomInset } from './hooks'
+import { Banner, Chip, Header, MONO, Screen } from './parts'
 
 const TOOL_MARK = { running: '…', done: '✓', error: '✗' } as const
 const TOOL_WORD = { running: 'running', done: 'done', error: 'failed' } as const
@@ -36,9 +38,16 @@ function LineView({ p, line }: { p: Palette; line: Line }) {
   }
 }
 
-export function SessionScreen({ p, mac, sessionId, feed, now, onBack, onClose }: {
+export function SessionScreen({ p, mac, sessionId, feed, now, onBack, onClose, onDebugApproval }: {
   p: Palette; mac: MacRow; sessionId: string; feed: FeedState; now: number; onBack: () => void; onClose: () => void
+  /** Development builds only: put a fake approval into this feed. Absent in release. */
+  onDebugApproval?: (kind: 'tool' | 'ask_user') => void
 }) {
+  const [answered, setAnswered] = useState<string | null>(null)
+  const bottom = useBottomInset()
+  // The note about a request stays until the next one arrives: a reader who looks later still learns why it is gone.
+  const lastRequest = feed.approvals.length > 0 ? feed.approvals[feed.approvals.length - 1].requestId : null
+  useEffect(() => setAnswered(null), [lastRequest])
   const { controller } = mac
   const state = controller.state
   const scroller = useRef<ScrollViewInstance>(null)
@@ -84,6 +93,7 @@ export function SessionScreen({ p, mac, sessionId, feed, now, onBack, onClose }:
       {state.kind !== 'ready' && <Banner p={p} tone={status.tone}>{`${status.text}. Nothing from this session is kept on the phone; it reloads when the Mac answers.`}</Banner>}
       {gone && <Banner p={p} tone="idle">This session is no longer running on your Mac.</Banner>}
       {feed.notice && state.kind === 'ready' && <Banner p={p} tone="info">{feed.notice}</Banner>}
+      {answered && <Banner p={p} tone="info">{answered}</Banner>}
       {feed.questionOpen && <Banner p={p} tone="warn">{`Waiting for you at the Mac${feed.prompt ? `: ${feed.prompt}` : ''}`}</Banner>}
       <View style={{ flex: 1 }}>
         <ScrollView ref={scroller} scrollEventThrottle={32}
@@ -105,9 +115,18 @@ export function SessionScreen({ p, mac, sessionId, feed, now, onBack, onClose }:
           </Pressable>
         )}
       </View>
-      <Text style={{ color: p.muted, fontSize: 12.5, textAlign: 'center', paddingTop: space.sm, paddingBottom: BOTTOM_INSET }}>
-        Read-only view. Replies and approvals come later.
+      {__DEV__ && onDebugApproval && feed.status === 'live' && (
+        <View style={{ flexDirection: 'row', justifyContent: 'center', gap: space.md, paddingTop: space.sm }}>
+          <Pressable accessibilityRole="button" onPress={() => onDebugApproval('tool')}><Text style={{ color: p.info, fontSize: 12.5 }}>Debug: fake tool approval</Text></Pressable>
+          <Pressable accessibilityRole="button" onPress={() => onDebugApproval('ask_user')}><Text style={{ color: p.info, fontSize: 12.5 }}>Debug: fake question</Text></Pressable>
+        </View>
+      )}
+      <Text style={{ color: p.muted, fontSize: 12.5, textAlign: 'center', paddingTop: space.sm, paddingBottom: bottom }}>
+        Approvals work here. Typed replies come later.
       </Text>
+      {state.kind === 'ready' && (
+        <ApprovalSheet p={p} mac={mac} sessionId={sessionId} approvals={feed.approvals} onNote={setAnswered} />
+      )}
     </Screen>
   )
 }
