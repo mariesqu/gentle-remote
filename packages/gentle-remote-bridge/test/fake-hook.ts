@@ -10,6 +10,12 @@ export interface FakeDecision {
 	resolved: unknown[];
 	/** Makes `resolve` answer false, as when the decision was settled in the same instant. */
 	refuse: boolean;
+	/** Makes `onClosed` throw, as a broken hook would. */
+	throwOnClosed: boolean;
+	/** Makes the unsubscribe function `onClosed` returned throw. */
+	throwOnUnsubscribe: boolean;
+	/** How many `onClosed` callbacks are registered right now. */
+	watchers(): number;
 	/** The Mac terminal answers. */
 	terminal(): void;
 	/** The tool call or session ends. */
@@ -29,13 +35,15 @@ export function fake(kind: "tool" | "ask_user", id: string, fields: Record<strin
 		callbacks.clear();
 	};
 	const decision: FakeDecision = {
-		...fields, kind, id, resolved: [], refuse: false,
+		...fields, kind, id, resolved: [], refuse: false, throwOnClosed: false, throwOnUnsubscribe: false,
 		terminal: () => close("answered_here"),
 		cancel: () => close("cancelled"),
+		watchers: () => callbacks.size,
 		onClosed(callback) {
+			if (decision.throwOnClosed) throw new Error("the hook broke");
 			if (reason !== undefined) { callback(reason); return () => undefined; }
 			callbacks.add(callback);
-			return () => { callbacks.delete(callback); };
+			return () => { if (decision.throwOnUnsubscribe) throw new Error("the hook broke"); callbacks.delete(callback); };
 		},
 		resolve(choice) {
 			if (reason !== undefined || decision.refuse) return false;

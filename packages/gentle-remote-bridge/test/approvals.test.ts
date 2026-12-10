@@ -27,7 +27,7 @@ const hex = (text: string): Buffer => Buffer.from(text, "hex");
 interface Event { kind: string; data: Record<string, any>; rev: number }
 interface Overrides { device: BuiltDevice; sessionId: string; epoch: string; revision: number; requestId: string; nonce: string; digest: string; decision: string; expires: number; idem: string; hostPublicKey: Buffer; signer: BuiltDevice["approval"]["privateKey"] }
 
-function world(t: TestContext, options: { ttlMs?: number } = {}) {
+function world(t: TestContext, options: { ttlMs?: number; maxIdemKeysPerDevice?: number; maxIdemKeys?: number } = {}) {
 	const dir = scratchDir();
 	const phone = newDevice("Pixel");
 	const tablet = newDevice("Tablet");
@@ -39,12 +39,14 @@ function world(t: TestContext, options: { ttlMs?: number } = {}) {
 	const events: Event[] = [];
 	const errors: string[] = [];
 	const clock = { now: NOW };
+	const flags = { emitThrows: false };
 	delete holder[HOOK_REGISTRY_KEY];
 	const approvals = new Approvals({
 		sessionId: "sess-1", epoch: "ep-1",
-		emit: (kind, data) => { events.push({ kind, data: data as Record<string, any>, rev: events.length + 1 }); return events.length; },
+		emit: (kind, data) => { if (flags.emitThrows) throw new Error("the stream broke"); events.push({ kind, data: data as Record<string, any>, rev: events.length + 1 }); return events.length; },
 		trust: new TrustStore({ registryFile, identityFile: identity }),
 		clock: () => clock.now, ttlMs: options.ttlMs, onError: (message) => errors.push(message),
+		maxIdemKeysPerDevice: options.maxIdemKeysPerDevice, maxIdemKeys: options.maxIdemKeys,
 	});
 	approvals.attach();
 	t.after(() => { approvals.detach(); delete holder[HOOK_REGISTRY_KEY]; });
@@ -65,7 +67,7 @@ function world(t: TestContext, options: { ttlMs?: number } = {}) {
 		};
 	};
 	const status = (command: Record<string, unknown>): string => { const reply = approvals.respond(command as never) as unknown as Record<string, string>; return reply.type === "permission_result" ? reply.status! : `${reply.type}:${reply.code}`; };
-	return { phone, tablet, chain, registryFile, identity, events, errors, clock, approvals, notify, approvalEvents, closeEvents, respondTo, status };
+	return { phone, tablet, chain, registryFile, identity, events, errors, clock, flags, approvals, notify, approvalEvents, closeEvents, respondTo, status };
 }
 
 // ---- subscribing to the hook -------------------------------------------------------------------------
@@ -199,12 +201,54 @@ test("the terminal answering, a cancellation and a remote answer each emit appro
 	assert.equal(w.approvals.stats().pending, 0);
 });
 
-test("a request that is already closed when it arrives closes at once", (t) => {
+test("a decision that is already closed when it arrives is not offered", (t) => {
 	const w = world(t);
 	const done = toolDecision("done");
 	done.terminal();
 	w.notify(done);
-	assert.deepEqual(w.closeEvents().map((e) => e.data.reason), ["answered_here"]);
+	assert.deepEqual(w.events, []);
+	assert.equal(w.approvals.stats().pending, 0);
+});
+
+test("a hook whose onClosed throws is not offered: no event, no pending entry, one report", (t) => {
+	const w = world(t);
+	const broken = toolDecision("broken");
+	broken.throwOnClosed = true;
+	w.notify(broken);
+	w.notify(Object.assign(toolDecision("broken-2"), { throwOnClosed: true }));
+	assert.deepEqual(w.events, []);
+	assert.equal(w.approvals.stats().pending, 0);
+	assert.equal(w.errors.length, 1);
+	assert.ok(!w.errors[0]!.includes("broke") && !w.errors[0]!.includes("rm -rf"), "a static line, no request content");
+	w.notify(toolDecision("fine")); // the next decision is unaffected
+	assert.equal(w.approvalEvents().length, 1);
+});
+
+test("a stream that throws never escapes into the hook: not on offer, not on a terminal answer, not on expiry", async (t) => {
+	const w = world(t, { ttlMs: 30 });
+	w.flags.emitThrows = true;
+	const refused = toolDecision("offer-fails");
+	w.notify(refused);
+	assert.equal(w.approvals.stats().pending, 0);
+	assert.equal(refused.watchers(), 0, "the watch registered for it was removed again");
+	w.flags.emitThrows = false;
+	const answered = toolDecision("answered");
+	const slow = toolDecision("slow");
+	w.notify(answered); w.notify(slow);
+	w.flags.emitThrows = true;
+	assert.doesNotThrow(() => answered.terminal()); // the terminal's answer path
+	await until("the expiry", () => w.approvals.stats().pending === 0); // the timer path, with nobody to catch
+	assert.equal(w.approvals.stats().closed, 2, "both are still known as closed");
+});
+
+test("an unsubscribe that throws does not stop a request from closing", (t) => {
+	const w = world(t);
+	const d = toolDecision();
+	d.throwOnUnsubscribe = true;
+	w.notify(d);
+	assert.equal(w.status(w.respondTo(w.approvalEvents()[0]!)), "resolved");
+	assert.deepEqual(w.closeEvents().map((e) => e.data.reason), ["resolved_remotely"]);
+	assert.equal(w.approvals.stats().pending, 0);
 });
 
 test("an unanswered request expires: approval_close with reason expired, and a late answer is expired", async (t) => {
@@ -220,11 +264,19 @@ test("an unanswered request expires: approval_close with reason expired, and a l
 	assert.equal(w.closeEvents().length, 1);
 });
 
-test("detach drops every pending request and its timer", (t) => {
+test("detach drops every pending request and its timer: nothing is emitted afterwards, not even at the deadline", async (t) => {
 	const w = world(t, { ttlMs: 30 });
-	w.notify(toolDecision());
+	const d = toolDecision();
+	w.notify(d);
+	const emitted = w.events.length;
 	w.approvals.detach();
 	assert.equal(w.approvals.stats().pending, 0);
+	assert.equal(d.watchers(), 0);
+	await new Promise((resolve) => setTimeout(resolve, 120)); // well past the 30 ms ttl
+	assert.equal(w.events.length, emitted);
+	assert.deepEqual(w.closeEvents(), []);
+	d.terminal();
+	assert.deepEqual(w.closeEvents(), []);
 });
 
 // ---- the verification order --------------------------------------------------------------------------
@@ -315,7 +367,7 @@ test("step 4: a signature that does not verify is unauthorized, whatever else is
 	assert.equal(w.approvals.stats().idemKeys, 0, "no key is stored for a signature that did not verify");
 });
 
-test("step 5: an idem is remembered per device; a retry is already_resolved, another request or a full table is a conflict", (t) => {
+test("step 5: an idem is remembered per device; a retry is already_resolved, another request is a conflict", (t) => {
 	const w = world(t);
 	w.notify(toolDecision("one")); w.notify(toolDecision("two"));
 	const [one, two] = w.approvalEvents();
@@ -324,19 +376,68 @@ test("step 5: an idem is remembered per device; a retry is already_resolved, ano
 	assert.equal(w.status(w.respondTo(one!, { idem: "idem-0000000000002" })), "conflict"); // the same device, another idem
 	assert.equal(w.status(w.respondTo(two!)), "conflict"); // the same idem on another request
 	assert.equal(w.status(w.respondTo(two!, { device: w.tablet, signer: w.tablet.approval.privateKey })), "resolved"); // keys are per device
-	assert.equal(w.approvals.stats().idemKeys, 3); // the phone's two, the tablet's one
+	assert.equal(w.approvals.stats().idemKeys, 2); // only the answers that resolved: the phone's one, the tablet's one
 });
 
-test("step 5: 256 keys fill the table, a new key is then a conflict, and keys leave once their expiry plus 30 s has passed", (t) => {
+/** Resolves `count` fresh requests as `device`, one idem each. */
+function resolveMany(w: ReturnType<typeof world>, count: number, over: Partial<Overrides> = {}, prefix = "fill"): void {
+	for (let i = 0; i < count; i += 1) {
+		const decision = toolDecision(`${prefix}-${i}`);
+		w.notify(decision);
+		const event = w.approvalEvents().find((e) => e.data.request_id === `${prefix}-${i}`)!;
+		assert.equal(w.status(w.respondTo(event, { idem: `idem-${prefix}-${String(i).padStart(8, "0")}`, ...over })), "resolved", `${prefix} ${i}`);
+	}
+}
+
+test("step 5: a device has 64 keys; at its quota its next answer is a conflict, another device is not blocked, and keys leave once expiry plus 30 s has passed", (t) => {
+	const w = world(t);
+	resolveMany(w, 64);
+	assert.equal(w.approvals.stats().idemKeys, 64);
+	w.notify(toolDecision("next"));
+	const next = w.approvalEvents().find((e) => e.data.request_id === "next")!;
+	assert.equal(w.status(w.respondTo(next, { idem: "idem-0000000000099" })), "conflict"); // the phone is full
+	assert.equal(w.approvals.stats().pending, 1, "nothing was resolved");
+	assert.equal(w.status(w.respondTo(next, { device: w.tablet, signer: w.tablet.approval.privateKey, idem: "idem-0000000000098" })), "resolved"); // the tablet is not
+	w.notify(toolDecision("later"));
+	const later = w.approvalEvents().find((e) => e.data.request_id === "later")!;
+	w.clock.now = NOW + 91_000; // each key was signed with expires = now + 60 s; +30 s skew has passed
+	assert.equal(w.status(w.respondTo(later, { idem: "idem-0000000000097", expires: NOW_S + 91 + 60 })), "resolved");
+	assert.equal(w.approvals.stats().idemKeys, 1, "every earlier key is gone, the tablet's too; only the phone's new one is left");
+});
+
+test("step 5: a global backstop bounds all devices together", (t) => {
+	const w = world(t, { maxIdemKeysPerDevice: 5, maxIdemKeys: 6 });
+	resolveMany(w, 4);
+	resolveMany(w, 2, { device: w.tablet, signer: w.tablet.approval.privateKey }, "tab");
+	assert.equal(w.approvals.stats().idemKeys, 6);
+	w.notify(toolDecision("over"));
+	const over = w.approvalEvents().find((e) => e.data.request_id === "over")!;
+	assert.equal(w.status(w.respondTo(over, { idem: "idem-0000000000099" })), "conflict"); // the phone has room, the table does not
+});
+
+test("step 5: an answer refused at step 6 stores no key, so its retry gets the same verdict and the key stays free", (t) => {
 	const w = world(t);
 	w.notify(toolDecision());
 	const event = w.approvalEvents()[0]!;
-	for (let i = 0; i < 256; i += 1) assert.equal(w.status(w.respondTo(event, { decision: "answer:0", idem: `idem-fill-${String(i).padStart(6, "0")}` })), "invalid");
-	assert.equal(w.approvals.stats().idemKeys, 256);
-	assert.equal(w.status(w.respondTo(event, { idem: "idem-0000000000099" })), "conflict");
-	assert.equal(w.approvals.stats().pending, 1);
-	w.clock.now = NOW + 91_000; // every key was signed with expires = now + 60 s; +30 s skew has passed
-	assert.equal(w.status(w.respondTo(event, { idem: "idem-0000000000099", expires: NOW_S + 91 + 60 })), "resolved");
+	const refusals: Array<[string, Partial<Overrides>, string]> = [
+		["decision that does not fit", { decision: "answer:0" }, "invalid"],
+		["another session", { sessionId: "another" }, "invalid"],
+		["stale epoch", { epoch: "stale" }, "conflict"],
+		["unknown request", { requestId: "unknown" }, "invalid"],
+		["wrong nonce", { nonce: "ab".repeat(32) }, "invalid"],
+	];
+	for (const [name, over, verdict] of refusals) {
+		for (let attempt = 0; attempt < 3; attempt += 1) assert.equal(w.status(w.respondTo(event, { idem: "idem-0000000000001", ...over })), verdict, `${name}, attempt ${attempt}`);
+	}
+	assert.equal(w.approvals.stats().idemKeys, 0);
+	assert.equal(w.status(w.respondTo(event, { idem: "idem-0000000000001" })), "resolved"); // the same key, now with a good answer
+	assert.equal(w.approvals.stats().idemKeys, 1);
+	// A hook that refuses at the last moment stores nothing either.
+	const refusing = toolDecision("late");
+	refusing.refuse = true;
+	w.notify(refusing);
+	const late = w.approvalEvents().find((e) => e.data.request_id === "late")!;
+	assert.equal(w.status(w.respondTo(late, { idem: "idem-0000000000002" })), "conflict");
 	assert.equal(w.approvals.stats().idemKeys, 1);
 });
 
