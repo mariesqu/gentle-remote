@@ -69,7 +69,7 @@
       "type": "tool",
       "tool": "bash",
       "title": "Run command",
-      "message": "ls -la",
+      "message": "rm -rf build/",
       "digest": "fe95a0cc26830d58e95d85c4acd7fae9f2be7c497277e3ef512663c66356b105",
       "host_nonce": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
       "expires": 1800000120

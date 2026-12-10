@@ -4,6 +4,7 @@ import {
 	errorFrame, eventFrame, gapFrame, helloFrame, META_TEXT_MAX_BYTES, metaText, parseCommand, parsePermissionRespond, permissionResultFrame, replayFrame,
 	type PermissionStatus,
 } from "../src/protocol.ts";
+import { approvalDigest } from "../src/phone-request.ts";
 import { FIXTURE } from "./support.ts";
 
 const E = "00112233445566aa";
@@ -44,6 +45,10 @@ test("approval events and the permission result match the golden frames shared w
 	assert.deepEqual(eventFrame({ epoch: E, rev: 12, kind: "approval", data: FIXTURE.event_approval.data }), FIXTURE.event_approval);
 	assert.deepEqual(eventFrame({ epoch: E, rev: 13, kind: "approval_close", data: { request_id: "req-tool-1", reason: "resolved_remotely" } }), FIXTURE.event_approval_close);
 	assert.deepEqual(permissionResultFrame({ id: "c5", status: "resolved" }), FIXTURE.permission_result);
+	// The golden approval's digest is the approval digest of exactly the fields it displays.
+	const shown = FIXTURE.event_approval.data;
+	const digest = approvalDigest({ requestId: shown.request_id, kind: shown.type, tool: shown.tool, title: shown.title, message: shown.message, options: shown.options ?? [] });
+	assert.equal(digest.toString("hex"), shown.digest);
 });
 
 test("every permission status is built as its wire name", () => {

@@ -148,14 +148,14 @@ Replies:
 
 ### The bridge channel: `permission_respond` (T41)
 
-The host forwards a pre-verified `permission.respond` to the session's bridge socket (after the ADR-0018 handshake) as a command, and the bridge answers with one `permission_result` frame. Both are in `crates/protocol/fixtures/frames.json`, shared by the Rust crate and the bridge tests. A frame is tagged by `type`, as every bridge frame is.
+The host forwards a pre-verified `permission.respond` to the session's bridge socket (after the ADR-0018 handshake) as a command, and the bridge answers with one `permission_result` frame. Both are in `crates/protocol/fixtures/frames.json`, shared by the Rust crate and the bridge tests. A frame is tagged by `type`, as every bridge frame is. Status: T41a fixes this contract (frames, parser and signature checks); the bridge's trust files, approval events and dispatch land in T41c and T41d, and until then the bridge answers `permission_respond` with an `unknown_command` error frame.
 
 ```json
 {"cmd":"permission_respond","id":"c5","device_fingerprint":"<64 lowercase hex>","request":{"session_id":"…","epoch":"…","revision":12,"request_id":"…","host_nonce":"<hex>","digest":"<hex>","decision":"allow_once","expires":1800000120,"idem":"…","sig":"<base64>"}}
 {"type":"permission_result","id":"c5","status":"resolved"}
 ```
 
-`device_fingerprint` is the lowercase hex SHA-256 of the device's 65-byte SEC1 approval key; the bridge uses it only to pick the key from the signed registry, and the signature is the authority. The `request` has exactly the ten fields of [`permission.respond`](#permissionrespond) and no others; every field has a fixed type and bound (hex fields are 64 lowercase characters, `sig` is canonical Base64 of at most 96 characters, `idem` is 16 to 64 printable ASCII characters, numbers are non-negative integers below 2^53, `decision` is at most 32 characters), and anything else is `invalid`. `status` is one of the replies of `permission.respond`:
+`device_fingerprint` is the lowercase hex SHA-256 of the device's 65-byte SEC1 approval key; the bridge uses it only to pick the key from the signed registry, and the signature is the authority. The `request` has exactly the ten fields of [`permission.respond`](#permissionrespond) and no others; every field has a fixed type and bound (`id`, `session_id`, `epoch` and `request_id` are 1 to 128 UTF-16 code units, and an over-long `id` gets an `invalid` error frame because no reply can name it; hex fields are 64 lowercase characters, `sig` is canonical Base64 of at most 96 characters, `idem` is 16 to 64 printable ASCII characters, numbers are non-negative integers below 2^53, `decision` is at most 32 characters), and anything else is `invalid`. `status` is one of the replies of `permission.respond`:
 
 | `status` | Reply |
 |---|---|

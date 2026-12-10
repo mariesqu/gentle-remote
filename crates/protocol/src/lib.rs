@@ -107,7 +107,8 @@ pub struct ErrorFrame {
 
 /// The bridge's verdict on a `permission_respond` command (PROTOCOL.md, Signed phone requests).
 /// A status this version does not know reads as [`PermissionStatus::Unknown`], so a newer bridge
-/// never makes the frame unreadable; a client treats it as a refusal.
+/// never makes the frame unreadable; a client treats it as a refusal. `Unknown` is read-only: it
+/// serializes as `"unknown"`, not the original status, so a writer must never emit it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionStatus {
