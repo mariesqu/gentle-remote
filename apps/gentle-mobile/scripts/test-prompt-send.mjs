@@ -87,7 +87,7 @@ function rig() {
   return r
 }
 
-test('send: signs once behind the prompt, sends the signed request for 60 s, says Sent', async () => {
+test('send: signs once behind the prompt, sends the signed request for 85 s, says Sent', async () => {
   const r = rig()
   const out = await r.sender.send(r.ctx, r.target, 'Run the tests\nplease')
   assert.deepEqual(out, { sent: true, message: 'Sent' })
@@ -157,8 +157,11 @@ test('different text, revision or epoch signs again with a new idem', async () =
   r.reply = () => { throw Object.assign(new Error('closed'), { code: 'closed' }) }
   await r.sender.send(r.ctx, r.target, 'hello')
   await r.sender.send(r.ctx, r.target, 'hello there')
-  await r.sender.send(r.ctx, { ...r.target, revision: 43 }, 'hello')
-  await r.sender.send(r.ctx, { ...r.target, epoch: 'epoch-b' }, 'hello')
+  // the same text after a lost send asks first (see the warning tests), so each of these takes a second tap
+  for (const target of [{ ...r.target, revision: 43 }, { ...r.target, epoch: 'epoch-b' }]) {
+    await r.sender.send(r.ctx, target, 'hello')
+    await r.sender.send(r.ctx, target, 'hello')
+  }
   assert.equal(r.signed.length, 4)
   assert.equal(new Set(r.sent.map(p => p.idem)).size, 4)
 })
@@ -168,6 +171,8 @@ test('a request past its own expiry is signed again', async () => {
   r.reply = () => { throw Object.assign(new Error('closed'), { code: 'closed' }) }
   await r.sender.send(r.ctx, r.target, 'hello')
   r.clock += 86_000
+  const warn = await r.sender.send(r.ctx, r.target, 'hello')
+  assert.match(warn.message, /may already have reached/, 'the old request may have landed')
   await r.sender.send(r.ctx, r.target, 'hello')
   assert.equal(r.signed.length, 2)
 })
@@ -182,6 +187,43 @@ test('a final refusal drops the signed request: the next tap signs a new one', a
   await r.sender.send(r.ctx, r.target, 'hello')
   assert.equal(r.signed.length, 2)
   assert.notEqual(r.sent[1].idem, r.sent[0].idem)
+})
+
+const lose = () => { throw Object.assign(new Error('closed'), { code: 'closed' }) }
+
+test('after a not-confirmed send, the same text at a new revision warns first; a second tap sends', async () => {
+  const r = rig()
+  r.reply = lose
+  await r.sender.send(r.ctx, r.target, 'hello')
+  assert.equal(r.signed.length, 1)
+  const sentBefore = r.sent.length
+  r.reply = () => ({ status: 'accepted' })
+  const warn = await r.sender.send(r.ctx, { ...r.target, revision: 43 }, 'hello')
+  assert.deepEqual(warn, { sent: false, message: 'This may already have reached the Mac — send again?' })
+  assert.equal(r.signed.length, 1, 'the warning signs nothing')
+  assert.equal(r.sent.length, sentBefore, 'and sends nothing')
+  const out = await r.sender.send(r.ctx, { ...r.target, revision: 43 }, 'hello')
+  assert.deepEqual(out, { sent: true, message: 'Sent' })
+  assert.equal(r.signed.length, 2)
+})
+
+test('no warning for other text, for the same revision, or after the Mac answered', async () => {
+  const r = rig()
+  r.reply = lose
+  await r.sender.send(r.ctx, r.target, 'hello')
+  r.reply = () => ({ status: 'accepted' })
+  assert.equal((await r.sender.send(r.ctx, { ...r.target, revision: 43 }, 'other')).sent, true)
+  assert.equal((await r.sender.send(r.ctx, r.target, 'hello')).sent, true, 'same revision reuses the signed request')
+  assert.equal((await r.sender.send(r.ctx, { ...r.target, revision: 44 }, 'hello')).sent, true, 'the Mac answered, so the mark is gone')
+})
+
+test('a pending that never confirmed also warns on a new revision', async () => {
+  const r = rig()
+  r.reply = () => { throw hostError('pending') }
+  await r.sender.send(r.ctx, r.target, 'hello')
+  r.reply = () => ({ status: 'accepted' })
+  const warn = await r.sender.send(r.ctx, { ...r.target, revision: 50 }, 'hello')
+  assert.match(warn.message, /may already have reached/)
 })
 
 test('signing failures send nothing', async () => {

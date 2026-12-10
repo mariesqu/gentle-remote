@@ -3,6 +3,7 @@ import { AppState, BackHandler, ScrollView, StatusBar, useColorScheme } from 're
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { createResponder } from '../approval-respond'
 import { createSender } from '../prompt-send'
+import { createDraftStore } from './draft-store'
 import { signApproval } from '../keystore'
 import { setTimer } from '../native-timers'
 import { resyncSession, type Reconnect } from '../reconnect-core'
@@ -88,6 +89,9 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
     sleep: ms => new Promise<void>(resolve => { setTimer(resolve, ms) }),
   }), [reconnect])
 
+  // Reply drafts live here for the same reason: a reconnect unmounts the screen, never the typed text or a send.
+  const drafts = useMemo(() => createDraftStore(sender), [sender])
+
   const lastKnown = useMemo(() => createLastKnown(AsyncStorage), [])
   const [known, setKnown] = useState<Record<string, KnownList | null | undefined>>({})
   const status = useRef(new Map<string, KnownStatus>())
@@ -142,7 +146,7 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
   let screen: ReactNode
   if (route.name === 'session' && mac) {
     screen = (
-      <SessionScreen key={route.conn + route.sessionId} p={p} mac={mac} sessionId={route.sessionId} now={now} responder={responder} sender={sender}
+      <SessionScreen key={route.conn + route.sessionId} p={p} mac={mac} sessionId={route.sessionId} now={now} responder={responder} drafts={drafts}
         feed={feeds?.get(mac.conn, route.sessionId) ?? emptyFeed} onBack={back}
         onClose={() => feeds?.drop(mac.conn, route.sessionId)}
         onDebugApproval={__DEV__ ? kind => { feeds?.debugApproval(mac.conn, route.sessionId, kind) } : undefined} />

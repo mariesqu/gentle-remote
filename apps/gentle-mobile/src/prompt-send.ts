@@ -41,7 +41,7 @@ export function promptSubtitle(text: string): string {
   return chars.length <= SUBTITLE_CHARS ? line : `${chars.slice(0, SUBTITLE_CHARS - 1).join('')}…`
 }
 
-/** The seven fields of `session.prompt` without the signature. */
+/** The six signed fields of `session.prompt`; the seventh, `sig`, is added by `PromptParams`. */
 export type PromptFields = { session_id: string; epoch: string; revision: number; text: string; expires: number; idem: string }
 export type PromptParams = PromptFields & { sig: string }
 
@@ -60,6 +60,10 @@ export function buildPrompt(a: {
 export type PromptOutcome = { sent: boolean; message: string }
 
 export const SENT = 'Sent'
+export const MAY_HAVE_LANDED = 'This may already have reached the Mac — send again?'
+/** Signed requests (and unconfirmed texts) remembered at once. A few drafts per session are plenty; the
+ * bound only keeps memory fixed, and a forgotten entry costs one more fingerprint, never a wrong send. */
+const SIGNED_CACHE_MAX = 8
 const UNREACHABLE: PromptOutcome = { sent: false, message: 'Could not reach your Mac. Tap Send to retry.' }
 
 /** A reply `result` of `session.prompt`. */
@@ -103,6 +107,9 @@ export function createSender(deps: SenderDeps) {
   // It is keyed by everything the signature covers, so other text, revision, epoch, session or Mac re-signs.
   const signed = new Map<string, PromptParams>()
   const inflight = new Map<string, Promise<PromptOutcome>>()
+  // Text whose last send ended without the Mac's word (pending to the end, or the connection lost): the key of
+  // that request. The reply may have landed, so a send that would need a new idem asks first.
+  const unconfirmed = new Map<string, string>()
 
   async function transmit(params: PromptParams, ctx: PromptContext): Promise<{ outcome: PromptOutcome; final: boolean }> {
     let lost = 0
@@ -125,7 +132,7 @@ export function createSender(deps: SenderDeps) {
     }
   }
 
-  async function run(ctx: PromptContext, target: PromptTarget, text: string, key: string): Promise<PromptOutcome> {
+  async function run(ctx: PromptContext, target: PromptTarget, text: string, key: string, textKey: string): Promise<PromptOutcome> {
     let params = signed.get(key)
     if (params && now() >= params.expires * 1000) { signed.delete(key); params = undefined }
     if (!params) {
@@ -148,11 +155,15 @@ export function createSender(deps: SenderDeps) {
       }
       params = withSignature(built.unsigned, der)
       signed.set(key, params)
-      if (signed.size > 8) signed.delete(signed.keys().next().value as string)
+      if (signed.size > SIGNED_CACHE_MAX) signed.delete(signed.keys().next().value as string)
     }
     const { outcome, final } = await transmit(params, ctx)
     // A host answer ends this request (a refusal wrote nothing and the next try signs anew; success is done).
-    if (final) signed.delete(key)
+    if (final) { signed.delete(key); unconfirmed.delete(textKey) } else {
+      unconfirmed.delete(textKey) // keeps the insertion order fresh
+      unconfirmed.set(textKey, key)
+      if (unconfirmed.size > SIGNED_CACHE_MAX) unconfirmed.delete(unconfirmed.keys().next().value as string)
+    }
     return outcome
   }
 
@@ -165,7 +176,18 @@ export function createSender(deps: SenderDeps) {
       const key = [ctx.conn ?? '', ctx.sessionId, target.epoch, target.revision, check.text].join('\u0000')
       const joined = inflight.get(key)
       if (joined) return joined
-      const started = run(ctx, target, check.text, key).catch((): PromptOutcome => UNREACHABLE).then(outcome => {
+      const textKey = [ctx.conn ?? '', ctx.sessionId, check.text].join('\u0000')
+      const before = unconfirmed.get(textKey)
+      if (before !== undefined) {
+        // The old signed request is still the one to send (same idem, the Mac dedupes it) only while it is
+        // unexpired; anything else would be a second delivery, so the first tap warns and the second goes.
+        const old = signed.get(key)
+        if (!(before === key && old !== undefined && now() < old.expires * 1000)) {
+          unconfirmed.delete(textKey)
+          return Promise.resolve({ sent: false, message: MAY_HAVE_LANDED })
+        }
+      }
+      const started = run(ctx, target, check.text, key, textKey).catch((): PromptOutcome => UNREACHABLE).then(outcome => {
         inflight.delete(key)
         return outcome
       })
