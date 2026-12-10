@@ -5,6 +5,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Conn, EPOCH, Fake, body, event, hello};
+use gentle_remote_protocol::{PermissionRespondRequest, PermissionStatus};
 use gentle_remote_shell_client::{Client, Config, Error, Item};
 use serde_json::json;
 use tokio::task::JoinHandle;
@@ -628,5 +629,109 @@ async fn replay_from_the_current_revision_asks_for_nothing_and_a_future_one_is_r
     assert_eq!(next_rev(&mut client).await, 6);
     // Only before the first item: once the stream has moved on it is refused.
     assert!(matches!(client.replay_from(1), Err(Error::Protocol(_))));
+    drop(server.await.unwrap());
+}
+
+fn respond_request() -> PermissionRespondRequest {
+    PermissionRespondRequest {
+        session_id: "session-1".into(),
+        epoch: EPOCH.into(),
+        revision: 12,
+        request_id: "req-1".into(),
+        host_nonce: "5c".repeat(32),
+        digest: "fe".repeat(32),
+        decision: "allow_once".into(),
+        expires: 1_800_000_120,
+        idem: "idem-resp-tool-0001".into(),
+        sig: "MEQ=".into(),
+    }
+}
+
+#[tokio::test]
+async fn permission_respond_sends_the_command_and_returns_the_status_of_its_id() {
+    let (client, server) = start(Config::default(), |mut c| async move {
+        c.handshake(5, 1).await;
+        let command = c.recv().await;
+        assert_eq!(command["cmd"], "permission_respond");
+        assert_eq!(command["device_fingerprint"], "ab".repeat(32));
+        assert_eq!(command["request"]["request_id"], "req-1");
+        // A live event first (covered and dropped), then the verdict.
+        c.send(&event(6)).await;
+        let id = command["id"].as_str().unwrap();
+        c.send(&json!({"type":"permission_result","id":id,"status":"already_resolved"}))
+            .await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    let status = client
+        .permission_respond(&"ab".repeat(32), respond_request())
+        .await
+        .expect("a verdict");
+    assert_eq!(status, PermissionStatus::AlreadyResolved);
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn permission_respond_reads_an_error_frame_a_wrong_id_and_a_silent_bridge_as_failures() {
+    // `read_only`: the bridge has no trust configuration.
+    let (client, server) = start(Config::default(), |mut c| async move {
+        c.handshake(5, 1).await;
+        let command = c.recv().await;
+        let id = command["id"].as_str().unwrap();
+        c.send(&json!({"type":"error","id":id,"code":"read_only","message":"no"}))
+            .await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    let error = client
+        .permission_respond(&"ab".repeat(32), respond_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, Error::Server { code, .. } if code == "read_only"));
+    // Any failure ends the client.
+    assert!(matches!(
+        client
+            .permission_respond(&"ab".repeat(32), respond_request())
+            .await,
+        Err(Error::Failed)
+    ));
+    drop(server.await.unwrap());
+
+    // A result for a different id is a protocol violation, never a verdict.
+    let (client, server) = start(Config::default(), |mut c| async move {
+        c.handshake(5, 1).await;
+        c.recv().await;
+        c.send(&json!({"type":"permission_result","id":"other","status":"resolved"}))
+            .await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    let error = client
+        .permission_respond(&"ab".repeat(32), respond_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+    drop(server.await.unwrap());
+
+    // No answer inside the request timeout.
+    let config = Config {
+        request_timeout: Duration::from_millis(200),
+        ..Config::default()
+    };
+    let (client, server) = start(config, |mut c| async move {
+        c.handshake(5, 1).await;
+        c.recv().await;
+        c
+    })
+    .await;
+    let mut client = client.expect("connect");
+    let error = client
+        .permission_respond(&"ab".repeat(32), respond_request())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Timeout(_)), "{error:?}");
     drop(server.await.unwrap());
 }

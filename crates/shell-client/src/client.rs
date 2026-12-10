@@ -3,7 +3,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gentle_remote_protocol::{Command, Event, Frame, Hello, MAX_LINE_BYTES, Replay};
+use gentle_remote_protocol::{
+    Command, Event, Frame, Hello, MAX_LINE_BYTES, PermissionRespondRequest, PermissionStatus,
+    Replay,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -381,6 +384,61 @@ impl Client {
     /// The baseline snapshot (the latest after a resync).
     pub fn hello(&self) -> &Hello {
         &self.hello
+    }
+
+    /// Forwards a signed `permission.respond` and returns the bridge's verdict (T41). The host has
+    /// only pre-filtered the request; the bridge verifies it again. An `error` frame (for example
+    /// `read_only` from a bridge without a trust configuration) is [`Error::Server`]. Meant for a
+    /// connection used for this one exchange: events that arrive meanwhile are epoch-checked and
+    /// dropped. Any failure, including the `request_timeout`, ends the client.
+    pub async fn permission_respond(
+        &mut self,
+        device_fingerprint: &str,
+        request: PermissionRespondRequest,
+    ) -> Result<PermissionStatus, Error> {
+        if self.failed || self.pending.is_some() {
+            return Err(Error::Failed);
+        }
+        let epoch = self.hello.epoch.clone();
+        let wire = &mut self.wire;
+        let exchange = async {
+            let id = wire.queue(|id| Command::PermissionRespond {
+                id,
+                device_fingerprint: device_fingerprint.to_owned(),
+                request,
+            })?;
+            wire.flush().await?;
+            loop {
+                match wire
+                    .read_frame()
+                    .await?
+                    .ok_or(Error::Closed("permission_result"))?
+                {
+                    Frame::PermissionResult(r) if r.id == id => return Ok(r.status),
+                    Frame::Event(e) => check_epoch(&epoch, &e.epoch)?,
+                    Frame::Gap(g) => check_epoch(&epoch, &g.epoch)?,
+                    Frame::Error(e) if e.id.is_none() || e.id.as_deref() == Some(id.as_str()) => {
+                        return Err(Error::Server {
+                            code: e.code,
+                            message: e.message,
+                        });
+                    }
+                    other => {
+                        return Err(Error::Protocol(format!(
+                            "unexpected {} frame while waiting for permission_result",
+                            frame_name(&other)
+                        )));
+                    }
+                }
+            }
+        };
+        let result = timeout(self.request_timeout, exchange)
+            .await
+            .unwrap_or(Err(Error::Timeout("permission_result")));
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
     }
 
     /// The revision of the last event handed out (or the baseline revision before the first).

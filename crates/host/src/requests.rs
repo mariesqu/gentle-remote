@@ -1,5 +1,5 @@
-//! Signed phone requests as `serve` verifies them (T39, PROTOCOL "Signed phone requests"). Slice
-//! A is `session.prompt`; `permission.respond` follows in slice B.
+//! Signed phone requests as `serve` verifies them (T39, PROTOCOL "Signed phone requests"). This
+//! is `session.prompt`; `permission.respond` is in `approvals`.
 //!
 //! The connection is already authenticated, so the device's approval key is the one its registry
 //! record holds. Each request is checked in the specified order, and no check reveals a later one
@@ -50,7 +50,7 @@ const IDEM_BYTES: std::ops::RangeInclusive<usize> = 16..=64;
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-fn system_clock() -> u64 {
+pub(crate) fn system_clock() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -312,7 +312,7 @@ fn parse(params: &Value) -> Option<Prompt> {
 
 /// The 91-byte canonical SPKI of a registered approval key (the 26-byte `prime256v1` header,
 /// then the 65-byte uncompressed point).
-fn spki(key: &ApprovalKey) -> Vec<u8> {
+pub(crate) fn spki(key: &ApprovalKey) -> Vec<u8> {
     const HEADER: [u8; 26] = [
         0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
         0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,

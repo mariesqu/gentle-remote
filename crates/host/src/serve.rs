@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -54,6 +54,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::{
+    approvals::{Approvals, METHOD_PERMISSION_RESPOND, Responder},
     pair_session::{recv, send},
     pair_wire::Request,
     relay_devices,
@@ -143,6 +144,9 @@ pub enum Event {
     /// A signed prompt could not be written to its session's inbox; the class only. Reported
     /// once per class until a prompt is written again.
     Inbox(Failure),
+    /// A signed approval reached a bridge that has no trust configuration. Reported once until a
+    /// bridge answers an approval again.
+    NoTrustConfig,
 }
 
 impl Event {
@@ -158,6 +162,7 @@ impl Event {
             Self::ReloadFailed => "Registry reload failed; all phones refused".into(),
             Self::ReloadRecovered => "Registry reload recovered".into(),
             Self::Inbox(class) => format!("Prompt not delivered: {}", class.name()),
+            Self::NoTrustConfig => "Approval not delivered: bridge_has_no_trust_config".into(),
             Self::SessionDir(status) => match status {
                 DirStatus::Ready => "Session list available",
                 DirStatus::Missing => "Session list: session directory not found",
@@ -321,6 +326,8 @@ pub struct Serve {
     /// Signed phone requests (`session.prompt`); `None` when this host takes none, and the method
     /// is then refused like any other unserved one.
     requests: Option<Requests>,
+    /// Signed approvals (`permission.respond`); `None` when this host takes none.
+    responder: Option<Responder>,
     /// The last session-directory state reported, so a state is reported once until it changes.
     dir_status: Mutex<DirStatus>,
     slots: Arc<Semaphore>,
@@ -373,7 +380,7 @@ impl Serve {
         feeds: Arc<dyn SessionFeeds>,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, &'static str> {
-        Self::open_inner(registry, host, sessions, feeds, None, events)
+        Self::open_inner(registry, host, sessions, feeds, None, None, events)
     }
 
     /// `open_full`, and a phone may send signed prompts, which `prompts` reads the sessions of
@@ -384,6 +391,21 @@ impl Serve {
         sessions: Arc<dyn SessionSource>,
         feeds: Arc<dyn SessionFeeds>,
         prompts: Arc<dyn Prompts>,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, &'static str> {
+        Self::open_signed(registry, host, sessions, feeds, prompts, None, events)
+    }
+
+    /// `open_prompts`, and with `approvals` a phone may also send signed `permission.respond`,
+    /// which `approvals` forwards to the session's bridge (T41). `None` leaves the method
+    /// refused, as on every host that was not started to take it.
+    pub fn open_signed(
+        registry: PathBuf,
+        host: Arc<HostIdentity>,
+        sessions: Arc<dyn SessionSource>,
+        feeds: Arc<dyn SessionFeeds>,
+        prompts: Arc<dyn Prompts>,
+        approvals: Option<Arc<dyn Approvals>>,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, &'static str> {
         // The host key the phone pinned at pairing is the one in every signed message.
@@ -404,12 +426,25 @@ impl Serve {
                 }
             }
         }));
+        // The missing trust configuration is said once; any answer from a bridge ends the streak.
+        let responder = approvals.map(|approvals| {
+            let said = AtomicBool::new(false);
+            let events = events.clone();
+            Responder::new(fingerprint, approvals).with_notice(Arc::new(move |no_trust| {
+                if !no_trust {
+                    said.store(false, Ordering::SeqCst);
+                } else if !said.swap(true, Ordering::SeqCst) {
+                    events(Event::NoTrustConfig);
+                }
+            }))
+        });
         Self::open_inner(
             registry,
             host,
             sessions,
             feeds,
             Some(requests),
+            responder,
             move |event| events(event),
         )
     }
@@ -420,6 +455,7 @@ impl Serve {
         sessions: Arc<dyn SessionSource>,
         feeds: Arc<dyn SessionFeeds>,
         requests: Option<Requests>,
+        responder: Option<Responder>,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Arc<Self>, &'static str> {
         const INVALID: &str = "could not verify approved device registry";
@@ -443,6 +479,7 @@ impl Serve {
             sessions,
             feeds,
             requests,
+            responder,
             dir_status: Mutex::new(DirStatus::Ready),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             next_id: AtomicU64::new(1),
@@ -818,7 +855,40 @@ impl Serve {
                         }) => reply,
                     }
                 }
-                _ => dispatch(&request, &head, self.requests.is_some()),
+                Ok(Request { method, params })
+                    if method == METHOD_PERMISSION_RESPOND && self.responder.is_some() =>
+                {
+                    let Some(responder) = &self.responder else {
+                        return;
+                    };
+                    // The pre-filter checks the connection's own device key. A device removed
+                    // before the forward starts (checked under the state lock, which
+                    // `close_device` also holds) or while it runs gets no reply and ends it; the
+                    // bridge verifies against the signed registry itself in any case.
+                    match responder.verify(approval, &params) {
+                        Err(reply) => reply,
+                        Ok(verified) => {
+                            let forward = {
+                                let _state = self.lock();
+                                (!token.is_cancelled()).then(|| responder.forward(verified))
+                            };
+                            let Some(forward) = forward else {
+                                return;
+                            };
+                            tokio::select! {
+                                biased;
+                                () = token.cancelled() => return,
+                                reply = forward => reply,
+                            }
+                        }
+                    }
+                }
+                _ => dispatch(
+                    &request,
+                    &head,
+                    self.requests.is_some(),
+                    self.responder.is_some(),
+                ),
             };
             if !self.reply(data, seal, token, reply).await {
                 return;
@@ -888,7 +958,7 @@ fn parse_proof(frame: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 
 /// `host.info`; `session.list` is answered in `session` because it reads the live sessions.
 /// Everything else is `unauthorized`.
-fn dispatch(request: &[u8], head: &Head, prompts: bool) -> Value {
+fn dispatch(request: &[u8], head: &Head, prompts: bool, approvals: bool) -> Value {
     let Ok(Request { method, params }) = serde_json::from_slice(request) else {
         return json!({"error":"invalid"});
     };
@@ -908,6 +978,12 @@ fn dispatch(request: &[u8], head: &Head, prompts: bool) -> Value {
             .as_array_mut()
             .into_iter()
             .for_each(|features| features.push(json!(METHOD_SESSION_PROMPT)));
+    }
+    if approvals {
+        result["features"]
+            .as_array_mut()
+            .into_iter()
+            .for_each(|features| features.push(json!(METHOD_PERMISSION_RESPOND)));
     }
     let encode = |record: &[u8; RECORD_LEN]| json!(STANDARD.encode(record));
     if let Some(since) = params.since {
