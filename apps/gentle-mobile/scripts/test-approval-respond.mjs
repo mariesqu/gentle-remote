@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils'
 import './mobile-test-hooks.mjs'
 
-const { scopeOf, buildRespond, withSignature, replyOutcome, errorOutcome, signFailureOutcome, createResponder, hostFingerprint, newIdem } =
+const { WAITING_FOR_MAC, scopeOf, buildRespond, withSignature, replyOutcome, errorOutcome, signFailureOutcome, createResponder, hostFingerprint, newIdem } =
   await import('../src/approval-respond.ts')
 const { parseApproval } = await import('../src/ui/approvals.ts')
 
@@ -194,6 +194,44 @@ test('a host refusal is final: no retry, mapped, and a closing outcome forgets t
   assert.equal(r.sleeps.length, 0)
   await r.responder.respond(r.ctx, r.item, { kind: 'allow_once' })
   assert.equal(r.signed.length, 2, 'a closed request is signed afresh')
+})
+
+const pendingError = () => hostError('pending')
+
+test('pending then resolved: the same signed request is sent again, waiting is announced, success', async () => {
+  const r = rig()
+  r.reply = n => { if (n < 3) throw pendingError(); return { status: 'resolved' } }
+  const heard = []
+  r.responder.subscribe(scopeOf(undefined, 'sess-1'), e => heard.push(e.kind))
+  const out = await r.responder.respond(r.ctx, r.item, { kind: 'allow_once' })
+  assert.deepEqual(out, { close: true, message: null })
+  assert.equal(r.sent.length, 3)
+  assert.equal(new Set(r.sent.map(p => p.idem)).size, 1)
+  assert.equal(new Set(r.sent.map(p => p.sig)).size, 1)
+  assert.equal(r.signed.length, 1)
+  assert.equal(r.idems, 1)
+  assert.deepEqual(r.sleeps, [1000, 2000])
+  assert.ok(heard.includes('waiting'))
+  assert.equal(WAITING_FOR_MAC, 'Waiting for the Mac…')
+})
+
+test('pending until the request expires ends with a final Not confirmed message', async () => {
+  const r = rig()
+  r.reply = () => { throw pendingError() }
+  const out = await r.responder.respond(r.ctx, r.item, { kind: 'allow_once' })
+  assert.deepEqual(out, { close: true, message: 'Not confirmed — check the Mac' })
+  assert.ok(r.sent.length > 4, 'pending is retried beyond the transport retry budget')
+  assert.equal(new Set(r.sent.map(p => p.sig)).size, 1)
+  assert.ok(r.sleeps.every(ms => ms <= 4000))
+  assert.ok(r.clock <= r.item.expires * 1000)
+})
+
+test('pending then conflict ends as conflict', async () => {
+  const r = rig()
+  r.reply = n => { if (n < 2) throw pendingError(); throw hostError('conflict') }
+  assert.deepEqual(await r.responder.respond(r.ctx, r.item, { kind: 'allow_once' }), { close: true, message: 'Answered elsewhere' })
+  assert.equal(r.sent.length, 2)
+  assert.equal(new Set(r.sent.map(p => p.idem)).size, 1)
 })
 
 test('cancelled and failed authentication send nothing and keep the sheet open', async () => {
