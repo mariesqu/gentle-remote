@@ -1,8 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Pressable, ScrollView, Text, View, useWindowDimensions } from 'react-native'
-import { CANT_VERIFY, createResponder, type Outcome } from '../approval-respond'
-import { signApproval } from '../keystore'
-import { setTimer } from '../native-timers'
+import { CANT_VERIFY, scopeOf, type Responder } from '../approval-respond'
 import type { Decision } from '../phone-request'
 import type { MacRow } from '../reconnect-manager'
 import { backStack } from './back'
@@ -13,23 +11,28 @@ import { MIN_TARGET, radius, space, type Palette } from './theme'
 
 /** The pending request, exactly as the Mac shows it (never shortened: the box scrolls), answered with the
  * fingerprint (or the PIN) behind a per-use prompt. The message is selectable monospace text. Always mounted
- * while connected, so it can say why a request that was on screen is gone (`onNote`). */
-export function ApprovalSheet({ p, mac, sessionId, approvals, onNote }: {
-  p: Palette; mac: MacRow; sessionId: string; approvals: readonly Approval[]; onNote: (message: string) => void
+ * while connected, so it can say why a request that was on screen is gone (`onNote`). Signing and sending
+ * belong to the session-level `responder`; this sheet only starts an answer and shows what the responder
+ * reports, including an outcome that arrived while a previous sheet was unmounted. */
+export function ApprovalSheet({ p, mac, sessionId, approvals, responder, onNote }: {
+  p: Palette; mac: MacRow; sessionId: string; approvals: readonly Approval[]; responder: Responder; onNote: (message: string) => void
 }) {
   const now = useNow(approvals.length > 0 ? 1000 : 60_000)
   const bottom = useBottomInset()
   const { height } = useWindowDimensions()
-  const macRef = useRef(mac)
-  macRef.current = mac
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set())
-  const [busy, setBusy] = useState(false)
+  const [, rerender] = useState(0)
   const [note, setNote] = useState<string | null>(null)
-  const responder = useMemo(() => createResponder({
-    sign: (alias, message, prompt) => signApproval(alias, message, prompt),
-    send: params => macRef.current.controller.respond(params),
-    sleep: ms => new Promise<void>(resolve => { setTimer(resolve, ms) }),
-  }), [])
+  const scope = scopeOf(mac.conn, sessionId)
+  const busy = responder.busy(scope)
+  useEffect(() => responder.subscribe(scope, event => {
+    if (event.kind === 'busy') return rerender(n => n + 1)
+    const { requestId, outcome } = event
+    if (outcome.close) {
+      setDismissed(before => new Set(before).add(requestId))
+      if (outcome.message) onNote(outcome.message)
+    } else setNote(outcome.message)
+  }), [responder, scope, onNote])
 
   const open = pending(approvals, now).filter(a => !dismissed.has(a.requestId))
   const current = open[0]
@@ -62,17 +65,10 @@ export function ApprovalSheet({ p, mac, sessionId, approvals, onNote }: {
   }, [currentId, busy])
   if (!current) return null
 
-  const finish = (item: Approval, outcome: Outcome) => {
-    if (outcome.close) {
-      setDismissed(before => new Set(before).add(item.requestId))
-      if (outcome.message) onNote(outcome.message)
-    } else setNote(outcome.message)
-  }
-  const answer = async (decision: Decision) => {
+  const answer = (decision: Decision) => {
     if (busy) return
-    setBusy(true)
     setNote(null)
-    try { finish(current, await responder.respond({ sessionId, approveAlias: mac.approve, hostKeyB64: mac.hostKeyB64 }, current, decision)) } finally { setBusy(false) }
+    void responder.respond({ conn: mac.conn, sessionId, approveAlias: mac.approve, hostKeyB64: mac.hostKeyB64 }, current, decision)
   }
 
   const left = Math.max(0, current.expires - Math.floor(now / 1000))

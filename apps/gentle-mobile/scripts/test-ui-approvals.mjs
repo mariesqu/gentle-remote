@@ -5,7 +5,7 @@ import './mobile-test-hooks.mjs'
 
 const { emptyFeed, applyFrame, resetFeed } = await import('../src/ui/feed.ts')
 const { createFeedStore } = await import('../src/ui/feed-store.ts')
-const { parseApproval, pending, endedNote } = await import('../src/ui/approvals.ts')
+const { parseApproval, pending, endedNote, noteFor, visibleNote, REQUEST_EXPIRED } = await import('../src/ui/approvals.ts')
 const { approvalDigest } = await import('../src/phone-request.ts')
 
 const v = JSON.parse(readFileSync(new URL('../../../docs/vectors/phone-requests.json', import.meta.url)))
@@ -154,12 +154,24 @@ test('debug injection exists only when __DEV__ is true, and never moves the revi
   store.dispose()
 })
 
+test('the approval note stays until a request with a NEW id appears, not when its own request closes', () => {
+  const x = run(resync(0), ev(1, 'approval', wire(tool))).approvals
+  assert.equal(visibleNote(null, x), null)
+  const note = noteFor(REQUEST_EXPIRED, x) // set while X is still listed (it expired but was not closed yet)
+  assert.equal(visibleNote(note, x), REQUEST_EXPIRED)
+  assert.equal(visibleNote(note, []), REQUEST_EXPIRED, 'the Mac closing X afterwards does not clear it')
+  const y = run(resync(0), ev(1, 'approval', wire(tool)), ev(2, 'approval', wire(ask))).approvals
+  assert.equal(visibleNote(note, y), null, 'a new request id hides it')
+  assert.equal(visibleNote(noteFor('Answered elsewhere', []), []), 'Answered elsewhere', 'set after the list emptied')
+  assert.equal(visibleNote(noteFor('Answered elsewhere', []), x), null)
+})
+
 test('a request that was shown ends with a plain note: expired, or no longer open; none while it is open', () => {
   const s = run(resync(0), ev(1, 'approval', wire(tool)))
   const item = s.approvals[0]
   const before = 1800000120 * 1000 - 1
   assert.equal(endedNote(item, true, before), null)
-  assert.equal(endedNote(item, true, before + 1), 'This request expired')
-  assert.equal(endedNote(item, false, before + 1), 'This request expired', 'expired wins when both are true')
+  assert.equal(endedNote(item, true, before + 1), REQUEST_EXPIRED)
+  assert.equal(endedNote(item, false, before + 1), REQUEST_EXPIRED, 'expired wins when both are true')
   assert.equal(endedNote(item, false, before), 'This request is no longer open.')
 })

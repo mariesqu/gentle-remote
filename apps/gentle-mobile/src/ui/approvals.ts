@@ -97,12 +97,26 @@ export function pending(list: readonly Approval[], nowMs: number): Approval[] {
   return list.filter(a => a.expires * 1000 > nowMs)
 }
 
+export const REQUEST_EXPIRED = 'This request expired'
+
 /** What to tell the reader about a request they were shown that is no longer on screen unanswered: it
  * expired by the clock, or the Mac closed it (answered there or elsewhere, cancelled). Null while it is open. */
 export function endedNote(item: Approval, stillListed: boolean, nowMs: number): string | null {
-  if (item.expires * 1000 <= nowMs) return 'This request expired'
+  if (item.expires * 1000 <= nowMs) return REQUEST_EXPIRED
   return stillListed ? null : 'This request is no longer open.'
 }
+
+/** The banner about a request that ended or was answered. It remembers which request ids were listed when
+ * it was set; it is visible until a request with another id appears. The state is plain data with one
+ * owner (the screen), and nothing clears it on a timer or an effect that could run after the child set it. */
+export type ApprovalNote = { text: string; known: ReadonlySet<string> }
+
+export const noteFor = (text: string, listed: readonly Approval[]): ApprovalNote =>
+  ({ text, known: new Set(listed.map(a => a.requestId)) })
+
+/** The note's text while no request it did not know of is listed, else null. */
+export const visibleNote = (note: ApprovalNote | null, listed: readonly Approval[]): string | null =>
+  note !== null && listed.every(a => note.known.has(a.requestId)) ? note.text : null
 
 let debugCounter = 0
 

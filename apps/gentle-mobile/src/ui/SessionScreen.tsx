@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pressable, ScrollView, Text, View, type ScrollViewInstance } from 'react-native'
 import type { MacRow } from '../reconnect-manager'
 import { followOnLines, followOnScroll, unseen, type FeedState, type Follow, type Line } from './feed'
 import { macStatus, rowsFrom } from './session-rows'
 import { radius, space, type Palette, type Tone } from './theme'
+import type { Responder } from '../approval-respond'
 import { ApprovalSheet } from './ApprovalSheet'
+import { noteFor, visibleNote, type ApprovalNote } from './approvals'
 import { useBottomInset } from './hooks'
 import { Banner, Chip, Header, MONO, Screen } from './parts'
 
@@ -38,16 +40,21 @@ function LineView({ p, line }: { p: Palette; line: Line }) {
   }
 }
 
-export function SessionScreen({ p, mac, sessionId, feed, now, onBack, onClose, onDebugApproval }: {
-  p: Palette; mac: MacRow; sessionId: string; feed: FeedState; now: number; onBack: () => void; onClose: () => void
+export function SessionScreen({ p, mac, sessionId, feed, now, responder, onBack, onClose, onDebugApproval }: {
+  p: Palette; mac: MacRow; sessionId: string; feed: FeedState; now: number; responder: Responder; onBack: () => void; onClose: () => void
   /** Development builds only: put a fake approval into this feed. Absent in release. */
   onDebugApproval?: (kind: 'tool' | 'ask_user') => void
 }) {
-  const [answered, setAnswered] = useState<string | null>(null)
   const bottom = useBottomInset()
-  // The note about a request stays until the next one arrives: a reader who looks later still learns why it is gone.
-  const lastRequest = feed.approvals.length > 0 ? feed.approvals[feed.approvals.length - 1].requestId : null
-  useEffect(() => setAnswered(null), [lastRequest])
+  // The one owner of the approval banner. It stays until a request with a new id appears (a reader who looks
+  // later still learns why a request is gone); the sheet only reports into it through `onNote`.
+  const [approvalNote, setApprovalNote] = useState<ApprovalNote | null>(null)
+  const listedApprovals = useRef(feed.approvals)
+  listedApprovals.current = feed.approvals
+  const onNote = useCallback((text: string) => setApprovalNote(noteFor(text, listedApprovals.current)), [])
+  const approvalText = visibleNote(approvalNote, feed.approvals)
+  // Updater form: it judges the latest note, so a note set in this same commit is never the one dropped.
+  useEffect(() => setApprovalNote(n => (n !== null && visibleNote(n, feed.approvals) === null ? null : n)), [feed.approvals])
   const { controller } = mac
   const state = controller.state
   const scroller = useRef<ScrollViewInstance>(null)
@@ -93,7 +100,7 @@ export function SessionScreen({ p, mac, sessionId, feed, now, onBack, onClose, o
       {state.kind !== 'ready' && <Banner p={p} tone={status.tone}>{`${status.text}. Nothing from this session is kept on the phone; it reloads when the Mac answers.`}</Banner>}
       {gone && <Banner p={p} tone="idle">This session is no longer running on your Mac.</Banner>}
       {feed.notice && state.kind === 'ready' && <Banner p={p} tone="info">{feed.notice}</Banner>}
-      {answered && <Banner p={p} tone="info">{answered}</Banner>}
+      {approvalText && <Banner p={p} tone="info">{approvalText}</Banner>}
       {feed.questionOpen && <Banner p={p} tone="warn">{`Waiting for you at the Mac${feed.prompt ? `: ${feed.prompt}` : ''}`}</Banner>}
       <View style={{ flex: 1 }}>
         <ScrollView ref={scroller} scrollEventThrottle={32}
@@ -125,7 +132,7 @@ export function SessionScreen({ p, mac, sessionId, feed, now, onBack, onClose, o
         Approvals work here. Typed replies come later.
       </Text>
       {state.kind === 'ready' && (
-        <ApprovalSheet p={p} mac={mac} sessionId={sessionId} approvals={feed.approvals} onNote={setAnswered} />
+        <ApprovalSheet p={p} mac={mac} sessionId={sessionId} approvals={feed.approvals} responder={responder} onNote={onNote} />
       )}
     </Screen>
   )

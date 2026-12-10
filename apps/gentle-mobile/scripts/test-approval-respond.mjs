@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils'
 import './mobile-test-hooks.mjs'
 
-const { buildRespond, withSignature, replyOutcome, errorOutcome, signFailureOutcome, createResponder, hostFingerprint, newIdem } =
+const { scopeOf, buildRespond, withSignature, replyOutcome, errorOutcome, signFailureOutcome, createResponder, hostFingerprint, newIdem } =
   await import('../src/approval-respond.ts')
 const { parseApproval } = await import('../src/ui/approvals.ts')
 
@@ -89,7 +89,7 @@ test('host errors map to short plain words', () => {
   assert.match(odd.message, /Mac/)
 })
 
-test('every approval signing failure has its own message, and only cancelled and auth keep trying quiet', () => {
+test('every approval signing failure keeps the sheet open with a message of its own', () => {
   const texts = new Map()
   for (const reason of ['cancelled', 'auth_failed', 'key_invalidated', 'no_secure_lock', 'unavailable']) {
     const out = signFailureOutcome(Object.assign(new Error(reason), { reason }))
@@ -219,12 +219,97 @@ test('nothing is signed for an unverified, expired or unusable request', async (
   assert.deepEqual(await r.responder.respond(r.ctx, r.item, { kind: 'allow_once' }), { close: true, message: 'This request expired' })
   r.clock = (r.item.expires - 10) * 1000
   assert.equal((await r.responder.respond({ ...r.ctx, approveAlias: undefined }, r.item, { kind: 'allow_once' })).close, false)
-  assert.equal((await r.responder.respond(r.ctx, r.item, { kind: 'answer', index: 0 })).close, false)
+  const misfit = await r.responder.respond(r.ctx, r.item, { kind: 'answer', index: 0 })
+  assert.equal(misfit.close, false)
+  assert.match(misfit.message, /does not fit/)
   const noHost = createResponder({
     fingerprint: () => { throw new Error('bad key') }, sign: async () => { r.signed.push(1); return '30' },
     send: async () => ({ status: 'resolved' }), newIdem, now: () => r.clock, sleep: async () => {},
   })
-  assert.equal((await noHost.respond(r.ctx, r.item, { kind: 'allow_once' })).close, false)
+  const lost = await noHost.respond(r.ctx, r.item, { kind: 'allow_once' })
+  assert.equal(lost.close, false)
+  assert.match(lost.message, /which Mac/, 'a bad host key is not blamed on the answer')
+  assert.doesNotMatch(lost.message, /does not fit/)
+  const noKey = await r.responder.respond({ ...r.ctx, hostKeyB64: undefined }, r.item, { kind: 'allow_once' })
+  assert.match(noKey.message, /which Mac/)
   assert.equal(r.signed.length, 0)
   assert.equal(r.sent.length, 0)
+})
+
+// ---- the responder outlives any one sheet
+
+const failing = r => { r.reply = () => { throw Object.assign(new Error('x'), { code: 'closed' }) } }
+
+test('a signed request is reused by a later sheet for the same request, whatever object it holds', async () => {
+  const r = rig()
+  failing(r)
+  r.clock = r.item.expires * 1000 - 1
+  assert.equal((await r.responder.respond(r.ctx, r.item, { kind: 'allow_once' })).close, false)
+  r.reply = () => ({ status: 'resolved' })
+  // A remounted sheet holds a copy of the event (the feed was refolded), not the same object.
+  const copy = { ...r.item, options: [...r.item.options] }
+  assert.equal((await r.responder.respond({ ...r.ctx }, copy, { kind: 'allow_once' })).close, true)
+  assert.equal(r.signed.length, 1, 'no second prompt')
+  assert.equal(new Set(r.sent.map(p => p.idem)).size, 1)
+})
+
+test('a signature is not reused when the revision, digest, epoch, session or Mac differs', async () => {
+  const r = rig()
+  failing(r)
+  r.clock = r.item.expires * 1000 - 1
+  await r.responder.respond(r.ctx, r.item, { kind: 'allow_once' })
+  const other = v.valid.find(x => x.content?.request_id === 'req-ask-1').digest
+  const variants = [
+    [r.ctx, { ...r.item, revision: r.item.revision + 1 }],
+    [r.ctx, { ...r.item, digest: other }],
+    [r.ctx, { ...r.item, epoch: 'epoch-b' }],
+    [{ ...r.ctx, sessionId: 'sess-2' }, r.item],
+    [{ ...r.ctx, conn: 'gr-conn-2' }, r.item],
+  ]
+  for (const [ctx, item] of variants) await r.responder.respond(ctx, item, { kind: 'allow_once' })
+  assert.equal(r.signed.length, 1 + variants.length)
+  assert.equal(new Set(r.sent.map(p => p.idem)).size, 1 + variants.length)
+})
+
+test('outcomes go to the sheet that is mounted, also one that mounts after the answer finished', async () => {
+  const r = rig()
+  const scope = scopeOf('gr-conn-1', 'sess-1')
+  const ctx = { ...r.ctx, conn: 'gr-conn-1' }
+  const early = []
+  const off = r.responder.subscribe(scope, e => early.push(e))
+  assert.equal(r.responder.busy(scope), false)
+  const pendingAnswer = r.responder.respond(ctx, r.item, { kind: 'allow_once' })
+  assert.equal(r.responder.busy(scope), true)
+  off() // the sheet unmounts (a reconnect) while the answer is in flight
+  await pendingAnswer
+  assert.equal(r.responder.busy(scope), false)
+  assert.deepEqual(early.map(e => e.kind), ['busy'])
+  const late = []
+  const offLate = r.responder.subscribe(scope, e => late.push(e))
+  assert.deepEqual(late.map(e => [e.kind, e.requestId, e.outcome]), [['outcome', 'req-tool-1', { close: true, message: null }]])
+  const other = []
+  r.responder.subscribe(scopeOf('gr-conn-1', 'sess-9'), e => other.push(e))
+  assert.deepEqual(other, [], 'another session sees nothing')
+  offLate()
+  const live = []
+  r.responder.subscribe(scope, e => live.push(e.kind))
+  await r.responder.respond(ctx, r.item, { kind: 'deny' })
+  assert.deepEqual(live, ['busy', 'busy', 'outcome'].slice(0, live.length))
+  assert.ok(live.includes('outcome'))
+})
+
+test('a second tap while the same answer is in flight does not start another', async () => {
+  const r = rig()
+  let release
+  r.responder = createResponder({
+    fingerprint: () => fingerprint, sign: async () => { r.signed.push(1); return '3006020101020101' },
+    send: () => new Promise(resolve => { release = () => resolve({ status: 'resolved' }) }),
+    newIdem, now: () => r.clock, sleep: async () => {},
+  })
+  const first = r.responder.respond(r.ctx, r.item, { kind: 'allow_once' })
+  const second = r.responder.respond(r.ctx, r.item, { kind: 'allow_once' })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  release()
+  assert.deepEqual(await first, await second)
+  assert.equal(r.signed.length, 1)
 })
