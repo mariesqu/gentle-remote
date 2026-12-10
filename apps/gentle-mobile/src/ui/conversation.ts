@@ -1,4 +1,4 @@
-import type { Line } from './feed'
+import type { Follow, Line } from './feed'
 import type { Tone } from './theme'
 
 // Pure view model of the conversation: feed lines in, render items out. Nothing here is stored. Text is
@@ -6,9 +6,14 @@ import type { Tone } from './theme'
 // not know becomes a quiet note instead of throwing.
 
 export type Item =
-  | { id: number; kind: 'user' | 'assistant' | 'result' | 'note'; text: string }
+  | { id: number; kind: 'user' | 'assistant' | 'note'; text: string }
+  /** `long`: more than the preview shows, so the view offers Show all. */
+  | { id: number; kind: 'result'; text: string; long: boolean }
   | { id: number; kind: 'tool'; name: string; summary: string; detail: string; status: 'running' | 'done' | 'error' }
 
+/** A result is previewed at this many lines; longer text (or a very long single line) can be expanded. */
+export const PREVIEW_LINES = 6
+const PREVIEW_CHARS = 400
 const SUMMARY_MAX = 80
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
 const cut = (s: string, max = SUMMARY_MAX) => (s.length > max ? `${s.slice(0, max - 1)}…` : s)
@@ -45,7 +50,11 @@ export function toItems(lines: readonly unknown[]): Item[] {
         if (last?.kind === 'assistant') items[items.length - 1] = { ...last, text: `${last.text}\n\n${text(line.text)}` }
         else items.push({ id, kind: 'assistant', text: text(line.text) })
         break
-      case 'message': items.push({ id, kind: 'result', text: text(line.text) }); break
+      case 'message': {
+        const body = text(line.text)
+        items.push({ id, kind: 'result', text: body, long: body.split('\n').length > PREVIEW_LINES || body.length > PREVIEW_CHARS })
+        break
+      }
       case 'tool': {
         const name = text(line.name) || 'tool'
         const args = text(line.args)
@@ -82,6 +91,13 @@ export function parseInline(source: string): Segment[] {
   }
   if (at < source.length) out.push({ code: false, text: source.slice(at) })
   return out
+}
+
+/** A scroll event of the list. Only the reader's own scroll may stop following: the animated jump to the newest
+ * line passes through positions that are not the bottom, and must not count as the reader leaving it. */
+export function followOnScrollEvent(f: Follow, e: { atBottom: boolean; byUser: boolean }, nextId: number): Follow {
+  if (e.atBottom) return { following: true, seen: nextId }
+  return e.byUser && f.following ? { following: false, seen: f.seen } : f
 }
 
 /** The state pill of the header. A request waiting for the phone's owner outranks the agent working. */

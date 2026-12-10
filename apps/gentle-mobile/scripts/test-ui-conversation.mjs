@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import './mobile-test-hooks.mjs'
 
-const { toItems, summarize, parseBlocks, parseInline, statePill } = await import('../src/ui/conversation.ts')
+const { toItems, summarize, parseBlocks, parseInline, statePill, followOnScrollEvent, PREVIEW_LINES } = await import('../src/ui/conversation.ts')
 
 let n = 0
 const user = text => ({ id: n++, kind: 'user', text })
@@ -76,6 +76,30 @@ test('inline: code spans are split out, an unclosed backtick stays text', () => 
   ])
   assert.deepEqual(parseInline('a ` b'), [{ code: false, text: 'a ` b' }])
   assert.deepEqual(parseInline('<b>x</b>'), [{ code: false, text: '<b>x</b>' }])
+})
+
+test('follow: an auto-scroll that is not at the bottom yet keeps following (new lines are still seen)', () => {
+  const f = { following: true, seen: 3 }
+  assert.deepEqual(followOnScrollEvent(f, { atBottom: false, byUser: false }, 9), f)
+  assert.deepEqual(followOnScrollEvent(f, { atBottom: true, byUser: false }, 9), { following: true, seen: 9 })
+})
+
+test('follow: a user scroll up stops following; the seen counter freezes', () => {
+  assert.deepEqual(followOnScrollEvent({ following: true, seen: 3 }, { atBottom: false, byUser: true }, 9), { following: false, seen: 3 })
+  const paused = { following: false, seen: 3 }
+  assert.deepEqual(followOnScrollEvent(paused, { atBottom: false, byUser: true }, 12), paused)
+  assert.deepEqual(followOnScrollEvent(paused, { atBottom: false, byUser: false }, 12), paused)
+})
+
+test('follow: a user scroll back to the bottom resumes', () => {
+  assert.deepEqual(followOnScrollEvent({ following: false, seen: 3 }, { atBottom: true, byUser: true }, 12), { following: true, seen: 12 })
+})
+
+test('a result longer than the preview is flagged long; a short one is not', () => {
+  const many = Array.from({ length: PREVIEW_LINES + 1 }, (_, i) => `l${i}`).join('\n')
+  const [a, b, c] = toItems([{ id: 1, kind: 'message', text: many }, { id: 2, kind: 'message', text: 'short' }, { id: 3, kind: 'message', text: 'x'.repeat(2000) }])
+  assert.deepEqual([a.long, b.long, c.long], [true, false, true])
+  assert.equal(PREVIEW_LINES, 6)
 })
 
 test('state pill: Needs you beats Working beats Open', () => {
