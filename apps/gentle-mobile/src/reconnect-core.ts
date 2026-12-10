@@ -1,10 +1,15 @@
 import type { ConnectionService } from './connection-service'
 import { createEventLog, describeEvent, type EventLog } from './event-log'
+import type { ControllerEvent } from './reconnect-controller'
 import { createReconnectManager, type ManagerDeps, type ReconnectManager } from './reconnect-manager'
 
 // The wiring with every native dependency passed in, so it runs under node:test.
 
-export type Reconnect = { manager: ReconnectManager; log: EventLog; dispose(): Promise<void> }
+/** Every controller `reset` and `push` event, with the label of its Mac (log lines are not passed on).
+ * A listener that throws is skipped: the UI can never break the reconnect. */
+export type FrameBus = { subscribe(listener: (label: string, event: ControllerEvent) => void): () => void }
+
+export type Reconnect = { manager: ReconnectManager; log: EventLog; frames: FrameBus; dispose(): Promise<void> }
 
 export type AppStateSource = {
   addEventListener(type: 'change', handler: (state: string) => void): { remove(): void }
@@ -22,11 +27,23 @@ export type CoreDeps = {
 /** Reconnect every paired Mac and keep the foreground service in line with them. */
 export function wireReconnect(deps: CoreDeps): Reconnect {
   const log = createEventLog()
+  const listeners = new Set<Parameters<FrameBus['subscribe']>[0]>()
+  const frames: FrameBus = {
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
   const manager = createReconnectManager({
     loadRecords: deps.loadRecords,
     createController: deps.createController,
     service: deps.service,
     onEvent: (label, event) => {
+      if (event.type !== 'log') {
+        for (const listener of [...listeners]) {
+          try { listener(label, event) } catch { /* a UI bug must not stop the reconnect */ }
+        }
+      }
       const line = describeEvent(event)
       if (line === null) return
       if (event.type === 'log' && line.startsWith('reconnect:')) deps.console?.(line)
@@ -42,9 +59,10 @@ export function wireReconnect(deps: CoreDeps): Reconnect {
   })
   void manager.refresh()
   return {
-    manager, log,
+    manager, log, frames,
     async dispose() {
       subscription.remove()
+      listeners.clear()
       await manager.dispose()
     },
   }

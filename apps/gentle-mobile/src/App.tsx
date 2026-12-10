@@ -5,6 +5,7 @@ import { linkGate, oneShot, pairingLinkFrom } from './pairing-link'
 import { runSelfCheck } from './self-check'
 import { ReconnectDebug } from './ReconnectDebug'
 import { mountExclusive, newGate, type Reconnect } from './reconnect-core'
+import { MainUi } from './ui/Root'
 
 // Reconnect instances never overlap (a StrictMode remount included): the next one starts only after the
 // previous one has finished disposing, so the native service is never stopped under a live instance.
@@ -106,6 +107,14 @@ export function App() {
   const [keystoreStatus, setKeystoreStatus] = useState('Checking…')
   const [pairingReady, setPairingReady] = useState<boolean | null>(null)
   const [reconnect, setReconnect] = useState<Reconnect | null>(null)
+  const [hasMac, setHasMac] = useState(false)
+  // Once a Mac is paired the main UI takes over; until then the (dev) pairing screen below is all there is.
+  useEffect(() => {
+    if (!reconnect) return setHasMac(false)
+    const update = () => setHasMac(reconnect.manager.rows().length > 0)
+    update()
+    return reconnect.manager.subscribe(update)
+  }, [reconnect])
   // Reconnect (and the foreground service that keeps it alive while locked) runs in every build, once
   // the pending pairing keys are settled. It is loaded lazily so a native load failure cannot stop the app.
   useEffect(() => {
@@ -134,7 +143,7 @@ export function App() {
         })
     }
   }, [])
-  return (
+  const debugView = (
     <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', gap: 12 }}>
       <Text accessibilityRole="header">Gentle Mobile</Text>
       <Text accessibilityLiveRegion="polite">{status}</Text>
@@ -148,4 +157,5 @@ export function App() {
       {__DEV__ && reconnect && <ReconnectDebug reconnect={reconnect} />}
     </View>
   )
+  return reconnect && hasMac ? <MainUi reconnect={reconnect} debug={__DEV__ ? debugView : null} /> : debugView
 }
