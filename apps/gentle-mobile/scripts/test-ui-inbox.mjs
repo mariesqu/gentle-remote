@@ -101,3 +101,26 @@ test('router: the tab action shows Bots on top of Inbox, and Inbox resets; back 
   assert.deepEqual(reduce(bots, { type: 'tab', tab: 'home' }), initial)
   assert.equal(current(reduce(initial, { type: 'tab', tab: 'home' })).name, 'home')
 })
+
+test('isTabRoute: Inbox and Bots are tab screens; sessions, pairing and debug are not', async () => {
+  const { isTabRoute } = await import('../src/ui/router.ts')
+  assert.equal(isTabRoute({ name: 'home' }), true)
+  assert.equal(isTabRoute({ name: 'bots' }), true)
+  for (const route of [{ name: 'session', conn: 'c', sessionId: 's' }, { name: 'pair' }, { name: 'debug' }]) assert.equal(isTabRoute(route), false)
+})
+
+test('the session list keeps refreshing across Inbox, Bots, and stops on a non-tab screen', async () => {
+  const { isTabRoute } = await import('../src/ui/router.ts')
+  const { createHomeRefresh } = await import('../src/ui/home-refresh.ts')
+  const intervals = []
+  const refresh = createHomeRefresh({
+    targets: () => [], setEvery: (fn) => { const h = { live: true }; intervals.push(h); return h }, clearEvery: h => { h.live = false },
+  })
+  const show = route => refresh.setVisible(isTabRoute(route))
+  show({ name: 'home' })
+  show({ name: 'bots' })
+  assert.equal(intervals.length, 1)
+  assert.equal(intervals[0].live, true)
+  show({ name: 'session', conn: 'c', sessionId: 's' })
+  assert.equal(intervals[0].live, false)
+})

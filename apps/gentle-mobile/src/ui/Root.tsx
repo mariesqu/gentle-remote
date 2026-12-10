@@ -19,7 +19,7 @@ import { useNow, useRerender, useTheme } from './hooks'
 import { planKnown, type KnownStatus } from './known-sync'
 import { createLastKnown, type KnownList } from './last-known'
 import { Header, Screen } from './parts'
-import { canGoBack, current, dropMissing, initial, reduce } from './router'
+import { canGoBack, current, dropMissing, initial, isTabRoute, reduce } from './router'
 import { SessionScreen } from './SessionScreen'
 
 /** The main UI: the Mac and session list, the live view, the pairing view, and (dev only) the debug screen. */
@@ -55,8 +55,9 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
     const subscription = AppState.addEventListener('change', state => refresh.setForeground(isForeground(state)))
     return () => { subscription.remove(); refresh.dispose(); refresher.current = null }
   }, [reconnect])
-  const onHome = current(stack).name === 'home'
-  useEffect(() => refresher.current?.setVisible(onHome), [onHome, reconnect])
+  // Inbox and Bots both show the Inbox badge, so both keep the list fresh.
+  const onTab = isTabRoute(current(stack))
+  useEffect(() => refresher.current?.setVisible(onTab), [onTab, reconnect])
 
   // The feeds live in memory only, for as long as this UI is mounted. A gap the phone detects is recovered
   // by following the session again (the host resyncs only on its own overflow).
@@ -146,7 +147,7 @@ export function MainUi({ reconnect, debug, pair, linkSeq }: {
   const back = () => dispatch({ type: 'pop' })
   const route = current(stack)
   // The tab bar belongs to the two top-level screens; sessions, pairing and debug cover it.
-  const showTabs = route.name === 'home' || route.name === 'bots'
+  const showTabs = isTabRoute(route)
   const mac = route.name === 'session' ? macs.find(m => m.conn === route.conn) : undefined
   let screen: ReactNode
   if (route.name === 'session' && mac) {
