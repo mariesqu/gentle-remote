@@ -41,6 +41,9 @@ interface KeystoreModule {
   updateConnectionService(text: string): boolean
   isConnectionServiceRunning(): boolean
   stopConnectionService(): void
+  /** `onConnectionTick`: sent about once a second by the running connection service's native thread, also
+   * with the screen off (native-timers.ts uses it to fire due timers). */
+  addListener(event: 'onConnectionTick', listener: () => void): { remove(): void }
   generate(profile: KeyProfile, alias: string): Promise<GeneratedKey>
   generateConnection(alias: string, challengeHex: string): Promise<AttestedKey>
   generateApproval(alias: string, challengeHex: string): Promise<AttestedKey>

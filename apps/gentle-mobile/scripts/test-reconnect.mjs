@@ -31,6 +31,7 @@ registerHooks({
   },
 })
 const { connect, ReconnectError } = await import('../src/reconnect.ts')
+const { emitNativeTick } = await import('../src/native-timers.ts')
 const { P256_SPKI_PREFIX, deviceProofMessage, verifyConnectionProof } = await import('../src/connection-proof.ts')
 const { loadRecords, validHost } = await import('../src/pairing-registration.ts')
 const { reconnectSession } = await import('../src/reconnect-session.ts')
@@ -595,4 +596,47 @@ test('a request queued behind a hung probe rejects at its own deadline and leave
   assert.equal(f.closes(), 0)
   assert.deepEqual(f.requests.map(request => request.method), ['host.info'], 'the expired request was never sent')
   live.close()
+})
+
+test('an abort signal ends a dial that is still in its handshake and closes its socket', { timeout: 3000 }, async () => {
+  arrange()
+  const f = fixture({ hello: 'silent' })
+  const abort = new AbortController()
+  const dialling = connect(paired, f.options({ handshakeTimeoutMs: 2500, signal: abort.signal }))
+  await pause(30)
+  abort.abort()
+  await rejectsWith(dialling, 'closed')
+  assert.equal(f.closes(), 1)
+})
+
+test('a signal that is already aborted ends the dial without leaving a socket open', { timeout: 3000 }, async () => {
+  arrange()
+  const f = fixture({ hello: 'silent' })
+  const abort = new AbortController()
+  abort.abort()
+  await rejectsWith(connect(paired, f.options({ handshakeTimeoutMs: 2500, signal: abort.signal })), 'closed')
+  assert.ok(f.closes() <= 1)
+})
+
+test('locked: with the JS timers frozen, native ticks alone probe a silent link and end it with timeout', { timeout: 3000 }, async () => {
+  arrange()
+  const f = fixture({ respond: () => [] })
+  const reasons = []
+  // The idle and probe delays are unique, so only those two JS timers are swallowed: the phone locked.
+  const real = globalThis.setTimeout
+  globalThis.setTimeout = (fn, ms, ...rest) => (ms === 31 || ms === 41 ? 0 : real(fn, ms, ...rest))
+  try {
+    const live = await connect(paired, f.options({ idleProbeMs: 31, probeTimeoutMs: 41, onClose: reason => reasons.push(reason.code) }))
+    await pause(60)
+    emitNativeTick()
+    await pause(10)
+    assert.equal(f.requests.length, 1, 'the idle probe was sent')
+    assert.deepEqual(reasons, [])
+    await pause(60)
+    emitNativeTick()
+    await pause(10)
+    assert.deepEqual(reasons, ['timeout'])
+    assert.equal(f.closes(), 1)
+    await rejectsWith(live.sessionList(), 'timeout')
+  } finally { globalThis.setTimeout = real }
 })
