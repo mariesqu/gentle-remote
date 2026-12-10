@@ -96,10 +96,11 @@ export interface ApprovalContent {
 
 /** The approval content digest the bridge emits and the phone recomputes from what it displays. */
 export function approvalDigest(c: ApprovalContent): Buffer {
+	// Catch-all first: a kind other than `tool` or `ask_user` (possible only from untyped input) is BadToolRequest.
+	if (c.kind !== "tool" && c.kind !== "ask_user") throw new RequestError("BadToolRequest");
 	const hasTool = c.tool !== undefined && c.tool !== null;
 	if (c.kind === "tool" && (!hasTool || c.tool === "" || c.options.length > 0)) throw new RequestError("BadToolRequest");
 	if (c.kind === "ask_user" && (hasTool || c.options.length === 0)) throw new RequestError("BadAskUser");
-	if (c.kind !== "tool" && c.kind !== "ask_user") throw new RequestError("BadToolRequest");
 	return createHash("sha256").update(fields([DOMAIN_APPROVAL, c.requestId, c.kind, c.tool ?? "", c.title, c.message, fields([...c.options])])).digest();
 }
 
@@ -129,7 +130,7 @@ export function decisionWire(decision: Decision): string {
 /** Throws `BadDecision` unless the decision is an answer the request allows. */
 export function decisionFits(decision: Decision, c: ApprovalContent): void {
 	const ok = decision.kind === "answer"
-		? c.kind === "ask_user" && decision.index < c.options.length
+		? c.kind === "ask_user" && Number.isSafeInteger(decision.index) && decision.index >= 0 && decision.index < c.options.length
 		: c.kind === "tool";
 	if (!ok) throw new RequestError("BadDecision");
 }

@@ -112,7 +112,7 @@ test("a decision must fit the request kind and, for an answer, a displayed optio
 	assert.doesNotThrow(() => decisionFits({ kind: "allow_once" }, tool));
 	assert.doesNotThrow(() => decisionFits({ kind: "deny" }, tool));
 	assert.doesNotThrow(() => decisionFits({ kind: "answer", index: 1 }, ask));
-	for (const [decision, content] of [[{ kind: "answer", index: 0 }, tool], [{ kind: "allow_once" }, ask], [{ kind: "deny" }, ask], [{ kind: "answer", index: 2 }, ask]] as const) {
+	for (const [decision, content] of [[{ kind: "answer", index: 0 }, tool], [{ kind: "allow_once" }, ask], [{ kind: "deny" }, ask], [{ kind: "answer", index: 2 }, ask], [{ kind: "answer", index: -1 }, ask], [{ kind: "answer", index: 0.5 }, ask], [{ kind: "answer", index: Number.NaN }, ask]] as const) {
 		assert.throws(() => decisionFits(decision, content), (error) => error instanceof RequestError && error.code === "BadDecision");
 	}
 });
