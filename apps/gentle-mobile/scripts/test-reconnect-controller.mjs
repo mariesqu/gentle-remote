@@ -514,6 +514,26 @@ test('AppState: 30 s away with the connection service running probes instead of 
   assert.equal(r.c.state.kind, 'ready')
 })
 
+test('AppState: after a successful long-away probe the session list is refreshed', async () => {
+  const options = { sessions: [S1] }
+  const r = rig({ isServiceRunning: () => true })
+  const first = makeConn(options)
+  r.script.push(ready(first))
+  r.c.start()
+  await settle()
+  assert.deepEqual(r.c.state.sessions, [S1])
+  options.sessions = [S1, S2]
+  r.c.appState('background')
+  await advance(60_000)
+  r.c.appState('active')
+  await settle()
+  assert.equal(first.infos, 1)
+  assert.equal(first.lists, 2)
+  assert.equal(first.closes, 0)
+  assert.equal(r.calls.length, 1)
+  assert.deepEqual(r.c.state.sessions, [S1, S2])
+})
+
 test('AppState: a failed probe after a long away drops into the backoff', async () => {
   const r = rig({ isServiceRunning: async () => true })
   const first = makeConn({ infoError: new FakeError('timeout') })

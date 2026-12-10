@@ -298,9 +298,13 @@ export function createReconnectController(deps: ControllerDeps): ReconnectContro
       const conn = a.conn
       const probe = () => conn.hostInfo().then(() => undefined, error => drop(a, error))
       if (away >= REDIAL_AFTER_AWAY_MS) {
-        void serviceRunning().then(running => {
+        void serviceRunning().then(async running => {
           if (!active(a)) return
-          if (running) return probe()
+          if (running) {
+            // Sessions may have started or ended while away: a surviving connection needs a fresh list.
+            await probe()
+            return refreshSessions()
+          }
           a.done = true
           conn.close()
           failures = 0
