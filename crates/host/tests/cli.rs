@@ -209,8 +209,129 @@ fn init_args(dir: &std::path::Path) -> Command {
         .arg("--signer-file")
         .arg(dir.join("signer"))
         .arg("--registry-file")
-        .arg(dir.join("registry"));
+        .arg(dir.join("registry"))
+        .arg("--mint-key-file")
+        .arg(dir.join("mint-key"));
     cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn init_without_a_mint_key_file_is_still_a_valid_invocation() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.path().join("signer"), b"trust").unwrap();
+    // The three flags `init` took before: it parses, and refuses on the existing file (not on
+    // a missing argument), creating nothing.
+    let out = Command::new(env!("CARGO_BIN_EXE_gentle-remote"))
+        .arg("init")
+        .arg("--identity-file")
+        .arg(dir.path().join("identity"))
+        .arg("--signer-file")
+        .arg(dir.path().join("signer"))
+        .arg("--registry-file")
+        .arg(dir.path().join("registry"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "refusing to overwrite existing file: {}\n",
+            dir.path().join("signer").display()
+        )
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+fn mint_key_args(dir: &std::path::Path, extra: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gentle-remote"));
+    cmd.arg("mint-key")
+        .arg("--mint-key-file")
+        .arg(dir.join("mint-key"))
+        .args(extra);
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn mint_key_creates_the_credential_and_prints_the_enrol_line() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let identity = dir.path().join("identity");
+    let keys = gentle_remote_host_identity::HostIdentityStore::new(&identity)
+        .create()
+        .unwrap();
+    let host = gentle_remote_relay::HostIdentity::from_keys(keys)
+        .relay_host_id()
+        .to_owned();
+    let out = mint_key_args(dir.path(), &["--identity-file", identity.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with(&format!(
+            "Mint credential created: {}\nRelay host ID: {host}\n",
+            dir.path().join("mint-key").display()
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&format!(" --sub <SUB> --prof <PROF> --host-id={host}\n")));
+    // A second run refuses and changes nothing.
+    let before = fs::read(dir.path().join("mint-key")).unwrap();
+    let again = mint_key_args(dir.path(), &["--identity-file", identity.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    assert!(again.stdout.is_empty());
+    assert_eq!(fs::read(dir.path().join("mint-key")).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn mint_key_option_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    // --rotate and --activate exclude each other.
+    let out = mint_key_args(dir.path(), &["--rotate", "--activate"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    // --activate reads no identity, so naming one is an error, not silently ignored.
+    let out = mint_key_args(dir.path(), &["--activate", "--identity-file", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("cannot be used with")
+    );
+    // Without --activate the identity file is required.
+    let out = mint_key_args(dir.path(), &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("--identity-file <IDENTITY_FILE>")
+    );
+    // --activate needs none, and fails on its own terms when nothing is pending.
+    let out = mint_key_args(dir.path(), &["--activate"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "no pending rotation: {} does not exist\n",
+            dir.path().join("mint-key.new").display()
+        )
+    );
 }
 
 #[cfg(unix)]
