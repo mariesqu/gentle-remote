@@ -12,6 +12,8 @@ VPS_PUBLIC_IPS=""
 DNS_PROXIED=false
 # Generate once using openssl rand -hex 32; leave out of Git.
 ORCA_RELAY_ASSIGNMENT_SIGNING_KEY=
+# Set true to publish the signed mint route (see the README, "Enable minting"); off by default.
+ISSUER_MINT_ENABLED=false
 # Placeholder for direct Compose checks; deploy.sh manages actual image tags.
 BUILD_TAG=local
 # Placeholder for Compose config; deploy.sh provides the staged issuer build context.
