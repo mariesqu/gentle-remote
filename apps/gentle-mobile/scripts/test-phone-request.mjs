@@ -53,6 +53,14 @@ for (const vector of v.negative_decisions) {
   })
 }
 
+test('an answer built directly must name a displayed option: a non-negative integer index', () => {
+  const ask = { requestId: 'r', kind: 'ask_user', tool: null, title: 't', message: 'm', options: ['a', 'b'] }
+  assert.doesNotThrow(() => decisionFits({ kind: 'answer', index: 1 }, ask))
+  for (const index of [-1, 0.5, Number.NaN, 2]) {
+    assert.throws(() => decisionFits({ kind: 'answer', index }, ask), { message: 'BadDecision' })
+  }
+})
+
 for (const vector of v.negative_digests) {
   test(`negative digest: ${vector.name}`, () => {
     assert.notEqual(bytesToHex(approvalDigest(content(vector.content))), vector.digest)

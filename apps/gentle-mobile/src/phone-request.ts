@@ -158,7 +158,7 @@ export function parseDecision(wire: string): Decision {
 export function decisionFits(d: Decision, c: ApprovalContent): void {
   const ok = c.kind === 'tool'
     ? d.kind === 'allow_once' || d.kind === 'deny'
-    : d.kind === 'answer' && d.index < c.options.length
+    : d.kind === 'answer' && Number.isSafeInteger(d.index) && d.index >= 0 && d.index < c.options.length
   if (!ok) throw new RequestError('BadDecision')
 }
 
