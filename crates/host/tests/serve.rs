@@ -2001,7 +2001,13 @@ impl Prompts for FakePrompts {
         })
     }
 
-    fn start(&self, session_id: &str, _action_id: &str, text: &str) -> Pending<'static, Sent> {
+    fn start(
+        &self,
+        session_id: &str,
+        _action_id: &str,
+        text: &str,
+        _signed_at: u64,
+    ) -> Pending<'static, Sent> {
         if let Some(class) = *self.refuse.lock().unwrap() {
             return Box::pin(std::future::ready(Sent::Refused(class)));
         }
@@ -2391,6 +2397,7 @@ async fn the_real_source_writes_the_prompt_to_the_sessions_feed_inbox() {
         "Run the tests.",
         "idem-prompt-000001",
     );
+    let expires = request["params"]["expires"].as_u64().unwrap();
     assert_eq!(conn.call(request).await, accepted());
     let files: Vec<_> = std::fs::read_dir(&inbox)
         .unwrap()
@@ -2402,6 +2409,12 @@ async fn the_real_source_writes_the_prompt_to_the_sessions_feed_inbox() {
     assert_eq!(action["kind"], "send_prompt");
     assert_eq!(action["sessionId"], "live-1");
     assert_eq!(action["args"], json!({"text":"Run the tests."}));
+    // Stamped with the signed time (expiry minus the 60 s window), not the write time, so a
+    // replay after a restart is as old as the request really is.
+    assert_eq!(
+        action["createdAt"],
+        gentle_remote_shell_client::inbox::iso_utc((expires - 60) * 1000)
+    );
     drop(bridge);
 }
 
