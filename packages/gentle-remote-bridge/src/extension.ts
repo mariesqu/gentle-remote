@@ -1,13 +1,18 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Approvals } from "./approvals.ts";
+import { errorFrame } from "./protocol.ts";
 import { BridgeServer, type BridgeServerOptions, type SessionState } from "./server.ts";
 import { clip, safeText } from "./redact.ts";
 import { BridgeStartError, ensureSocketDir, sessionSocketName, sweepStaleSockets } from "./socket-path.ts";
+import { TrustStore } from "./trust.ts";
 
-// gentle-remote-bridge, EPIC-1 M1: a read-only, ordered event stream for one Gentle Shell
-// session. It never accepts a command that changes the session (M2 is gated, see
-// spikes/README.md) and exposes only the explicit DTOs below, never raw Pi events.
+// gentle-remote-bridge: an ordered event stream for one Gentle Shell session, read-only except for
+// signed approvals (T41): with GENTLE_REMOTE_REGISTRY_FILE and GENTLE_REMOTE_IDENTITY_FILE set, pending
+// tool and ask_user decisions are offered to a phone and a signed answer, verified here against the
+// signed registry, resolves them. `prompt`, `steer` and `abort` stay refused. It exposes only the
+// explicit DTOs below, never raw Pi events.
 
 export interface BridgeOptions {
 	env?: NodeJS.ProcessEnv;
@@ -31,7 +36,7 @@ const textOf = (content: unknown): string => typeof content === "string"
 /** Same rule as Gentle Shell's resolveGentlePiAgentHome (lib/agent-home.ts), kept local so the package has no upstream import. */
 export const resolveAgentDir = (env: NodeJS.ProcessEnv): string => env.GENTLE_PI_AGENT_HOME || env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 
-interface Live { server: BridgeServer; sessionId: string; sockPath: string }
+interface Live { server: BridgeServer; sessionId: string; sockPath: string; approvals?: Approvals }
 
 export function createBridgeExtension(options: BridgeOptions = {}) {
 	return (pi: ExtensionAPI): void => {
@@ -52,6 +57,17 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 		};
 		let live: Live | undefined;
 		let generation = 0;
+		// One store per process, so its lineage pin outlives a replaced session.
+		let trust: { key: string; store: TrustStore } | undefined;
+		const trustStore = (): TrustStore | undefined => {
+			const registryFile = env.GENTLE_REMOTE_REGISTRY_FILE;
+			const identityFile = env.GENTLE_REMOTE_IDENTITY_FILE;
+			if (!registryFile || !identityFile) return undefined;
+			const key = `${registryFile}\0${identityFile}`;
+			if (trust?.key !== key) trust = { key, store: new TrustStore({ registryFile, identityFile }) };
+			return trust.store;
+		};
+		const report = (message: string): void => { if (options.onError) options.onError(message); else console.error(message); };
 
 		const surface = (ctx: ExtensionContext | undefined, error: unknown): void => {
 			const detail = error instanceof BridgeStartError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : "unknown error";
@@ -64,6 +80,7 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 			const session = live;
 			live = undefined;
 			if (!session) return;
+			session.approvals?.detach();
 			session.server.close(final ? { kind: "session", data: final } : undefined);
 			options.onLifecycle?.({ kind: "close", epoch: session.server.epoch, sessionId: session.sessionId, sockPath: session.sockPath });
 		};
@@ -79,15 +96,22 @@ export function createBridgeExtension(options: BridgeOptions = {}) {
 				// Inside the try: a path that cannot be made safely (no per-user temp dir) is a surfaced start failure.
 				const socketDirPath = ensureSocketDir(agentDir, env);
 				const sockPath = join(socketDirPath, sessionSocketName(sessionId));
+				const store = trustStore();
+				let approvals: Approvals | undefined;
 				const serverOptions: BridgeServerOptions = {
 					sockPath, sessionId,
+					...(store ? { permissions: (command) => approvals?.respond(command) ?? errorFrame({ id: typeof command.id === "string" ? command.id : undefined, code: "read_only", message: "approvals are not ready" }) } : {}),
 					ringMaxBytes: options.ringMaxBytes, maxBufferedBytes: options.maxBufferedBytes, clock: options.clock,
 					state: sessionState,
 					onError: (error) => surface(ctx, error),
 				};
 				const server = await BridgeServer.open(serverOptions);
 				if (mine !== generation) { server.close(); return; } // shut down while binding
-				live = { server, sessionId, sockPath };
+				if (store) {
+					approvals = new Approvals({ sessionId, epoch: server.epoch, emit: (kind, data) => server.emit(kind, data), trust: store, clock: options.clock, onError: report });
+					approvals.attach();
+				}
+				live = { server, sessionId, sockPath, approvals };
 				// Leftovers of killed sessions, only after our own socket is bound (so the sweep never holds our own
 				// path's lock while we start) and never our own path. Launched before the steps below so that one
 				// throwing does not skip it. Best effort in the background; only a count is logged.
