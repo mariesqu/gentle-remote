@@ -231,7 +231,9 @@ pub fn verify(message: &[u8], spki: &[u8], sig_der: &[u8]) -> Result<(), VerifyE
         .map_err(|_| VerifyError::BadSignature)
 }
 
-/// Parses an SPKI DER key (used by tests and vector tooling).
+/// Parses an SPKI DER public key. This is the production key parser: [`verify`] calls it, and
+/// it enforces the one canonical SPKI (91-byte uncompressed `prime256v1`) by re-encoding the
+/// parsed key and refusing any input that differs, such as a compressed point or trailing bytes.
 pub fn parse_key(spki: &[u8]) -> Result<VerifyingKey, VerifyError> {
     let bad = VerifyError::BadKey;
     let public = PublicKey::from_public_key_der(spki).map_err(|_| bad.clone())?;

@@ -376,3 +376,37 @@ fn a_signature_under_another_domain_does_not_verify() {
         Err(VerifyError::BadSignature)
     );
 }
+
+#[test]
+fn a_non_minimal_der_signature_or_a_compressed_spki_is_refused() {
+    let k = sk();
+    let key = spki(&k);
+    let msg = b"a message";
+    let sig: Signature = k.sign(msg);
+    let sig = sig.normalize_s();
+    let der = sig.to_der().as_bytes().to_vec();
+    assert_eq!(verify(msg, &key, &der), Ok(()));
+
+    // Long-form length: `30 81 LL ...` instead of `30 LL ...`.
+    let mut long_form = vec![0x30, 0x81, der[1]];
+    long_form.extend_from_slice(&der[2..]);
+    assert_eq!(verify(msg, &key, &long_form), Err(VerifyError::BadEncoding));
+
+    // An extra leading zero on r: `02 LL r` becomes `02 LL+1 00 r`, the sequence grows by one.
+    let r_len = der[3] as usize;
+    let mut padded = vec![0x30, der[1] + 1, 0x02, der[3] + 1, 0x00];
+    padded.extend_from_slice(&der[4..4 + r_len]);
+    padded.extend_from_slice(&der[4 + r_len..]);
+    assert_eq!(verify(msg, &key, &padded), Err(VerifyError::BadEncoding));
+
+    // A well-formed SPKI whose point is compressed.
+    let mut compressed = key[..26].to_vec();
+    compressed[0] = 0x30;
+    compressed[1] = 0x39;
+    compressed[25] = 0x00;
+    compressed[24] = 0x22;
+    compressed.extend_from_slice(k.verifying_key().to_sec1_point(true).as_bytes());
+    assert_eq!(compressed.len(), 59);
+    assert_eq!(parse_key(&compressed), Err(VerifyError::BadKey));
+    assert_eq!(verify(msg, &compressed, &der), Err(VerifyError::BadKey));
+}
