@@ -238,9 +238,12 @@ trap 'if $switch_started; then echo "Switch started; if it did not pass, run rol
     git ls-files -z --cached --others --exclude-standard -- Cargo.toml Cargo.lock crates
     printf '%s\0' deploy/relay-docker/{compose.yaml,compose.mint.yaml,deploy.sh,*Dockerfile,*Dockerfile.dockerignore,issuer-entrypoint.sh}
 } | sort -zu | tar -cf - --no-recursion --null -T -) | tar -xf - -C "$context"
+# The mint switch selects which Compose files make the release, so it is part of its identity: flipping
+# it with identical files must switch releases (and snapshots). Only `true` is mixed in, so a release
+# with minting off keeps the identity it had before the switch existed.
 digest=$(cd "$context";
     [[ -z $(find . ! -type d ! -type f -print -quit) ]] || fail 'Build inputs must be regular files'
-    find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
+    { find . -type f -print0 | sort -z | xargs -0 sha256sum; if [[ $mint_enabled == true ]]; then echo 'ISSUER_MINT_ENABLED=true'; fi; } | sha256sum)
 export BUILD_TAG=${digest%% *}
 if [[ $BUILD_TAG == "$current" ]]; then
     verify && exposure || exit 1
