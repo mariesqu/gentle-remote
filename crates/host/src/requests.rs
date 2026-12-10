@@ -1326,7 +1326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_duplicate_while_the_first_is_in_flight_is_a_conflict_then_a_replay() {
+    async fn a_duplicate_while_the_first_is_in_flight_is_pending_then_a_replay() {
         let (requests, fake, _) = rig();
         let params = Req::new("idem-prompt-000001").params();
         fake.hang.store(true, Ordering::SeqCst);
