@@ -10,10 +10,13 @@ use std::{
 use clap::{Parser, Subcommand};
 use gentle_remote_attestation::{ExpectedApp, HttpRevocationSource, SystemClock, Verifier};
 use gentle_remote_host::{
+    approvals::{Approvals, BridgeApprovals},
     issue_offer,
     mint_key::{self, Mode},
     pair_session::PairSession,
-    pair_transport, revoke,
+    pair_transport,
+    requests::{BridgePrompts, Prompts},
+    revoke,
     serve::Serve,
     serve_run::{self, FileTokens, RelayLink},
     sessions::{BridgeSessions, NoAgentDir, SessionSource, tilde},
@@ -92,6 +95,10 @@ enum Command {
         /// $HOME/.pi/agent.
         #[arg(long)]
         agent_dir: Option<PathBuf>,
+        /// Let a paired phone send signed replies (`session.prompt`) and approvals
+        /// (`permission.respond`) to the sessions of the agent directory. Needs an agent directory.
+        #[arg(long)]
+        allow_phone_input: bool,
     },
     /// Remove a paired phone with one signed registry change, or list the paired phones with
     /// --list. Select a phone by fingerprint prefix (8 or more hex characters) or exact label.
@@ -264,18 +271,39 @@ fn pump(
     report(out);
 }
 
+const PHONE_INPUT_LINE: &str = "Phone input allowed: approvals and replies (signed, fingerprint)";
+
+type PhoneInput = (Arc<dyn Prompts>, Arc<dyn Approvals>);
+
+/// The signed prompt and approval sources when `--allow-phone-input` is given; both live in the
+/// agent directory, so it is required.
+fn phone_input(allow: bool, agent_dir: Option<&Path>) -> Result<Option<PhoneInput>, String> {
+    if !allow {
+        return Ok(None);
+    }
+    let dir = agent_dir
+        .ok_or("--allow-phone-input needs an agent directory; pass --agent-dir")?
+        .to_path_buf();
+    Ok(Some((
+        Arc::new(BridgePrompts::new(dir.clone())),
+        Arc::new(BridgeApprovals::new(dir)),
+    )))
+}
+
 async fn run_serve(
     identity_file: PathBuf,
     registry_file: PathBuf,
     relay_origin: String,
     relay_token_file: PathBuf,
     agent_dir: Option<PathBuf>,
+    allow_phone_input: bool,
     stop: &CancellationToken,
 ) -> Result<(), String> {
     check_origin(&relay_origin)?;
     // Without an agent directory serve still runs: the phone's list is just unavailable.
     let agent_dir =
         agent_dir.or_else(|| default_agent_dir(|name| std::env::var_os(name).map(PathBuf::from)));
+    let phone_input = phone_input(allow_phone_input, agent_dir.as_deref())?;
     let (sessions, feeds, session_line): (Arc<dyn SessionSource>, Arc<dyn SessionFeeds>, String) =
         match agent_dir {
             Some(agent_dir) => {
@@ -301,10 +329,23 @@ async fn run_serve(
         .map_err(|_| "could not load host identity")?;
     let host = Arc::new(HostIdentity::from_keys(identity));
     let (lines, writer) = Lines::start();
-    let serve = Serve::open_full(registry_file, host.clone(), sessions, feeds, {
+    let events = {
         let lines = lines.clone();
-        move |event| lines.print(event.line())
-    })?;
+        move |event: gentle_remote_host::serve::Event| lines.print(event.line())
+    };
+    let allowed = phone_input.is_some();
+    let serve = match phone_input {
+        Some((prompts, approvals)) => Serve::open_signed(
+            registry_file,
+            host.clone(),
+            sessions,
+            feeds,
+            prompts,
+            Some(approvals),
+            events,
+        )?,
+        None => Serve::open_full(registry_file, host.clone(), sessions, feeds, events)?,
+    };
     let (counter, digest) = serve
         .head_summary()
         .ok_or("could not verify approved device registry")?;
@@ -314,6 +355,9 @@ async fn run_serve(
         &hex::encode(digest)[..12]
     ));
     lines.print(session_line);
+    if allowed {
+        lines.print(PHONE_INPUT_LINE);
+    }
     let status = {
         let lines = lines.clone();
         move |line: &str| lines.print(line)
@@ -411,6 +455,7 @@ async fn run(
             relay_origin,
             relay_token_file,
             agent_dir,
+            allow_phone_input,
         } => {
             // A signal stops the loop and waits for it, then the command exits 0.
             past_commit_point.set(true);
@@ -420,6 +465,7 @@ async fn run(
                 relay_origin,
                 relay_token_file,
                 agent_dir,
+                allow_phone_input,
                 stop,
             )
             .await;
