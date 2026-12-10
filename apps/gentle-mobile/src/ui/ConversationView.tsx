@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import { Animated, Pressable, ScrollView, Text, View, type ScrollViewInstance } from 'react-native'
-import { followOnLines, followOnScroll, unseen, type FeedState, type Follow } from './feed'
-import { parseBlocks, parseInline, toItems, type Item, type Segment } from './conversation'
+import { followOnLines, unseen, type FeedState, type Follow } from './feed'
+import { PREVIEW_LINES, followOnScrollEvent, parseBlocks, parseInline, toItems, type Item, type Segment } from './conversation'
 import { MONO } from './parts'
 import { radius, space, toneColors, type Palette, type Tone } from './theme'
 
@@ -57,6 +57,20 @@ function ToolCard({ p, item }: { p: Palette; item: Extract<Item, { kind: 'tool' 
   )
 }
 
+function Result({ p, item }: { p: Palette; item: Extract<Item, { kind: 'result' }> }) {
+  const [all, setAll] = useState(false)
+  return (
+    <View style={{ alignSelf: 'flex-start', maxWidth: '94%', backgroundColor: p.surf2, borderRadius: 14, padding: space.md, gap: space.xs }}>
+      <Text selectable numberOfLines={all ? undefined : PREVIEW_LINES} style={{ color: p.muted, fontFamily: MONO, fontSize: 12 }}>{item.text}</Text>
+      {item.long && (
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: all }} onPress={() => setAll(a => !a)} hitSlop={8}>
+          <Text style={{ color: p.accent, fontSize: 12.5, fontWeight: '600' }}>{all ? 'Show less' : 'Show all'}</Text>
+        </Pressable>
+      )}
+    </View>
+  )
+}
+
 const ItemView = memo(function ItemView({ p, item }: { p: Palette; item: Item }) {
   switch (item.kind) {
     case 'user': return (
@@ -69,11 +83,7 @@ const ItemView = memo(function ItemView({ p, item }: { p: Palette; item: Item })
         <Rich p={p} text={item.text} />
       </View>
     )
-    case 'result': return (
-      <View style={{ alignSelf: 'flex-start', maxWidth: '94%', backgroundColor: p.surf2, borderRadius: 14, padding: space.md }}>
-        <Text selectable numberOfLines={6} style={{ color: p.muted, fontFamily: MONO, fontSize: 12 }}>{item.text}</Text>
-      </View>
-    )
+    case 'result': return <Result p={p} item={item} />
     case 'tool': return <ToolCard p={p} item={item} />
     case 'note': return <Text style={{ color: p.muted, fontSize: 12.5, textAlign: 'center' }}>{item.text}</Text>
   }
@@ -104,6 +114,8 @@ export function Conversation({ p, feed, ready }: { p: Palette; feed: FeedState; 
   const [follow, setFollow] = useState<Follow>({ following: true, seen: 0 })
   const followRef = useRef(follow)
   followRef.current = follow
+  // True only while the reader's finger (or its fling) moves the list, never for the animated jump to the newest line.
+  const byUser = useRef(false)
   useEffect(() => setFollow(f => followOnLines(f, feed.nextId)), [feed.nextId])
 
   const items = toItems(feed.lines)
@@ -119,8 +131,13 @@ export function Conversation({ p, feed, ready }: { p: Palette; feed: FeedState; 
       <ScrollView ref={scroller} scrollEventThrottle={32}
         contentContainerStyle={{ padding: space.lg, gap: space.md, flexGrow: 1, justifyContent: 'flex-end' }}
         onContentSizeChange={() => { if (followRef.current.following) scroller.current?.scrollToEnd({ animated: true }) }}
-        onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) =>
-          setFollow(f => followOnScroll(f, contentOffset.y + layoutMeasurement.height >= contentSize.height - 24, feed.nextId))}>
+        onScrollBeginDrag={() => { byUser.current = true }}
+        onScrollEndDrag={({ nativeEvent }) => { if (Math.abs(nativeEvent.velocity?.y ?? 0) < 0.05) byUser.current = false }}
+        onMomentumScrollEnd={() => { byUser.current = false }}
+        onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+          const atBottom = contentOffset.y + layoutMeasurement.height >= contentSize.height - 24
+          setFollow(f => followOnScrollEvent(f, { atBottom, byUser: byUser.current }, feed.nextId))
+        }}>
         {feed.dropped && <Text style={{ color: p.muted, fontSize: 12.5, textAlign: 'center' }}>Earlier lines are not shown.</Text>}
         {items.map(item => <ItemView key={item.id} p={p} item={item} />)}
         {items.length === 0 && ready && feed.status === 'live' && (
