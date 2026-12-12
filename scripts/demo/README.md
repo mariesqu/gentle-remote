@@ -35,7 +35,9 @@ Scripts to record the Gentle Remote demo: a paired Android phone opens a live Ge
 5. Edit (optional):
    - `bash scripts/demo/video/make-sheets.sh` draws the four fingerprint frames.
    - `video/build-video.sh <phone.mp4> <b1_start> <b1_end> <b2_start> <b2_end>` swaps the two black fingerprint segments for the drawn frames.
-   - `video/build-fast.sh` and `video/build-split.sh` make a short cut and a phone-plus-Mac side-by-side cut. They expect `base.mp4` / `base3.mp4` (phone) and `mac3.mp4` (Mac window, constant 30 fps) in `video/out/`; convert the recordings with ffmpeg first.
+   - `video/build-fast.sh` and `video/build-split.sh` make a short cut and a phone-plus-Mac side-by-side cut. Run `make-sheets.sh` and `build-video.sh` first, then put these inputs in `video/out/` (convert recordings with ffmpeg to constant 30 fps):
+     - `build-fast.sh`: `base.mp4` (phone take), `bots.mp4` (a separate short phone recording of the Bots tab), `before1.png` and `before2.png` (written by `build-video.sh`), and the four sheet PNGs from `make-sheets.sh`.
+     - `build-split.sh`: `base3.mp4` (phone take), `mac3.mp4` (Mac window) and the four sheet PNGs.
 
 The segment times inside `build-fast.sh` and `build-split.sh`, and the four times you pass to `build-video.sh`, fit one recorded take. Re-time them for every new recording.
 
