@@ -1,6 +1,6 @@
 
 ### 0. search list BEFORE
-    "/Users/mariesqu/Library/Keychains/login.keychain-db"
+    "$HOME/Library/Keychains/login.keychain-db"
 
 ### 1. scratch keychain + certificate A (self-signed code signing, key usable by codesign)
 1 identity imported.
@@ -12,10 +12,10 @@ A sha1:
 sha1 Fingerprint=F2:35:3C:0A:72:8B:36:F8:00:F8:0A:30:9F:BF:37:B3:09:DD:C7:6A
 
 ### 2. build (id 1), sign with A, create the registry item bound to A's requirement
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin2/gr-a: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin2/gr-a: replacing existing signature
 Identifier=com.gentle-remote.host CDHash=36ecfa39675aab435591d40ffff77f287ad11894 TeamIdentifier=not set 
 designated => identifier "com.gentle-remote.host" and certificate leaf = H"f2353c0a728b36f800f80a309fbf37b309ddc76a"
-created item service=gentle-remote-registry-hmac account=selfsigned fingerprint=86db719d trusted=/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin2/gr-a
+created item service=gentle-remote-registry-hmac account=selfsigned fingerprint=86db719d trusted=<repo>/spikes/04-bridge/keychain/scratch/bin2/gr-a
 [exit 0]
 
 ### 2b. ACL recorded (no secret decrypted)
@@ -37,14 +37,14 @@ read ok len=32 fingerprint=86db719d
 [exit 0]
 
 ### 3b. (1b) REBUILD (id 2, new cdhash) re-signed with A at the same path
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin2/gr-a: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin2/gr-a: replacing existing signature
 Identifier=com.gentle-remote.host CDHash=256c6dc62973ddcb3c45f79a2deec1f0d7ea1c5d TeamIdentifier=not set 
 build-id=2
 read ok len=32 fingerprint=86db719d
 [exit 0]
 
 ### 3c. (1c) rebuild of UNCHANGED source (touch), re-signed with A, at the same path
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin2/gr-a: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin2/gr-a: replacing existing signature
 Identifier=com.gentle-remote.host CDHash=16f0060afb3cc556008516ee2c0fb3ed112adc18 TeamIdentifier=not set 
 read ok len=32 fingerprint=86db719d
 [exit 0]
@@ -55,7 +55,7 @@ read ok len=32 fingerprint=86db719d
 
 ### 4. (2) certificate B, impostor with the SAME identifier
 1 identity imported.
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin2/imp-b: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin2/imp-b: replacing existing signature
 Identifier=com.gentle-remote.host CDHash=cee9c8cb56158fdd068c4d53b75c27f62cea380f TeamIdentifier=not set 
 designated => identifier "com.gentle-remote.host" and certificate leaf = H"9957b01d0589c256dc0a35ba2f1ea001868ae307"
 ERROR SecKeychainFindGenericPassword: OSStatus -25293 (errSecAuthFailed)
@@ -70,7 +70,7 @@ read ok len=32 fingerprint=86db719d
 [exit 0]
 
 ### 5. (3) ad-hoc impostor with the same identifier
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin2/imp-adhoc: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin2/imp-adhoc: replacing existing signature
 Identifier=com.gentle-remote.host CDHash=2b6982e39afd1d08e6c11ee7e10a389aa42e1e03 Signature=adhoc TeamIdentifier=not set 
 ERROR SecKeychainFindGenericPassword: OSStatus -25293 (errSecAuthFailed)
 [exit 1]
@@ -80,7 +80,7 @@ ERROR SecKeychainFindGenericPassword: OSStatus -25293 (errSecAuthFailed)
 [exit 1]
 
 ### 6. (4) residual risk: attacker uses A's PRIVATE KEY (A's key ACL: codesign trusted + apple-tool partition, as set by setup)
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin2/imp-viaA: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin2/imp-viaA: replacing existing signature
 [exit 0]
 Identifier=com.gentle-remote.host CDHash=cd929bae921a77607056120a4c803ad909555c79 TeamIdentifier=not set 
 read ok len=32 fingerprint=86db719d
@@ -97,7 +97,7 @@ cms output bytes: 0
 ### 7. restrictive key ACL: certificate C imported WITHOUT -T codesign and without the apple-tool partition
 1 identity imported.
   3) BBE873826265F3AF20B00CFE212D4BF74E0585B7 "gr-local-C" (CSSMERR_TP_NOT_TRUSTED)
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin2/imp-viaC: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin2/imp-viaC: replacing existing signature
 [exit 124]
 
 ### 7b. security cms with C
@@ -123,5 +123,5 @@ gr-local-C.p12
 msg-c.cms
 msg.cms
 msg.txt
-    "/Users/mariesqu/Library/Keychains/login.keychain-db"
+    "$HOME/Library/Keychains/login.keychain-db"
 search list unchanged

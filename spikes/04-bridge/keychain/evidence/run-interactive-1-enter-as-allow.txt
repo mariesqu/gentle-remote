@@ -1,6 +1,6 @@
 
 ### 0. search list BEFORE
-    "/Users/mariesqu/Library/Keychains/login.keychain-db"
+    "$HOME/Library/Keychains/login.keychain-db"
 
 ### 1. scratch keychains + cert A
 A sha1:
@@ -14,9 +14,9 @@ Policy: Code Signing
   Matching identities
 
 ### 2. build and sign the registry binary with A, create the registry item
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/gr-a: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/interactive/gr-a: replacing existing signature
 designated => identifier "com.gentle-remote.host" and certificate leaf = H"1e7720a331bd1b1e0ecced4265683db558f3c22e"
-created item service=gentle-remote-registry-hmac account=interactive fingerprint=3d8ac96f trusted=/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/gr-a
+created item service=gentle-remote-registry-hmac account=interactive fingerprint=3d8ac96f trusted=<repo>/spikes/04-bridge/keychain/scratch/interactive/gr-a
 [exit 0 after 0s]
 read ok len=32 fingerprint=3d8ac96f
 [exit 0 after 0s]
@@ -88,7 +88,7 @@ OBSERVED P4 (no banner): codesign exit=0 after 0s => SILENT: Always Allow made l
 ##  If it asks for a password, type: <scratch-password-redacted>
 ##  (waiting up to 90 s)
 ################################################################
-...2487 bytes written to /Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/p5b.p12
+...2487 bytes written to <repo>/spikes/04-bridge/keychain/scratch/interactive/p5b.p12
 [exit 0 after 0s]
 OBSERVED P5b (clicked Deny): security export exit=0 after 0s; EXPORT FILE WRITTEN
 
@@ -109,4 +109,4 @@ OBSERVED P3 (clicked Always Allow): codesign exit=0 after 0s
 OBSERVED P4 (no banner): codesign exit=0 after 0s => SILENT: Always Allow made later signing prompt-free; the impostor then reads the registry key: exit=0
 OBSERVED P5a (clicked Deny): security find-generic-password exit=0 after 37s; SECRET PRINTED (84 bytes)
 OBSERVED P5b (clicked Deny): security export exit=0 after 0s; EXPORT FILE WRITTEN
-Transcript: /Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/evidence/run-interactive.txt
+Transcript: <repo>/spikes/04-bridge/keychain/evidence/run-interactive.txt

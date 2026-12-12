@@ -1,6 +1,6 @@
 
 ### 0. search list BEFORE
-    "/Users/mariesqu/Library/Keychains/login.keychain-db"
+    "$HOME/Library/Keychains/login.keychain-db"
 
 ### 1. scratch keychains + cert A
 A sha1:
@@ -14,9 +14,9 @@ Policy: Code Signing
   Matching identities
 
 ### 2. build and sign the registry binary with A, create the registry item
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/gr-a: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/interactive/gr-a: replacing existing signature
 designated => identifier "com.gentle-remote.host" and certificate leaf = H"c21195e44e54ebce838a1bd9c2acc3465e130274"
-created item service=gentle-remote-registry-hmac account=interactive fingerprint=47eb79f6 trusted=/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/gr-a
+created item service=gentle-remote-registry-hmac account=interactive fingerprint=47eb79f6 trusted=<repo>/spikes/04-bridge/keychain/scratch/interactive/gr-a
 [exit 0 after 0s]
 read ok len=32 fingerprint=47eb79f6
 [exit 0 after 0s]
@@ -31,7 +31,7 @@ Setup done. The keychain password for this scratch run is: <scratch-password-red
 ##  If it asks for a password, type: <scratch-password-redacted>
 ##  (waiting up to 90 s)
 ################################################################
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/imp-p1: errSecInternalComponent
+<repo>/spikes/04-bridge/keychain/scratch/interactive/imp-p1: errSecInternalComponent
 [exit 1 after 2s]
 (impostor not signed with A)
 OBSERVED P1 (clicked Deny): codesign exit=1 after 2s (0 = signed without or despite Deny; 124 = no dialog answered within 90s; other = refused)
@@ -44,14 +44,14 @@ OBSERVED P1 (clicked Deny): codesign exit=1 after 2s (0 = signed without or desp
 ##  If it asks for a password, type: <scratch-password-redacted>
 ##  (waiting up to 90 s)
 ################################################################
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/imp-p2: errSecInternalComponent
+<repo>/spikes/04-bridge/keychain/scratch/interactive/imp-p2: errSecInternalComponent
 [exit 1 after 1s]
 [exit 124 after 0s]
 OBSERVED P2 (clicked Allow once): codesign exit=1 after 1s; the signed impostor then reads the registry key: exit=124 (0 = yes, silently)
 
 ### P2b: does 'Allow' once persist? sign another impostor with NO banner (a dialog may appear: then it did not persist)
 >>> If a Keychain dialog appears now, click 'Deny' (this is a probe; waiting up to 20 s)
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/imp-p2b: errSecInternalComponent
+<repo>/spikes/04-bridge/keychain/scratch/interactive/imp-p2b: errSecInternalComponent
 [exit 1 after 1s]
 OBSERVED P2b (after Allow once, probe; click Deny if a dialog appeared): codesign exit=1 after 1s (0 within ~2s = Allow persisted; 124/other = prompted again)
 
@@ -63,12 +63,12 @@ OBSERVED P2b (after Allow once, probe; click Deny if a dialog appeared): codesig
 ##  If it asks for a password, type: <scratch-password-redacted>
 ##  (waiting up to 90 s)
 ################################################################
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/imp-p3: errSecInternalComponent
+<repo>/spikes/04-bridge/keychain/scratch/interactive/imp-p3: errSecInternalComponent
 [exit 1 after 1s]
 OBSERVED P3 (clicked Always Allow): codesign exit=1 after 1s
 
 ### P4: NO banner. Hands off the keyboard: signing again with A. (waiting up to 20 s; do nothing unless a dialog appears, then click Deny)
-/Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/imp-p4: errSecInternalComponent
+<repo>/spikes/04-bridge/keychain/scratch/interactive/imp-p4: errSecInternalComponent
 [exit 1 after 0s]
 [exit 124 after 0s]
 OBSERVED P4 (no banner): codesign exit=1 after 0s => NOT silent (a dialog or failure occurred); the impostor then reads the registry key: exit=124
@@ -91,7 +91,7 @@ OBSERVED P4 (no banner): codesign exit=1 after 0s => NOT silent (a dialog or fai
 ##  If it asks for a password, type: <scratch-password-redacted>
 ##  (waiting up to 90 s)
 ################################################################
-...2495 bytes written to /Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/interactive/p5b.p12
+...2495 bytes written to <repo>/spikes/04-bridge/keychain/scratch/interactive/p5b.p12
 [exit 0 after 0s]
 OBSERVED P5b (clicked Deny): security export exit=0 after 0s; EXPORT FILE WRITTEN
 
@@ -112,4 +112,4 @@ OBSERVED P3 (clicked Always Allow): codesign exit=1 after 1s
 OBSERVED P4 (no banner): codesign exit=1 after 0s => NOT silent (a dialog or failure occurred); the impostor then reads the registry key: exit=124
 OBSERVED P5a (clicked Deny): security find-generic-password exit=128 after 1s; no secret output ([exit 128 after 1s] )
 OBSERVED P5b (clicked Deny): security export exit=0 after 0s; EXPORT FILE WRITTEN
-Transcript: /Users/mariesqu/GitLab/gentle-remote/spikes/04-bridge/keychain/evidence/run-interactive.txt
+Transcript: <repo>/spikes/04-bridge/keychain/evidence/run-interactive.txt

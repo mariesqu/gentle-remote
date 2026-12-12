@@ -30,6 +30,16 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Orca relay contract (Rust port)
+
+`crates/relay/src/proof.rs` is a Rust port of the host-proof transcript and check from Orca's `@orca-cloud/relay-contract` package (`host-proof-transcript.ts`) and its desktop host check (`relay-host-proof.ts`), at the pinned commit above. Orca is MIT licensed, © 2026 Lovecast Inc.; the full notice is reproduced above.
+
+## Gentle Shell
+
+[Gentle Shell](https://github.com/Gentleman-Programming/gentle-shell) (Gentleman Programming) is the host application Gentle Remote attaches to. [`spikes/04-bridge/gentle-shell-hook.patch`](spikes/04-bridge/gentle-shell-hook.patch) is a spike-only patch that contains Gentle Shell source (a permission-pending hook in `extensions/gentle-ai.ts`); it is not part of any shipped build.
+
+[`integrations/gentle-shell/remote-decision-hook.patch`](integrations/gentle-shell/remote-decision-hook.patch) is a patch against Gentle Shell commit `77e6c485c61e2ae01b6584c7c849dfafabedc9c9` that adds the remote decision hook (it includes `lib/remote-decision-hook.ts`, changes to `extensions/gentle-ai.ts` and the `ask_user` extensions, and tests). It contains and modifies Gentle Shell source, so it is a derivative of Gentle Shell and is covered by Gentle Shell's licence (MIT; see the upstream repository for the terms and copyright holders). It is proposed upstream and not yet part of Gentle Shell; see [integrations/gentle-shell/README.md](integrations/gentle-shell/README.md). [docs/UPSTREAM_AUDIT.md](docs/UPSTREAM_AUDIT.md) records the Gentle Shell root licence as MIT (pinned commit `d351ebc`); see the upstream licence for its current terms and copyright holders.
+
 ## Gentle Mobile dependencies
 
 See the [Gentle Mobile direct dependency licence list](apps/gentle-mobile/README.md#orca-source-and-attribution), including `tweetnacl` (Unlicense), `smol-toml` (BSD-3-Clause) and `typescript` (Apache-2.0).
