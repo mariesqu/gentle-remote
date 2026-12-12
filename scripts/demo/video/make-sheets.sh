@@ -5,12 +5,12 @@
 #
 # Environment (the two lines of text shown under the title; edit to match your recording):
 #   SEND_SUBTITLE     default "Please call the read tool directly…"
-#   APPROVE_SUBTITLE  default "read /etc/protocols"
+#   APPROVE_SUBTITLE  default "read /etc/zshrc" (the file the default ASK in demo-flow.yaml requests)
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${OUT:-$HERE/out}"
 SEND_SUBTITLE="${SEND_SUBTITLE:-Please call the read tool directly…}"
-APPROVE_SUBTITLE="${APPROVE_SUBTITLE:-read /etc/protocols}"
+APPROVE_SUBTITLE="${APPROVE_SUBTITLE:-read /etc/zshrc}"
 mkdir -p "$OUT"
 
 render() { # name title subtitle ring status statusColor check

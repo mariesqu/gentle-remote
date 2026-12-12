@@ -3,7 +3,7 @@
 Production support for the host on native Windows alongside macOS and Linux (owner, L1–L2): a shared-secret handshake on the local channel on all three systems and a named-pipe transport on Windows, decided in [ADR-0018](../../docs/adr/0018-local-channel-handshake.md). W1 (docs only, this PR) is done on branch `docs/adr-0018-local-channel`; nothing is pushed without owner approval. Batches stay under about 400 authored lines each; estimates in lines are rough and only for slicing.
 
 ## Specs
-Quoted verbatim from the owner decisions of 2026-12-05 (L1–L3); never summarised, with no requirement the owner did not ask for.
+From the owner decisions of 2026-12-05 (L1–L3), with no requirement the owner did not ask for. S1 and S2 summarise the owner's words for publication; S3 and S4 quote the owner's choices verbatim.
 - S1 (owner, L1): Gentle Shell runs on Windows, Linux and macOS, so the host keeps the same compatibility and any machine can pair with the phone app.
 - S2 (owner, L2): The solution must not depend on macOS, since the relay can also deploy on Linux; keep it platform-agnostic.
 - S3 (owner, L3, local channel): asked "On Windows, the connection between the Gentle Shell plugin and the host can't use the Mac/Linux check of who is on the other end, and Windows lets any local user read that connection by default. How should the two sides trust each other?", the owner chose "Shared-secret handshake (Recommended)" — "Each session writes a random secret to a file only your user can read, and both sides prove they know it before anything else is sent. Works the same on all three systems; on macOS and Linux the existing OS user check stays as an extra layer. No unsafe code."

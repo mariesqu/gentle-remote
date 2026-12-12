@@ -283,11 +283,11 @@ index 729808310..3b9abd3bf 100644
  }
 diff --git a/lib/remote-decision-hook.ts b/lib/remote-decision-hook.ts
 new file mode 100644
-index 000000000..f50e059e6
+index 000000000..8e4614202
 --- /dev/null
 +++ b/lib/remote-decision-hook.ts
-@@ -0,0 +1,228 @@
-+// Remote decision hook (gentle-remote T40, local branch, never pushed without owner approval).
+@@ -0,0 +1,232 @@
++// Remote decision hook: lets an extension (such as the gentle-remote bridge) answer pending decisions.
 +//
 +// An extension subscribes with onDecisionPending() and is handed every pending Normal-mode
 +// decision that a person is being asked in the terminal: a tool confirmation (allow once or deny)
@@ -394,7 +394,10 @@ index 000000000..f50e059e6
 +	toolName: string;
 +	title: string;
 +	message: string;
-+	/** Modes that decide without asking (Auto, YOLO) pass false: no listener is told. */
++	/**
++	 * Opt-in: only true offers the decision to listeners. Omitted or false keeps it terminal-only;
++	 * modes that decide without asking (Auto, YOLO) never pass true.
++	 */
 +	notifyListeners?: boolean;
 +	/** The tool call's own signal: aborting it closes the pending prompt as cancelled. */
 +	signal?: AbortSignal;
@@ -404,7 +407,7 @@ index 000000000..f50e059e6
 +}
 +
 +export async function awaitToolDecision(options: ToolDecisionOptions): Promise<{ approved: boolean; resolvedBy: "terminal" | "external" | "cancelled" }> {
-+	const observed = options.notifyListeners !== false && hasDecisionListeners();
++	const observed = options.notifyListeners === true && hasDecisionListeners();
 +	if (!observed) {
 +		return { approved: await options.terminal({ dialogArgs: [], claim: () => true }), resolvedBy: "terminal" };
 +	}
@@ -465,8 +468,9 @@ index 000000000..f50e059e6
 +
 +// ---- ask_user lists ----
 +
-+interface AskState { closer: ReturnType<typeof closer>; id: string }
++interface AskState { closer: ReturnType<typeof closer> }
 +const OPEN_ASKS = new Map<string, AskState>();
++/** Bounds lists kept open for listeners; past it the oldest list is closed as cancelled. */
 +const MAX_OPEN_ASKS = 16;
 +
 +export interface AskDecisionSpec {
@@ -480,7 +484,7 @@ index 000000000..f50e059e6
 +/** Tells listeners about an open single-select list; a no-op without listeners. */
 +export function openAskDecision(spec: AskDecisionSpec): void {
 +	if (!hasDecisionListeners()) return;
-+	const state: AskState = { closer: closer(), id: spec.id };
++	const state: AskState = { closer: closer() };
 +	OPEN_ASKS.get(spec.id)?.closer.close("cancelled");
 +	OPEN_ASKS.set(spec.id, state);
 +	while (OPEN_ASKS.size > MAX_OPEN_ASKS) {
@@ -566,7 +570,7 @@ index 751053cdf..83619b4f2 100644
 +});
 diff --git a/tests/remote-decision-hook.test.ts b/tests/remote-decision-hook.test.ts
 new file mode 100644
-index 000000000..6c21562b2
+index 000000000..aa0183762
 --- /dev/null
 +++ b/tests/remote-decision-hook.test.ts
 @@ -0,0 +1,335 @@
@@ -586,7 +590,7 @@ index 000000000..6c21562b2
 +	type AskPendingDecision, type DecisionCloseReason, type PendingDecision, type ToolPendingDecision,
 +} from "../lib/remote-decision-hook.ts";
 +
-+// gentle-remote T40: a pending Normal-mode decision (tool confirmation, ask_user list) is handed to
++// Remote decision hook: a pending Normal-mode decision (tool confirmation, ask_user list) is handed to
 +// subscribed extensions; the first resolver wins, a remote answer only ever allows once.
 +
 +const { confirmCommand } = __testing as {
