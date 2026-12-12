@@ -3,3 +3,7 @@
 *.sqlite-*
 **/keys/
 node_modules
+.DS_Store
+/scripts/demo/video/out/
+/scripts/demo/**/*.mp4
+/scripts/demo/**/*.mov

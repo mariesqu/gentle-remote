@@ -31,7 +31,7 @@ Each implementation row is a separate batch targeting up to about 400 authored l
 | T2 | S1, S7 | Present vendor vs extract with build evidence, update path, attribution and divergence; record the owner decision in ADR-0021. | writer | ~100 | 0.5–1 | T1, owner ADR review | done (this PR) |
 | T3 | S8, S16, S17 | Write reproducible deployment scripts and runbook for pinned unmodified Orca relay and `crates/issuer` on Linux; cover TLS/WSS, canonical origin, JWKS, private issuer key, firewall and rollback. | writer | ~350 | 0.75–1 | EPIC-2 | done (this PR) |
 | T3b | S8, S16, S17 | Docker Compose deployment behind an existing Traefik (owner VPS path) | writer | ~400 | — | T3 | done (Compose render, image builds, rollback and activation verified on the owner's VPS; [L11](#l11)) |
-| T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3b (existing Traefik), otherwise T3 | done (TLS/WSS and no new relay/issuer exposure verified; pre-existing Coolify listener noted in [L11](#l11)) |
+| T4 | S8, S16, S17 | Provision the owner's VPS and provide authorized deployment access; verify public TLS and only documented ingress is exposed. | owner | ~0 | 0.25–0.5 | T3b (existing Traefik), otherwise T3 | done (TLS/WSS and no new relay/issuer exposure verified; no changes to the host's existing services, see [L11](#l11)) |
 | T5 | S1, S7 | Enable USB debugging on the Samsung and authorize the Mac; install and launch the T1 dev client with the owner. | owner | ~0 | 0.25 | T1 | done (physical Samsung; logcat self-check PASS, [L13](#l13)) |
 | T6 | S2, S4, S10, S14 | Add native `gentle-remote pair`: terminal offer v2 QR, expiring single-use invite, real registration and attestation, local approval-key fingerprint/security-level confirmation and passphrase before signing trust; test refusal and cancellation. Acceptance ([L20](#l20)): generate the T34 connection key with the host's live pairing challenge, send its attestation chain with the proof, and confirm the host admits it. | writer | ~400 | 0.75–1 | EPIC-3 exit | host slices 1–3 done ([L21](#l21)); `gentle-remote init` creates the identity, signer and registry for the A22 run; real-device A22 pairing passed 2026-12-08 over the self-hosted relay on Wi-Fi ([L26](#l26)); cellular check deferred to the demo |
 | T7 | S3, S4, S10, S13 | Implement `gentle-remote allow <workspace> [--device <name>]` over the signed per-phone registry schema (T18). Select the sole paired phone automatically; require a unique name when multiple phones are paired. Refuse zero phones, unknown or ambiguous names, and invalid workspaces without changing trust; test isolation and persistence. | writer | ~350 | 0.5–0.75 | T6, T18 | dropped ([L29](#l29): a paired phone sees all live sessions on this Mac, ADR-0024) |
@@ -98,9 +98,9 @@ Completed on 2026-12-06 using T3b's [Docker owner-run table and commands](../../
 
 | Step | Result |
 |---|---|
-| 1. Provision and connect | Done: the agent used owner-authorized SSH to the existing Coolify VPS; DNS was proxied and deployment settings stayed private. |
+| 1. Provision and connect | Done: the agent used owner-authorized SSH to the existing self-hosted Linux VPS; DNS was proxied and deployment settings stayed private. |
 | 2. Deploy and verify | Done: Compose rendered, both images built, and the second activation passed. The operator Mac verified public TLS/WSS and that JWKS was not publicly routed. |
-| 3. Check exposure and recovery | Done: the first install failed closed and rollback stopped the services while retaining volumes. No relay or issuer ports were published and no wildcard listeners were added. The firewall and pre-existing Coolify listener were left unchanged. |
+| 3. Check exposure and recovery | Done: the first install failed closed and rollback stopped the services while retaining volumes. No relay or issuer ports were published and no wildcard listeners were added. The firewall and the host's existing services were left unchanged. |
 
 ### T5 — Enable USB debugging and install the dev client
 
@@ -148,7 +148,7 @@ Completed on 2026-12-06 using the [Samsung owner-run table](../../spikes/06-sams
 | S1, S4, S6–S8, S11–S12, S16–S17 — Permanent code, no debug pairing path | pending | T1–T15, T17–T18, T21–T26 and T32–T34: tested dev-client subset and ADR, real relay/issuer, tested documented CLI, E2EE v2, authenticated local stream real Samsung attestation and active revocation; no fixtures in the production path. |
 
 ## Log
-- L1 (2026-12-05, owner): Relay host: “A Linux VPS I own or will rent”. Android phone: “Samsung Galaxy, Android 14 or later”. App build: “Locally on this Mac, installed over USB (Recommended)”. For attended tests: “if you need me to run a test as human, please explain me what to do, because you said "run T24", I did, but I had zero visibility of what was expected and when accept and when break with crtl+c, thats why I asked you to run it. But I can do it if you share the plan before hand”.
+- L1 (2026-12-05, owner): Relay host: “A Linux VPS I own or will rent”. Android phone: “Samsung Galaxy, Android 14 or later”. App build: “Locally on this Mac, installed over USB (Recommended)”. For attended tests: the owner will run human steps when given the plan beforehand, including what is expected and when to accept or interrupt (Ctrl-C); otherwise the agent runs them.
 
 ### L2
 
@@ -231,13 +231,13 @@ T3b is partly done. The placeholder settings template is checked against the Com
 
 ### L11
 
-T3b/T4 (2026-12-06; S8, S16, S17): the agent ran the deployment over owner-authorized SSH on the owner's VPS, a shared Coolify host (Ubuntu 24.04.5, Docker 29.8.2, Compose 5.6.0). Traefik v3.6 owns 80/443, with `http`/`https` entrypoints and the `letsencrypt` HTTP-01 resolver. DNS goes through the Cloudflare proxy. The private settings file was outside the checkout (directory `0700`, file `0600`), set `DNS_PROXIED=true`, and used a server-generated assignment key that was never displayed.
+T3b/T4 (2026-12-06; S8, S16, S17): the agent ran the deployment over owner-authorized SSH on the owner's VPS, a self-hosted Linux VPS shared with other workloads, where an existing Traefik reverse proxy terminates TLS. DNS goes through a proxying CDN. The private settings file was outside the checkout (directory `0700`, file `0600`), set `DNS_PROXIED=true`, and used a server-generated assignment key that was never displayed.
 
 - **First deploy (`19aa307`):** Compose rendered and both real images built (about 3 min 22 s). The checkout was cloned with `umask 077`; Docker `COPY` preserved entrypoint mode `0600`. The non-root issuer got "Permission denied" and stayed unhealthy; the relay never started. The documented rollback ran once, stopped the services, retained volumes, and printed "PASS: no new wildcard TCP or UDP listeners". PR #54 fixed the mode with `COPY --chmod=0555`; `verify-issuer-image.sh` was GREEN on the VPS as UID 10001 and RED with the old Dockerfile.
 - **Second deploy (`2229451`):** exit 0 in 39 s with cached images. Both containers were healthy and `up --wait` passed. Output included "PASS: public health/readiness and authenticated internal issuer JWKS" and "PASS: no new wildcard TCP or UDP listeners". The first readiness probes received a Cloudflare 526 (invalid origin certificate) while Traefik obtained the Let's Encrypt certificate; they passed within the readiness deadline.
 - **Outside checks (operator Mac):** `/health` returned 200 with `{"ok":true,...}`; `/ready` returned 200 with `{"ok":true}`. `/jwks.json`, `/.well-known/jwks.json` and `/` returned 503 "no available server"; JWKS stayed internal. HTTP redirected to HTTPS with 301. The Cloudflare edge certificate was issued by Let's Encrypt; the Let's Encrypt origin certificate had the owner's relay hostname as its subject and was valid until 2027-03-06. Unauthenticated `POST /v1/assign` returned 401; an unauthenticated WebSocket upgrade to `/v1/host/control` returned 404.
 - **Authenticated WSS verifier: PASS.** A fresh throwaway host key was used and a token minted inside the issuer container was streamed over SSH stdin, never printed. `assign` returned HTTP 200 with `cellUrl` equal to the origin. `connectControl` verified the challenge transcript and received `host-hello-ack`. The scratch verifier and key were deleted.
-- **Exposure:** neither the relay nor the issuer published ports. The host's public listeners were 22, 80, 443 and 6001. Port 6001 was already published by Coolify's realtime service on `0.0.0.0` and `[::]`; Docker bypasses UFW for that published port. This was not caused by the relay deployment. No changes were made to Coolify or the firewall.
+- **Exposure:** neither the relay nor the issuer published ports. The host's pre-existing listeners were not caused by the relay deployment, and no changes were made to the host's existing services or firewall.
 
 ### L12
 
@@ -255,13 +255,13 @@ Slice boundary: T19 exceeded the ~400-authored-line batch target (about 612 line
 
 T5/T20 (2026-12-06; S1, S2, S7, S12): the owner performed the phone steps and the agent ran the Mac commands.
 
-- **Phone:** Samsung SM-A226BR (Galaxy A22 5G), Android 13 (API 33), not the “Samsung Galaxy, Android 14 or later” reported in L1. Security patch: 2023-06-01. Hardware Keystore feature version 4 (Keymaster 4, not KeyMint); no StrongBox.
+- **Phone:** Samsung Galaxy A22 5G, Android 13 (API 33), not the “Samsung Galaxy, Android 14 or later” reported in L1. Hardware Keystore feature version 4 (Keymaster 4, not KeyMint); no StrongBox.
 - **USB:** The Mac initially did not see the phone through the Dell D6000 dock and cable. A direct connection fixed detection. The owner authorized USB debugging with **Always allow** unticked.
 - **T5 — done:** The first dev-client rebuild failed with PKIX errors: this Mac's Zscaler TLS interception made the JDK reject Gradle downloads. The owner turned Zscaler off, and the rebuild succeeded (APK: 63,929,558 bytes). The agent installed it for foreground Android user 0 and launched the dev client through Metro with `adb reverse`. Logcat showed `Gentle Mobile self-check PASS`.
 - **T20 — done:** The first probe install failed with `INSTALL_FAILED_OLDER_SDK` (requires 34, current 33). This branch lowered the probe's min SDK from 34 to 33; target SDK stays 34. API 33 provides everything this probe uses, including Keystore Ed25519 on this phone, `KeyInfo.getSecurityLevel` (API 31) and `KeyStoreException.getNumericErrorCode` (API 33). `run.sh` exited 0, emitted one redacted JSON record and uninstalled the probe:
 
 ```json
-{"model":"SM-A226BR","android":"13","securityPatch":"2023-06-01","strongBoxFeature":false,"hardwareKeystoreVersion":4,"ed25519":{"status":"supported","generated":true,"level":"software","nonExportable":true,"signs":true},"aes256Gcm":{"status":"supported","level":"tee","roundTrip":true},"p256":{"status":"supported","generated":true,"level":"tee","nonExportable":true,"signs":true,"perUseAuth":true,"attestation":{"chainLength":4,"rootSubject":"2.5.4.5=#131066393230303965383533623662303435"}}}
+{"model":"SM-A226BR","android":"13","strongBoxFeature":false,"hardwareKeystoreVersion":4,"ed25519":{"status":"supported","generated":true,"level":"software","nonExportable":true,"signs":true},"aes256Gcm":{"status":"supported","level":"tee","roundTrip":true},"p256":{"status":"supported","generated":true,"level":"tee","nonExportable":true,"signs":true,"perUseAuth":true,"attestation":{"chainLength":4,"rootSubject":"2.5.4.5=#131066393230303965383533623662303435"}}}
 ```
 
 Ed25519 was available only in software; AES-256-GCM and P-256 were TEE-backed. The probe demonstrated per-use authentication support, not a post-authentication signature. The four-certificate attestation chain ended at a certificate whose subject matches the expected Google hardware attestation root: it decodes to `serialNumber=f92009e853b6b045` (a CA serial, not a device identifier). Only the subject was recorded; the root's public key was not compared with the pinned Google root, so the trust anchor is not verified by this probe (production attestation verification is EPIC-3's `crates/attestation`). This probe did not perform production attestation validation.

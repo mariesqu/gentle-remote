@@ -1,0 +1,2 @@
+# Patches are diffs of other projects: their context lines keep that project's whitespace.
+*.patch -whitespace

@@ -43,7 +43,13 @@ A full pending-device table returns the original session-bound grant for retry. 
 - The Gentle Shell status line (via the extension) shows a persistent indicator while a remote device is connected, and the host keeps an audit log of remote actions.
 
 ## Reporting
-Report vulnerabilities privately to the repository owner. No production security claims before the required assurance checks and tests are complete.
+Report vulnerabilities through [GitHub private vulnerability reporting](https://github.com/mariesqu/gentle-remote/security/advisories/new). Never report a vulnerability in a public issue, pull request or discussion. Include the affected commit, impact, reproduction steps and any suggested fix; redact secrets, pairing links and session content.
+
+**Supported versions.** The project is pre-1.0. Only the `main` branch receives security fixes; there are no maintained release branches.
+
+**Expected response.** This is a personal, best-effort project. Expect an acknowledgement within about 7 days and a status update within about 30 days. Fixes are coordinated with the reporter and disclosed through a GitHub security advisory.
+
+No production security claims before the required assurance checks and tests are complete.
 
 ## TLS to the relay
 The host verifies the relay's TLS certificate with the operating system trust store (macOS keychain, Windows store, Linux system roots), not a built-in list. Trust therefore widens from the Mozilla roots to the whole OS store, including enterprise and user-installed roots, at the owner's request so that pairing works behind corporate inspection (for example Zscaler).
