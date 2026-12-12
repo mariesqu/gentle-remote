@@ -61,7 +61,7 @@ Four anchors, none of them the relay:
 ### Session lifecycle
 1. **Pair once.** The host prints a QR code, the phone scans it, and you confirm the phone's fingerprint in the terminal.
 2. **Watch.** The phone lists your live sessions and follows one.
-3. **Reply and approve.** Each request is signed on the phone after a fingerprint check. The host and the bridge verify it before anything happens.
+3. **Reply and approve.** Each request is signed on the phone after a fingerprint check. The host verifies it before anything happens; approvals are checked a second time by the bridge.
 4. **Reconnect.** The phone reconnects through the relay by itself, even when locked, and resyncs.
 5. **Revoke.** Remove a phone from the registry and it is disconnected within seconds.
 
@@ -77,7 +77,7 @@ End-to-end encryption is mandatory and there is no plaintext mode ([ADR-0009](do
 - **Pairing by QR.** The QR holds a single-use invite plus the host public key and fingerprint. The host asks you to confirm in the terminal before trusting anything.
 - **Hardware-backed phone key.** At pairing the phone registers a signing key (P-256) in Android's TEE or StrongBox and proves it with Android key attestation. The key requires user authentication (your fingerprint, or the device PIN as a fallback) on every single use; an already unlocked phone is not enough.
 - **Signed requests.** Replies and approvals are signed with that key and bound to the exact request, with a short expiry and no replay. An approval allows one request only; there is no "always allow" from the phone.
-- **Verified on the host.** The host and the bridge check each signature against the signed registry. A revoked phone is refused at once.
+- **Verified on the host.** The host checks every signature against the signed registry, and a revoked phone is refused at once. Approvals are verified a second time by the bridge before they resolve. Replies are verified by the host only and then written to Gentle Shell's feed inbox, which other processes running as your user can also write, so the boundary for replies is your user account.
 - **The relay only forwards ciphertext.** The relay's own login (a short-lived routing pass from your issuer) only decides who may route. It never grants trust in the encrypted channel.
 - **Revocation.** `gentle-remote revoke` removes a phone from the signed registry. A running `serve` closes its connection and revokes its relay credential.
 

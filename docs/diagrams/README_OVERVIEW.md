@@ -33,8 +33,11 @@ flowchart LR
   B --> C["Encrypted: E2EE v2"]
   C --> D["Relay forwards ciphertext"]
   D --> E["Host checks signature<br/>against signed registry"]
-  E --> F["Bridge checks again<br/>then resolves once"]
+  E -->|"approval"| F["Bridge checks again<br/>then resolves once"]
+  E -->|"reply"| G["Written to the Gentle Shell<br/>feed inbox (host check only)"]
 ```
+
+Only approvals are verified twice. A reply is verified by the host alone and then written to the Gentle Shell feed inbox, which any process running as your user can also write; see [PROTOCOL](../PROTOCOL.md) and [THREAT_MODEL](../THREAT_MODEL.md).
 
 ## Pair once, then use
 ```mermaid
