@@ -1,0 +1,63 @@
+# The Gentle Remote demo, driven by Maestro on the Android phone. The person at the phone only touches
+# the fingerprint sensor twice (send the reply, approve the tool call).
+#
+# Run it with record-take.sh (which records both screens) or directly:
+#   maestro test scripts/demo/demo-flow.yaml -e SESSION=<session name> -e ASK="<request>"
+#
+# Prerequisite: the app is already open on the Inbox (a relaunch would flash the debug screen) and the
+# Gentle Shell session named SESSION is live and idle.
+appId: dev.gentleremote.mobile
+env:
+  # The session name shown in the phone's Inbox.
+  SESSION: gs-hook
+  # The request typed into the reply box. It should make the agent ask for a tool permission.
+  ASK: "Please call the read tool directly (not bash, not codemode) on the file /etc/zshrc and summarise it in one sentence."
+---
+- extendedWaitUntil:
+    visible: "Inbox"
+    timeout: 30000
+- waitForAnimationToEnd
+- swipe:
+    direction: DOWN
+    duration: 600
+# A quick look at the Bots preview, then back to the Inbox. The slow swipe is the viewer's pause.
+- tapOn: "Bots"
+- waitForAnimationToEnd
+- swipe:
+    direction: UP
+    duration: 2500
+- tapOn: "Inbox"
+- waitForAnimationToEnd
+- tapOn: ${SESSION}
+- extendedWaitUntil:
+    visible: "Reply to this session"
+    timeout: 30000
+- waitForAnimationToEnd
+- tapOn: "Reply to this session"
+- inputText: ${ASK}
+- hideKeyboard
+- tapOn:
+    text: "Send reply"
+# Fingerprint 1: "Send to your Mac?" - the person at the phone touches the sensor.
+- extendedWaitUntil:
+    visible: "Approve"
+    timeout: 120000
+- waitForAnimationToEnd
+- tapOn: "Approve"
+# Fingerprint 2: "Approve on your Mac?" - the person at the phone touches the sensor.
+- extendedWaitUntil:
+    visible: "done"
+    timeout: 120000
+- extendedWaitUntil:
+    notVisible:
+      text: "Working.*"
+    timeout: 120000
+- extendedWaitUntil:
+    visible:
+      text: ".*Reply to this session.*"
+    timeout: 30000
+- waitForAnimationToEnd
+# Hold on the answer for the viewer: one slow scroll takes the time a pause would.
+- swipe:
+    direction: UP
+    duration: 6000
