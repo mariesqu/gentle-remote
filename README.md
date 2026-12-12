@@ -126,9 +126,9 @@ Placeholders such as `relay.example.com` and `<...>` are yours to fill in. Each 
 
 3. **Build the host.**
    ```sh
-   cargo build --release --locked -p gentle-remote-host
+   cargo install --locked --path crates/host
    ```
-   The binary is `gentle-remote`. Then create the host's trust files once, with a passphrase for the registry signing key ([docs/runbooks/pair.md](docs/runbooks/pair.md)):
+   This builds a release binary and installs it as `gentle-remote` in `~/.cargo/bin`, which rustup puts on your `PATH`; the commands below assume that. (Or build with `cargo build --release --locked -p gentle-remote-host` and call `target/release/gentle-remote` instead.) Then create the host's trust files once, with a passphrase for the registry signing key ([docs/runbooks/pair.md](docs/runbooks/pair.md)):
    ```sh
    gentle-remote init --identity-file '<host-identity-file>' --signer-file '<registry-signer-file>' --registry-file '<approved-device-registry>'
    ```
