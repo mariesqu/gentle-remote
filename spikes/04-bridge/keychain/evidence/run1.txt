@@ -1,9 +1,9 @@
 
 ### 0. keychain search list BEFORE (user domain)
-    "/Users/<user>/Library/Keychains/login.keychain-db"
+    "$HOME/Library/Keychains/login.keychain-db"
 
 ### 1. build (build-id 1) and ad-hoc sign
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin/kc-a: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin/kc-a: replacing existing signature
 Identifier=com.gentle-remote.spike CDHash=ad00af8b5f5fa48bfa51ff3d7c8b03bcff6fa8a0 Signature=adhoc TeamIdentifier=not set 
 # designated => cdhash H"ad00af8b5f5fa48bfa51ff3d7c8b03bcff6fa8a0"
 
@@ -11,7 +11,7 @@ Identifier=com.gentle-remote.spike CDHash=ad00af8b5f5fa48bfa51ff3d7c8b03bcff6fa8
 search list unchanged
 
 ### 3. signed binary creates the item with an ACL trusting only itself
-created item service=gentle-remote-registry-hmac account=spike fingerprint=0d0d9a6c trusted=/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin/kc-a
+created item service=gentle-remote-registry-hmac account=spike fingerprint=0d0d9a6c trusted=<repo>/spikes/04-bridge/keychain/scratch/bin/kc-a
 [exit 0]
 
 ### 3b. ACL as recorded (dump-keychain -a; no secret is decrypted)
@@ -21,7 +21,7 @@ created item service=gentle-remote-registry-hmac account=spike fingerprint=0d0d9
         applications: <null>
         description: gentle-remote registry key (spike)
         applications (1):
-            0: /Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin/kc-a (OK)
+            0: <repo>/spikes/04-bridge/keychain/scratch/bin/kc-a (OK)
         description: gentle-remote registry key (spike)
         applications (0):
 
@@ -38,25 +38,25 @@ read ok len=32 fingerprint=0d0d9a6c
 [exit 0]
 
 ### 7. same binary re-signed ad-hoc with another identifier
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin/kc-other: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin/kc-other: replacing existing signature
 Identifier=com.other.tool CDHash=d5b1b1e262e5cc7d2f4958ddfff9964588f4657e Signature=adhoc TeamIdentifier=not set 
 ERROR SecKeychainFindGenericPassword: OSStatus -25293 (errSecAuthFailed)
 [exit 1]
 
 ### 8. signature removed (unsigned)
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin/kc-unsigned: code object is not signed at all
+<repo>/spikes/04-bridge/keychain/scratch/bin/kc-unsigned: code object is not signed at all
 run.sh: line 67: 70378 Killed: 9               "$B/kc-unsigned" read "$KC" "$SVC" "$ACCT"
 [exit 137]
 
 ### 9. rebuild unchanged source (touch + cargo build, id 1) at the trusted path, ad-hoc sign
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin/kc-a: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin/kc-a: replacing existing signature
 Identifier=com.gentle-remote.spike CDHash=ad00af8b5f5fa48bfa51ff3d7c8b03bcff6fa8a0 Signature=adhoc TeamIdentifier=not set 
 Identifier=com.gentle-remote.spike CDHash=22e168866bba51a076c5679456056d8412be4724 Signature=adhoc TeamIdentifier=not set 
 ERROR SecKeychainFindGenericPassword: OSStatus -25293 (errSecAuthFailed)
 [exit 1]
 
 ### 10. rebuild with changed code (build-id 2) at the trusted path, ad-hoc sign
-/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/keychain/scratch/bin/kc-a: replacing existing signature
+<repo>/spikes/04-bridge/keychain/scratch/bin/kc-a: replacing existing signature
 Identifier=com.gentle-remote.spike CDHash=8adca3dbcc8dc879b6d756e2ea53784612fe9e83 Signature=adhoc TeamIdentifier=not set 
 build-id=2
 ERROR SecKeychainFindGenericPassword: OSStatus -25293 (errSecAuthFailed)

@@ -1,4 +1,4 @@
-   Compiling spike04-rust-client v0.0.0 (/Users/<user>/GitLab/gentle-remote/spikes/04-bridge/rust-client)
+   Compiling spike04-rust-client v0.0.0 (<repo>/spikes/04-bridge/rust-client)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.43s
      Running unittests src/lib.rs (target/debug/build/spike04-rust-client/87ea6a69be91d720/out/spike04_rust_client-87ea6a69be91d720)
 

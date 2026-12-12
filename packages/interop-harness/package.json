@@ -1,6 +1,7 @@
 {
   "name": "@gentle-remote/interop-harness",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "engines": { "node": ">=24.4.0" },
   "dependencies": {

@@ -7,7 +7,7 @@ Model used: claude-opus-5-5 (via claude-bridge). Prompts were exactly the guide'
 ## Checklist (section 6)
 
 ```
-environment: macOS 27.2.1, gentle-shell 5.1.0 (pi 1.6.0), node v24.22.3, agent dir /Users/<user>/.gentle-shell/agent (GENTLE_PI_AGENT_HOME)
+environment: macOS 27.2.1, gentle-shell 5.1.0 (pi 1.6.0), node v24.22.3, agent dir $HOME/.gentle-shell/agent (GENTLE_PI_AGENT_HOME)
 bridge loaded with -e without a banner error: yes   (checked in the captured TUI output, 0 matches for "gentle-remote-bridge"/"could not start")
 socket dir drwx------ and socket srw------- owned by me: yes
 1 prompt: agent start, message start/end x2, agent settled seen: yes; revs contiguous, no RESYNC: yes

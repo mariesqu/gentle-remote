@@ -1,0 +1,911 @@
+diff --git a/extensions/ask-user-choice.ts b/extensions/ask-user-choice.ts
+index e5f2c61b2..252453bb9 100644
+--- a/extensions/ask-user-choice.ts
++++ b/extensions/ask-user-choice.ts
+@@ -4,6 +4,7 @@ import { Container, Input, isKeyRelease, matchesKey, Text, type KeybindingsManag
+ import { type Static, Type } from "typebox";
+ import { captureChoiceAnswer } from "../lib/auto-permission-answers.ts";
+ import { publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
++import { closeAskDecision } from "../lib/remote-decision-hook.ts";
+ import { NativeChoiceList } from "../lib/native-choice-list.ts";
+ import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
+ import { isInteractiveMode, isInteractiveRpcHost } from "../lib/rpc-host.ts";
+@@ -312,7 +313,7 @@ export default function askUserChoice(pi: ExtensionAPI): void {
+ 					};
+ 					list.onCancel = () => finish(undefined);
+ 					// Gentle Shell Desktop answers a session outside Herdr app through this list's own finish.
+-					publishChoiceAnswerHandle(_toolCallId, params, finish, () => completed);
++					publishChoiceAnswerHandle(_toolCallId, params, finish, () => completed, _signal);
+ 					container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));
+ 					container.addChild(new Text(theme.fg("accent", theme.bold(params.question)), 1, 0));
+ 					container.addChild(view);
+@@ -321,6 +322,8 @@ export default function askUserChoice(pi: ExtensionAPI): void {
+ 					return container;
+ 				}, { blocked: { kind: "question", message: "Choice awaiting input" } });
+ 			} finally {
++				// No-op when a remote answer already closed it; tells a remote client the terminal won.
++				closeAskDecision(_toolCallId, selection === undefined ? "cancelled" : "answered_here");
+ 				pi.events.emit(ASK_USER_CHOICE_BLOCKED_EVENT, { active: false });
+ 			}
+ 
+diff --git a/extensions/ask-user-question.ts b/extensions/ask-user-question.ts
+index 11e791d6d..00ff8d7e4 100644
+--- a/extensions/ask-user-question.ts
++++ b/extensions/ask-user-question.ts
+@@ -3,6 +3,7 @@ import { DynamicBorder } from "@earendil-works/pi-coding-agent";
+ import { Text } from "@earendil-works/pi-tui";
+ import { captureQuestionnaireAnswers } from "../lib/auto-permission-answers.ts";
+ import { publishQuestionnaireAnswerHandle } from "../lib/desktop-feed-answers.ts";
++import { closeAskDecision } from "../lib/remote-decision-hook.ts";
+ import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
+ import { CUSTOM_ROW_LABEL, type QuestionData, type QuestionParams, QuestionParamsSchema } from "../lib/questionnaire/schema.ts";
+ import {
+@@ -335,7 +336,7 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
+ 						mouseObserver: view.createMouseObserver(() => tui.requestRender()),
+ 					});
+ 					// Gentle Shell Desktop answers a session outside Herdr app through the view's own completion.
+-					publishQuestionnaireAnswerHandle(_toolCallId, params.questions, complete, () => completed);
++					publishQuestionnaireAnswerHandle(_toolCallId, params.questions, complete, () => completed, _signal);
+ 					container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));
+ 					container.addChild(view);
+ 					container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));
+@@ -343,6 +344,8 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
+ 				}, { blocked: { kind: "question", message: "Questionnaire awaiting input" } });
+ 			}
+ 			finally {
++				// No-op when a remote answer already closed it; tells a remote client the terminal won.
++				closeAskDecision(_toolCallId, selection === undefined || selection.cancelled ? "cancelled" : "answered_here");
+ 				pi.events.emit(ASK_USER_QUESTION_BLOCKED_EVENT, { active: false });
+ 			}
+ 
+diff --git a/extensions/gentle-ai.ts b/extensions/gentle-ai.ts
+index 06a3c26af..48380c1df 100644
+--- a/extensions/gentle-ai.ts
++++ b/extensions/gentle-ai.ts
+@@ -3,6 +3,7 @@ import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbac
+ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+ import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.ts";
+ import { isDeepStrictEqual } from "node:util";
++import { awaitToolDecision, type TerminalAttempt } from "../lib/remote-decision-hook.ts";
+ import { AsyncLocalStorage } from "node:async_hooks";
+ import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "../lib/append-system-prompt.ts";
+ import { filterChildSessionContextFiles, type ContextFileOptions } from "../lib/child-context-files.ts";
+@@ -3102,11 +3103,22 @@ function saveGuardedCommandAllowAlways(
+ 	return true;
+ }
+ 
++interface RemoteConfirmation {
++	title?: string;
++	message?: string;
++	/** Only a Normal-mode prompt is offered to remote listeners; Auto and YOLO never are. */
++	notifyListeners?: boolean;
++	signal?: AbortSignal;
++	verifyExternalAllow?: () => boolean;
++	outcome?: { resolvedBy?: "terminal" | "external" | "cancelled" };
++}
++
+ async function requestToolConfirmation(
+ 	events: ExtensionAPI["events"],
+ 	herdrLifecycle: HerdrConfirmationLifecycle,
+ 	toolName: string,
+-	confirm: () => Promise<boolean>,
++	confirm: (attempt: TerminalAttempt) => Promise<boolean>,
++	remote: RemoteConfirmation = {},
+ ): Promise<boolean> {
+ 	const requestId = randomUUID();
+ 	const emitPermissionRequest = (state: "waiting" | "approved" | "denied"): void => {
+@@ -3119,7 +3131,14 @@ async function requestToolConfirmation(
+ 	emitPermissionRequest("waiting");
+ 	herdrLifecycle.begin();
+ 	try {
+-		approved = await confirm();
++		// Remote decision hook: a subscribed extension may answer allow once / deny; the first resolver wins.
++		const decision = await awaitToolDecision({
++			id: requestId, toolName, title: remote.title ?? "", message: remote.message ?? "",
++			notifyListeners: remote.notifyListeners === true, signal: remote.signal,
++			terminal: confirm, verifyExternalAllow: remote.verifyExternalAllow,
++		});
++		if (remote.outcome) remote.outcome.resolvedBy = decision.resolvedBy;
++		approved = decision.approved;
+ 		return approved;
+ 	} finally {
+ 		try { emitPermissionRequest(approved ? "approved" : "denied"); }
+@@ -3209,7 +3228,7 @@ async function confirmCommand(
+ 		? "Allow recognized data-loss command?"
+ 		: guardedCommandTitle(evaluation.key, evaluation.matches);
+ 	const preview = guardedCommandPreview(command, evaluation.triggerIndex);
+-	const approved = await requestToolConfirmation(events, herdrLifecycle, "bash", async () => {
++	const approved = await requestToolConfirmation(events, herdrLifecycle, "bash", async (attempt) => {
+ 		if (typeof (ctx.ui as { select?: unknown }).select === "function") {
+ 			// Scoped confirmation: the ask dialog itself carries the allowlist choices.
+ 			const canAlwaysAllow = !evaluation.dataLoss && typeof evaluation.key === "string"
+@@ -3225,8 +3244,10 @@ async function confirmCommand(
+ 				"Deny",
+ 			];
+ 			const selection = await (ctx.ui as unknown as {
+-				select: (title: string, options: string[]) => Promise<string | undefined>;
+-			}).select(`${title}\n${preview}`, choices);
++				select: (title: string, options: string[], ...opts: Array<{ signal?: AbortSignal }>) => Promise<string | undefined>;
++			}).select(`${title}\n${preview}`, choices, ...attempt.dialogArgs);
++			// First resolver wins: a remote answer or a cancelled call already decided this prompt.
++			if (!attempt.claim()) return false;
+ 			if (selection === "Allow for this session") sessionAllowedRemember(ctx, command, pushVariant);
+ 			if (alwaysLabel !== undefined && selection === alwaysLabel
+ 				&& !saveGuardedCommandAllowAlways(evaluation.key as GuardedCommandKey, {}, pushVariant)) {
+@@ -3234,7 +3255,12 @@ async function confirmCommand(
+ 			}
+ 			return selection === "Allow once" || selection === "Allow for this session" || (alwaysLabel !== undefined && selection === alwaysLabel);
+ 		}
+-		return (await ctx.ui.confirm(title, preview)) === true;
++		const confirmed = (await ctx.ui.confirm(title, preview, ...attempt.dialogArgs)) === true;
++		return attempt.claim() && confirmed;
++	}, {
++		title, message: preview, signal: ctx.signal,
++		notifyListeners: !yoloActive && !autoGate && !superActive,
++		verifyExternalAllow: () => ctx.signal?.aborted !== true,
+ 	});
+ 	if (approved) return undefined;
+ 	return {
+@@ -13450,7 +13476,7 @@ function createGentleAiExtensionForTesting(
+ 		return withNotice(undefined);
+ 	});
+ 
+-	async function confirmOutsidePath(toolName: string, input: Record<string, unknown>, path: string, ctx: ExtensionContext, gate: () => Promise<ToolCallEventResult | undefined>, checkAfterAuto: boolean): Promise<ToolCallEventResult | undefined> {
++	async function confirmOutsidePath(toolName: string, input: Record<string, unknown>, path: string, ctx: ExtensionContext, gate: () => Promise<ToolCallEventResult | undefined>, checkAfterAuto: boolean, remoteEligible = false): Promise<ToolCallEventResult | undefined> {
+ 		const manager = ctx.sessionManager;
+ 		const cwd = ctx.cwd;
+ 		const sessionCwd = manager?.getCwd?.() ?? cwd;
+@@ -13485,27 +13511,36 @@ function createGentleAiExtensionForTesting(
+ 		if (!sessionId || !manager) return { block: true, reason: "Session identity is unavailable; access outside the session worktree is blocked." };
+ 		const epoch = reminderEpoch, modeEpoch = yolo.epoch();
+ 		let changed = false;
+-		const approved = await requestToolConfirmation(pi.events, herdrLifecycle, toolName, async () => {
+-			try {
+-				const scope = isReadOnlyPathTool(toolName)
+-					? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
+-					: "approval covers only this target for the rest of the session";
+-				const message = `${toolName}: ${displayedTarget} (${scope})`;
+-				if ((await ctx.ui.confirm("Allow access outside the session worktree?", message)) !== true) return false;
+-			} catch { return false; }
++		const scope = isReadOnlyPathTool(toolName)
++			? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
++			: "approval covers only this target for the rest of the session";
++		const message = `${toolName}: ${displayedTarget} (${scope})`;
++		const stillSame = (): boolean => {
+ 			try {
+ 				changed = ctx.signal?.aborted === true || epoch !== reminderEpoch || modeEpoch !== yolo.epoch()
+ 					|| ctx.sessionManager !== manager || ctx.cwd !== cwd
+ 					|| manager.getSessionId() !== sessionId || (manager.getCwd?.() ?? cwd) !== sessionCwd || !sameTarget();
+ 			} catch { changed = true; }
+ 			return !changed;
++		};
++		const outcome: { resolvedBy?: "terminal" | "external" | "cancelled" } = {};
++		const approved = await requestToolConfirmation(pi.events, herdrLifecycle, toolName, async (attempt) => {
++			try {
++				const answered = (await ctx.ui.confirm("Allow access outside the session worktree?", message, ...attempt.dialogArgs)) === true;
++				if (!attempt.claim() || !answered) return false;
++			} catch { return false; }
++			return stillSame();
++		}, {
++			title: "Allow access outside the session worktree?", message, signal: ctx.signal,
++			notifyListeners: remoteEligible, verifyExternalAllow: stillSame, outcome,
+ 		});
+ 		if (!approved) return { block: true, reason: changed
+ 			? "Gentle AI safety policy blocked the path access because its target or session changed during confirmation. Retry to request fresh consent."
+ 			: "Gentle AI safety policy blocked the path access because it was not confirmed." };
+ 		const denied = await gateWithTargetRecheck();
+ 		if (denied) return denied;
+-		recordPathGrant(manager, sessionId, toolName, target);
++		// A remote approval is allow-once only: it never records the session path grant.
++		if (outcome.resolvedBy !== "external") recordPathGrant(manager, sessionId, toolName, target);
+ 		return undefined;
+ 	}
+ 
+@@ -13578,7 +13613,7 @@ function createGentleAiExtensionForTesting(
+ 		};
+ 		if (!superYoloActive && (!yoloActive || event.toolName === "write" || event.toolName === "edit") && isRecord(event.input)) {
+ 			const path = toolWorktreePath(event.toolName, event.input);
+-			if (path !== undefined) return confirmOutsidePath(event.toolName, event.input, path, ctx, gate, settledMode === "auto");
++			if (path !== undefined) return confirmOutsidePath(event.toolName, event.input, path, ctx, gate, settledMode === "auto", settledMode === "normal");
+ 		}
+ 		if (!SHELL_COMMAND_TOOLS.has(event.toolName) || !isRecord(event.input)) return gate();
+ 		const command = (event.input as { command?: unknown }).command;
+diff --git a/lib/desktop-feed-answers.ts b/lib/desktop-feed-answers.ts
+index 729808310..3b9abd3bf 100644
+--- a/lib/desktop-feed-answers.ts
++++ b/lib/desktop-feed-answers.ts
+@@ -8,6 +8,8 @@
+ // answer at all is still decided by lib/desktop-feed-actions.ts (no relayed consent, no
+ // multi-question or multi-select list); the handle only refuses what its list cannot take.
+ 
++import { closeAskDecision, openAskDecision } from "./remote-decision-hook.ts";
++
+ /** One registry per process, whichever copy of this module an extension loaded. */
+ const REGISTRY = Symbol.for("gentle-pi.desktop.ask-answer-handles/v1");
+ /** Open lists remembered at most; finished ones are dropped at the next registration. */
+@@ -67,14 +69,22 @@ function register(handle: AskAnswerHandle, finished: () => boolean): void {
+ 	while (map.size > MAX_HANDLES) map.delete(map.keys().next().value as string);
+ }
+ 
++/** Tells remote-decision listeners about a list that may be answered remotely, labels only: never a `value` token. */
++function announce(handle: AskAnswerHandle, question: string | undefined, options: ReadonlyArray<{ label: string; description?: string }>, signal: AbortSignal | undefined): void {
++	openAskDecision({ id: handle.toolCallId, question: question ?? "", options, answer: (option) => handle.answer({ option }) });
++	if (signal?.aborted) closeAskDecision(handle.toolCallId, "cancelled");
++	else signal?.addEventListener("abort", () => closeAskDecision(handle.toolCallId, "cancelled"), { once: true });
++}
++
+ interface ChoiceParamsLike {
+-	options: ReadonlyArray<{ label: string; value: string }>;
++	question?: string;
++	options: ReadonlyArray<{ label: string; value: string; description?: string }>;
+ 	allowCustomResponse?: boolean;
+ }
+ type ChoiceAnswer = { value: string; label: string; index: number } | { customResponse: string };
+ 
+ /** ask_user_choice: `finish` is the list's own finish (an option or the Other… response). */
+-export function publishChoiceAnswerHandle(toolCallId: string, params: ChoiceParamsLike, finish: (result: ChoiceAnswer) => void, finished: () => boolean): void {
++export function publishChoiceAnswerHandle(toolCallId: string, params: ChoiceParamsLike, finish: (result: ChoiceAnswer) => void, finished: () => boolean, signal?: AbortSignal): void {
+ 	const handle: AskAnswerHandle = {
+ 		toolCallId,
+ 		answer(pick) {
+@@ -93,12 +103,14 @@ export function publishChoiceAnswerHandle(toolCallId: string, params: ChoicePara
+ 		},
+ 	};
+ 	register(handle, finished);
++	// A relayed consent (granted/declined tokens or labels) is never offered remotely.
++	if (!params.options.some((option) => consentToken(option.value) || consentToken(option.label))) announce(handle, params.question, params.options, signal);
+ }
+ 
+ interface QuestionLike {
+ 	question: string;
+ 	multiSelect?: boolean;
+-	options: ReadonlyArray<{ label: string; preview?: string }>;
++	options: ReadonlyArray<{ label: string; description?: string; preview?: string }>;
+ }
+ interface QuestionnaireAnswer {
+ 	cancelled: false;
+@@ -106,7 +118,7 @@ interface QuestionnaireAnswer {
+ }
+ 
+ /** ask_user_question: one single-select question only; `complete` is the view's own completion. */
+-export function publishQuestionnaireAnswerHandle(toolCallId: string, questions: ReadonlyArray<QuestionLike>, complete: (result: QuestionnaireAnswer) => void, finished: () => boolean): void {
++export function publishQuestionnaireAnswerHandle(toolCallId: string, questions: ReadonlyArray<QuestionLike>, complete: (result: QuestionnaireAnswer) => void, finished: () => boolean, signal?: AbortSignal): void {
+ 	const handle: AskAnswerHandle = {
+ 		toolCallId,
+ 		answer(pick) {
+@@ -126,4 +138,7 @@ export function publishQuestionnaireAnswerHandle(toolCallId: string, questions:
+ 		},
+ 	};
+ 	register(handle, finished);
++	const only = questions[0];
++	// One single-select question only; consent labels are refused as the handle does.
++	if (questions.length === 1 && only && only.multiSelect !== true && !only.options.some((option) => consentToken(option.label))) announce(handle, only.question, only.options, signal);
+ }
+diff --git a/lib/remote-decision-hook.ts b/lib/remote-decision-hook.ts
+new file mode 100644
+index 000000000..8e4614202
+--- /dev/null
++++ b/lib/remote-decision-hook.ts
+@@ -0,0 +1,232 @@
++// Remote decision hook: lets an extension (such as the gentle-remote bridge) answer pending decisions.
++//
++// An extension subscribes with onDecisionPending() and is handed every pending Normal-mode
++// decision that a person is being asked in the terminal: a tool confirmation (allow once or deny)
++// and a single-select ask_user list (one 0-based option). The terminal dialog keeps working and the
++// first resolver wins, atomically: the terminal claims the outcome before any side effect (session
++// or always grants), and a remote resolution can only ever grant "allow once". Each pending
++// decision also reports when it closed and why, so a remote client can clear its prompt.
++// With no listener, nothing here changes terminal behaviour: no signal, no notification.
++// Only labels and descriptions reach a listener; opaque `value` tokens never do.
++
++export type DecisionCloseReason = "answered_here" | "cancelled" | "resolved_remotely";
++export type ToolDecisionChoice = "allow_once" | "deny";
++
++interface PendingBase {
++	id: string;
++	/** Fires once, with why this decision closed; runs at once when it is already closed. */
++	onClosed(callback: (reason: DecisionCloseReason) => void): () => void;
++}
++
++export interface ToolPendingDecision extends PendingBase {
++	kind: "tool";
++	toolName: string;
++	title: string;
++	message: string;
++	/** True when this call decided the prompt; false when it is already decided or closed. */
++	resolve(decision: ToolDecisionChoice): boolean;
++}
++
++export interface AskPendingDecision extends PendingBase {
++	kind: "ask_user";
++	question: string;
++	options: ReadonlyArray<{ label: string; description?: string }>;
++	/** True when the list took this answer; false when it is finished, closed or refuses it. */
++	resolve(pick: { option: number }): boolean;
++}
++
++export type PendingDecision = ToolPendingDecision | AskPendingDecision;
++export type DecisionListener = (decision: PendingDecision) => void;
++
++// One registry per process, whichever copy of this module an extension loaded.
++const REGISTRY_KEY = Symbol.for("gentle-shell.remote-decision-hook.listeners/v1");
++function listenerSet(): Set<DecisionListener> {
++	const holder = globalThis as unknown as { [REGISTRY_KEY]?: Set<DecisionListener> };
++	return holder[REGISTRY_KEY] ??= new Set();
++}
++
++/** Subscribes to pending decisions; returns the unsubscribe function. */
++export function onDecisionPending(listener: DecisionListener): () => void {
++	const listeners = listenerSet();
++	listeners.add(listener);
++	return () => { listeners.delete(listener); };
++}
++
++export function hasDecisionListeners(): boolean {
++	return listenerSet().size > 0;
++}
++
++function notify(decision: PendingDecision): void {
++	for (const listener of [...listenerSet()]) {
++		try { listener(decision); } catch { /* an observer never blocks the prompt */ }
++	}
++}
++
++function closer() {
++	let reason: DecisionCloseReason | undefined;
++	const callbacks = new Set<(reason: DecisionCloseReason) => void>();
++	return {
++		get reason() { return reason; },
++		close(why: DecisionCloseReason): boolean {
++			if (reason !== undefined) return false;
++			reason = why;
++			for (const callback of [...callbacks]) {
++				try { callback(why); } catch { /* a listener never blocks the prompt */ }
++			}
++			callbacks.clear();
++			return true;
++		},
++		onClosed(callback: (reason: DecisionCloseReason) => void): () => void {
++			if (reason !== undefined) {
++				try { callback(reason); } catch { /* ignored */ }
++				return () => {};
++			}
++			callbacks.add(callback);
++			return () => { callbacks.delete(callback); };
++		},
++	};
++}
++
++// ---- Tool confirmations ----
++
++export interface TerminalAttempt {
++	/**
++	 * Spread as the trailing arguments of ctx.ui.select/confirm: one options object whose signal is
++	 * aborted when a remote resolution wins or the tool call is cancelled. Empty while no extension
++	 * listens, so the terminal call is argument-identical to before the hook.
++	 */
++	dialogArgs: [] | [{ signal: AbortSignal }];
++	/** Call once the human answered and before any side effect; false means the prompt is already decided. */
++	claim(): boolean;
++}
++
++export interface ToolDecisionOptions {
++	id: string;
++	toolName: string;
++	title: string;
++	message: string;
++	/**
++	 * Opt-in: only true offers the decision to listeners. Omitted or false keeps it terminal-only;
++	 * modes that decide without asking (Auto, YOLO) never pass true.
++	 */
++	notifyListeners?: boolean;
++	/** The tool call's own signal: aborting it closes the pending prompt as cancelled. */
++	signal?: AbortSignal;
++	terminal: (attempt: TerminalAttempt) => Promise<boolean>;
++	/** Re-checks what the terminal path re-checks after its own approval; a failure downgrades a remote allow to a denial. */
++	verifyExternalAllow?: () => boolean;
++}
++
++export async function awaitToolDecision(options: ToolDecisionOptions): Promise<{ approved: boolean; resolvedBy: "terminal" | "external" | "cancelled" }> {
++	const observed = options.notifyListeners === true && hasDecisionListeners();
++	if (!observed) {
++		return { approved: await options.terminal({ dialogArgs: [], claim: () => true }), resolvedBy: "terminal" };
++	}
++	let winner: "terminal" | "external" | "cancelled" | undefined;
++	const controller = new AbortController();
++	const state = closer();
++	let settleExternal: (approved: boolean) => void = () => {};
++	const external = new Promise<boolean>((resolve) => { settleExternal = resolve; });
++	const attempt: TerminalAttempt = {
++		dialogArgs: [{ signal: controller.signal }],
++		claim() {
++			if (winner === undefined) { winner = "terminal"; state.close("answered_here"); }
++			return winner === "terminal";
++		},
++	};
++	const decision: ToolPendingDecision = {
++		kind: "tool",
++		id: options.id,
++		toolName: options.toolName,
++		title: options.title,
++		message: options.message,
++		onClosed: state.onClosed,
++		resolve(choice) {
++			if (winner !== undefined || (choice !== "allow_once" && choice !== "deny")) return false;
++			winner = "external";
++			let approved = choice === "allow_once";
++			if (approved && options.verifyExternalAllow) {
++				try { approved = options.verifyExternalAllow() === true; } catch { approved = false; }
++			}
++			settleExternal(approved);
++			state.close("resolved_remotely");
++			controller.abort();
++			return true;
++		},
++	};
++	const onAbort = () => {
++		if (winner !== undefined) return;
++		winner = "cancelled";
++		state.close("cancelled");
++		controller.abort();
++	};
++	if (options.signal?.aborted) onAbort();
++	else options.signal?.addEventListener("abort", onAbort, { once: true });
++	notify(decision);
++	// A rejecting dialog still propagates exactly as before; the no-op handler only stops a
++	// rejection that arrives after a remote win from going unhandled.
++	const terminal = options.terminal(attempt);
++	terminal.catch(() => undefined);
++	try {
++		const approved = await Promise.race([external, terminal]);
++		return { approved: winner === "cancelled" ? false : approved, resolvedBy: winner ?? "terminal" };
++	} finally {
++		options.signal?.removeEventListener("abort", onAbort);
++		// A prompt that ended without a claim is closed to late remote answers.
++		if (winner === undefined) { winner = "terminal"; state.close("cancelled"); }
++	}
++}
++
++// ---- ask_user lists ----
++
++interface AskState { closer: ReturnType<typeof closer> }
++const OPEN_ASKS = new Map<string, AskState>();
++/** Bounds lists kept open for listeners; past it the oldest list is closed as cancelled. */
++const MAX_OPEN_ASKS = 16;
++
++export interface AskDecisionSpec {
++	id: string;
++	question: string;
++	options: ReadonlyArray<{ label: string; description?: string }>;
++	/** Answers the open list with this 0-based option; false when it is finished or refuses it. */
++	answer(option: number): boolean;
++}
++
++/** Tells listeners about an open single-select list; a no-op without listeners. */
++export function openAskDecision(spec: AskDecisionSpec): void {
++	if (!hasDecisionListeners()) return;
++	const state: AskState = { closer: closer() };
++	OPEN_ASKS.get(spec.id)?.closer.close("cancelled");
++	OPEN_ASKS.set(spec.id, state);
++	while (OPEN_ASKS.size > MAX_OPEN_ASKS) {
++		const oldest = OPEN_ASKS.keys().next().value as string;
++		OPEN_ASKS.get(oldest)?.closer.close("cancelled");
++		OPEN_ASKS.delete(oldest);
++	}
++	const decision: AskPendingDecision = {
++		kind: "ask_user",
++		id: spec.id,
++		question: spec.question,
++		options: spec.options.map((option) => ({ label: option.label, ...(option.description ? { description: option.description } : {}) })),
++		onClosed: state.closer.onClosed,
++		resolve(pick) {
++			if (state.closer.reason !== undefined) return false;
++			if (!pick || !Number.isInteger(pick.option) || pick.option < 0 || pick.option >= spec.options.length) return false;
++			let accepted = false;
++			try { accepted = spec.answer(pick.option) === true; } catch { accepted = false; }
++			if (!accepted) return false;
++			state.closer.close("resolved_remotely");
++			if (OPEN_ASKS.get(spec.id) === state) OPEN_ASKS.delete(spec.id);
++			return true;
++		},
++	};
++	notify(decision);
++}
++
++/** The terminal answered or the call ended: closes the open list's pending decision, once. */
++export function closeAskDecision(id: string, reason: DecisionCloseReason): void {
++	const state = OPEN_ASKS.get(id);
++	if (!state) return;
++	OPEN_ASKS.delete(id);
++	state.closer.close(reason);
++}
+diff --git a/tests/ask-user-choice.test.ts b/tests/ask-user-choice.test.ts
+index 365f25ae6..170c3c67f 100644
+--- a/tests/ask-user-choice.test.ts
++++ b/tests/ask-user-choice.test.ts
+@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
+ import test from "node:test";
+ import { getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
+ import askUserChoice from "../extensions/ask-user-choice.ts";
++import { onDecisionPending } from "../lib/remote-decision-hook.ts";
+ 
+ interface ChoiceResult {
+ 	content: Array<{ type: string; text: string }>;
+@@ -818,3 +819,12 @@ test("ask_user_choice RPC blank Type your answer input cancels like the TUI", as
+ 		assert.deepEqual(result.details, { question: "Explain?", options, cancelled: true });
+ 	}
+ });
++
++test("ask_user_choice tells remote-decision listeners when the terminal answered first, or the list was cancelled", async (t) => {
++	const closed: Array<{ id: string; reason: string }> = [];
++	t.after(onDecisionPending((decision) => { decision.onClosed((reason) => closed.push({ id: decision.id, reason })); }));
++	const { tool } = registerChoiceTool();
++	await tool.execute("rd-answered", { question: "Proceed?", options, allowCustomResponse: false }, new AbortController().signal, undefined, tuiContext(["\r"], { value: "" }));
++	await tool.execute("rd-cancelled", { question: "Proceed?", options, allowCustomResponse: false }, new AbortController().signal, undefined, tuiContext(["\x1b"], { value: "" }));
++	assert.deepEqual(closed, [{ id: "rd-answered", reason: "answered_here" }, { id: "rd-cancelled", reason: "cancelled" }]);
++});
+diff --git a/tests/ask-user-question.test.ts b/tests/ask-user-question.test.ts
+index 751053cdf..83619b4f2 100644
+--- a/tests/ask-user-question.test.ts
++++ b/tests/ask-user-question.test.ts
+@@ -4,6 +4,7 @@ import { Container, stripTerminalSequences, Text, TuiAltScreen, visibleWidth, ty
+ import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
+ import askUserQuestion, { askMultiSelect } from "../extensions/ask-user-question.ts";
+ import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
++import { onDecisionPending } from "../lib/remote-decision-hook.ts";
+ 
+ /** Plain theme fake: identity styling keeps rendered assertions readable. */
+ interface Theme {
+@@ -873,3 +874,11 @@ test("ask_user_question reports Pi blocked (kind=question) while the questionnai
+ 	assert.equal(customOptions?.blocked?.kind, "question");
+ 	assert.match(customOptions?.blocked?.message ?? "", /\S/);
+ });
++
++test("ask_user_question tells remote-decision listeners when the terminal answered first", async (t) => {
++	const closed: Array<{ id: string; reason: string }> = [];
++	t.after(onDecisionPending((decision) => { decision.onClosed((reason) => closed.push({ id: decision.id, reason })); }));
++	const { tool } = registerQuestionTool();
++	await tool.execute("rd-q-answered", { questions: single() }, new AbortController().signal, undefined, tuiContext(["\r"]));
++	assert.deepEqual(closed, [{ id: "rd-q-answered", reason: "answered_here" }]);
++});
+diff --git a/tests/remote-decision-hook.test.ts b/tests/remote-decision-hook.test.ts
+new file mode 100644
+index 000000000..aa0183762
+--- /dev/null
++++ b/tests/remote-decision-hook.test.ts
+@@ -0,0 +1,335 @@
++import assert from "node:assert/strict";
++import { execFileSync } from "node:child_process";
++import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join, parse } from "node:path";
++import test from "node:test";
++import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
++import { __testing, createGentleAiExtension } from "../extensions/gentle-ai.ts";
++import { isGrantedPathTarget } from "../lib/path-consent-fence.ts";
++import { publishChoiceAnswerHandle, publishQuestionnaireAnswerHandle } from "../lib/desktop-feed-answers.ts";
++import { worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
++import {
++	closeAskDecision, onDecisionPending,
++	type AskPendingDecision, type DecisionCloseReason, type PendingDecision, type ToolPendingDecision,
++} from "../lib/remote-decision-hook.ts";
++
++// Remote decision hook: a pending Normal-mode decision (tool confirmation, ask_user list) is handed to
++// subscribed extensions; the first resolver wins, a remote answer only ever allows once.
++
++const { confirmCommand } = __testing as {
++	confirmCommand: (command: string, ctx: unknown, events: unknown, herdrLifecycle: unknown, yoloActive?: boolean, autoGate?: () => Promise<undefined>) => Promise<{ block: true; reason: string } | undefined>;
++};
++const GUARDED = ["git", "push", "origin", "main"].join(" ");
++const tick = () => new Promise((resolve) => setImmediate(resolve));
++const until = async (done: () => boolean) => { for (let i = 0; i < 200 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 5)); };
++
++function subscribe(t: test.TestContext) {
++	const seen: PendingDecision[] = [];
++	const closed: Array<{ id: string; reason: DecisionCloseReason }> = [];
++	const off = onDecisionPending((decision) => { seen.push(decision); decision.onClosed((reason) => closed.push({ id: decision.id, reason })); });
++	t.after(off);
++	return { seen, closed, off };
++}
++
++function bashFixture(t: test.TestContext, signal?: AbortSignal) {
++	const home = mkdtempSync(join(tmpdir(), "remote-decision-"));
++	const previous = process.env.GENTLE_PI_CONFIG_HOME;
++	process.env.GENTLE_PI_CONFIG_HOME = home;
++	t.after(() => {
++		if (previous === undefined) delete process.env.GENTLE_PI_CONFIG_HOME; else process.env.GENTLE_PI_CONFIG_HOME = previous;
++		rmSync(home, { recursive: true, force: true });
++	});
++	const selectCalls: Array<{ args: unknown[]; signal: AbortSignal | undefined }> = [];
++	const dialogs: Array<(value: string | undefined) => void> = [];
++	const emitted: Array<{ state: string }> = [];
++	const sessionManager = { id: "m1" };
++	const ctx = {
++		cwd: home, sessionManager, hasUI: true, signal,
++		ui: {
++			select: (...args: unknown[]) => {
++				const dialogSignal = (args[2] as { signal?: AbortSignal } | undefined)?.signal;
++				selectCalls.push({ args, signal: dialogSignal });
++				return new Promise<string | undefined>((resolve) => {
++					dialogs.push(resolve);
++					dialogSignal?.addEventListener("abort", () => resolve(undefined), { once: true });
++				});
++			},
++			confirm: async () => false,
++			notify: () => {},
++		},
++	};
++	const events = { emit: (_name: string, payload: { state: string }) => { emitted.push(payload); } };
++	const lifecycle = { began: 0, settled: 0, begin() { this.began += 1; }, settle() { this.settled += 1; } };
++	return { home, ctx, selectCalls, dialogs, emitted, lifecycle, run: (yolo = false, autoGate?: () => Promise<undefined>) => confirmCommand(GUARDED, ctx, events, lifecycle, yolo, autoGate) };
++}
++
++const toolDecision = (seen: PendingDecision[], index = 0) => {
++	const decision = seen[index];
++	assert.ok(decision && decision.kind === "tool", "a tool decision was announced");
++	return decision as ToolPendingDecision;
++};
++
++test("an external allow_once proceeds, dismisses the terminal dialog and grants nothing beyond once", async (t) => {
++	const h = bashFixture(t);
++	const { seen, closed } = subscribe(t);
++	const pending = h.run();
++	await tick();
++	const decision = toolDecision(seen);
++	assert.equal(decision.toolName, "bash");
++	assert.ok(decision.message.includes(GUARDED));
++	assert.equal(h.selectCalls[0]!.signal?.aborted, false);
++	assert.equal(decision.resolve("allow_once"), true);
++	assert.equal(await pending, undefined);
++	assert.equal(h.selectCalls[0]!.signal?.aborted, true);
++	assert.equal(decision.resolve("deny"), false, "second resolution is refused");
++	assert.deepEqual(h.emitted.map((event) => event.state), ["waiting", "approved"]);
++	assert.deepEqual([h.lifecycle.began, h.lifecycle.settled], [1, 1]);
++	assert.deepEqual(closed, [{ id: decision.id, reason: "resolved_remotely" }]);
++	const again = h.run();
++	await tick();
++	assert.equal(seen.length, 2, "the same command asks again: no session or always grant");
++	toolDecision(seen, 1).resolve("deny");
++	assert.equal((await again)?.block, true);
++});
++
++test("an external deny blocks the tool call and dismisses the terminal dialog", async (t) => {
++	const h = bashFixture(t);
++	const { seen } = subscribe(t);
++	const pending = h.run();
++	await tick();
++	assert.equal(toolDecision(seen).resolve("deny"), true);
++	assert.equal((await pending)?.block, true);
++	assert.equal(h.selectCalls[0]!.signal?.aborted, true);
++	assert.deepEqual(h.emitted.map((event) => event.state), ["waiting", "denied"]);
++});
++
++test("the terminal winning first closes the decision as answered_here; a late external answer changes nothing and no session grant comes from a losing choice", async (t) => {
++	const h = bashFixture(t);
++	const { seen, closed } = subscribe(t);
++	const pending = h.run();
++	await tick();
++	const decision = toolDecision(seen);
++	h.dialogs[0]!("Allow once");
++	assert.equal(await pending, undefined);
++	assert.equal(decision.resolve("deny"), false);
++	assert.deepEqual(closed, [{ id: decision.id, reason: "answered_here" }]);
++
++	// An external deny wins before the terminal's "Allow for this session" lands: no grant is stored.
++	const second = h.run();
++	await tick();
++	const raced = toolDecision(seen, 1);
++	assert.equal(raced.resolve("deny"), true);
++	h.dialogs[1]!("Allow for this session");
++	assert.equal((await second)?.block, true);
++	const third = h.run();
++	await tick();
++	assert.equal(seen.length, 3, "still asks: nothing was remembered for the session");
++	toolDecision(seen, 2).resolve("deny");
++	await third;
++});
++
++test("zero listeners: the terminal call is argument-identical and nothing is announced", async (t) => {
++	const h = bashFixture(t);
++	const pending = h.run();
++	await tick();
++	assert.equal(h.selectCalls[0]!.args.length, 2, "no options argument");
++	h.dialogs[0]!("Allow once");
++	assert.equal(await pending, undefined);
++});
++
++test("a throwing listener is ignored and later listeners still see the prompt", async (t) => {
++	const h = bashFixture(t);
++	t.after(onDecisionPending(() => { throw new Error("boom"); }));
++	const { seen } = subscribe(t);
++	const pending = h.run();
++	await tick();
++	assert.equal(seen.length, 1);
++	h.dialogs[0]!("Allow once");
++	assert.equal(await pending, undefined);
++});
++
++test("an aborted tool call closes the pending prompt as cancelled and denies", async (t) => {
++	const controller = new AbortController();
++	const h = bashFixture(t, controller.signal);
++	const { seen, closed } = subscribe(t);
++	const pending = h.run();
++	await tick();
++	const decision = toolDecision(seen);
++	controller.abort();
++	assert.equal((await pending)?.block, true);
++	assert.equal(h.selectCalls[0]!.signal?.aborted, true);
++	assert.equal(decision.resolve("allow_once"), false);
++	assert.deepEqual(closed, [{ id: decision.id, reason: "cancelled" }]);
++});
++
++test("an external allow is downgraded to a denial when the re-check fails", async (t) => {
++	const controller = new AbortController();
++	const h = bashFixture(t, controller.signal);
++	const { seen } = subscribe(t);
++	const pending = h.run();
++	await tick();
++	const decision = toolDecision(seen);
++	// The call aborts between the phone's answer and the check: the re-check runs inside resolve().
++	const original = controller.signal;
++	Object.defineProperty(original, "aborted", { get: () => true, configurable: true });
++	assert.equal(decision.resolve("allow_once"), true, "the answer is taken");
++	assert.equal((await pending)?.block, true, "but it is downgraded to a denial");
++});
++
++test("Auto mode never notifies a tool listener", async (t) => {
++	const h = bashFixture(t);
++	// An explicit ask rule keeps the prompt alive in Auto (it is not a default confirmation).
++	writeFileSync(join(h.home, "runtime-guardrails.json"), JSON.stringify({ guardedCommands: { gitPush: "confirm" } }));
++	const { seen } = subscribe(t);
++	const pending = h.run(false, async () => undefined);
++	await tick();
++	assert.equal(h.dialogs.length, 1, "the terminal still prompts");
++	assert.deepEqual(seen, []);
++	assert.equal(h.selectCalls[0]!.args.length, 2);
++	h.dialogs[0]!("Deny");
++	await pending;
++});
++
++// ---- path consent ----
++
++const outsideDir = join(parse(process.cwd()).root, "__gentle_path_consent_fixture__");
++const outside = join(outsideDir, "remote-notes.md");
++
++function pathFixture(t: test.TestContext) {
++	const dir = realpathSync(mkdtempSync(join(tmpdir(), "remote-path-")));
++	t.after(() => rmSync(dir, { recursive: true, force: true }));
++	const repo = join(dir, "repo"), config = join(dir, "config"), temp = join(dir, "scratch");
++	for (const path of [repo, config, temp]) mkdirSync(path);
++	const gitConfig = join(dir, "git-config");
++	writeFileSync(gitConfig, "");
++	execFileSync("git", ["-C", repo, "-c", `core.hooksPath=${config}`, "init", "--quiet", `--template=${config}`], {
++		env: { ...worktreeGitEnvironment(), GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1" }, stdio: "pipe",
++	});
++	writeFileSync(join(config, "permission-mode.json"), JSON.stringify({ schema: "gentle-pi.permission-mode/v1", mode: "normal" }));
++	const manager = SessionManager.inMemory(repo);
++	const handlers = new Map<string, Array<(event: any, ctx: ExtensionContext) => unknown>>();
++	const pi = {
++		on(name: string, handler: (event: any, ctx: ExtensionContext) => unknown) { handlers.set(name, [...handlers.get(name) ?? [], handler]); },
++		events: { on() {}, emit() {} },
++		registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, registerFlag() {},
++		getFlag: () => false, getActiveTools: () => [], getAllTools: () => [],
++		appendEntry: (type: string, data: unknown) => { manager.appendCustomEntry(type, data); },
++	};
++	createGentleAiExtension({
++		processEnv: { GENTLE_PI_AGENTS_CHILD: "0", GENTLE_PI_CONFIG_HOME: config, TMPDIR: temp },
++		nativeReviewCli: null,
++		resolveTelemetryTriggerBinary: () => { throw new Error("No native telemetry in fixture"); },
++	})(pi as unknown as ExtensionAPI);
++	const confirms: Array<{ args: unknown[]; resolve(value: boolean): void }> = [];
++	const ctx = {
++		cwd: repo, mode: "tui", hasUI: true, sessionManager: manager,
++		model: { id: "fixture", provider: "fixture" }, signal: new AbortController().signal,
++		ui: {
++			confirm: (...args: unknown[]) => new Promise<boolean>((resolve) => {
++				confirms.push({ args, resolve });
++				(args[2] as { signal?: AbortSignal } | undefined)?.signal?.addEventListener("abort", () => resolve(false), { once: true });
++			}),
++			setStatus() {}, setWidget() {},
++		},
++	} as unknown as ExtensionContext;
++	let id = 0;
++	const call = async (toolName: string, input: unknown) => {
++		for (const fn of handlers.get("tool_call") ?? []) {
++			const verdict = await fn({ toolName, input, toolCallId: `rd-${++id}` }, ctx);
++			if (verdict !== undefined) return verdict;
++		}
++		return undefined;
++	};
++	return { manager, confirms, call, env: { GENTLE_PI_CONFIG_HOME: config, TMPDIR: temp } };
++}
++
++test("path consent: an external allow_once proceeds without recording a path grant; a terminal approval does", async (t) => {
++	const f = pathFixture(t);
++	const { seen } = subscribe(t);
++	const first = f.call("read", { path: outside });
++	await until(() => seen.length > 0);
++	const decision = toolDecision(seen);
++	assert.equal(decision.title, "Allow access outside the session worktree?");
++	assert.equal(decision.resolve("allow_once"), true);
++	assert.equal(await first, undefined);
++	const sessionId = f.manager.getSessionId();
++	assert.equal(isGrantedPathTarget(f.manager, f.env, "read", outside), false, "no grant from a phone approval");
++	const second = f.call("read", { path: outside });
++	await until(() => f.confirms.length > 1);
++	assert.equal(seen.length, 2, "asks again");
++	f.confirms[1]!.resolve(true);
++	assert.equal(await second, undefined);
++	assert.ok(sessionId);
++	assert.equal(isGrantedPathTarget(f.manager, f.env, "read", outside), true, "a terminal approval is granted as before");
++});
++
++// ---- ask_user lists ----
++
++const choice = (question = "Which?") => ({ question, allowCustomResponse: true, options: [
++	{ label: "A", description: "first", value: "tok-a" }, { label: "B", description: "second", value: "tok-b" },
++] });
++
++test("ask: a pending list is announced with labels only, resolves once, then returns false", (t) => {
++	const { seen, closed } = subscribe(t);
++	const finished: unknown[] = [];
++	let done = false;
++	publishChoiceAnswerHandle("rd-ask-1", choice(), (result) => { finished.push(result); done = true; }, () => done);
++	const decision = seen[0] as AskPendingDecision;
++	assert.equal(decision.kind, "ask_user");
++	assert.equal(decision.question, "Which?");
++	assert.deepEqual(decision.options, [{ label: "A", description: "first" }, { label: "B", description: "second" }]);
++	assert.doesNotMatch(JSON.stringify(seen.map((item) => ({ ...item }))), /tok-/);
++	assert.equal(decision.resolve({ option: 1 }), true);
++	assert.deepEqual(finished, [{ value: "tok-b", label: "B", index: 2 }]);
++	assert.equal(decision.resolve({ option: 0 }), false);
++	assert.equal(finished.length, 1);
++	assert.deepEqual(closed, [{ id: "rd-ask-1", reason: "resolved_remotely" }]);
++});
++
++test("ask: out-of-range, non-integer and free-text answers are refused and leave the list open", (t) => {
++	const { seen, closed } = subscribe(t);
++	const finished: unknown[] = [];
++	publishChoiceAnswerHandle("rd-ask-2", choice(), (result) => finished.push(result), () => false);
++	const decision = seen[0] as AskPendingDecision;
++	for (const pick of [{ option: 2 }, { option: -1 }, { option: 0.5 }, { text: "hello" } as never]) assert.equal(decision.resolve(pick), false);
++	assert.deepEqual(finished, []);
++	assert.deepEqual(closed, []);
++	closeAskDecision("rd-ask-2", "cancelled");
++});
++
++test("ask: consent, multi-select and multi-question lists are never announced", (t) => {
++	const { seen } = subscribe(t);
++	publishChoiceAnswerHandle("rd-c", { question: "Allow?", allowCustomResponse: false, options: [
++		{ label: "Yes", description: "", value: "granted" }, { label: "No", description: "", value: "declined" },
++	] }, () => {}, () => false);
++	publishQuestionnaireAnswerHandle("rd-m", [{ question: "Which?", multiSelect: true, options: [{ label: "A" }, { label: "B" }] }], () => {}, () => false);
++	publishQuestionnaireAnswerHandle("rd-q", [
++		{ question: "One?", options: [{ label: "A" }, { label: "B" }] }, { question: "Two?", options: [{ label: "A" }, { label: "B" }] },
++	], () => {}, () => false);
++	assert.deepEqual(seen, []);
++});
++
++test("ask: a single-select questionnaire resolves through the handle; the terminal answering closes it as answered_here; a cancelled call closes as cancelled", (t) => {
++	const { seen, closed } = subscribe(t);
++	const completed: unknown[] = [];
++	publishQuestionnaireAnswerHandle("rd-s", [{ question: "Pick?", options: [{ label: "A", description: "a" }, { label: "B" }] }], (result) => completed.push(result), () => false);
++	const decision = seen[0] as AskPendingDecision;
++	assert.deepEqual(decision.options, [{ label: "A", description: "a" }, { label: "B" }]);
++	closeAskDecision("rd-s", "answered_here");
++	assert.equal(decision.resolve({ option: 0 }), false);
++	assert.deepEqual(completed, []);
++
++	const controller = new AbortController();
++	publishChoiceAnswerHandle("rd-k", choice(), () => {}, () => false, controller.signal);
++	controller.abort();
++	assert.deepEqual(closed, [{ id: "rd-s", reason: "answered_here" }, { id: "rd-k", reason: "cancelled" }]);
++	assert.equal((seen[1] as AskPendingDecision).resolve({ option: 0 }), false);
++});
++
++test("ask: with no listener nothing is announced and the handle behaves as before", () => {
++	const finished: unknown[] = [];
++	publishChoiceAnswerHandle("rd-none", choice(), (result) => finished.push(result), () => false);
++	closeAskDecision("rd-none", "cancelled");
++	assert.deepEqual(finished, []);
++});

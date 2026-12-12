@@ -2,6 +2,7 @@
   "name": "gentle-remote-bridge",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Gentle Shell extension: streams ordered, read-only session events over a per-session unix socket (EPIC-1 M1).",
   "type": "module",
   "keywords": ["pi-package"],
