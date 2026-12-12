@@ -12,8 +12,10 @@ set -euo pipefail
 [[ $# -eq 5 ]] || { echo "usage: $0 <phone.mp4> <b1_start> <b1_end> <b2_start> <b2_end>" >&2; exit 2; }
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${OUT:-$HERE/out}"
-mkdir -p "$OUT"; cd "$OUT"
+# Resolve the input before changing into the output directory, so a relative path still works.
 IN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); B1S=$2; B1E=$3; B2S=$4; B2E=$5
+[[ -f "$IN" ]] || { echo "no such recording: $1" >&2; exit 2; }
+mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd); cd "$OUT"
 ENC="-c:v libx264 -preset slow -crf 18 -pix_fmt yuv420p -r 30"
 ffmpeg -v error -y -i "$IN" -vf fps=30 $ENC -an base.mp4
 still() { ffmpeg -v error -y -ss "$1" -i base.mp4 -frames:v 1 "$2"; }
